@@ -1,0 +1,73 @@
+{
+  "name": "@eggysh/cli",
+  "version": "0.0.1",
+  "description": "Zero-dependency Node 24 CLI (eggy) to create, initialize, harden, govern, and deploy GitHub repositories with signed GitFlow releases.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Eggy",
+    "url": "https://github.com/eggysh"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/eggysh/cli.git"
+  },
+  "homepage": "https://github.com/eggysh/cli#readme",
+  "bugs": {
+    "url": "https://github.com/eggysh/cli/issues"
+  },
+  "keywords": [
+    "eggy",
+    "eggysh",
+    "cli",
+    "gitops",
+    "gitflow",
+    "github",
+    "semver",
+    "shadcn",
+    "vercel",
+    "coolify"
+  ],
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
+  },
+  "bin": {
+    "eggy": "./dist/cli.js"
+  },
+  "man": [
+    "./man/eggy.1"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./enums": {
+      "types": "./dist/enums/index.d.ts",
+      "default": "./dist/enums/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "man",
+    "README.md",
+    "LICENSE",
+    "CODE_OF_CONDUCT.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "check:production": "node scripts/verify-production-readiness.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "rm -rf .test-build && tsc -p tsconfig.json --noEmit false --outDir .test-build && node --test \".test-build/test/**/*.test.js\" && rm -rf .test-build",
+    "verify": "pnpm check:production && pnpm typecheck && pnpm build && pnpm test"
+  },
+  "packageManager": "pnpm@12.26.0",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

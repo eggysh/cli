@@ -1,0 +1,652 @@
+import type {
+  AnalyticsProvider,
+  BillingStackProvider,
+  BotProtectionProvider,
+  CacheProvider,
+  E2EProvider,
+  EggyProjectType,
+  QueueProvider,
+  StorageProvider,
+  UptimeProvider,
+} from '../enums/index.js'
+import type {
+  AuthFeatureConfiguration,
+  EmailFeatureConfiguration,
+  MonitoringFeatureConfiguration,
+  WorldClassStackConfiguration,
+} from '../features-preset.js'
+
+export interface EggyDirectoryBlueprintParams {
+  repoName: string
+  owner: string
+  mainBranch: string
+  devBranch: string
+  hotfixBranch?: string | null
+  projectType: EggyProjectType
+  hasShadcn: boolean
+  shadcnPresetCode?: string
+  hasNextJs: boolean
+  hasBackend: boolean
+  auth: AuthFeatureConfiguration
+  email: EmailFeatureConfiguration
+  monitoring: MonitoringFeatureConfiguration
+  stack: WorldClassStackConfiguration
+}
+
+function formatBotLabel(p: BotProtectionProvider): string {
+  return p === 'turnstile'
+    ? 'Cloudflare Turnstile (Unlimited Assessments — Zero CAPTCHA Friction)'
+    : 'Disabled (enable via --bot-protection turnstile)'
+}
+
+function formatUptimeLabel(p: UptimeProvider): string {
+  if (p === 'betterstack') {
+    return 'Better Stack Uptime (Free Tier: 10 monitors + hosted status.<domain> probing GET /api/health)'
+  }
+  if (p === 'checkly') {
+    return 'Checkly Synthetic Monitoring (Free Developer Tier probing GET /api/health)'
+  }
+  return 'Disabled (GET /api/health remains ready)'
+}
+
+function formatAnalyticsLabel(p: AnalyticsProvider): string {
+  if (p === 'posthog') {
+    return 'PostHog (Free Tier: 1,000,000 events/mo + 5k replays + feature flags, $ip=null zero-PII)'
+  }
+  if (p === 'vercel') return 'Vercel Web Analytics (Privacy-first cookie-free metrics)'
+  if (p === 'plausible') return 'Plausible Analytics (GDPR cookie-free analytics)'
+  return 'Disabled'
+}
+
+function formatCacheLabel(p: CacheProvider): string {
+  return p === 'upstash-redis'
+    ? 'Upstash Serverless Redis (Free Tier: 10,000 commands/day — sliding-window rate limits & idempotency)'
+    : 'In-memory / Disabled'
+}
+
+function formatQueueLabel(p: QueueProvider): string {
+  if (p === 'inngest') {
+    return 'Inngest (Free Tier: 50,000 runs/mo — zero-infra durable background functions & retries)'
+  }
+  if (p === 'qstash') {
+    return 'Upstash QStash (Free Tier: 500 messages/day — serverless HTTP message queue & cron)'
+  }
+  if (p === 'triggerdev') {
+    return 'Trigger.dev (Free Developer Tier — long-running background AI/jobs without timeouts)'
+  }
+  return 'Disabled'
+}
+
+function formatBillingLabel(p: BillingStackProvider): string {
+  if (p === 'polar') {
+    return 'Polar.sh (no monthly fixed cost — Developer Merchant of Record handling global VAT/GST automatically)'
+  }
+  if (p === 'stripe') {
+    return 'Stripe (no monthly fixed cost — Global subscriptions, Checkout & Customer Portal)'
+  }
+  if (p === 'lemonsqueezy') {
+    return 'Lemon Squeezy (no monthly fixed cost — Global SaaS Merchant of Record)'
+  }
+  return 'Disabled'
+}
+
+function formatStorageLabel(p: StorageProvider): string {
+  if (p === 'cloudflare-r2') {
+    return 'Cloudflare R2 (Free Tier: 10 GB/mo + zero egress fees forever, S3 AWS SigV4 presigned URLs)'
+  }
+  if (p === 'supabase-storage') {
+    return 'Supabase Storage (Free Tier: 1 GB object storage with RLS policies)'
+  }
+  if (p === 'uploadthing') {
+    return 'UploadThing (Free Tier: 2 GB developer file uploads)'
+  }
+  return 'Disabled'
+}
+
+function formatE2ELabel(p: E2EProvider): string {
+  return p === 'playwright'
+    ? 'Playwright (Open-Source End-to-End Browser & API Testing — eggy/scaffolding/playwright.config.ts)'
+    : 'Disabled'
+}
+
+export function buildEggyDirectoryReadme(params: EggyDirectoryBlueprintParams): string {
+  const specRows = [
+    '| `eggy/AI_AUTOPILOT.md` | **Prompt-Only Feature Autopilot** — how AI agents turn 1-sentence feature prompts into governed PRs without user Git/setup friction |',
+    '| `eggy/PRODUCTION_READINESS.md` | Non-negotiable supply-chain security, 40-char SHA workflows, CodeQL, security headers, rate-limiting, & zero-PII telemetry rules |',
+    '| `eggy/THIRD_PARTY_STACK.md` | Complete World-Class 3rd-Party Stack specification & integration invariants |',
+    '| `eggy/FEATURES_SETUP.md` | Step-by-step zero-cost account activation & `.env` wiring guide for every configured 3rd-party service |',
+    ...(params.hasShadcn
+      ? [
+          `| \`eggy/DESIGN_SYSTEM.md\` | Immutable \`shadcn/ui\` Design System specification locked to preset \`${params.shadcnPresetCode ?? 'b44FiwNyC'}\` |`,
+          '| `eggy/FULLSTACK_APP_BLUEPRINT.md` | Complete Full-Stack Surface specification: Landing Page, Brand->Landing UX, Sticky Headers, Universal Legal Footer, Auth (Google + Apple + Microsoft + Passkeys), & Profile MFA + Avatar Crop |',
+        ]
+      : []),
+    ...(params.hasNextJs
+      ? [
+          '| `eggy/NEXTJS_BEST_PRACTICES.md` | Immutable Next.js App Router, React 19 purity, shareable URL state, & technical SEO specification |',
+        ]
+      : []),
+    ...(params.hasBackend
+      ? [
+          '| `eggy/BACKEND_ARCHITECTURE.md` | Immutable NestJS 11 + `pnpm` + Database/ORM + Serverless deployment specification |',
+        ]
+      : []),
+    ...(params.hasShadcn
+      ? [
+          '| `eggy/scaffolding/fullstack-ui-blocks.tsx` | Copy-pasteable `shadcn/ui` blocks: `DoubleSubmitGuard`, `StickyPublicHeader`, `DashboardPageHeader`, `SiteLegalFooter`, `CookieConsentDialog` (optional non-blocking bottom-right Landing + Dashboard cookie confirmation), `HistoryBackButton`, `SurfaceSwitchButton`, 14 Social Auth Providers + Passkeys (`SocialIdentityProvidersProfileCard` + `PostSocialSignupPasswordDialog` `"Do It Later"`), 6-Digit Auto-Verify MFA, `OptimisticSwitch`, & 3-Channel Phone Security (`WhatsApp + Telegram + SMS`) + Official Token Links |',
+        ]
+      : []),
+    '| `eggy/scaffolding/integrations-blueprint.ts` | Ready-to-use, zero-dependency Node 24 TypeScript implementations for 14-Provider Hardened OAuth 2.0/OIDC PKCE + Apple Zero-Rotation `ES256` JWT + `nOAuth` Email-Verification Guard (`autoProvisionSocialOAuthProviderLive`), Zero-Touch 2FA (`RFC 6238 TOTP` + `AES-256-GCM` Envelope Rotation + `10 Keyed HMAC-SHA256 Recovery Codes`) & WebAuthn/FIDO2 Passkeys (`autoProvisionAuthMfaAndPasskeys`), 3-Channel Phone Security + Automated Live Provisioner (`autoProvisionPhoneChannelsLive`), Sentry+OTel, Turnstile, Resend+Svix, PostHog, Polar/Stripe, Cloudflare R2 SigV4, Upstash, & `/api/health` |',
+    '| `scripts/provision-auth-mfa.mjs` | **1-Command Zero-Touch 2FA & Passkey Auto-Provisioner** — auto-generates 256-bit `AUTH_SECRET` & `ENCRYPTION_MASTER_KEY`, auto-derives `TOTP_ISSUER`, `WEBAUTHN_RP_NAME`, `WEBAUTHN_RP_ID`, and `GET /.well-known/webauthn` with zero manual setup; prints 1-click official console URLs only for optional Turnstile/OAuth tokens |',
+    '| `scripts/provision-oauth.mjs` | **1-Command Zero-Touch 14-Provider Social Auth Auto-Provisioner** — paste only Client ID/Secret (or drop Apple `AuthKey_<KID>.p8`) in `.env` and run `node scripts/provision-oauth.mjs` to auto-encode Apple `.p8` & verify non-expiring runtime `ES256` JWT synthesis, default `MICROSOFT_TENANT_ID=common`, clear stale localhost redirect overrides in HTTPS production, live-verify credentials against provider token endpoints, and print exact Callback URLs + 1-click official Developer Console links |',
+    '| `scripts/provision-messaging.mjs` | **1-Command Zero-Manual-ID Auto-Provisioner** — paste only your raw WhatsApp / Telegram / SMS tokens in `.env` and run `node scripts/provision-messaging.mjs` to auto-discover Meta Phone Number IDs, auto-create Twilio Verify Services (`VA...`), detect `@BotFather` usernames, generate webhook secrets, and register HTTPS webhooks |',
+    '| `eggy/scaffolding/unit-and-ui.test.ts` | Mandatory Node 24 Unit + UI Component & Selectable-Text Cursor Hygiene test suite blueprint |',
+    '| `eggy/scaffolding/e2e.spec.ts` | Mandatory Playwright Browser UI + API End-to-End test suite blueprint |',
+    '| `eggy/scaffolding/playwright.config.ts` | Production Playwright End-to-End browser & API test configuration blueprint |',
+  ].join('\n')
+
+  return `# Eggy World-Class Production Hub (\`eggy/\`) — \`${params.repoName}\`
+
+This \`eggy/\` directory centralizes **100% of the AI instructions, architecture specifications, zero-cost 3rd-party stack guides, and reference code blueprints** for \`${params.repoName}\`, keeping your repository root clean and production-focused.
+
+---
+
+## Dual-Mode Developer Experience (Non-AI CLI + Prompt-Only AI Autopilot)
+
+1. **100% Deterministic Non-AI CLI Mode (Zero AI Required):**
+   - The \`eggy\` CLI itself contains **zero AI/LLM runtime dependencies** and requires **zero AI API keys**.
+   - Developers coding manually without AI run deterministic commands directly:
+     - \`eggy task feat "<task-title>" --scope <scope> --desc "<description>"\` — creates linked GitHub Issue + branch from \`${params.devBranch}\` and checks it out locally (or run \`eggy task\` interactively).
+     - \`eggy push\` — verifies \`origin/${params.devBranch}\` sync, commits, opens Draft PR, gates CI/Codecov & CodeRabbit, squash-merges into \`${params.devBranch}\`, and prunes merged branches.
+     - \`eggy hotfix <slug>\` — cuts a GitHub-signed production hotfix via \`fix/<slug> -> ${params.hotfixBranch ?? 'hotfix'} -> ${params.mainBranch}\`.
+     - \`eggy release\` — computes monotonic SemVer, cuts ephemeral \`release/v*\` from \`${params.devBranch}\` to deploy Staging (\`stg\`), and gates CI/Codecov & CodeRabbit.
+     - \`eggy production\` — promotes staged \`release/v*\` (or \`${params.hotfixBranch ?? 'hotfix'}\`) into \`${params.mainBranch}\` via GitHub-Verified Merge Commit, publishes signed tags & GitHub Release notes, deletes the ephemeral branch, and syncs \`${params.mainBranch} -> ${params.devBranch}\`.
+2. **Prompt-Only AI Feature Mode (Zero Git/Setup Overhead for AI Users):**
+   - Root pointer files (\`AGENTS.md\`, \`CLAUDE.md\`, \`GEMINI.md\`, \`.github/copilot-instructions.md\`) automatically load the specifications in \`eggy/\`.
+   - You simply type your feature idea prompt — the AI agent reads \`eggy/*\` and handles branch creation, architecture compliance, 3rd-party wiring from \`eggy/scaffolding/*\`, automated verifiers, conflict resolution, and \`eggy push\`.
+
+---
+
+## Contents of \`eggy/\`
+
+| File | Purpose |
+| --- | --- |
+${specRows}
+`
+}
+
+export function buildEggyAiAutopilotMarkdown(params: EggyDirectoryBlueprintParams): string {
+  const hotfixBr = params.hotfixBranch && params.hotfixBranch !== 'none' ? params.hotfixBranch : 'hotfix'
+  const verifyCommands = [
+    'node scripts/verify-production-readiness.mjs',
+    ...(params.hasShadcn ? ['node scripts/verify-design-system.mjs'] : []),
+    ...(params.hasNextJs ? ['node scripts/verify-nextjs-best-practices.mjs'] : []),
+    ...(params.hasBackend ? ['node scripts/verify-backend-architecture.mjs'] : []),
+    'pnpm test',
+  ].join('\n')
+
+  return `# AI Prompt-to-Production Autopilot Playbook (\`eggy/AI_AUTOPILOT.md\`)
+
+> **Core Mission:** The human developer only needs to describe **what feature or product idea they want**. As the AI coding agent, you own 100% of the engineering setup, architecture compliance, 3rd-party integration boilerplate (\`eggy/scaffolding/*\`), verification gates, and governed GitOps workflow so the user never has to wrestle with Git or configuration ceremony.
+
+---
+
+## 1. End-to-End Feature Execution Protocol (When User Prompts a Feature Idea)
+
+1. **Ensure a Governed Work Branch (Never Commit on \`${params.mainBranch}\`, \`${params.devBranch}\`, \`${hotfixBr}\`, or \`release/*\`):**
+   - Check \`git branch --show-current\`.
+   - If currently on \`${params.devBranch}\` or \`${params.mainBranch}\` and the user asks to build/ship a new feature or fix:
+     - When starting a brand-new task on an active remote repo, run \`eggy task <type> "<concise summary>" --scope <area>\` (e.g. \`eggy task feat "add team billing portal" --scope billing\`) to open a linked issue and dedicated topic branch.
+     - Reminder: do **not** run \`git commit\`, \`git tag\`, \`git push\`, \`eggy push\`, \`eggy release\`, or \`eggy production\` unless the user's prompt asks to commit/push/ship/release.
+2. **Reuse Battle-Tested Zero-Bloat Blueprints (\`eggy/scaffolding/*\`):**
+   - Before installing heavy SDKs, check \`eggy/scaffolding/integrations-blueprint.ts\` and \`eggy/THIRD_PARTY_STACK.md\`.
+   - Copy or adapt the audited Node 24 implementations for Sentry Envelope v7 + W3C \`traceparent\`, Cloudflare Turnstile, Resend + Svix, PostHog zero-PII telemetry, Polar.sh / Stripe webhooks, Cloudflare R2 AWS SigV4 presigned URLs, Upstash Redis rate limiting, and Better Stack \`/api/health\`.
+3. **Obey Every Specification in \`eggy/*.md\` Without Exception:**
+   - Security, supply chain, headers, & zero-PII scrubbing: \`eggy/PRODUCTION_READINESS.md\`
+   - 3rd-party Free-Tier architecture: \`eggy/THIRD_PARTY_STACK.md\`${params.hasShadcn ? '\n   - UI Design System (`shadcn/ui` locked preset): `eggy/DESIGN_SYSTEM.md`' : ''}${params.hasNextJs ? '\n   - Next.js App Router, Server Components, URL state, & SEO: `eggy/NEXTJS_BEST_PRACTICES.md`' : ''}${params.hasBackend ? '\n   - NestJS 11, `pnpm`, Prisma/Supabase transactions, & Serverless safety: `eggy/BACKEND_ARCHITECTURE.md`' : ''}
+4. **Run Mandatory Verification Before Declaring Done:**
+   \`\`\`sh
+${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
+   \`\`\`
+5. **Automated Semantic Conflict Resolution on \`origin/${params.devBranch}\`:**
+   - \`eggy push\` is intentionally a deterministic non-AI CLI that fails closed (exit code \`1\`) if \`git merge origin/${params.devBranch}\` encounters conflicts.
+   - Whenever \`eggy push\` or \`git merge origin/${params.devBranch}\` reports conflict markers (\`<<<<<<< / ======= / >>>>>>>\`), resolve every conflict semantically preserving **both** upstream \`origin/${params.devBranch}\` changes and the active branch's feature intent (never blindly drop code with \`--ours\`/\`--theirs\`), re-run all verifiers and tests, conclude the merge (\`git add <files> && git commit --no-edit\`), and re-run \`eggy push\` if pushing was requested.
+`
+}
+
+export function buildThirdPartyStackMarkdown(params: EggyDirectoryBlueprintParams): string {
+  const { stack, auth, email, monitoring } = params
+  const authSummaryParts: string[] = []
+  if (auth.enabled) {
+    const providerLabels: Array<[boolean, string]> = [
+      [auth.googleOAuth, 'Google OIDC'],
+      [auth.appleOAuth, 'Apple OIDC (Apple UA)'],
+      [auth.microsoftOAuth, 'Microsoft OIDC (Microsoft UA)'],
+      [auth.metaOAuth, 'Meta OAuth'],
+      [auth.githubOAuth, 'GitHub OAuth'],
+      [auth.gitlabOAuth, 'GitLab OAuth'],
+      [auth.bitbucketOAuth, 'Bitbucket OAuth'],
+      [auth.linkedinOAuth, 'LinkedIn OIDC'],
+      [auth.slackOAuth, 'Slack OIDC'],
+      [auth.discordOAuth, 'Discord OAuth'],
+      [auth.xOAuth, 'X OAuth'],
+      [auth.amazonOAuth, 'Amazon OAuth'],
+      [auth.figmaOAuth, 'Figma OAuth'],
+      [auth.vercelOAuth, 'Vercel OIDC'],
+    ]
+    for (const [isEnabled, label] of providerLabels) {
+      if (isEnabled) authSummaryParts.push(label)
+    }
+    if (auth.passkeys) authSummaryParts.push('Passkeys (WebAuthn)')
+    if (auth.mfaTotp) authSummaryParts.push('Profile TOTP MFA')
+    if (auth.credentials) authSummaryParts.push('Scrypt')
+  }
+  const authRowLabel = auth.enabled
+    ? authSummaryParts.join(' + ') || 'Enabled'
+    : 'Optional (--auth)'
+
+  return `# World-Class 3rd-Party Stack — \`${params.repoName}\`
+
+This repository is pre-configured with best-in-class, production-proven 3rd-party services selected for **generous Free Tiers & pay-as-you-grow pricing**, zero vendor lock-in, and seamless enterprise scalability.
+
+---
+
+## 1. Configured Best-in-Class Stack Matrix
+
+| Layer | Selected Provider | Cost / Free-Tier Allowance | Blueprint & Config Location |
+| --- | --- | --- | --- |
+| **GitOps & OIDC Governance** | **Eggy** (\`https://eggy.sh\`) | Free for public & solo | \`.github/eggy.json\` + 5 Signed Rulesets |
+| **Cloud Deployment & Edge** | **Vercel** (\`eggy vercel\`) / **NestJS Mau** / **Coolify v4** / **Docker Hub** | Hobby Free Tier / Managed AWS / Self-Host | \`apps/api/vercel.json\` + \`.github/workflows/*-deploy.yml\` |
+| **Serverless Databases** | **Supabase** (\`:6543\`), **Neon** (\`-pooler\`), & **MongoDB Atlas** (\`M0 Free\` + \`@nestjs/mongoose\` / \`Prisma\`) | Free Tier (500 MB + Branching / M0 Cluster) | \`DATABASE_URL\` + \`DIRECT_URL\` |
+| **Official NestJS Suite** | **NestJS Devtools, NestJS Observe, & NestJS Mau** | Official DI Graph, Route Profiling & Cloud | \`@nestjs/devtools-integration\` + \`@nestjs/mau\` |
+| **AI Foundation Models** | **Google Gemini (\`gemini-4-hydrogen\`), Anthropic Claude, & OpenAI ChatGPT** | Free Tier (Gemini AI Studio) / Pay-As-You-Go | \`eggy/scaffolding/integrations-blueprint.ts\` |
+| **Team ChatOps & Alerts** | **Slack** (\`xoxb-*\` + Signing HMAC) & **Discord** (Bot v10 + Webhooks) | Free Tier | \`eggy/scaffolding/integrations-blueprint.ts\` |
+| **Project Management Sync** | **Linear**, **Notion**, **ClickUp**, & **Jira Cloud** | Free Plans | \`eggy/scaffolding/integrations-blueprint.ts\` |
+| **AI Code Review** | **CodeRabbit** (\`coderabbitai\`) | Free Plan | \`.coderabbit.yaml\` (auto-reviews Ready PRs) |
+| **Test Coverage Gate** | **Codecov** (\`codecov\`) | Free Plan (OIDC tokenless) | \`codecov.yml\` + \`.github/workflows/ci.yml\` |
+| **Authentication & MFA** | **${authRowLabel}** | Built-in | \`eggy/FEATURES_SETUP.md\` + \`eggy/FULLSTACK_APP_BLUEPRINT.md\` |
+| **Bot & Abuse Protection** | **${formatBotLabel(stack.botProtection)}** | Free Unlimited | \`eggy/scaffolding/integrations-blueprint.ts\` |
+| **Transactional & Inbound Email** | **${email.provider === 'resend' ? `Resend (${email.plan} plan + Svix inbound)` : 'Optional (--email-provider resend)'}** | Free Tier (3,000/mo, 100/day) | \`onboarding@resend.dev\` sandbox ready pre-domain |
+| **WhatsApp, Telegram & SMS Security Gateway** | **Meta WhatsApp Cloud API + Telegram (\`@BotFather\` & \`Telegram Gateway API\`) + Global/Regional SMS (\`Twilio\`, \`Telnyx\`, \`Vonage\`, \`AWS SNS\`, \`Zenziva +62\`, \`Signed Webhook\`)** | 1,000 Free WA Msg/mo + Free Telegram Bot + Local Dry-Run | \`scripts/provision-messaging.mjs\` + \`eggy/scaffolding/integrations-blueprint.ts\` |
+| **Realtime & Browser/Desktop Push Notifications** | **Ably Realtime (\`HS256\` Subscribe JWT / \`TokenRequest\`) + Pusher Channels (Private HMAC) + W3C Web Push (\`RFC 8291/8292\` VAPID \`ES256\`) + Tauri v2 Desktop Cursor Sync** | Free Tier (6M Ably msg/mo, 200k Pusher msg/day, Auto-Generated VAPID) | \`scripts/provision-notifications.mjs\` + \`eggy/scaffolding/integrations-blueprint.ts\` |
+| **Error Monitoring & Tracing** | **${monitoring.provider === 'sentry' ? `Sentry (${monitoring.plan} plan) + W3C OpenTelemetry` : monitoring.provider === 'otel' ? 'W3C OpenTelemetry OTLP' : 'Optional (--monitoring-provider sentry)'}** | Free Tier (5,000 errors/mo + Axiom 500 GB/mo Free OTLP) | \`sendDefaultPii: false\` + \`traceparent\` |
+| **Uptime & Public Status Page** | **${formatUptimeLabel(stack.uptime)}** | Free Tier (10 monitors + \`status.<domain>\`) | \`GET /api/health\` |
+| **Product Analytics & Flags** | **${formatAnalyticsLabel(stack.analytics)}** | Free Tier (1,000,000 events/mo) | Zero-PII (\`$ip: null\`) |
+| **Serverless Redis & Rate Limit** | **${formatCacheLabel(stack.cache)}** | Free Tier (10,000 cmd/day) | Sliding-window RL + anti-replay |
+| **Background Queue & Cron** | **${formatQueueLabel(stack.queue)}** | Free Tier | Durable retries outside HTTP timeout |
+| **Global SaaS Billing / MoR** | **${formatBillingLabel(stack.billing)}** | No monthly fixed fee (pay when you earn) | Constant-time HMAC webhook verifier |
+| **Object & Media Storage** | **${formatStorageLabel(stack.storage)}** | Free Tier (10 GB/mo + zero egress) | Pure-crypto AWS SigV4 presigned URLs |
+| **End-to-End Browser Testing** | **${formatE2ELabel(stack.e2e)}** | Open Source | \`eggy/scaffolding/playwright.config.ts\` |
+
+---
+
+## 2. Non-Negotiable 3rd-Party Engineering Rules (For AI & Human Developers)
+
+1. **Zero Secret & Zero PII Leakage (\`sendDefaultPii: false\`):**
+   - Scrub tokens (\`ghp_*\`, \`ghs_*\`, \`sk_live_*\`, \`whsec_*\`, \`re_*\`), cookies, \`Authorization\` headers, PEM keys, and query secrets before sending payloads to Sentry, OTLP collectors, or PostHog (\`$ip: null\`).
+2. **Constant-Time Webhook HMAC Verification Against Raw Bytes:**
+   - Verify Resend/Svix (\`svix-signature\`), Polar.sh Standard Webhooks (\`webhook-signature\`), Stripe (\`stripe-signature\`), and GitHub (\`x-hub-signature-256\`) against exact raw request bytes using \`crypto.timingSafeEqual\` with timestamp replay windows (\`<= 300s\`).
+3. **Graceful Pre-Credential Local Development & Fail-Closed Production Guards:**
+   - Every 3rd-party integration MUST support zero-crash local development before API keys are populated while staying fail-closed in \`NODE_ENV=production\` (e.g. Resend \`onboarding@resend.dev\` dry-run log locally, Turnstile standby locally & **fail-closed in \`production\`** until \`TURNSTILE_SECRET_KEY\` is set, bounded in-memory sliding-window rate-limit fallback when \`UPSTASH_REDIS_REST_URL\` is unset, and Sentry standby when \`SENTRY_DSN\` is empty).
+4. **Hardened Outbound \`fetch\` Calls:**
+   - Always pass \`redirect: 'error'\` and \`signal: AbortSignal.timeout(...)\` on every outbound HTTP call to external APIs.
+`
+}
+
+
+export function buildPlaywrightBlueprintTs(): string {
+  return `/**
+ * Eggy Production End-to-End Test Blueprint (Playwright — Open Source).
+ * Copy to repository root as \`playwright.config.ts\` and run:
+ *   pnpm add -D @playwright/test && pnpm exec playwright install --with-deps chromium
+ */
+const isCi = Boolean(process.env.CI)
+
+export default {
+  testDir: './e2e',
+  fullyParallel: true,
+  forbidOnly: isCi,
+  retries: isCi ? 2 : 0,
+  workers: isCi ? 1 : undefined,
+  reporter: isCi ? 'github' : 'list',
+  use: {
+    baseURL: process.env.PLAYWRIGHT_BASE_URL || 'http://127.0.0.1:3000',
+    trace: 'on-first-retry',
+    screenshot: 'only-on-failure',
+  },
+}
+`
+}
+
+export function buildUnitAndUiTestBlueprintTs(repoName = 'app'): string {
+  return `/**
+ * Eggy Mandatory Unit + UI Component & Selectable-Text Hygiene Test Suite (\`${repoName}\`).
+ *
+ * Run with Node 24 built-in test runner:
+ *   node --test "test/*.test.ts"
+ */
+import assert from "node:assert/strict"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
+import { test } from "node:test"
+import {
+  COOKIE_CONSENT_NAME,
+  checkUpstashSlidingWindowRateLimit,
+  createCookieConsentPreferences,
+  extractCookieConsentFromCookieHeader,
+  generateTotpCode,
+  hashPhoneOtpHmac,
+  isPrivateOrLoopbackWebhookHost,
+  maskPhoneE164Compact,
+  parseCookieConsentValue,
+  resolveGeoSmartChannelCascade,
+  serializeCookieConsentValue,
+  validateInternationalPhoneE164,
+  verifyPhoneOtpHmac,
+  verifyTotpCode,
+  verifyTurnstileChallenge,
+} from "./integrations-blueprint.js"
+
+test("Unit Test: Global + Regional 3-channel (WhatsApp + Telegram + SMS) E.164 smart validation, compact masking, anti-AIT fraud prefix blocklist, SSRF IPv4-mapped IPv6 guard, and HMAC-SHA256 OTP", () => {
+  const us = validateInternationalPhoneE164("+1 (415) 555-2671")
+  assert.deepEqual(us, { ok: true, e164: "+14155552671" })
+  assert.deepEqual(resolveGeoSmartChannelCascade({ phoneE164: us.e164 }), ["sms", "whatsapp", "telegram"])
+
+  const id = validateInternationalPhoneE164("0812-3456-7890", "+62")
+  assert.deepEqual(id, { ok: true, e164: "+6281234567890" })
+  assert.equal(maskPhoneE164Compact(id.e164), "+62 •••• 7890")
+  assert.deepEqual(resolveGeoSmartChannelCascade({ phoneE164: id.e164 }), ["whatsapp", "telegram", "sms"])
+  assert.deepEqual(
+    resolveGeoSmartChannelCascade({ phoneE164: id.e164, preferredChannel: "telegram" }),
+    ["telegram", "whatsapp", "sms"]
+  )
+
+  const uk = validateInternationalPhoneE164("0044 7700 900123")
+  assert.deepEqual(uk, { ok: true, e164: "+447700900123" })
+  assert.deepEqual(resolveGeoSmartChannelCascade({ phoneE164: uk.e164 }), ["whatsapp", "telegram", "sms"])
+
+  // Anti-SMS Pumping / AIT premium-rate & satellite prefix guard
+  const aitFraud = validateInternationalPhoneE164("+88216123456")
+  assert.equal(aitFraud.ok, false)
+
+  // SSRF guard blocks IPv4-mapped IPv6 loopback & cloud metadata IMDS
+  assert.equal(isPrivateOrLoopbackWebhookHost("[::ffff:127.0.0.1]"), true)
+  assert.equal(isPrivateOrLoopbackWebhookHost("[::ffff:169.254.169.254]"), true)
+  assert.equal(isPrivateOrLoopbackWebhookHost("gateway.example.com"), false)
+
+  const secret = "test-otp-hmac-secret-32-chars-minimum!!"
+  const scope = "user_1:+6281234567890:phone_verify"
+  const hash = hashPhoneOtpHmac("482910", scope, secret)
+  assert.equal(verifyPhoneOtpHmac({ rawCode: "482 910", expectedHash: hash, scope, secret }), true)
+  assert.equal(verifyPhoneOtpHmac({ rawCode: "000000", expectedHash: hash, scope, secret }), false)
+})
+
+test("Unit Test: RFC 6238 6-digit TOTP verification accepts current step and rejects replay or invalid codes", () => {
+  const secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+  const now = 1_796_990_000_000
+  const validCode = generateTotpCode(secret, { timestampMs: now })
+  assert.match(validCode, /^\\d{6}$/)
+
+  const firstVerify = verifyTotpCode({ secret, code: validCode, timestampMs: now })
+  assert.equal(firstVerify.valid, true)
+  assert.notEqual(firstVerify.matchedStep, null)
+
+  // Replay on the exact same 30-second step is strictly rejected
+  const replayVerify = verifyTotpCode({
+    secret,
+    code: validCode,
+    timestampMs: now,
+    lastUsedStep: firstVerify.matchedStep,
+  })
+  assert.equal(replayVerify.valid, false)
+})
+
+test("UI & CSS Hygiene Test: Non-clickable text (<Label>, <BreadcrumbPage>, globals.css) stays drag-selectable with vertical text cursor", () => {
+  const cssCandidates = [
+    "packages/ui/src/styles/globals.css",
+    "src/app/globals.css",
+    "app/globals.css",
+  ]
+  for (const rel of cssCandidates) {
+    const full = join(process.cwd(), rel)
+    if (!existsSync(full)) continue
+    const css = readFileSync(full, "utf8")
+    assert.ok(
+      css.includes("cursor: pointer;"),
+      \`\${rel}: interactive buttons and actions must use cursor: pointer\`
+    )
+    if (css.includes("label {")) {
+      assert.ok(css.includes("cursor: text;"))
+      assert.ok(css.includes("user-select: text;"))
+    }
+  }
+
+  const labelCandidates = [
+    "packages/ui/src/components/label.tsx",
+    "src/components/ui/label.tsx",
+    "components/ui/label.tsx",
+  ]
+  for (const rel of labelCandidates) {
+    const full = join(process.cwd(), rel)
+    if (!existsSync(full)) continue
+    const src = readFileSync(full, "utf8")
+    assert.equal(
+      src.includes("select-none"),
+      false,
+      \`\${rel}: <Label> must never block text selection with select-none\`
+    )
+  }
+})
+
+test("Unit Test: Optional bottom-right Cookie Confirmation compact serializer (<36 bytes) and tamper-safe SSR/browser parser", () => {
+  assert.equal(parseCookieConsentValue(null), null)
+  assert.equal(parseCookieConsentValue(""), null)
+  assert.equal(parseCookieConsentValue("v99.p1.a1.1797219500"), null)
+  assert.equal(
+    parseCookieConsentValue(JSON.stringify({ version: 1, confirmed: false, preferences: true, analytics: true })),
+    null
+  )
+
+  const accepted = createCookieConsentPreferences({
+    preferences: true,
+    analytics: true,
+    now: new Date("2026-12-14T04:00:00.000Z"),
+  })
+  const compact = serializeCookieConsentValue(accepted)
+  assert.ok(compact.length < 36 && compact.startsWith("v1.p1.a1."))
+  const parsed = extractCookieConsentFromCookieHeader(\`session=abc; \${COOKIE_CONSENT_NAME}=\${compact}\`)
+  assert.ok(parsed)
+  assert.equal(parsed.confirmed, true)
+  assert.equal(parsed.essential, true)
+  assert.equal(parsed.preferences, true)
+  assert.equal(parsed.analytics, true)
+})
+
+test("Unit Test: Turnstile fails closed in NODE_ENV=production when secret is unset, and rate limiter falls back to bounded in-memory sliding window", async () => {
+  assert.equal(
+    await verifyTurnstileChallenge(undefined, undefined, "login", { NODE_ENV: "development" }),
+    true
+  )
+  assert.equal(
+    await verifyTurnstileChallenge(undefined, undefined, "login", { NODE_ENV: "production" }),
+    false
+  )
+
+  const rlKey = "login:198.51.100.77"
+  const first = await checkUpstashSlidingWindowRateLimit({
+    key: rlKey,
+    limit: 2,
+    windowSeconds: 60,
+    env: {},
+  })
+  const second = await checkUpstashSlidingWindowRateLimit({
+    key: rlKey,
+    limit: 2,
+    windowSeconds: 60,
+    env: {},
+  })
+  const third = await checkUpstashSlidingWindowRateLimit({
+    key: rlKey,
+    limit: 2,
+    windowSeconds: 60,
+    env: {},
+  })
+  assert.equal(first.allowed, true)
+  assert.equal(second.allowed, true)
+  assert.equal(third.allowed, false)
+})
+`
+}
+
+export function buildPlaywrightE2ESpecBlueprintTs(repoName = 'app'): string {
+  return `/**
+ * Eggy Mandatory End-to-End Browser UI & API Test Blueprint (\`${repoName}\`).
+ *
+ * Copy into \`e2e/fullstack.spec.ts\` alongside \`playwright.config.ts\` and run:
+ *   pnpm exec playwright test
+ */
+
+export interface MinimalPlaywrightPage {
+  goto(url: string): Promise<unknown>
+  locator(selector: string): {
+    first(): {
+      evaluate<R>(fn: (el: Element) => R): Promise<R>
+      isVisible(): Promise<boolean>
+    }
+    count(): Promise<number>
+  }
+}
+
+export async function verifyFullstackSurfaceInvariants(
+  page: MinimalPlaywrightPage,
+  baseUrl = process.env.PLAYWRIGHT_BASE_URL || "http://127.0.0.1:3000"
+): Promise<void> {
+  // 1. Landing Page renders sticky top header and universal legal footer (/terms & /privacy)
+  await page.goto(baseUrl)
+  const headerPosition = await page
+    .locator("header")
+    .first()
+    .evaluate((el) => window.getComputedStyle(el).position)
+  if (headerPosition !== "sticky") {
+    throw new Error(\`Expected sticky header on Landing Page, received '\${headerPosition}'\`)
+  }
+
+  const termsCount = await page.locator('footer a[href="/terms"]').count()
+  const privacyCount = await page.locator('footer a[href="/privacy"]').count()
+  if (termsCount < 1 || privacyCount < 1) {
+    throw new Error("Expected Terms of Service and Privacy Policy links in universal legal footer")
+  }
+
+  // 1b. Optional Cookie Confirmation Dialog (when unconfirmed) sits at bottom-right and never blocks page actions
+  const cookieDialogCount = await page.locator('[data-slot="cookie-consent-dialog"]').count()
+  if (cookieDialogCount > 0) {
+    const cookieMeta = await page
+      .locator('[data-slot="cookie-consent-dialog"]')
+      .first()
+      .evaluate((el) => ({
+        position: el.getAttribute("data-position"),
+        blocking: el.getAttribute("data-blocking"),
+      }))
+    if (cookieMeta.position !== "bottom-right" || cookieMeta.blocking !== "false") {
+      throw new Error("Cookie Confirmation Dialog must remain non-blocking at bottom-right")
+    }
+  }
+
+  // 2. Auth Page (/login): interactive buttons use pointer cursor, while non-action labels remain selectable with text cursor
+  await page.goto(\`\${baseUrl}/login\`)
+  const btnCursor = await page
+    .locator('button, [data-slot="button"]')
+    .first()
+    .evaluate((el) => window.getComputedStyle(el).cursor)
+  if (btnCursor !== "pointer") {
+    throw new Error(\`Expected interactive button cursor 'pointer', received '\${btnCursor}'\`)
+  }
+
+  const labelCount = await page.locator("label").count()
+  if (labelCount > 0) {
+    const labelStyle = await page
+      .locator("label")
+      .first()
+      .evaluate((el) => {
+        const s = window.getComputedStyle(el)
+        return { cursor: s.cursor, userSelect: s.userSelect }
+      })
+    if (labelStyle.userSelect === "none") {
+      throw new Error("Non-clickable <label> text must remain drag-selectable and copyable (user-select !== 'none')")
+    }
+  }
+}
+`
+}
+
+export function buildFullstackAppBlueprintMarkdown(params: EggyDirectoryBlueprintParams): string {
+  const { auth, repoName, shadcnPresetCode } = params
+  const enabledOAuthProviders = [
+    ...(auth.googleOAuth ? ['Google (`/auth/google`)'] : []),
+    ...(auth.appleOAuth ? ['Apple (`/auth/apple`, Apple User-Agents only)'] : []),
+    ...(auth.microsoftOAuth ? ['Microsoft (`/auth/microsoft`, Microsoft/Windows User-Agents only)'] : []),
+    ...(auth.metaOAuth ? ['Meta / Facebook (`/auth/meta`)'] : []),
+    ...(auth.githubOAuth ? ['GitHub (`/auth/github`)'] : []),
+    ...(auth.gitlabOAuth ? ['GitLab (`/auth/gitlab`)'] : []),
+    ...(auth.bitbucketOAuth ? ['Bitbucket (`/auth/bitbucket`)'] : []),
+    ...(auth.linkedinOAuth ? ['LinkedIn (`/auth/linkedin`)'] : []),
+    ...(auth.slackOAuth ? ['Slack (`/auth/slack`)'] : []),
+    ...(auth.discordOAuth ? ['Discord (`/auth/discord`)'] : []),
+    ...(auth.xOAuth ? ['X / Twitter (`/auth/x`)'] : []),
+    ...(auth.amazonOAuth ? ['Amazon (`/auth/amazon`)'] : []),
+    ...(auth.figmaOAuth ? ['Figma (`/auth/figma`)'] : []),
+    ...(auth.vercelOAuth ? ['Vercel (`/auth/vercel`)'] : []),
+  ]
+
+  return `# Full-Stack Application Surface & UI/UX Blueprint (\`eggy/FULLSTACK_APP_BLUEPRINT.md\`)
+
+This specification defines the **out-of-the-box full-stack application surfaces, sticky headers, universal legal footers, dual-surface root navigation, User-Agent aware 14-provider OAuth/Passkey authentication, and Profile Identity + MFA + Avatar Crop UX** for \`${repoName}\` (locked to \`shadcn/ui\` preset \`${shadcnPresetCode ?? 'b44FiwNyC'}\`).
+
+Copy or adapt the ready-to-use components in \`eggy/scaffolding/fullstack-ui-blocks.tsx\` and server helpers in \`eggy/scaffolding/integrations-blueprint.ts\`.
+
+---
+
+## 1. Complete Application Route & Surface Matrix
+
+| Route | Surface Role | Mandatory Layout & UX Blocks |
+| --- | --- | --- |
+| \`/\` (Anonymous or \`root_surface=landing\`) | **Public Landing Page** | \`StickyPublicHeader\` (\`sticky top-0\`, full-circle \`BrandMark\`, nav links, CTA, far-right target-action Theme Toggle), Hero + Features + Pricing/FAQ, clean \`SiteLegalFooter\` (\`© {year}\`, \`/terms\`, \`/privacy\` — zero version/tagline clutter). |
+| \`/\` (Authenticated + \`root_surface=dashboard\`) | **Default Workspace Dashboard** | \`DashboardShell\` + \`DashboardPageHeader\` (\`sticky top-0\`, single-row \`flex-nowrap\`, portrait icon-only right-aligned controls via \`max-sm:hidden portrait:hidden\`, far-right Theme Toggle) + primary Workspace view + \`SiteLegalFooter\`. Clicking the top-left full-circle \`BrandMark\` in the sidebar switches \`root_surface=landing\` and navigates back to the Landing Page! |
+| \`/login\` & \`/signup\` | **User-Agent Aware Auth & 2FA Step-Up** | \`StickyPublicHeader\` + Official Monochrome Brand Icon OAuth (${enabledOAuthProviders.length > 0 ? enabledOAuthProviders.join(', ') : 'Configurable 14-Provider OAuth'}; **Linux/Android/ChromeOS default renders Google + Passkey only**)${auth.passkeys ? ' + 1-Tap **Passkey (WebAuthn/FIDO2)** sign-in' : ''}${auth.credentials ? ' + Email/Username `scrypt` password form' : ''}${auth.mfaTotp ? ' + **6-Digit Auto-Verify MFA** challenge (verifies immediately on 6th digit with `Cancel` centered directly below `Verify`)' : ''} + \`SiteLegalFooter\`. |
+| \`/forgot\` & \`/reset\` | **Password Recovery** | \`StickyPublicHeader\` + SHA-256 single-use 30-minute reset flow + Cloudflare Turnstile + high-importance (\`Importance: high\`) branded PNG-logo email + \`SiteLegalFooter\`. |
+| \`/profile\` | **Account, Identity Providers, Avatar Crop, Passkeys & MFA** | \`DashboardPageHeader\` (\`sticky top-0\`) + 2-column responsive grid (\`lg:grid-cols-5\`): **Left (\`lg:col-span-3\`)** = clickable full-circle Avatar (opens interactive **Crop, Pan & Zoom Dialog** saving \`256x256\` upright WebP/PNG) + \`Profile Details\` card + **dedicated \`Social Login & Identity Providers\` card stacked directly below \`Profile Details\`** (connect/disconnect Google, Apple, Microsoft, GitHub, GitLab, Bitbucket, Vercel, Amazon, Slack, Discord, Meta, LinkedIn, X, Figma); **Right (\`lg:col-span-2\`)** = \`Passkeys & Multi-Factor Authentication (MFA)\` card (clean brand-only TOTP issuer, centered \`Cancel\` below \`Verify\`, 10 backup codes) with \`Change Password\` card stacked directly underneath + \`SiteLegalFooter\`. |
+| \`/terms\` & \`/privacy\` | **Terms of Service & Privacy Policy** | \`StickyPublicHeader\` with \`HistoryBackButton\` (\`router.back()\` returning to exact previous page, fallback \`/\`) + legal content + \`SiteLegalFooter\`. |
+
+---
+
+## 2. Non-Negotiable Interaction, Identity & Email Rules
+
+1. **14 Social Login & Identity Providers with User-Agent Aware Defaults & Official Monochrome Icons:**
+   - Supported providers: \`google\`, \`apple\`, \`microsoft\`, \`meta\`, \`github\`, \`gitlab\`, \`bitbucket\`, \`linkedin\`, \`slack\`, \`discord\`, \`x\`, \`amazon\`, \`figma\`, \`vercel\`.
+   - Default sign-in screen filters \`apple\` strictly to Apple User-Agents (macOS/iOS/iPadOS) and \`microsoft\` strictly to Microsoft/Windows User-Agents—so Linux displays **Google + Passkey** cleanly by default.
+   - All 14 brand icons use \`fill="currentColor"\` vector paths inheriting semantic \`shadcn/ui\` color tokens across Light and Dark mode.
+2. **Portrait Dashboard Sticky Header, Standardized \`"GitHub App"\` Actions, Portrait Sidebar Auto-Close & Horizontal Tabs:**
+   - Every dashboard page header uses \`flex-nowrap\` + \`ml-auto justify-end\`, standardizes GitHub App buttons to \`<SocialProviderBrandIcon provider="github" data-icon="inline-start" />\` + \`"GitHub App"\`, and collapses button text labels in portrait/mobile (\`max-sm:hidden portrait:hidden\` + \`max-sm:size-8 max-sm:px-0 portrait:size-8 portrait:px-0\`) so the navbar never wraps onto a second row.
+   - Clicking any sidebar menu item in portrait mode automatically closes (\`setOpenMobile(false)\`) or collapses (\`setOpen(false)\`) the sidebar once the target view finishes loading; horizontal \`<TabsList>\` bars scroll horizontally (\`max-w-full flex-nowrap overflow-x-auto\`) without wrapping downward; and dashboard routes switch views instantaneously on the client via a shared SWR cache wiped on logout/401.
+3. **System-Wide Synchronous Double-Submit Prevention, Granular Per-Action Disabled Scoping, Optimistic Toggle Rollback, Hidden-by-Default Cloudflare Turnstile (\`appearance: "interaction-only"\`) & Centered Disable 2FA:**
+   - \`<DoubleSubmitGuard />\` blocks duplicate \`<form>\`, \`<Button>\`, and \`a[href^="/auth/"]\` triggers in \`0ms\` on the active control, while **Granular Per-Action Disabled Scoping** ensures loading states only disable controls directly tied to the in-progress action (keeping unrelated controls, preferences like \`Routing Preference\`, sibling list items, and independent actions active and responsive).
+   - **Optimistic Async \`<Switch>\` Toggles (\`<OptimisticSwitch />\`):** Clicking any async toggle immediately disables ONLY that toggle and switches its thumb to the target state (\`checked = next\`); if the API call fails, it reverts \`checked\` back to the previous state **first** while still \`disabled\`, lets the \`~160ms\` thumb transition finish, and **then** re-enables.
+   - Protect **both** \`/login\` (\`action="login"\`), \`/signup\` (\`action="signup"\`), and \`/forgot\` (\`action="forgot_password"\`) with Cloudflare Turnstile configured in \`appearance: "interaction-only"\` (\`sr-only\` hidden by default with \`0px\` visual footprint for legitimate users, automatically revealing via \`before-interactive-callback\` only when Cloudflare flags suspicious bot traffic, and validating \`expectedAction\` on the backend).
+   - Keep 2FA \`Verify\` buttons **enabled by default** (\`disabled={verifying}\`), auto-verify and immediately disable with a loading spinner on the 6th digit, use the clean app brand name as TOTP \`issuer\`, center \`Cancel\` directly underneath \`Verify\` during setup/sign-in, and in Disable 2FA wrap the \`size={6} w-full\` input and \`Cancel\` (\`variant="ghost" size="sm"\`) + \`Confirm\` (\`variant="destructive" size="sm"\`) row inside \`inline-flex flex-col items-stretch\` so the input width matches \`Cancel + gap + Confirm\` exactly while staying narrower than the label above it.
+4. **High-Importance Branded Emails on Every Critical Activity:**
+   - Embed a hosted HTTPS circular raster PNG logo (\`<img src="https://<domain>/brand/..." width="40" height="40" style="border-radius:9999px" />\`, never inline \`<svg>\`) + BIMI SVG Tiny 1.2 PS, attach \`Importance: high\` / \`X-Priority: 1 (Highest)\` headers, and send notifications on Signup, Email Verification, Password Reset/Change, Email Change, 2FA/Passkey mutations, OAuth Link/Unlink, Account Deletion, Device Approval, and Billing updates.
+5. **Post-Social-Signup Optional Password Onboarding & Multi-Confirmation Cascade Delete Account:**
+   - Whenever a brand-new user signs up via any Social Auth Provider (whether initiated from \`/login\` or \`/signup\`), emit a short-lived onboarding cookie (\`eggy_pw_onboarding=<ProviderLabel>\`) so the dashboard immediately presents a \`Create a Password for Your Account\` dialog with \`Save Password\` and \`Do It Later\`.
+   - When disabling 2FA Authenticator, verify strictly using the 6-digit Authenticator code or single-use 2FA recovery code (never render an \`"Or Current Account Password"\` bypass field).
+   - Provide a **Danger Zone — Delete Account** card on \`/profile\` requiring multi-layer confirmations (2 irreversible third-party & permanent data-loss checkboxes, exact \`@username\`, exact \`DELETE MY ACCOUNT\` phrase, plus TOTP/Recovery Code or Current Password step-up) that atomically disconnects all linked OAuth providers, erases all 3rd-party Integrations Hub configs/tokens, revokes all web/CLI/Desktop sessions, and frees the email/username/OAuth identity for a fresh signup.
+   - Provide a **WhatsApp, Telegram & SMS Security Gateway** card on \`/profile\` using plain, human-friendly copy (\`Country Code\` searchable A–Z combobox, \`Routing Preference\` supporting \`Automatic\`, \`WhatsApp\`, \`Telegram\`, and \`SMS\`, \`Phone Number\` with an uneditable dial-code prefix addon accepting \`0812 3456 7890\`, \`0812-3456-7890\`, or \`81234567890\` per country, compact \`+62 •••• 7890\` masking, and a \`Send Verification Code\` button):
+     - Independent per-channel verification for **WhatsApp**, **Telegram** (verified strictly via 6-digit OTP, with a clean \`<Separator />\` + \`Connect Bot\` / \`variant="destructive"\` \`Disconnect Bot\` footer row inside the verified Telegram panel for branded \`@BotFather\` notifications), and **SMS** (\`Twilio Verify\` global default, \`Zenziva +62\` Indonesian default, \`Signed HMAC-SHA256\` BYO custom webhook).
+     - All 3 preference switches (\`High-Priority Security Alerts\`, \`Backup 2FA Sign-In Codes\`, \`Release & Incident Notifications\`) default to **OFF (\`false\`)**, use \`<OptimisticSwitch />\` rollback-before-enable, and isolate loading states per action.
+     - **Zero-Manual-ID Automated Provisioning (\`scripts/provision-messaging.mjs\` & \`/integrations\`):** Users paste only their raw token (+ optional phone number if disambiguating multiple senders), with 1-click official token links (\`Meta\`, \`@BotFather\`, \`Telegram Gateway\`, \`Twilio\`, \`Zenziva\`); Eggy automatically discovers \`WHATSAPP_PHONE_NUMBER_ID\`, creates \`TWILIO_VERIFY_SERVICE_SID\` (\`VA...\`), detects \`TELEGRAM_BOT_USERNAME\`, generates cryptographic webhook secrets, and registers HTTPS webhooks.
+   - **Optional Non-Blocking Bottom-Right Cookie Confirmation (\`<CookieConsentDialog />\`):**
+     - Mounted on both the **Landing Page** and **Dashboard (\`DashboardShell\`)** whenever \`eggy_cookie_consent\` has not been confirmed yet (parsed server-side via \`cookies()\` for zero SSR flash).
+     - Anchored at **bottom-right** (\`right-4 bottom-4 sm:right-6 sm:bottom-6\`, \`modal={false}\`, \`showOverlay={false}\`, \`disablePointerDismissal\`) so it **never blocks any button, link, scroll, or action** on the page while allowing 1-click \`Accept Cookies\`, \`Essential Only\`, or \`Customize\` (\`<Switch>\` toggles for \`Workspace Preferences\` and \`Privacy-Safe Analytics\`).
+6. **Mandatory Unit, UI Component & End-to-End Test Coverage Without Exception:**
+   - Every backend module, shared package, API endpoint, and frontend UI component/route **MUST** ship with automated Unit Tests, UI Render & Selectable-Text Cursor Hygiene Tests (\`eggy/scaffolding/unit-and-ui.test.ts\`), and End-to-End Browser/HTTP Tests (\`eggy/scaffolding/e2e.spec.ts\` + \`eggy/scaffolding/playwright.config.ts\`) wired into \`pnpm test\`.
+`
+}

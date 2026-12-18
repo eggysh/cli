@@ -1,0 +1,71 @@
+name: Pull Request
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  pull_request_target:
+    types: [closed]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: pr-validate-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: eggysh/gitops@20376e75230351b5d96cf31ce7e874d1eb91cc02 # v0.0.1
+        with:
+          mode: pr-validate
+          use-oidc: "false"
+          github-token: ${{ github.token }}
+
+  merge-release:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request != null &&
+      github.event.issue.state == 'open' &&
+      (github.event.comment.body == '/release' || startsWith(github.event.comment.body, '/release '))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: pr-merge-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: eggysh/gitops@20376e75230351b5d96cf31ce7e874d1eb91cc02 # v0.0.1
+        with:
+          mode: pr-merge
+          use-oidc: "false"
+          github-token: ${{ github.token }}
+
+  close-linked-issue:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: pr-close-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: eggysh/gitops@20376e75230351b5d96cf31ce7e874d1eb91cc02 # v0.0.1
+        with:
+          mode: pr-close
+          use-oidc: "false"
+          github-token: ${{ github.token }}

@@ -1,0 +1,480 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { runCli } from '../src/cli.js'
+import { runVercelWorkflow, validateSafeUpstashRestUrl } from '../src/commands/vercel.js'
+import type { ExecRunner } from '../src/git.js'
+
+test('eggy vercel --dry-run and --scaffold-only emit Vercel + Official NestJS Mau/Devtools/Observe 40-char SHA workflows cleanly', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-scaffold-'))
+  try {
+    writeFileSync(join(workDir, 'pnpm-workspace.yaml'), 'packages:\n  - "apps/*"\n', 'utf8')
+    const logs: string[] = []
+    const dryRes = await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'mnrendra/neon-saas',
+      dbProvider: 'neon',
+      userDomain: 'https://www.MyApp.co.id/',
+      nestjsDevtools: true,
+      nestjsObserve: true,
+      nestjsMau: true,
+      dryRun: true,
+      yes: true,
+      log: (l) => logs.push(l)
+    })
+    assert.equal(dryRes.mode, 'dry-run')
+    assert.equal(dryRes.projectName, 'neon-saas')
+    assert.equal(dryRes.domains.userDomain, 'myapp.co.id')
+    assert.equal(dryRes.domains.deploymentUrl, 'https://myapp.co.id')
+    assert.equal(existsSync(join(workDir, 'apps/api/vercel.json')), false)
+
+    const outLines: string[] = []
+    const exitCode = await runCli(
+      [
+        'vercel',
+        '--repo',
+        'mnrendra/neon-saas',
+        '--db-provider',
+        'neon',
+        '--nestjs-devtools',
+        '--nestjs-observe',
+        '--nestjs-mau',
+        '--scaffold-only',
+        '--yes'
+      ],
+      {
+        cwd: workDir,
+        stdout: (line) => outLines.push(line),
+        stderr: (line) => outLines.push(line)
+      }
+    )
+    assert.equal(exitCode, 0)
+    assert.ok(existsSync(join(workDir, 'apps/api/vercel.json')))
+    assert.ok(existsSync(join(workDir, 'apps/api/mau.json')))
+    assert.ok(existsSync(join(workDir, '.github/workflows/vercel-deploy.yml')))
+    assert.ok(existsSync(join(workDir, '.github/workflows/mau-deploy.yml')))
+    assert.ok(existsSync(join(workDir, 'eggy/VERCEL_INTEGRATIONS.md')))
+    assert.ok(existsSync(join(workDir, 'eggy/NESTJS_MAU_DEPLOYMENT.md')))
+
+    const vercelJsonParsed = JSON.parse(
+      readFileSync(join(workDir, 'apps/api/vercel.json'), 'utf8')
+    ) as { git?: { deploymentEnabled?: Record<string, boolean> } }
+    assert.equal(vercelJsonParsed.git?.deploymentEnabled?.main, true)
+    assert.equal(vercelJsonParsed.git?.deploymentEnabled?.dev, true)
+    assert.equal(vercelJsonParsed.git?.deploymentEnabled?.['release/*'], true)
+    assert.equal(vercelJsonParsed.git?.deploymentEnabled?.['release/v0.0.1'], false)
+    assert.equal(vercelJsonParsed.git?.deploymentEnabled?.['hotfix/*'], true)
+    assert.equal(vercelJsonParsed.git?.deploymentEnabled?.['feat/*'], false)
+
+    const vercelWf = readFileSync(join(workDir, '.github/workflows/vercel-deploy.yml'), 'utf8')
+    const mauWf = readFileSync(join(workDir, '.github/workflows/mau-deploy.yml'), 'utf8')
+    assert.match(vercelWf, /actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1/)
+    assert.match(vercelWf, /persist-credentials: false/)
+    assert.match(vercelWf, /!release\/v0\.0\.1/)
+    assert.match(vercelWf, /pull_request:/)
+    assert.match(vercelWf, /converted_to_draft/)
+    assert.match(vercelWf, /eggy-vercel-preview:pr-/)
+    assert.match(vercelWf, /vercel@latest remove/)
+    assert.match(mauWf, /@nestjs\/mau@latest deploy/)
+    assert.match(mauWf, /persist-credentials: false/)
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upstash + Better Stack + Cloudflare DNS, syncs encrypted envs & gh secrets via stdin, and auto-opens browser', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-turnkey-'))
+  try {
+    const execCalls: Array<{ cmd: string; args: string[]; input?: string }> = []
+    const mockExec: ExecRunner = (cmd, args, opts) => {
+      execCalls.push({ cmd, args: [...args], input: opts?.input })
+      if (cmd === 'git' && args[0] === 'remote') {
+        return 'https://github.com/eggysh/cloud-studio.git\n'
+      }
+      return ''
+    }
+
+    const upsertedVercelEnvs: Array<{ key: string; value: string; type: string }> = []
+    let attachedDomain = ''
+    const attachedDomains: string[] = []
+    let betterStackMonitoredUrl = ''
+    let cloudflareCnameTarget = ''
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const method = (init?.method || 'GET').toUpperCase()
+
+      if (url === 'https://api.vercel.com/v2/user') {
+        return new Response(
+          JSON.stringify({ user: { id: 'team_eggy_01', username: 'eggysh' } }),
+          { status: 200 }
+        )
+      }
+      if (url.startsWith('https://api.vercel.com/v9/projects/')) {
+        return new Response(JSON.stringify({ error: { code: 'not_found' } }), { status: 404 })
+      }
+      if (
+        url.startsWith('https://api.vercel.com/v10/projects') &&
+        !url.includes('/env') &&
+        !url.includes('/domains')
+      ) {
+        return new Response(JSON.stringify({ id: 'prj_cloud_studio_1', name: 'cloud-studio' }), {
+          status: 200
+        })
+      }
+      if (url.includes('/v10/projects/prj_cloud_studio_1/env?upsert=true') && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          key: string
+          value: string
+          type: string
+        }
+        upsertedVercelEnvs.push(body)
+        return new Response(JSON.stringify({ created: { key: body.key } }), { status: 200 })
+      }
+      if (url.includes('/v10/projects/prj_cloud_studio_1/domains') && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}')) as { name: string }
+        attachedDomain = body.name
+        attachedDomains.push(body.name)
+        return new Response(JSON.stringify({ name: body.name }), { status: 200 })
+      }
+      if (url === 'https://console.neon.tech/api/v2/projects' && method === 'GET') {
+        return new Response(JSON.stringify({ projects: [{ id: 'neon-123', name: 'cloud-studio' }] }), {
+          status: 200
+        })
+      }
+      if (url.includes('console.neon.tech/api/v2/projects/neon-123/connection_uri')) {
+        const isPooled = url.includes('pooled=true')
+        return new Response(
+          JSON.stringify({
+            uri: isPooled
+              ? 'postgresql://neondb_owner:s3cr3t@ep-fast-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require'
+              : 'postgresql://neondb_owner:s3cr3t@ep-fast.us-east-2.aws.neon.tech/neondb?sslmode=require'
+          }),
+          { status: 200 }
+        )
+      }
+      if (url === 'https://fast.upstash.io/ping') {
+        return new Response(JSON.stringify({ result: 'PONG' }), { status: 200 })
+      }
+      if (url === 'https://api.resend.com/domains') {
+        return new Response(
+          JSON.stringify({ data: [{ name: 'eggy.sh', status: 'verified' }] }),
+          { status: 200 }
+        )
+      }
+      if (url === 'https://uptime.betterstack.com/api/v2/monitors' && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}')) as { url: string }
+        betterStackMonitoredUrl = body.url
+        return new Response(JSON.stringify({ data: { id: 'mon_1' } }), { status: 201 })
+      }
+      if (url.startsWith('https://api.cloudflare.com/client/v4/zones?name=')) {
+        return new Response(JSON.stringify({ result: [{ id: 'zone_cf_1' }] }), { status: 200 })
+      }
+      if (url.includes('/zones/zone_cf_1/dns_records?name=')) {
+        return new Response(JSON.stringify({ result: [] }), { status: 200 })
+      }
+      if (url.endsWith('/zones/zone_cf_1/dns_records') && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}')) as { content: string }
+        cloudflareCnameTarget = body.content
+        return new Response(JSON.stringify({ success: true }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+
+    const res = await runVercelWorkflow({
+      cwd: workDir,
+      dbProvider: 'neon',
+      appDomain: 'cloud.eggy.sh',
+      nestjsDevtools: true,
+      nestjsObserve: true,
+      nestjsMau: true,
+      yes: true,
+      platform: 'darwin',
+      exec: mockExec,
+      fetchFn: mockFetch,
+      env: {
+        VERCEL_TOKEN: 'vcp_test_turnkey_token_123456789',
+        NEON_API_KEY: 'napi_test_turnkey_123456',
+        MAU_API_KEY: 'mau_test_secret_123456',
+        NESTJS_DEVTOOLS_API_KEY: 'ndev_test_secret_123456',
+        UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
+        UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
+        RESEND_API_KEY: 're_test_1234567890',
+        SENTRY_DSN: 'https://pub123@o1.ingest.sentry.io/99',
+        BETTERSTACK_API_KEY: 'bs_test_123',
+        CLOUDFLARE_API_TOKEN: 'cf_dns_token_1234567890',
+        POLAR_ACCESS_TOKEN: 'polar_oat_123456'
+      }
+    })
+
+    assert.equal(res.mode, 'provisioned')
+    assert.equal(res.repository, 'eggysh/cloud-studio')
+    assert.equal(res.domains.deploymentUrl, 'https://cloud.eggy.sh')
+    assert.equal(res.domains.customDomainConfigured, true)
+    assert.equal(attachedDomain, 'cloud.eggy.sh')
+    assert.deepEqual(attachedDomains, [
+      'stg.cloud.eggy.sh',
+      'hot.cloud.eggy.sh',
+      'dev.cloud.eggy.sh',
+      'cloud.eggy.sh'
+    ])
+    assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_STG_DOMAIN'))
+    assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_HOT_DOMAIN'))
+    assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_DEV_DOMAIN'))
+    assert.equal(cloudflareCnameTarget, 'cname.vercel-dns.com')
+    assert.equal(betterStackMonitoredUrl, 'https://cloud.eggy.sh/api/health')
+
+    // Auto-resolved Neon pooled + direct URLs, generated AUTH_SECRET, and synced encrypted secrets to Vercel
+    assert.equal(res.thirdPartyReadiness.neonVerified, true)
+    assert.equal(res.thirdPartyReadiness.databaseConfigured, true)
+    assert.equal(res.thirdPartyReadiness.authSecretGenerated, true)
+    assert.equal(res.thirdPartyReadiness.upstashRedisVerified, true)
+    assert.equal(res.thirdPartyReadiness.resendVerified, true)
+    assert.equal(res.thirdPartyReadiness.betterStackMonitorCreated, true)
+    assert.ok(
+      upsertedVercelEnvs.some(
+        (e) =>
+          e.key === 'DATABASE_URL' &&
+          e.type === 'encrypted' &&
+          e.value.includes('-pooler.us-east-2.aws.neon.tech')
+      )
+    )
+    assert.ok(
+      upsertedVercelEnvs.some(
+        (e) =>
+          e.key === 'DIRECT_URL' &&
+          e.type === 'encrypted' &&
+          e.value.includes('ep-fast.us-east-2.aws.neon.tech')
+      )
+    )
+    assert.ok(
+      upsertedVercelEnvs.some(
+        (e) => e.key === 'RESEND_FROM_EMAIL' && e.value === 'cloud-studio <noreply@cloud.eggy.sh>'
+      )
+    )
+
+    // Verify gh secret set passed secrets strictly over stdin (never in args!)
+    const ghSecretCalls = execCalls.filter((c) => c.cmd === 'gh' && c.args[0] === 'secret')
+    assert.ok(ghSecretCalls.length >= 5)
+    for (const call of ghSecretCalls) {
+      assert.equal(
+        call.args.some((a) => a.includes('vcp_') || a.includes('mau_') || a.includes('ndev_')),
+        false,
+        'Secrets must never appear in CLI argv'
+      )
+      assert.ok((call.input ?? '').length > 0)
+    }
+
+    // Verify browser auto-opened https://cloud.eggy.sh
+    assert.equal(res.browserOpened, true)
+    assert.equal(res.browserOpenedUrl, 'https://cloud.eggy.sh')
+    assert.ok(execCalls.some((c) => c.cmd === 'open' && c.args[0] === 'https://cloud.eggy.sh'))
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('eggy vercel --db-provider mongodb-atlas wires Gemini 4, Claude, ChatGPT, Slack, Discord, Linear, Notion, ClickUp, Jira, & Docker Hub secrets', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-atlas-ai-'))
+  try {
+    const execCalls: Array<{ cmd: string; args: string[]; input?: string }> = []
+    const mockExec: ExecRunner = (cmd, args, opts) => {
+      execCalls.push({ cmd, args: [...args], input: opts?.input })
+      if (cmd === 'git' && args[0] === 'remote') {
+        return 'https://github.com/eggysh/atlas-ai.git\n'
+      }
+      return ''
+    }
+
+    const upsertedEnvs: Array<{ key: string; value: string; type: string }> = []
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const method = (init?.method || 'GET').toUpperCase()
+      if (url === 'https://api.vercel.com/v2/user') {
+        return new Response(JSON.stringify({ user: { id: 'team_1', username: 'eggysh' } }), {
+          status: 200
+        })
+      }
+      if (url.startsWith('https://api.vercel.com/v9/projects/')) {
+        return new Response(JSON.stringify({ id: 'prj_atlas_ai', name: 'atlas-ai' }), {
+          status: 200
+        })
+      }
+      if (url.includes('/v10/projects/prj_atlas_ai/env?upsert=true') && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          key: string
+          value: string
+          type: string
+        }
+        upsertedEnvs.push(body)
+        return new Response(JSON.stringify({ created: { key: body.key } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+
+    // Reject deprecated Gemini model
+    await assert.rejects(
+      () =>
+        runVercelWorkflow({
+          cwd: workDir,
+          dbProvider: 'mongodb-atlas',
+          yes: true,
+          openBrowser: false,
+          exec: mockExec,
+          fetchFn: mockFetch,
+          env: {
+            VERCEL_TOKEN: 'vcp_test_123456789012345',
+            GEMINI_API_KEY: 'AIzaSyTestGeminiKey123456789',
+            GEMINI_MODEL: 'gemini-1.5-pro'
+          }
+        }),
+      /deprecated/
+    )
+
+    const res = await runVercelWorkflow({
+      cwd: workDir,
+      dbProvider: 'mongodb-atlas',
+      yes: true,
+      openBrowser: false,
+      exec: mockExec,
+      fetchFn: mockFetch,
+      env: {
+        VERCEL_TOKEN: 'vcp_test_123456789012345',
+        DATABASE_URL:
+          'mongodb+srv://eggy:s3cr3t@cluster0.abc.mongodb.net/atlasai?retryWrites=true&w=majority',
+        DOCKERHUB_USERNAME: 'eggysh',
+        DOCKERHUB_TOKEN: 'dckr_pat_test_secret_123',
+        GEMINI_API_KEY: 'AIzaSyTestGeminiKey123456789',
+        ANTHROPIC_API_KEY: 'sk-ant-api03-test123456789',
+        OPENAI_API_KEY: 'sk-proj-test123456789',
+        SLACK_BOT_TOKEN: 'xoxb-test-slack',
+        DISCORD_WEBHOOK_URL: 'https://discord.com/api/webhooks/1/abc',
+        LINEAR_API_KEY: 'lin_api_test123',
+        NOTION_API_KEY: 'ntn_test123',
+        CLICKUP_API_TOKEN: 'pk_test123',
+        JIRA_SITE_URL: 'https://eggyhq.atlassian.net',
+        JIRA_USER_EMAIL: 'dev@eggy.sh',
+        JIRA_API_TOKEN: 'ATATT3xTest123'
+      }
+    })
+
+    assert.equal(res.thirdPartyReadiness.databaseProvider, 'mongodb-atlas')
+    assert.equal(res.domains.zeroDomainFallback, true)
+    assert.equal(res.domains.appDomain, 'atlas-ai.vercel.app')
+    assert.equal(res.domains.devDomain, 'atlas-ai-dev.vercel.app')
+    assert.equal(res.domains.stgDomain, 'atlas-ai-stg.vercel.app')
+    assert.equal(res.domains.hotDomain, 'atlas-ai-hot.vercel.app')
+    assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_DEV_DOMAIN'))
+    assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_STG_DOMAIN'))
+    assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_HOT_DOMAIN'))
+    assert.equal(res.thirdPartyReadiness.mongodbAtlasConfigured, true)
+    assert.equal(res.thirdPartyReadiness.dockerVerified, true)
+    assert.deepEqual(res.thirdPartyReadiness.aiProvidersConfigured, ['gemini', 'claude', 'chatgpt'])
+    assert.deepEqual(res.thirdPartyReadiness.messagingProvidersConfigured, ['slack', 'discord'])
+    assert.deepEqual(res.thirdPartyReadiness.pmProvidersConfigured, [
+      'linear',
+      'notion',
+      'clickup',
+      'jira'
+    ])
+    assert.ok(
+      upsertedEnvs.some((e) => e.key === 'GEMINI_MODEL' && e.value === 'gemini-4-hydrogen')
+    )
+    assert.ok(
+      upsertedEnvs.some((e) => e.key === 'GEMINI_API_KEY' && e.type === 'encrypted')
+    )
+    assert.ok(
+      execCalls.some(
+        (c) =>
+          c.cmd === 'gh' &&
+          c.args.includes('DOCKERHUB_TOKEN') &&
+          c.input === 'dckr_pat_test_secret_123'
+      )
+    )
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('TODO 14 hardening: validateSafeUpstashRestUrl blocks SSRF/HTTP/IPs, blocks CLI secret flags, resolves multi-label TLD Cloudflare zones, and falls back to scaffold-only when token omitted', async () => {
+  // 1. SSRF & Bearer token exfiltration guards on UPSTASH_REDIS_REST_URL
+  assert.equal(validateSafeUpstashRestUrl('https://fast.upstash.io/'), 'https://fast.upstash.io')
+  assert.throws(() => validateSafeUpstashRestUrl('http://fast.upstash.io'), /HTTPS is strictly required/)
+  assert.throws(() => validateSafeUpstashRestUrl('https://169.254.169.254'), /Unsafe UPSTASH_REDIS_REST_URL/)
+  assert.throws(() => validateSafeUpstashRestUrl('https://127.0.0.1:8080'), /Unsafe UPSTASH_REDIS_REST_URL/)
+  assert.throws(() => validateSafeUpstashRestUrl('https://[::1]'), /Unsafe UPSTASH_REDIS_REST_URL/)
+  assert.throws(() => validateSafeUpstashRestUrl('https://127.0.0.1.nip.io'), /Unsafe UPSTASH_REDIS_REST_URL/)
+  assert.throws(() => validateSafeUpstashRestUrl('https://user:pass@fast.upstash.io'), /credentials/)
+
+  // 2. CLI rejects secret flags in argv
+  const errLines: string[] = []
+  const badFlagCode = await runCli(['vercel', '--vercel-token', 'vcp_leaked_in_ps_aux'], {
+    stdout: () => {},
+    stderr: (l) => errLines.push(l)
+  })
+  assert.equal(badFlagCode, 1)
+  assert.match(errLines.join('\n'), /strictly forbidden on the command line/)
+
+  // 3. Multi-label TLD Cloudflare zone lookup (`app.startupku.co.id` -> `startupku.co.id`, NOT `co.id`) + fallbackToScaffoldWhenNoToken
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-todo14-'))
+  try {
+    mkdirSync(join(workDir, '.github'), { recursive: true })
+    writeFileSync(
+      join(workDir, '.github/eggy.json'),
+      JSON.stringify({ mainBranch: 'main', projectType: 'fullstack', backend: { monorepo: true } }),
+      'utf8'
+    )
+
+    const fallbackRes = await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'eggysh/startupku',
+      fallbackToScaffoldWhenNoToken: true,
+      yes: true,
+      env: {}
+    })
+    assert.equal(fallbackRes.mode, 'scaffold-only')
+    assert.equal(fallbackRes.tokenSetupUrl, 'https://vercel.com/account/tokens')
+    assert.ok(fallbackRes.warnings.some((w) => w.includes('https://vercel.com/account/tokens')))
+
+    const queriedCfZones: string[] = []
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'eggysh/startupku',
+      appDomain: 'app.startupku.co.id',
+      openBrowser: false,
+      yes: true,
+      exec: () => '',
+      fetchFn: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (url === 'https://api.vercel.com/v2/user') {
+          return new Response(JSON.stringify({ user: { id: 'u_1', username: 'eggysh' } }), { status: 200 })
+        }
+        if (url.startsWith('https://api.vercel.com/v9/projects/')) {
+          return new Response(JSON.stringify({ id: 'prj_id_1', name: 'startupku' }), { status: 200 })
+        }
+        if (url.startsWith('https://api.cloudflare.com/client/v4/zones?name=')) {
+          const parsed = new URL(url)
+          queriedCfZones.push(parsed.searchParams.get('name') || '')
+          return new Response(JSON.stringify({ result: [{ id: 'zone_id_1' }] }), { status: 200 })
+        }
+        if (url.includes('/dns_records?name=')) {
+          return new Response(JSON.stringify({ result: [] }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      env: {
+        VERCEL_TOKEN: 'vcp_test_id_tld_123456',
+        CLOUDFLARE_API_TOKEN: 'cf_test_id_tld_123456'
+      }
+    })
+    assert.ok(queriedCfZones.length >= 1)
+    assert.ok(
+      queriedCfZones.every((z) => z === 'startupku.co.id'),
+      `Expected Cloudflare zone query 'startupku.co.id', got ${JSON.stringify(queriedCfZones)}`
+    )
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})

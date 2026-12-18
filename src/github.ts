@@ -1,0 +1,1902 @@
+import { lookup as dnsLookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
+import { CliError, formatLoginInstructions } from './auth.js'
+
+export const USER_AGENT = 'eggy-cli/0'
+export const GITHUB_ACTIONS_INTEGRATION_ID = 15368
+export const DEFAULT_EGGY_APP_SLUG = 'eggysh'
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+const WILDCARD_REBIND_DOMAINS = [
+  '.sslip.io',
+  '.nip.io',
+  '.xip.io',
+  '.localtest.me',
+  '.lvh.me'
+] as const
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const clean = String(hostname ?? '').trim().toLowerCase()
+  return LOOPBACK_HOSTS.has(clean)
+}
+
+export function isPrivateOrReservedIpAddress(rawIp: string): boolean {
+  const ip = String(rawIp ?? '').trim().replace(/^\[|\]$/g, '').toLowerCase()
+  const ver = isIP(ip)
+  if (ver === 4) {
+    const parts = ip.split('.').map((n) => Number(n))
+    const [a = -1, b = -1] = parts
+    if (a === 0 || a === 10 || a === 127) return true
+    if (a === 169 && b === 254) return true // Link-local & AWS/GCP/Azure 169.254.169.254 metadata
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 100 && b >= 64 && b <= 127) return true // CGNAT / Tailscale
+    if (a === 198 && (b === 18 || b === 19)) return true
+    if (a >= 224) return true // Multicast & reserved
+    return false
+  }
+  if (ver === 6) {
+    if (ip === '::' || ip === '::1') return true
+    if (ip.startsWith('::ffff:')) {
+      const mapped = ip.slice('::ffff:'.length)
+      if (mapped.includes('.')) {
+        return isPrivateOrReservedIpAddress(mapped)
+      }
+      const hexMatch = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+      if (hexMatch) {
+        const hi = Number.parseInt(hexMatch[1]!, 16)
+        const lo = Number.parseInt(hexMatch[2]!, 16)
+        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+        return isPrivateOrReservedIpAddress(ipv4)
+      }
+    }
+    if (
+      ip.startsWith('fc') ||
+      ip.startsWith('fd') ||
+      ip.startsWith('fe8') ||
+      ip.startsWith('fe9') ||
+      ip.startsWith('fea') ||
+      ip.startsWith('feb') ||
+      ip.startsWith('ff')
+    ) {
+      return true
+    }
+    return false
+  }
+  return true
+}
+
+export function hasPrivateWildcardDnsIp(hostname: string): boolean {
+  const cleanHost = String(hostname ?? '').trim().replace(/^\[|\]$/g, '').toLowerCase()
+  if (cleanHost === 'localtest.me' || cleanHost === 'lvh.me') return true
+  if (!WILDCARD_REBIND_DOMAINS.some((suf) => cleanHost.endsWith(suf))) return false
+  if (cleanHost.endsWith('.localtest.me') || cleanHost.endsWith('.lvh.me')) return true
+  const embeddedIpv4Match = cleanHost.match(
+    /(?:^|[.-])(\d{1,3})[.-](\d{1,3})[.-](\d{1,3})[.-](\d{1,3})(?:[.-]|$)/
+  )
+  if (embeddedIpv4Match) {
+    const candidateIp = `${embeddedIpv4Match[1]}.${embeddedIpv4Match[2]}.${embeddedIpv4Match[3]}.${embeddedIpv4Match[4]}`
+    if (isIP(candidateIp) === 4 && isPrivateOrReservedIpAddress(candidateIp)) {
+      return true
+    }
+  }
+  return false
+}
+
+export async function assertPublicDnsResolution(
+  hostname: string,
+  label = 'Remote endpoint',
+  dnsLookupFn?: (host: string) => Promise<Array<{ address: string }>>
+): Promise<void> {
+  const cleanHost = String(hostname ?? '').trim().replace(/^\[|\]$/g, '').toLowerCase()
+  if (!cleanHost) {
+    throw new CliError(`${label} hostname cannot be empty.`)
+  }
+  if (isIP(cleanHost) !== 0) {
+    if (isPrivateOrReservedIpAddress(cleanHost)) {
+      throw new CliError(
+        `Refusing ${label} request against private/reserved IP '${cleanHost}'.`
+      )
+    }
+    return
+  }
+  if (cleanHost === 'metadata.google.internal' || hasPrivateWildcardDnsIp(cleanHost)) {
+    throw new CliError(
+      `Refusing ${label} request against internal or private wildcard DNS hostname '${cleanHost}'.`
+    )
+  }
+  const lookupImpl =
+    dnsLookupFn ?? ((host: string) => dnsLookup(host, { all: true, verbatim: true }))
+  let resolvedRecords: Array<{ address: string }> = []
+  try {
+    resolvedRecords = await lookupImpl(cleanHost)
+  } catch (dnsErr) {
+    const detail = dnsErr instanceof Error ? dnsErr.message : String(dnsErr)
+    throw new CliError(`${label} DNS lookup failed for '${cleanHost}': ${detail}`)
+  }
+  if (resolvedRecords.length === 0) {
+    throw new CliError(`${label} DNS lookup returned no records for '${cleanHost}'.`)
+  }
+  for (const rec of resolvedRecords) {
+    if (isPrivateOrReservedIpAddress(rec.address)) {
+      throw new CliError(
+        `Refusing ${label} request against '${cleanHost}': hostname resolved to private/reserved IP '${rec.address}'.`
+      )
+    }
+  }
+}
+const MAX_ERROR_MESSAGE_CHARS = 300
+const REQUIRED_STATUS_COMPONENTS = new Set([
+  'API Requests',
+  'Git Operations',
+  'Issues',
+  'Pull Requests'
+])
+
+export type GovernanceAccountMode = 'personal' | 'organization'
+export type AllowedMergeMethod = 'merge' | 'squash' | 'rebase'
+
+export interface GitHubResponse<T = unknown> {
+  status: number
+  ok: boolean
+  data: T | null
+  errorMessage: string
+  headers?: Record<string, string>
+}
+
+export interface AuthenticatedIdentity {
+  id: number
+  nodeId: string
+  login: string
+  name: string
+  email: string
+  accountType: GovernanceAccountMode
+  scopes: string[]
+}
+
+export interface BranchRulesetOptions {
+  mode: GovernanceAccountMode
+  botReviewer?: string
+  mainBranch: string
+  devBranch: string
+  releaseBranch?: string | null
+  hotfixBranch?: string | null
+  /** Required status check contexts (default: ['validate'] from eggy-gitops pr.yml). Empty array disables the rule. */
+  requiredStatusChecks?: string[]
+  /** Pin required status checks to a specific GitHub App integration ID (defaults to 15368 for GitHub Actions on github.com). Set null to omit. */
+  statusCheckIntegrationId?: number | null
+  /** Optional explicit per-check integration bindings (overrides `requiredStatusChecks` when provided). */
+  requiredStatusCheckSpecs?: Array<{ context: string; integrationId?: number | null }>
+  /** Optional temporary override for `dev` approving review count during automated repo bootstrap (`feat: init scaff`). */
+  devRequiredApprovalsOverride?: number
+  /** Optional temporary override for `main` approving review count during automated repo bootstrap (`release: v0.0.1`). */
+  mainRequiredApprovalsOverride?: number
+  /** Optional installed Eggy GitHub App ID granted bypass ONLY on `dev`/`hotfix` for post-release `main -> dev` hash sync (`main` & tags remain 0-bypass). */
+  eggyAppId?: number | null
+}
+
+export interface CreatedIssue {
+  number: number
+  nodeId: string
+  title: string
+  htmlUrl: string
+}
+
+export interface InitialRemoteCommitResult {
+  commitSha: string
+  verified: boolean
+}
+
+export type GitHubAppInstallStatus =
+  | 'already-installed-all'
+  | 'added-to-installation'
+  | 'manual-install-required'
+  | 'skipped'
+
+export interface GitHubAppInstallResult {
+  appSlug: string
+  appId?: number
+  appUrl: string
+  installed: boolean
+  status: GitHubAppInstallStatus
+  installationId?: number
+  installUrl: string
+  message: string
+}
+
+export interface GitHubClient {
+  apiUrl: string
+  graphqlUrl?: string
+  request: <T = unknown>(
+    path: string,
+    init?: { method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; body?: unknown }
+  ) => Promise<GitHubResponse<T>>
+  graphql?: <T = unknown>(
+    query: string,
+    variables?: Record<string, unknown>
+  ) => Promise<{ status: number; ok: boolean; data: T | null; errorMessage: string }>
+  getAuthenticatedUser: () => Promise<{ login: string }>
+  verifyAuthAndIdentity?: (hostname?: string) => Promise<AuthenticatedIdentity>
+  checkRepositoryAvailable?: (
+    owner: string,
+    repoName: string
+  ) => Promise<{
+    available: true
+    ownerLogin: string
+    ownerId: number
+    ownerType: GovernanceAccountMode
+  }>
+  createVerifiedInitialCommit?: (options: {
+    owner: string
+    repo: string
+    branch: string
+    path: string
+    content: string
+    commitTitle: string
+    commitDescription?: string
+  }) => Promise<InitialRemoteCommitResult>
+  hardenRepositorySettings?: (
+    owner: string,
+    repo: string,
+    options: { isPublic: boolean }
+  ) => Promise<{ warnings: string[] }>
+  getBranchSha?: (owner: string, repo: string, branch: string) => Promise<string>
+  createRemoteBranch?: (owner: string, repo: string, branch: string, sha: string) => Promise<void>
+  updateRemoteBranch?: (
+    owner: string,
+    repo: string,
+    branch: string,
+    sha: string,
+    force?: boolean
+  ) => Promise<void>
+  applyRepositoryRulesets?: (
+    owner: string,
+    repo: string,
+    options: BranchRulesetOptions & { phase?: 'all' | 'tags-only' | 'branches-only' }
+  ) => Promise<{
+    applied: boolean
+    warnings: string[]
+    rulesetIdsByName?: Record<string, number>
+  }>
+  updateDevRulesetAppBypass?: (
+    owner: string,
+    repo: string,
+    rulesetId: number,
+    options: BranchRulesetOptions
+  ) => Promise<boolean>
+  updateMainRulesetGovernance?: (
+    owner: string,
+    repo: string,
+    rulesetId: number,
+    options: BranchRulesetOptions
+  ) => Promise<boolean>
+  createIssue?: (
+    owner: string,
+    repo: string,
+    title: string,
+    body: string
+  ) => Promise<CreatedIssue>
+  createLinkedBranch?: (options: {
+    owner: string
+    repo: string
+    repositoryNodeId?: string
+    issueNodeId?: string
+    issueNumber?: number
+    baseSha: string
+    branchName: string
+    requireIssueLink?: boolean
+  }) => Promise<string>
+  listUserSshSigningKeys?: () => Promise<string[]>
+  registerUserSshSigningKey?: (title: string, publicKey: string) => Promise<boolean>
+  resolvePublicGitHubAppId?: (appSlug: string) => Promise<number | null>
+  ensureGitHubAppInstalled?: (options: {
+    appSlug: string
+    ownerLogin: string
+    ownerId?: number
+    ownerType?: GovernanceAccountMode
+    repositoryId: number
+    repositoryName: string
+  }) => Promise<GitHubAppInstallResult>
+}
+
+export function normalizeApiUrl(raw = 'https://api.github.com', label = 'GITHUB_API_URL'): string {
+  let url: URL
+  try {
+    url = new URL(String(raw).trim())
+  } catch {
+    throw new CliError(`${label} is not a valid URL.`)
+  }
+
+  if (url.username || url.password) {
+    throw new CliError(`${label} must not contain credentials.`)
+  }
+  if (url.search || url.hash) {
+    throw new CliError(`${label} must not contain query or fragment parameters.`)
+  }
+
+  const lowerHost = url.hostname.toLowerCase()
+  const isLoopback = LOOPBACK_HOSTS.has(lowerHost)
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback)) {
+    throw new CliError(`${label} must use HTTPS.`)
+  }
+  if (!isLoopback) {
+    const bareHost = lowerHost.replace(/^\[|\]$/g, '')
+    if (
+      (isIP(bareHost) !== 0 && isPrivateOrReservedIpAddress(bareHost)) ||
+      bareHost === 'metadata.google.internal' ||
+      hasPrivateWildcardDnsIp(bareHost)
+    ) {
+      throw new CliError(
+        `${label} must not target a private, link-local, or cloud-metadata IP address ('${url.hostname}').`
+      )
+    }
+  }
+
+  return url.toString().replace(/\/+$/, '')
+}
+
+export function parseTimeoutMs(raw: string | number | undefined, fallback = 15_000): number {
+  if (raw === undefined || raw === '') return fallback
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new CliError(`Invalid --timeout-ms value: '${String(raw)}'.`)
+  }
+  return Math.min(120_000, Math.max(1_000, Math.floor(parsed)))
+}
+
+export function encodeRefPath(ref: string): string {
+  return ref
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/')
+}
+
+function extractApiErrorMessage(data: unknown, status: number): string {
+  if (data && typeof data === 'object') {
+    const record = data as { message?: unknown; errors?: unknown }
+    const base = typeof record.message === 'string' ? record.message.trim() : ''
+    let detail = ''
+    if (Array.isArray(record.errors) && record.errors.length > 0) {
+      const first = record.errors[0]
+      if (typeof first === 'string') {
+        detail = first
+      } else if (
+        first &&
+        typeof first === 'object' &&
+        typeof (first as { message?: unknown }).message === 'string'
+      ) {
+        detail = String((first as { message: string }).message)
+      }
+    }
+    const combined = [base, detail]
+      .filter(Boolean)
+      .join(' — ')
+      .replace(/[\x00-\x1f\x7f]+/g, ' ')
+      .trim()
+    if (combined) {
+      return combined.length > MAX_ERROR_MESSAGE_CHARS
+        ? `${combined.slice(0, MAX_ERROR_MESSAGE_CHARS)}…`
+        : combined
+    }
+  }
+  return `HTTP ${status}`
+}
+
+function isNetworkOfflineError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  const causeCode =
+    err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object'
+      ? String((err.cause as { code?: unknown }).code ?? '')
+      : ''
+  return (
+    /fetch failed|network|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT/i.test(
+      `${message} ${causeCode}`
+    ) && !/redirect/i.test(message)
+  )
+}
+
+function isTransientStaleSocketError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  const causeMsg =
+    err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object'
+      ? `${String((err.cause as { code?: unknown }).code ?? '')} ${String((err.cause as { message?: unknown }).message ?? '')}`
+      : ''
+  return /UND_ERR_SOCKET|other side closed|ECONNRESET|EPIPE/i.test(`${message} ${causeMsg}`)
+}
+
+async function fetchConnectivityProbe(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init)
+  } catch (err) {
+    if (isTransientStaleSocketError(err)) {
+      return await fetch(url, init)
+    }
+    throw err
+  }
+}
+
+/**
+ * Steps 3 & 4: Verify internet connectivity and that required GitHub REST,
+ * GraphQL, Git, Issues, and Pull Requests APIs are available.
+ */
+export async function checkOnlineAndApiAvailability(options?: {
+  apiUrl?: string
+  graphqlUrl?: string
+  statusUrl?: string
+  timeoutMs?: string | number
+}): Promise<void> {
+  const baseApi = normalizeApiUrl(options?.apiUrl || 'https://api.github.com', 'GITHUB_API_URL')
+  const baseGraphql = normalizeApiUrl(
+    options?.graphqlUrl || `${baseApi}/graphql`,
+    'GITHUB_GRAPHQL_URL'
+  )
+  const timeoutMs = parseTimeoutMs(options?.timeoutMs, 15_000)
+
+  let restRes: Response
+  try {
+    restRes = await fetchConnectivityProbe(`${baseApi}/rate_limit`, {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': USER_AGENT
+      }
+    })
+  } catch (err) {
+    if (isNetworkOfflineError(err)) {
+      throw new CliError(
+        'Offline: unable to connect to GitHub. Check your internet connection and try again.'
+      )
+    }
+    const msg = err instanceof Error ? err.message : String(err)
+    throw new CliError(`Failed to reach GitHub REST API (${baseApi}): ${msg}`)
+  }
+
+  if (restRes.status >= 500) {
+    throw new CliError(
+      `GitHub REST API is currently unavailable (HTTP ${restRes.status}). Try again later.`
+    )
+  }
+
+  let gqlRes: Response
+  try {
+    gqlRes = await fetchConnectivityProbe(baseGraphql, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': USER_AGENT
+      },
+      body: JSON.stringify({ query: 'query { __typename }' })
+    })
+  } catch (err) {
+    if (isNetworkOfflineError(err)) {
+      throw new CliError(
+        'Offline: unable to connect to GitHub GraphQL API. Check your internet connection and try again.'
+      )
+    }
+    const msg = err instanceof Error ? err.message : String(err)
+    throw new CliError(`Failed to reach GitHub GraphQL API (${baseGraphql}): ${msg}`)
+  }
+
+  if (gqlRes.status >= 500) {
+    throw new CliError(
+      `GitHub GraphQL API is currently unavailable (HTTP ${gqlRes.status}). Try again later.`
+    )
+  }
+
+  const resolvedStatusUrl =
+    options?.statusUrl?.trim() ||
+    (baseApi === 'https://api.github.com'
+      ? 'https://www.githubstatus.com/api/v2/components.json'
+      : '')
+
+  if (resolvedStatusUrl) {
+    const validStatusUrl = normalizeApiUrl(resolvedStatusUrl, 'GITHUB_STATUS_URL')
+    try {
+      const statusRes = await fetch(validStatusUrl, {
+        method: 'GET',
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { Accept: 'application/json', 'User-Agent': USER_AGENT }
+      })
+      if (statusRes.ok) {
+        const body = (await statusRes.json()) as {
+          components?: Array<{ name?: unknown; status?: unknown }>
+        }
+        const degraded = (body.components || []).filter(
+          (c) =>
+            typeof c?.name === 'string' &&
+            REQUIRED_STATUS_COMPONENTS.has(c.name) &&
+            (c.status === 'major_outage' || c.status === 'partial_outage')
+        )
+        if (degraded.length > 0) {
+          const list = degraded.map((c) => `${String(c.name)} (${String(c.status)})`).join(', ')
+          throw new CliError(`Required GitHub services are experiencing an outage: ${list}.`)
+        }
+      }
+    } catch (err) {
+      if (err instanceof CliError) throw err
+    }
+  }
+}
+
+export async function checkNpmRegistryAvailability(options?: {
+  apiUrl?: string
+  registryUrl?: string
+  timeoutMs?: string | number
+}): Promise<void> {
+  const baseApi = normalizeApiUrl(options?.apiUrl || 'https://api.github.com', 'GITHUB_API_URL')
+  const rawRegistry =
+    options?.registryUrl?.trim() ||
+    (baseApi === 'https://api.github.com' ? 'https://registry.npmjs.org/-/ping' : '')
+  if (!rawRegistry) return
+
+  const validRegistry = normalizeApiUrl(rawRegistry, 'NPM_REGISTRY_PING_URL')
+  const timeoutMs = parseTimeoutMs(options?.timeoutMs, 10_000)
+  let res: Response
+  try {
+    res = await fetch(validRegistry, {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { Accept: 'application/json', 'User-Agent': USER_AGENT }
+    })
+  } catch (err) {
+    if (isNetworkOfflineError(err)) {
+      throw new CliError(
+        `Offline: unable to connect to npm package registry (${validRegistry}). Check your internet connection and try again.`
+      )
+    }
+    const msg = err instanceof Error ? err.message : String(err)
+    throw new CliError(`Failed to reach npm package registry (${validRegistry}): ${msg}`)
+  }
+
+  if (res.status >= 500) {
+    throw new CliError(
+      `npm package registry (${validRegistry}) is currently unavailable (HTTP ${res.status}). Try again later.`
+    )
+  }
+}
+
+export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Record<string, unknown>> {
+  const cleanBot = options.botReviewer?.trim().toLowerCase() ?? ''
+  const hasBotReviewer = Boolean(cleanBot && cleanBot !== 'none')
+  const isOrg = options.mode === 'organization'
+  // Personal solo developer repos keep 0 human approvals (GitHub forbids PR self-approval and bot reviews
+  // do not satisfy human approval counts) while enforcing `required_review_thread_resolution: true` when
+  // CodeRabbit / botReviewer is active so unresolved findings still gate merging.
+  // Organization: strict 2-member rule (1 PR creator + 1 distinct reviewer via require_last_push_approval).
+  const requiredApprovals = isOrg ? 1 : 0
+
+  const sharedPrReviewParams = {
+    required_approving_review_count: requiredApprovals,
+    dismiss_stale_reviews_on_push: isOrg || hasBotReviewer,
+    require_code_owner_review: isOrg,
+    require_last_push_approval: isOrg,
+    required_review_thread_resolution: isOrg || hasBotReviewer
+  }
+
+  const integrationId =
+    options.statusCheckIntegrationId === undefined
+      ? GITHUB_ACTIONS_INTEGRATION_ID
+      : options.statusCheckIntegrationId
+
+  const resolvedStatusSpecs: Array<{ context: string; integration_id?: number }> =
+    options.requiredStatusCheckSpecs !== undefined
+      ? options.requiredStatusCheckSpecs
+          .map((spec) => ({
+            context: spec.context.trim(),
+            ...(typeof spec.integrationId === 'number' ? { integration_id: spec.integrationId } : {})
+          }))
+          .filter((spec) => Boolean(spec.context))
+      : (options.requiredStatusChecks ?? ['validate'])
+          .map((ctx) => ctx.trim())
+          .filter(Boolean)
+          .map((context) =>
+            typeof integrationId === 'number'
+              ? { context, integration_id: integrationId }
+              : { context }
+          )
+
+  const statusChecksRules: Array<Record<string, unknown>> =
+    resolvedStatusSpecs.length > 0
+      ? [
+          {
+            type: 'required_status_checks',
+            parameters: {
+              strict_required_status_checks_policy: true,
+              do_not_enforce_on_create: true,
+              required_status_checks: resolvedStatusSpecs
+            }
+          }
+        ]
+      : []
+
+  // 1. Main branch ruleset: signed commits required + ONLY merge commits allowed (no squash, no rebase)
+  const mainApprovals =
+    typeof options.mainRequiredApprovalsOverride === 'number' &&
+    options.mainRequiredApprovalsOverride >= 0
+      ? options.mainRequiredApprovalsOverride
+      : requiredApprovals
+  const mainPrReviewParams = {
+    ...sharedPrReviewParams,
+    required_approving_review_count: mainApprovals,
+    ...(mainApprovals === 0
+      ? { require_code_owner_review: false, require_last_push_approval: false }
+      : {})
+  }
+
+  const mainRuleset: Record<string, unknown> = {
+    name: `Eggy ${options.mainBranch} Protection`,
+    target: 'branch',
+    enforcement: 'active',
+    bypass_actors: [],
+    conditions: {
+      ref_name: {
+        include: [`refs/heads/${options.mainBranch}`],
+        exclude: []
+      }
+    },
+    rules: [
+      { type: 'deletion' },
+      { type: 'non_fast_forward' },
+      { type: 'required_signatures' },
+      {
+        type: 'pull_request',
+        parameters: {
+          ...mainPrReviewParams,
+          allowed_merge_methods: ['merge'] satisfies AllowedMergeMethod[]
+        }
+      },
+      ...statusChecksRules
+    ]
+  }
+
+  // 2. Dev ruleset: permanent integration branch protected against deletion, signed commits + ONLY squash merges allowed
+  // (only `eggyAppId` Integration can fast-forward/merge `main -> dev` post-release back-sync; 0 human bypasses!)
+  const devIncludeRefs = [`refs/heads/${options.devBranch}`]
+
+  const devBypassActors =
+    typeof options.eggyAppId === 'number' &&
+    Number.isSafeInteger(options.eggyAppId) &&
+    options.eggyAppId >= 1
+      ? [
+          {
+            actor_id: options.eggyAppId,
+            actor_type: 'Integration',
+            bypass_mode: 'always'
+          }
+        ]
+      : []
+
+  const devApprovals =
+    typeof options.devRequiredApprovalsOverride === 'number' &&
+    options.devRequiredApprovalsOverride >= 0
+      ? options.devRequiredApprovalsOverride
+      : requiredApprovals
+  const devPrReviewParams = {
+    ...sharedPrReviewParams,
+    required_approving_review_count: devApprovals,
+    ...(devApprovals === 0
+      ? { require_code_owner_review: false, require_last_push_approval: false }
+      : {})
+  }
+
+  const devRuleset: Record<string, unknown> = {
+    name: `Eggy ${options.devBranch} Protection`,
+    target: 'branch',
+    enforcement: 'active',
+    bypass_actors: devBypassActors,
+    conditions: {
+      ref_name: {
+        include: devIncludeRefs,
+        exclude: []
+      }
+    },
+    rules: [
+      { type: 'deletion' },
+      { type: 'non_fast_forward' },
+      { type: 'required_signatures' },
+      {
+        type: 'pull_request',
+        parameters: {
+          ...devPrReviewParams,
+          allowed_merge_methods: ['squash'] satisfies AllowedMergeMethod[]
+        }
+      },
+      ...statusChecksRules
+    ]
+  }
+
+  // 3. Ephemeral Release & Hotfix branches (`refs/heads/release/v*`, `refs/heads/hotfix/v*`, or custom stems):
+  // signed commits + squash-only for `fix/*` bugfixes, NO `deletion` lock so they are automatically deleted upon merging into `main`!
+  const resolvedReleaseStem =
+    options.releaseBranch &&
+    options.releaseBranch.trim() &&
+    options.releaseBranch.trim().toLowerCase() !== 'none'
+      ? options.releaseBranch
+          .trim()
+          .replace(/\/v\*$/, '')
+          .replace(/\/\*$/, '')
+          .replace(/\/+$/, '') || 'release'
+      : 'release'
+  const resolvedHotfixStem =
+    options.hotfixBranch === undefined
+      ? 'hotfix'
+      : options.hotfixBranch && options.hotfixBranch.trim().toLowerCase() !== 'none'
+        ? options.hotfixBranch
+            .trim()
+            .replace(/\/v\*$/, '')
+            .replace(/\/\*$/, '')
+            .replace(/\/+$/, '') || 'hotfix'
+        : null
+  const releaseAndHotfixIncludeRefs: string[] = []
+  if (
+    resolvedReleaseStem &&
+    resolvedReleaseStem !== options.mainBranch &&
+    resolvedReleaseStem !== options.devBranch
+  ) {
+    releaseAndHotfixIncludeRefs.push(
+      `refs/heads/${resolvedReleaseStem}/v*`,
+      `refs/heads/${resolvedReleaseStem}/*`
+    )
+  }
+  if (
+    resolvedHotfixStem &&
+    resolvedHotfixStem !== options.mainBranch &&
+    resolvedHotfixStem !== options.devBranch &&
+    resolvedHotfixStem !== resolvedReleaseStem
+  ) {
+    releaseAndHotfixIncludeRefs.push(
+      `refs/heads/${resolvedHotfixStem}/v*`,
+      `refs/heads/${resolvedHotfixStem}/*`,
+      `refs/heads/${resolvedHotfixStem}`
+    )
+  }
+
+  const releaseRuleset: Record<string, unknown> = {
+    name: 'Eggy release Protection',
+    target: 'branch',
+    enforcement: 'active',
+    bypass_actors: devBypassActors,
+    conditions: {
+      ref_name: {
+        include: releaseAndHotfixIncludeRefs,
+        exclude: []
+      }
+    },
+    rules: [
+      { type: 'non_fast_forward' },
+      { type: 'required_signatures' },
+      {
+        type: 'pull_request',
+        parameters: {
+          ...sharedPrReviewParams,
+          allowed_merge_methods: ['squash'] satisfies AllowedMergeMethod[]
+        }
+      },
+      ...statusChecksRules
+    ]
+  }
+
+  // 3. Immutable SemVer Tag Ruleset (`v*.*.*`): signed tags required + non-deletable + non-fast-forward blocked
+  const semverTagRuleset: Record<string, unknown> = {
+    name: 'Eggy SemVer Tag Protection',
+    target: 'tag',
+    enforcement: 'active',
+    bypass_actors: [],
+    conditions: {
+      ref_name: {
+        include: ['refs/tags/v*.*.*'],
+        exclude: []
+      }
+    },
+    rules: [{ type: 'deletion' }, { type: 'non_fast_forward' }, { type: 'required_signatures' }]
+  }
+
+  // 4. Floating Version Tag Ruleset (`v*` excluding `v*.*.*`, e.g. `v1`, `v1.0`): signed + non-deletable, fast-forward/move allowed for release sync
+  const floatingTagRuleset: Record<string, unknown> = {
+    name: 'Eggy Floating Tag Protection',
+    target: 'tag',
+    enforcement: 'active',
+    bypass_actors: [],
+    conditions: {
+      ref_name: {
+        include: ['refs/tags/v*'],
+        exclude: ['refs/tags/v*.*.*']
+      }
+    },
+    rules: [{ type: 'deletion' }, { type: 'required_signatures' }]
+  }
+
+  return [mainRuleset, devRuleset, releaseRuleset, semverTagRuleset, floatingTagRuleset]
+}
+
+export function createGitHubClient(options: {
+  token: string
+  apiUrl?: string
+  graphqlUrl?: string
+  timeoutMs?: string | number
+  fetch?: typeof fetch
+}): GitHubClient {
+  const token = options.token.trim()
+  if (!token) {
+    throw new CliError('Missing GitHub authentication token.')
+  }
+
+  const baseApi = normalizeApiUrl(options.apiUrl || 'https://api.github.com', 'GITHUB_API_URL')
+  const baseGraphql = normalizeApiUrl(
+    options.graphqlUrl || `${baseApi}/graphql`,
+    'GITHUB_GRAPHQL_URL'
+  )
+  const timeoutMs = parseTimeoutMs(options.timeoutMs, 15_000)
+
+  async function request<T = unknown>(
+    path: string,
+    init?: { method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; body?: unknown }
+  ): Promise<GitHubResponse<T>> {
+    if (!path.startsWith('/') || path.startsWith('//')) {
+      throw new CliError(`Invalid GitHub API path: '${path}'.`)
+    }
+    const method = init?.method ?? 'GET'
+    const activeFetch = options.fetch ?? globalThis.fetch
+    let res: Response
+    try {
+      res = await activeFetch(`${baseApi}${path}`, {
+        method,
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': USER_AGENT,
+          ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {})
+        },
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined
+      })
+    } catch (err) {
+      if (isNetworkOfflineError(err)) {
+        throw new CliError(
+          'Offline: lost connection to GitHub API. Check your internet connection.'
+        )
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new CliError(`GitHub API request failed (${method} ${path}): ${msg}`)
+    }
+
+    const text = await res.text()
+    let data: T | null = null
+    try {
+      data = text ? (JSON.parse(text) as T) : null
+    } catch {
+      data = null
+    }
+
+    const headers: Record<string, string> = {}
+    res.headers.forEach((value, key) => {
+      headers[key.toLowerCase()] = value
+    })
+
+    return {
+      status: res.status,
+      ok: res.ok,
+      data,
+      errorMessage: res.ok ? '' : extractApiErrorMessage(data, res.status),
+      headers
+    }
+  }
+
+  async function graphql<T = unknown>(
+    query: string,
+    variables: Record<string, unknown> = {}
+  ): Promise<{ status: number; ok: boolean; data: T | null; errorMessage: string }> {
+    const activeFetch = options.fetch ?? globalThis.fetch
+    let res: Response
+    try {
+      res = await activeFetch(baseGraphql, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          'User-Agent': USER_AGENT
+        },
+        body: JSON.stringify({ query, variables })
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new CliError(`GitHub GraphQL request failed: ${msg}`)
+    }
+
+    const parsed = (await res.json().catch(() => null)) as {
+      data?: T
+      errors?: Array<{ message?: unknown; type?: unknown }>
+      message?: unknown
+    } | null
+
+    const firstError =
+      Array.isArray(parsed?.errors) && parsed.errors.length > 0
+        ? String(parsed.errors[0]?.message || 'GraphQL error')
+        : typeof parsed?.message === 'string'
+          ? parsed.message
+          : ''
+
+    const ok = res.ok && (!parsed?.errors || parsed.errors.length === 0)
+    return {
+      status: res.status,
+      ok,
+      data: parsed?.data ?? null,
+      errorMessage: ok ? '' : firstError || `HTTP ${res.status}`
+    }
+  }
+
+  async function getAuthenticatedUser(): Promise<{ login: string }> {
+    const res = await request<{ login?: unknown }>('/user')
+    if (res.status === 401) {
+      throw new CliError(
+        'GitHub authentication failed (HTTP 401). Run `gh auth login` or check GH_TOKEN / GITHUB_TOKEN.'
+      )
+    }
+    if (!res.ok || typeof res.data?.login !== 'string' || !res.data.login.trim()) {
+      throw new CliError(`Failed to resolve authenticated GitHub user (${res.errorMessage}).`)
+    }
+    return { login: res.data.login.trim() }
+  }
+
+  async function verifyAuthAndIdentity(hostname = 'github.com'): Promise<AuthenticatedIdentity> {
+    const userRes = await request<{
+      id?: unknown
+      node_id?: unknown
+      login?: unknown
+      name?: unknown
+      email?: unknown
+      type?: unknown
+    }>('/user')
+
+    if (userRes.status === 401) {
+      throw new CliError(formatLoginInstructions(hostname))
+    }
+    if (userRes.status === 403) {
+      throw new CliError(
+        `GitHub API access is not authorized (${userRes.errorMessage}). Ensure your token has repository and issue permissions.`
+      )
+    }
+    if (!userRes.ok || typeof userRes.data?.login !== 'string' || !userRes.data.login.trim()) {
+      throw new CliError(`Failed to verify GitHub account (${userRes.errorMessage}).`)
+    }
+
+    const rawScopes = userRes.headers?.['x-oauth-scopes']
+    const scopes =
+      typeof rawScopes === 'string'
+        ? rawScopes
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : []
+
+    if (rawScopes !== undefined && !scopes.includes('repo')) {
+      const hostFlag = hostname === 'github.com' ? 'github.com' : hostname
+      throw new CliError(
+        `Authenticated GitHub token is not authorized with required 'repo' scope (current scopes: ${scopes.join(', ') || 'none'}).\nAuthorize required scopes with:\n  gh auth refresh -h ${hostFlag} -s repo,read:org,workflow`
+      )
+    }
+
+    const gqlCheck = await graphql<{ viewer?: { login?: string } }>(
+      'query { viewer { login } }'
+    )
+    if (gqlCheck.status === 401) {
+      throw new CliError(formatLoginInstructions(hostname))
+    }
+    if (!gqlCheck.ok) {
+      throw new CliError(
+        `GitHub GraphQL API authorization failed (${gqlCheck.errorMessage}).`
+      )
+    }
+
+    const id = typeof userRes.data.id === 'number' ? userRes.data.id : 0
+    const login = userRes.data.login.trim()
+    const nodeId = typeof userRes.data.node_id === 'string' ? userRes.data.node_id : ''
+    const name =
+      typeof userRes.data.name === 'string' && userRes.data.name.trim()
+        ? userRes.data.name.trim()
+        : login
+    const accountType: GovernanceAccountMode =
+      String(userRes.data.type || 'User').toLowerCase() === 'organization'
+        ? 'organization'
+        : 'personal'
+
+    let email =
+      typeof userRes.data.email === 'string' && userRes.data.email.trim()
+        ? userRes.data.email.trim()
+        : ''
+
+    if (!email) {
+      const emailsRes = await request<
+        Array<{ email?: unknown; primary?: unknown; verified?: unknown }>
+      >('/user/emails')
+      if (emailsRes.ok && Array.isArray(emailsRes.data)) {
+        const primaryVerified = emailsRes.data.find(
+          (e) => e?.primary === true && e?.verified === true && typeof e?.email === 'string'
+        )
+        const anyVerified = emailsRes.data.find(
+          (e) => e?.verified === true && typeof e?.email === 'string'
+        )
+        const chosen = primaryVerified ?? anyVerified
+        if (chosen && typeof chosen.email === 'string') {
+          email = chosen.email.trim()
+        }
+      }
+    }
+
+    if (!email) {
+      email = id > 0 ? `${id}+${login}@users.noreply.github.com` : `${login}@users.noreply.github.com`
+    }
+
+    return { id, nodeId, login, name, email, accountType, scopes }
+  }
+
+  async function checkRepositoryAvailable(
+    owner: string,
+    repoName: string
+  ): Promise<{
+    available: true
+    ownerLogin: string
+    ownerId: number
+    ownerType: GovernanceAccountMode
+  }> {
+    const ownerRes = await request<{ id?: unknown; login?: unknown; type?: unknown }>(
+      `/users/${encodeURIComponent(owner)}`
+    )
+    if (ownerRes.status === 404) {
+      throw new CliError(`GitHub user or organization '${owner}' does not exist.`)
+    }
+    if (!ownerRes.ok) {
+      throw new CliError(`Failed to inspect GitHub account '${owner}' (${ownerRes.errorMessage}).`)
+    }
+
+    const ownerId =
+      typeof ownerRes.data?.id === 'number' && Number.isSafeInteger(ownerRes.data.id)
+        ? ownerRes.data.id
+        : 0
+    const ownerLogin =
+      typeof ownerRes.data?.login === 'string' && ownerRes.data.login.trim()
+        ? ownerRes.data.login.trim()
+        : owner
+    const ownerType: GovernanceAccountMode =
+      String(ownerRes.data?.type || 'User').toLowerCase() === 'organization'
+        ? 'organization'
+        : 'personal'
+
+    const repoRes = await request(
+      `/repos/${encodeURIComponent(ownerLogin)}/${encodeURIComponent(repoName)}`
+    )
+    if (repoRes.status === 200) {
+      throw new CliError(
+        `Repository '${ownerLogin}/${repoName}' is not available (already exists on GitHub).`
+      )
+    }
+    if (repoRes.status !== 404) {
+      throw new CliError(
+        `Failed to check availability of '${ownerLogin}/${repoName}' (${repoRes.errorMessage}).`
+      )
+    }
+
+    return { available: true, ownerLogin, ownerId, ownerType }
+  }
+
+  /**
+   * Create the initial commit on `<branch>` via GitHub's Contents API so GitHub
+   * automatically signs the commit (green "Verified" badge) without needing local
+   * GPG/SSH signing keys or `git push`.
+   */
+  async function createVerifiedInitialCommit(commitOpts: {
+    owner: string
+    repo: string
+    branch: string
+    path: string
+    content: string
+    commitTitle: string
+    commitDescription?: string
+  }): Promise<InitialRemoteCommitResult> {
+    if (!commitOpts.path.trim() || !commitOpts.content.trim()) {
+      throw new CliError('Initial commit must include at least one non-empty file (e.g. README.md).')
+    }
+    const subject = commitOpts.commitTitle.trim() || 'chore: init commit'
+    const body = commitOpts.commitDescription?.trim() || ''
+    const message = body ? `${subject}\n\n${body}` : subject
+
+    const res = await request<{
+      commit?: { sha?: unknown; verification?: { verified?: unknown } }
+    }>(
+      `/repos/${encodeURIComponent(commitOpts.owner)}/${encodeURIComponent(commitOpts.repo)}/contents/${encodeRefPath(commitOpts.path)}`,
+      {
+        method: 'PUT',
+        body: {
+          message,
+          content: Buffer.from(commitOpts.content, 'utf8').toString('base64'),
+          branch: commitOpts.branch
+        }
+      }
+    )
+
+    if (!res.ok || typeof res.data?.commit?.sha !== 'string') {
+      throw new CliError(
+        `Failed to create initial Verified commit on '${commitOpts.owner}/${commitOpts.repo}' (${res.errorMessage}).`
+      )
+    }
+
+    // Ensure `<branch>` is set as the repository's default_branch if customized
+    await request(
+      `/repos/${encodeURIComponent(commitOpts.owner)}/${encodeURIComponent(commitOpts.repo)}`,
+      {
+        method: 'PATCH',
+        body: { default_branch: commitOpts.branch }
+      }
+    )
+
+    return {
+      commitSha: res.data.commit.sha,
+      verified: Boolean(res.data.commit.verification?.verified ?? true)
+    }
+  }
+
+  /**
+   * Harden repository merge methods (disable rebase merge, configure squash & merge
+   * commit formatting), lock GitHub Actions GITHUB_TOKEN to read-only least privilege,
+   * and enable Private Vulnerability Reporting, Secret Scanning + Push Protection,
+   * and Dependabot Vulnerability Alerts.
+   */
+  async function hardenRepositorySettings(
+    owner: string,
+    repo: string,
+    securityOpts: { isPublic: boolean }
+  ): Promise<{ warnings: string[] }> {
+    const warnings: string[] = []
+    const repoBase = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+
+    // 1. Merge strategy settings (Squash + Merge Commit enabled, Rebase disabled!)
+    const mergeSettingsPayload: Record<string, unknown> = {
+      allow_squash_merge: true,
+      squash_merge_commit_title: 'PR_TITLE',
+      squash_merge_commit_message: 'PR_BODY',
+      allow_merge_commit: true,
+      merge_commit_title: 'PR_TITLE',
+      merge_commit_message: 'PR_BODY',
+      allow_rebase_merge: false,
+      delete_branch_on_merge: true
+    }
+
+    if (securityOpts.isPublic) {
+      mergeSettingsPayload.security_and_analysis = {
+        secret_scanning: { status: 'enabled' },
+        secret_scanning_push_protection: { status: 'enabled' }
+      }
+    }
+
+    const patchRes = await request(repoBase, {
+      method: 'PATCH',
+      body: mergeSettingsPayload
+    })
+
+    // Retry without security_and_analysis if the account/GHE plan rejects security_and_analysis on PATCH
+    if (!patchRes.ok && securityOpts.isPublic) {
+      delete mergeSettingsPayload.security_and_analysis
+      const retryPatch = await request(repoBase, {
+        method: 'PATCH',
+        body: mergeSettingsPayload
+      })
+      if (!retryPatch.ok) {
+        warnings.push(`Could not update repository merge settings (${retryPatch.errorMessage}).`)
+      }
+    } else if (!patchRes.ok) {
+      warnings.push(`Could not update repository merge settings (${patchRes.errorMessage}).`)
+    }
+
+    // 2. Enforce 40-char commit SHA pinning on all GitHub Actions in the repository
+    await request(`${repoBase}/actions/permissions`, {
+      method: 'PUT',
+      body: {
+        enabled: true,
+        allowed_actions: 'all',
+        sha_pinning_required: true
+      }
+    })
+
+    // 3. Lock default GitHub Actions GITHUB_TOKEN permissions to read-only & forbid PR self-approval
+    const actionsPermRes = await request(`${repoBase}/actions/permissions/workflow`, {
+      method: 'PUT',
+      body: {
+        default_workflow_permissions: 'read',
+        can_approve_pull_request_reviews: false
+      }
+    })
+    if (!actionsPermRes.ok && actionsPermRes.status !== 404 && actionsPermRes.status !== 403) {
+      warnings.push(
+        `Could not lock default GitHub Actions permissions (${actionsPermRes.errorMessage}).`
+      )
+    }
+
+    // 3. Enable Private Vulnerability Reporting on public repositories (powers SECURITY.md link)
+    if (securityOpts.isPublic) {
+      await request(`${repoBase}/private-vulnerability-reporting`, { method: 'PUT' })
+    }
+
+    // 4. Enable Dependabot vulnerability alerts & automated security fixes
+    await request(`${repoBase}/vulnerability-alerts`, { method: 'PUT' })
+    await request(`${repoBase}/automated-security-fixes`, { method: 'PUT' })
+
+    return { warnings }
+  }
+
+  async function getBranchSha(owner: string, repo: string, branch: string): Promise<string> {
+    const res = await request<{ object?: { sha?: unknown } }>(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeRefPath(branch)}`
+    )
+    if (!res.ok || typeof res.data?.object?.sha !== 'string') {
+      throw new CliError(
+        `Failed to resolve branch '${branch}' SHA on '${owner}/${repo}' (${res.errorMessage}).`
+      )
+    }
+    return res.data.object.sha
+  }
+
+  async function createRemoteBranch(
+    owner: string,
+    repo: string,
+    branch: string,
+    sha: string
+  ): Promise<void> {
+    const res = await request(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs`,
+      {
+        method: 'POST',
+        body: {
+          ref: `refs/heads/${branch}`,
+          sha
+        }
+      }
+    )
+    if (res.status !== 201 && res.status !== 422) {
+      throw new CliError(
+        `Failed to create branch '${branch}' on '${owner}/${repo}' (${res.errorMessage}).`
+      )
+    }
+  }
+
+  async function updateRemoteBranch(
+    owner: string,
+    repo: string,
+    branch: string,
+    sha: string,
+    force = false
+  ): Promise<void> {
+    const res = await request(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/${encodeRefPath(branch)}`,
+      {
+        method: 'PATCH',
+        body: { sha, force }
+      }
+    )
+    if (!res.ok) {
+      throw new CliError(
+        `Failed to fast-forward branch '${branch}' on '${owner}/${repo}' (${res.errorMessage}).`
+      )
+    }
+  }
+
+  /**
+   * Apply GitHub Repository Rulesets enforcing:
+   * - Mandatory signed commits (`required_signatures`) on `main`, `dev`, and `hotfix`
+   * - `main`: ONLY merge commits allowed (`allowed_merge_methods: ['merge']`)
+   * - `dev` & `hotfix`: ONLY squash merges allowed (`allowed_merge_methods: ['squash']`)
+   * - Personal (0 vs 1 reviewer) vs Organization (2-member / 1-reviewer) review requirements
+   */
+  async function applyRepositoryRulesets(
+    owner: string,
+    repo: string,
+    rulesetOpts: BranchRulesetOptions & { phase?: 'all' | 'tags-only' | 'branches-only' }
+  ): Promise<{
+    applied: boolean
+    warnings: string[]
+    rulesetIdsByName: Record<string, number>
+  }> {
+    const warnings: string[] = []
+    const rulesetIdsByName: Record<string, number> = {}
+    const defaultIntegrationId =
+      rulesetOpts.statusCheckIntegrationId !== undefined
+        ? rulesetOpts.statusCheckIntegrationId
+        : baseApi === 'https://api.github.com'
+          ? GITHUB_ACTIONS_INTEGRATION_ID
+          : null
+
+    const allPayloads = buildRulesetPayloads({
+      ...rulesetOpts,
+      statusCheckIntegrationId: defaultIntegrationId
+    })
+    const phase = rulesetOpts.phase ?? 'all'
+    const payloads = allPayloads.filter((r) => {
+      if (phase === 'tags-only') return r.target === 'tag'
+      if (phase === 'branches-only') return r.target === 'branch'
+      return true
+    })
+    const rulesetsPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets`
+
+    for (const ruleset of payloads) {
+      let res = await request<{ id?: unknown }>(rulesetsPath, {
+        method: 'POST',
+        body: ruleset
+      })
+
+      if (
+        res.status === 422 &&
+        Array.isArray(ruleset.bypass_actors) &&
+        ruleset.bypass_actors.length > 0
+      ) {
+        res = await request<{ id?: unknown }>(rulesetsPath, {
+          method: 'POST',
+          body: { ...ruleset, bypass_actors: [] }
+        })
+      }
+
+      if (
+        res.status === 403 &&
+        /upgrade to github pro|make this repository public/i.test(res.errorMessage)
+      ) {
+        // Safety rollback: disable delete_branch_on_merge so merging `dev -> main` never deletes an unprotected `dev` branch!
+        await request(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
+          method: 'PATCH',
+          body: { delete_branch_on_merge: false }
+        })
+        if (phase !== 'tags-only') {
+          const checkContexts = (
+            rulesetOpts.requiredStatusCheckSpecs
+              ? rulesetOpts.requiredStatusCheckSpecs.map((s) => s.context)
+              : (rulesetOpts.requiredStatusChecks ?? ['validate'])
+          ).filter(Boolean)
+          let classicProtectedCount = 0
+          for (const targetBranch of [rulesetOpts.mainBranch, rulesetOpts.devBranch]) {
+            const approvingCount =
+              targetBranch === rulesetOpts.devBranch &&
+              rulesetOpts.devRequiredApprovalsOverride !== undefined
+                ? rulesetOpts.devRequiredApprovalsOverride
+                : targetBranch === rulesetOpts.mainBranch &&
+                    rulesetOpts.mainRequiredApprovalsOverride !== undefined
+                  ? rulesetOpts.mainRequiredApprovalsOverride
+                  : rulesetOpts.mode === 'organization'
+                    ? 1
+                    : 0
+            const classicRes = await request(
+              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches/${encodeRefPath(targetBranch)}/protection`,
+              {
+                method: 'PUT',
+                body: {
+                  required_status_checks:
+                    checkContexts.length > 0 ? { strict: true, contexts: checkContexts } : null,
+                  enforce_admins: true,
+                  required_pull_request_reviews: {
+                    dismiss_stale_reviews: true,
+                    require_code_owner_reviews: rulesetOpts.mode === 'organization',
+                    required_approving_review_count: approvingCount
+                  },
+                  restrictions: null,
+                  required_linear_history: false,
+                  allow_force_pushes: false,
+                  allow_deletions: false,
+                  required_conversation_resolution: true
+                }
+              }
+            )
+            if (classicRes.ok) {
+              classicProtectedCount += 1
+            }
+          }
+          if (classicProtectedCount > 0) {
+            warnings.push(
+              `Applied Classic Branch Protection fallback on ${classicProtectedCount} branch(es) alongside local '.githooks/pre-push' guard.`
+            )
+          }
+        }
+        warnings.push(
+          `Skipped ruleset '${String(ruleset.name)}': GitHub requires a public repository or GitHub Pro/Team for private repository rulesets. Disabled auto-delete-branch-on-merge to protect '${rulesetOpts.devBranch}' (local '.githooks/pre-push' & Eggy GitHub App remain active).`
+        )
+        return { applied: false, warnings, rulesetIdsByName }
+      }
+
+      if (!res.ok) {
+        throw new CliError(
+          `Failed to apply repository ruleset '${String(ruleset.name)}' on '${owner}/${repo}' (${res.errorMessage}).`
+        )
+      }
+
+      if (
+        typeof ruleset.name === 'string' &&
+        typeof res.data?.id === 'number' &&
+        Number.isSafeInteger(res.data.id) &&
+        res.data.id >= 1
+      ) {
+        rulesetIdsByName[ruleset.name] = res.data.id
+      }
+    }
+
+    return { applied: true, warnings, rulesetIdsByName }
+  }
+
+  async function updateDevRulesetAppBypass(
+    owner: string,
+    repo: string,
+    rulesetId: number,
+    rulesetOpts: BranchRulesetOptions
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(rulesetId) || rulesetId < 1) {
+      return false
+    }
+    if (
+      rulesetOpts.eggyAppId !== undefined &&
+      rulesetOpts.eggyAppId !== null &&
+      (!Number.isSafeInteger(rulesetOpts.eggyAppId) || rulesetOpts.eggyAppId < 1)
+    ) {
+      return false
+    }
+    const defaultIntegrationId =
+      rulesetOpts.statusCheckIntegrationId !== undefined
+        ? rulesetOpts.statusCheckIntegrationId
+        : baseApi === 'https://api.github.com'
+          ? GITHUB_ACTIONS_INTEGRATION_ID
+          : null
+    const devRuleset = buildRulesetPayloads({
+      ...rulesetOpts,
+      statusCheckIntegrationId: defaultIntegrationId
+    }).find((r) => r.name === `Eggy ${rulesetOpts.devBranch} Protection`)
+    if (!devRuleset) return false
+
+    const res = await request(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`,
+      {
+        method: 'PUT',
+        body: devRuleset
+      }
+    )
+    return res.ok
+  }
+
+  async function updateMainRulesetGovernance(
+    owner: string,
+    repo: string,
+    rulesetId: number,
+    rulesetOpts: BranchRulesetOptions
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(rulesetId) || rulesetId < 1) {
+      return false
+    }
+    const defaultIntegrationId =
+      rulesetOpts.statusCheckIntegrationId !== undefined
+        ? rulesetOpts.statusCheckIntegrationId
+        : baseApi === 'https://api.github.com'
+          ? GITHUB_ACTIONS_INTEGRATION_ID
+          : null
+    const mainRuleset = buildRulesetPayloads({
+      ...rulesetOpts,
+      statusCheckIntegrationId: defaultIntegrationId
+    }).find((r) => r.name === `Eggy ${rulesetOpts.mainBranch} Protection`)
+    if (!mainRuleset) return false
+
+    const res = await request(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`,
+      {
+        method: 'PUT',
+        body: mainRuleset
+      }
+    )
+    return res.ok
+  }
+
+  async function createIssue(
+    owner: string,
+    repo: string,
+    title: string,
+    body: string
+  ): Promise<CreatedIssue> {
+    const res = await request<{
+      number?: unknown
+      node_id?: unknown
+      title?: unknown
+      html_url?: unknown
+    }>(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`, {
+      method: 'POST',
+      body: { title, body }
+    })
+
+    if (!res.ok || typeof res.data?.number !== 'number') {
+      throw new CliError(
+        `Failed to create Issue '${title}' on '${owner}/${repo}' (${res.errorMessage}).`
+      )
+    }
+
+    return {
+      number: res.data.number,
+      nodeId: typeof res.data.node_id === 'string' ? res.data.node_id : '',
+      title: typeof res.data.title === 'string' ? res.data.title : title,
+      htmlUrl: typeof res.data.html_url === 'string' ? res.data.html_url : ''
+    }
+  }
+
+  async function createLinkedBranch(linkOpts: {
+    owner: string
+    repo: string
+    repositoryNodeId?: string
+    issueNodeId?: string
+    issueNumber?: number
+    baseSha: string
+    branchName: string
+    requireIssueLink?: boolean
+  }): Promise<string> {
+    let repoNodeId = linkOpts.repositoryNodeId || ''
+    let issueNodeId = linkOpts.issueNodeId || ''
+
+    if (
+      !issueNodeId &&
+      typeof linkOpts.issueNumber === 'number' &&
+      Number.isSafeInteger(linkOpts.issueNumber) &&
+      linkOpts.issueNumber >= 1
+    ) {
+      const repoAndIssueQuery = await graphql<{
+        repository?: { id?: string; issue?: { id?: string } | null }
+      }>(
+        'query($owner: String!, $name: String!, $issueNumber: Int!) { repository(owner: $owner, name: $name) { id issue(number: $issueNumber) { id } } }',
+        {
+          owner: linkOpts.owner,
+          name: linkOpts.repo,
+          issueNumber: linkOpts.issueNumber
+        }
+      )
+      repoNodeId = repoAndIssueQuery.data?.repository?.id || repoNodeId
+      issueNodeId = repoAndIssueQuery.data?.repository?.issue?.id || ''
+
+      if (!issueNodeId) {
+        const issueRest = await request<{ node_id?: unknown }>(
+          `/repos/${encodeURIComponent(linkOpts.owner)}/${encodeURIComponent(linkOpts.repo)}/issues/${linkOpts.issueNumber}`
+        )
+        if (issueRest.ok && typeof issueRest.data?.node_id === 'string') {
+          issueNodeId = issueRest.data.node_id
+        }
+      }
+    } else if (!repoNodeId && issueNodeId) {
+      const repoQuery = await graphql<{ repository?: { id?: string } }>(
+        'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }',
+        { owner: linkOpts.owner, name: linkOpts.repo }
+      )
+      repoNodeId = repoQuery.data?.repository?.id || ''
+    }
+
+    if (issueNodeId) {
+      const mutationInput: Record<string, unknown> = {
+        issueId: issueNodeId,
+        oid: linkOpts.baseSha,
+        name: linkOpts.branchName,
+        ...(repoNodeId ? { repositoryId: repoNodeId } : {})
+      }
+      const linked = await graphql<{
+        createLinkedBranch?: {
+          linkedBranch?: { id?: string; ref?: { name?: string } } | null
+          issue?: { id?: string; number?: number } | null
+        }
+      }>(
+        `mutation($input: CreateLinkedBranchInput!) {
+          createLinkedBranch(input: $input) {
+            linkedBranch {
+              id
+              ref { name }
+            }
+            issue {
+              id
+              number
+            }
+          }
+        }`,
+        { input: mutationInput }
+      )
+
+      const linkedName = linked.data?.createLinkedBranch?.linkedBranch?.ref?.name
+      if (linked.ok && linkedName) {
+        return linkedName
+      }
+
+      // Race check: if Eggy GitHub App's `issues.opened` webhook created and linked this branch milliseconds ago,
+      // verify the Issue's `linkedBranches` already contains `linkOpts.branchName`.
+      const verifyLinked = await graphql<{
+        node?: {
+          linkedBranches?: { nodes?: Array<{ ref?: { name?: string } | null } | null> }
+        }
+      }>(
+        `query($id: ID!) {
+          node(id: $id) {
+            ... on Issue {
+              linkedBranches(first: 10) {
+                nodes { ref { name } }
+              }
+            }
+          }
+        }`,
+        { id: issueNodeId }
+      )
+      const existingLinkedName = (verifyLinked.data?.node?.linkedBranches?.nodes ?? [])
+        .map((n) => n?.ref?.name)
+        .find((name): name is string => typeof name === 'string' && name === linkOpts.branchName)
+
+      if (existingLinkedName) {
+        return existingLinkedName
+      }
+
+      if (linkOpts.requireIssueLink) {
+        const issueLabel =
+          typeof linkOpts.issueNumber === 'number' ? ` #${linkOpts.issueNumber}` : ''
+        throw new CliError(
+          `Failed to create and link branch '${linkOpts.branchName}' to Issue${issueLabel} on '${linkOpts.owner}/${linkOpts.repo}' (${linked.errorMessage || 'createLinkedBranch did not link the branch'}).`
+        )
+      }
+    } else if (linkOpts.requireIssueLink) {
+      const issueLabel =
+        typeof linkOpts.issueNumber === 'number' ? ` #${linkOpts.issueNumber}` : ''
+      throw new CliError(
+        `Cannot link branch '${linkOpts.branchName}' to Issue${issueLabel}: GitHub Issue node ID could not be resolved.`
+      )
+    }
+
+    await createRemoteBranch(linkOpts.owner, linkOpts.repo, linkOpts.branchName, linkOpts.baseSha)
+    return linkOpts.branchName
+  }
+
+  async function listUserSshSigningKeys(): Promise<string[]> {
+    const res = await request<Array<{ key?: unknown }>>('/user/ssh_signing_keys')
+    if (!res.ok || !Array.isArray(res.data)) return []
+    return res.data
+      .map((item) => (typeof item?.key === 'string' ? item.key.trim() : ''))
+      .filter(Boolean)
+  }
+
+  async function registerUserSshSigningKey(title: string, publicKey: string): Promise<boolean> {
+    const cleanKey = publicKey.trim()
+    if (!cleanKey) return false
+    const res = await request('/user/ssh_signing_keys', {
+      method: 'POST',
+      body: {
+        title: title.trim() || 'Eggy CLI Signing Key',
+        key: cleanKey
+      }
+    })
+    return res.status === 201 || res.status === 200 || res.status === 422
+  }
+
+  async function resolvePublicGitHubAppId(appSlug: string): Promise<number | null> {
+    const clean = appSlug.trim().replace(/\[bot\]$/i, '')
+    if (!clean || clean.toLowerCase() === 'none') return null
+    const res = await request<{ id?: unknown }>(`/apps/${encodeURIComponent(clean)}`)
+    if (
+      res.ok &&
+      typeof res.data?.id === 'number' &&
+      Number.isSafeInteger(res.data.id) &&
+      res.data.id >= 1
+    ) {
+      return res.data.id
+    }
+    return null
+  }
+
+  /**
+   * Automatically verify or attach a GitHub App (e.g. `eggy`, `coderabbitai`, `codecov`, or `mergify`)
+   * to the newly created repository:
+   * - If already installed on `<ownerLogin>` with `repository_selection === 'all'`, no action needed.
+   * - If installed with `repository_selection === 'selected'`, calls
+   *   `PUT /user/installations/{installation_id}/repositories/{repository_id}` to auto-attach.
+   * - If not yet installed on `<ownerLogin>` (GitHub requires interactive browser consent for
+   *   first-time App installation) or if token permissions block auto-attach, returns a pre-filled
+   *   one-click installation URL targeting `<repositoryId>`.
+   */
+  async function ensureGitHubAppInstalled(installOpts: {
+    appSlug: string
+    ownerLogin: string
+    ownerId?: number
+    ownerType?: GovernanceAccountMode
+    repositoryId: number
+    repositoryName: string
+  }): Promise<GitHubAppInstallResult> {
+    const cleanSlug = installOpts.appSlug.trim().replace(/\[bot\]$/i, '')
+    if (!cleanSlug || cleanSlug.toLowerCase() === 'none') {
+      return {
+        appSlug: 'none',
+        appUrl: '',
+        installed: false,
+        status: 'skipped',
+        installUrl: '',
+        message: 'GitHub App auto-installation skipped (--eggy none).'
+      }
+    }
+
+    const appUrl = `https://github.com/apps/${encodeURIComponent(cleanSlug)}`
+    const installUrl =
+      installOpts.ownerId && installOpts.ownerId > 0 && installOpts.repositoryId > 0
+        ? `${appUrl}/installations/new/permissions?target_id=${installOpts.ownerId}&repository_ids[]=${installOpts.repositoryId}`
+        : `${appUrl}/installations/new`
+
+    interface RawUserInstallation {
+      id?: unknown
+      app_id?: unknown
+      app_slug?: unknown
+      repository_selection?: unknown
+      html_url?: unknown
+      account?: { login?: unknown } | null
+    }
+
+    let matchedInstallation: RawUserInstallation | null = null
+    for (let page = 1; page <= 5; page += 1) {
+      const listRes = await request<{ installations?: unknown }>(
+        `/user/installations?per_page=100&page=${page}`
+      )
+      if (!listRes.ok || !Array.isArray(listRes.data?.installations)) {
+        break
+      }
+      const list = listRes.data.installations as RawUserInstallation[]
+      const found = list.find(
+        (inst) =>
+          typeof inst?.app_slug === 'string' &&
+          inst.app_slug.toLowerCase() === cleanSlug.toLowerCase() &&
+          typeof inst?.account?.login === 'string' &&
+          inst.account.login.toLowerCase() === installOpts.ownerLogin.toLowerCase()
+      )
+      if (found) {
+        matchedInstallation = found
+        break
+      }
+      if (list.length < 100) break
+    }
+
+    if (
+      matchedInstallation &&
+      typeof matchedInstallation.id === 'number' &&
+      Number.isSafeInteger(matchedInstallation.id) &&
+      matchedInstallation.id > 0
+    ) {
+      const installationId = matchedInstallation.id
+      const appId =
+        typeof matchedInstallation.app_id === 'number' &&
+        Number.isSafeInteger(matchedInstallation.app_id) &&
+        matchedInstallation.app_id > 0
+          ? matchedInstallation.app_id
+          : undefined
+      if (matchedInstallation.repository_selection === 'all') {
+        return {
+          appSlug: cleanSlug,
+          ...(appId ? { appId } : {}),
+          appUrl,
+          installed: true,
+          status: 'already-installed-all',
+          installationId,
+          installUrl,
+          message: `GitHub App '${cleanSlug}' is already active for all '${installOpts.ownerLogin}' repositories.`
+        }
+      }
+
+      if (installOpts.repositoryId > 0) {
+        const attachRes = await request(
+          `/user/installations/${installationId}/repositories/${installOpts.repositoryId}`,
+          { method: 'PUT' }
+        )
+        if (attachRes.status === 204 || attachRes.status === 200 || attachRes.status === 304) {
+          return {
+            appSlug: cleanSlug,
+            ...(appId ? { appId } : {}),
+            appUrl,
+            installed: true,
+            status: 'added-to-installation',
+            installationId,
+            installUrl,
+            message: `Automatically installed GitHub App '${cleanSlug}' on '${installOpts.ownerLogin}/${installOpts.repositoryName}'.`
+          }
+        }
+
+        const rawHtmlUrl =
+          typeof matchedInstallation.html_url === 'string'
+            ? matchedInstallation.html_url.trim()
+            : ''
+        const settingsUrl =
+          /^https:\/\/[^\s\x00-\x1f\x7f]+$/.test(rawHtmlUrl)
+            ? rawHtmlUrl
+            : installOpts.ownerType === 'organization'
+              ? `https://github.com/organizations/${encodeURIComponent(installOpts.ownerLogin)}/settings/installations/${installationId}`
+              : `https://github.com/settings/installations/${installationId}`
+
+        return {
+          appSlug: cleanSlug,
+          appUrl,
+          installed: false,
+          status: 'manual-install-required',
+          installationId,
+          installUrl: settingsUrl,
+          message: `GitHub App '${cleanSlug}' is installed on '${installOpts.ownerLogin}' (selected repositories), but your current token could not auto-attach '${installOpts.repositoryName}' (${attachRes.errorMessage}). Grant access here: ${settingsUrl}`
+        }
+      }
+    }
+
+    return {
+      appSlug: cleanSlug,
+      appUrl,
+      installed: false,
+      status: 'manual-install-required',
+      installUrl,
+      message: `Install GitHub App '${cleanSlug}' on '${installOpts.ownerLogin}/${installOpts.repositoryName}' (one-time browser approval required by GitHub): ${installUrl}`
+    }
+  }
+
+  return {
+    apiUrl: baseApi,
+    graphqlUrl: baseGraphql,
+    request,
+    graphql,
+    getAuthenticatedUser,
+    verifyAuthAndIdentity,
+    checkRepositoryAvailable,
+    createVerifiedInitialCommit,
+    hardenRepositorySettings,
+    getBranchSha,
+    createRemoteBranch,
+    updateRemoteBranch,
+    applyRepositoryRulesets,
+    updateDevRulesetAppBypass,
+    updateMainRulesetGovernance,
+    createIssue,
+    createLinkedBranch,
+    listUserSshSigningKeys,
+    registerUserSshSigningKey,
+    resolvePublicGitHubAppId,
+    ensureGitHubAppInstalled
+  }
+}
+
+export interface OpenRepositoryIssueRecord {
+  number?: unknown
+  node_id?: unknown
+  title?: unknown
+  body?: unknown
+  html_url?: unknown
+  pull_request?: unknown
+}
+
+/**
+ * Paginated open Issues lookup (`!it.pull_request`) across up to `maxPages` pages (1,000 items).
+ * Page 1 keeps the exact `${repoPath}/issues?state=open&per_page=100` path for mock compatibility,
+ * and subsequent pages are fetched only when a full 100-item page is returned so repositories
+ * with 100+ mixed open PRs & Issues never silently miss or duplicate Issues.
+ */
+export async function listOpenRepositoryIssues(
+  client: Pick<GitHubClient, 'request'>,
+  repoPath: string,
+  maxPages = 10
+): Promise<{ ok: boolean; items: OpenRepositoryIssueRecord[] }> {
+  const collected: OpenRepositoryIssueRecord[] = []
+  for (let page = 1; page <= maxPages; page += 1) {
+    const url =
+      page === 1
+        ? `${repoPath}/issues?state=open&per_page=100`
+        : `${repoPath}/issues?state=open&per_page=100&page=${page}`
+    const res = await client.request<OpenRepositoryIssueRecord[]>(url)
+    if (!res.ok || !Array.isArray(res.data)) {
+      return page === 1 ? { ok: false, items: [] } : { ok: true, items: collected }
+    }
+    for (const item of res.data) {
+      if (item && typeof item === 'object' && !item.pull_request) {
+        collected.push(item)
+      }
+    }
+    if (res.data.length < 100) {
+      break
+    }
+  }
+  return { ok: true, items: collected }
+}
