@@ -1,0 +1,4 @@
+@AGENTS.md
+@eggy/AI_AUTOPILOT.md
+@eggy/PRODUCTION_READINESS.md
+@eggy/THIRD_PARTY_STACK.md

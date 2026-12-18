@@ -1,0 +1,1665 @@
+import { randomBytes } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync
+} from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { CliError, resolveGitHubToken } from '../auth.js'
+import {
+  CODERABBIT_GITHUB_APP_SLUG,
+  CODECOV_GITHUB_APP_SLUG
+} from '../features-preset.js'
+import {
+  checkRequiredCommands,
+  defaultExecRunner,
+  reinforceLocalBranchLocksAndTrustedHooks,
+  validateGitRemoteUrl,
+  type ExecRunner
+} from '../git.js'
+import {
+  checkOnlineAndApiAvailability,
+  createGitHubClient,
+  DEFAULT_EGGY_APP_SLUG,
+  encodeRefPath,
+  listOpenRepositoryIssues,
+  type AuthenticatedIdentity,
+  type CreatedIssue,
+  type GovernanceAccountMode
+} from '../github.js'
+import {
+  renderPreCommitHook,
+  renderPreMergeCommitHook,
+  renderPrePushHook,
+  renderReferenceTransactionHook,
+  renderStandaloneGitopsActionWorkflows
+} from '../templates.js'
+import { parseRepoTarget, validateBranchNameInput, validateEggyAppInput } from './create.js'
+import {
+  detectInProgressGitOperation,
+  detectLocalConflicts,
+  loadRepoEggyPushConfig,
+  parseGitHubRepoFromRemoteUrl
+} from './push.js'
+import {
+  calculateReleaseVersionPlan,
+  findLatestReleaseTag,
+  isSameRepoPullRequestHead,
+  parseReleaseSemver,
+  resolveRemoteHotfixBranchTarget
+} from './release.js'
+
+export type PolyglotEcosystem =
+  | 'node'
+  | 'go'
+  | 'rust'
+  | 'python'
+  | 'jvm'
+  | 'dotnet'
+  | 'ruby'
+  | 'php'
+  | 'general'
+
+const CHECKOUT_SHA = '3d3c42e5aac5ba805825da76410c181273ba90b1' // actions/checkout v7.0.1
+const STRICT_STABLE_RELEASE_TAG_RE = /^v\d+\.\d+\.\d+$/
+
+function stripControlChars(raw: string): string {
+  return raw.replace(/[\x00-\x1f\x7f]/g, '')
+}
+
+function buildLocalGitSubprocessEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...baseEnv, GIT_TERMINAL_PROMPT: '0' }
+  for (const key of [
+    'GH_TOKEN',
+    'GITHUB_TOKEN',
+    'EGGY_TOKEN',
+    'NPM_TOKEN',
+    'VERCEL_TOKEN',
+    'COOLIFY_API_TOKEN',
+    'DIGITALOCEAN_ACCESS_TOKEN',
+    'HCLOUD_TOKEN',
+    'CLOUDFLARE_API_TOKEN'
+  ]) {
+    delete clean[key]
+  }
+  return clean
+}
+
+function assertSafeRepoWriteTarget(repoRoot: string, absPath: string, relPath: string): void {
+  const realRoot = existsSync(repoRoot) ? realpathSync(repoRoot) : resolve(repoRoot)
+  let lst: ReturnType<typeof lstatSync> | null = null
+  try {
+    lst = lstatSync(absPath)
+  } catch {
+    lst = null
+  }
+  if (lst?.isSymbolicLink()) {
+    throw new CliError(`Refusing to overwrite symbolic link '${relPath}' inside '${repoRoot}'.`)
+  }
+  const parent = dirname(absPath)
+  mkdirSync(parent, { recursive: true })
+  const realParent = realpathSync(parent)
+  if (realParent !== realRoot && !realParent.startsWith(`${realRoot}/`) && !realParent.startsWith(`${realRoot}\\`)) {
+    throw new CliError(`Refusing to write '${relPath}' outside repository root '${repoRoot}'.`)
+  }
+}
+
+function gitCredentialArgs(remoteUrl: string): string[] {
+  if (/^https?:\/\//i.test(remoteUrl)) {
+    return ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential']
+  }
+  return []
+}
+
+export function detectPolyglotEcosystem(repoRoot: string): PolyglotEcosystem {
+  if (existsSync(join(repoRoot, 'package.json'))) return 'node'
+  if (existsSync(join(repoRoot, 'go.mod'))) return 'go'
+  if (existsSync(join(repoRoot, 'Cargo.toml'))) return 'rust'
+  if (
+    existsSync(join(repoRoot, 'pyproject.toml')) ||
+    existsSync(join(repoRoot, 'requirements.txt')) ||
+    existsSync(join(repoRoot, 'setup.py'))
+  ) {
+    return 'python'
+  }
+  if (
+    existsSync(join(repoRoot, 'pom.xml')) ||
+    existsSync(join(repoRoot, 'build.gradle')) ||
+    existsSync(join(repoRoot, 'build.gradle.kts'))
+  ) {
+    return 'jvm'
+  }
+  if (
+    existsSync(join(repoRoot, 'global.json')) ||
+    existsSync(join(repoRoot, 'Directory.Build.props'))
+  ) {
+    return 'dotnet'
+  }
+  if (existsSync(join(repoRoot, 'Gemfile'))) return 'ruby'
+  if (existsSync(join(repoRoot, 'composer.json'))) return 'php'
+  return 'general'
+}
+
+export function renderPolyglotCiWorkflow(options: {
+  ecosystem: PolyglotEcosystem
+  mainBranch: string
+  devBranch: string
+  repoRoot?: string
+}): string {
+  const safeMain = validateBranchNameInput(options.mainBranch, 'main-branch')
+  const safeDev = validateBranchNameInput(options.devBranch, 'dev-branch')
+  const { ecosystem, repoRoot } = options
+  let testStep = '      - run: echo "Verify build and test checks"'
+  if (ecosystem === 'node') {
+    if (repoRoot && existsSync(join(repoRoot, 'pnpm-lock.yaml'))) {
+      testStep = '      - run: corepack enable && pnpm test --if-present'
+    } else if (repoRoot && existsSync(join(repoRoot, 'yarn.lock'))) {
+      testStep = '      - run: corepack enable && yarn test'
+    } else {
+      testStep = '      - run: npm test --if-present'
+    }
+  } else if (ecosystem === 'go') {
+    testStep = '      - run: go test ./...'
+  } else if (ecosystem === 'rust') {
+    testStep = '      - run: cargo test --locked'
+  } else if (ecosystem === 'python') {
+    testStep = '      - run: python3 -m unittest discover -s . || pytest'
+  } else if (ecosystem === 'jvm') {
+    testStep = '      - run: ./mvnw test || ./gradlew test'
+  } else if (ecosystem === 'dotnet') {
+    testStep = '      - run: dotnet test --nologo'
+  } else if (ecosystem === 'ruby') {
+    testStep = '      - run: bundle exec rake test || bundle exec rspec'
+  } else if (ecosystem === 'php') {
+    testStep = '      - run: composer test || ./vendor/bin/phpunit'
+  }
+
+  return [
+    'name: CI',
+    '',
+    'on:',
+    '  pull_request:',
+    `    branches: ["${safeMain}", "${safeDev}", "hotfix/**", "release/**"]`,
+    '  push:',
+    `    branches: ["${safeMain}", "${safeDev}"]`,
+    '',
+    'permissions:',
+    '  contents: read',
+    '',
+    'jobs:',
+    '  test:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 15',
+    '    steps:',
+    `      - uses: actions/checkout@${CHECKOUT_SHA}`,
+    '        with:',
+    '          persist-credentials: false',
+    testStep,
+    ''
+  ].join('\n')
+}
+
+export interface InitWorkflowOptions {
+  cwd?: string
+  repo?: string
+  mainBranch?: string
+  devBranch?: string
+  accountType?: GovernanceAccountMode
+  eggyApp?: string
+  overwrite?: boolean
+  dryRun?: boolean
+  timeoutMs?: string | number
+  env?: NodeJS.ProcessEnv
+  exec?: ExecRunner
+  readGhCliToken?: (hostname: string) => string | null
+  log?: (line: string) => void
+}
+
+export interface InitWorkflowResult {
+  dryRun?: boolean
+  repository: string
+  ecosystem: PolyglotEcosystem
+  mainBranch: string
+  devBranch: string
+  devBranchCreated: boolean
+  rulesetsApplied: boolean
+  eggyAppSlug: string
+  writtenFiles: string[]
+  warnings: string[]
+  actor: AuthenticatedIdentity
+}
+
+/**
+ * `eggy init` — Adopt any existing brownfield or polyglot GitHub repository (Node, Go, Rust,
+ * Python, JVM, .NET, Ruby, PHP, or general) into Eggy governance without recreating the repository!
+ */
+export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promise<InitWorkflowResult> {
+  const env = options.env ?? process.env
+  const localGitEnv = buildLocalGitSubprocessEnv(env)
+  const baseCwd = resolve(options.cwd ?? process.cwd())
+  const exec = options.exec ?? defaultExecRunner
+  const log = options.log ?? (() => {})
+  const warnings: string[] = []
+
+  checkRequiredCommands({ exec, env: localGitEnv })
+
+  let repoRoot: string
+  try {
+    repoRoot = resolve(
+      exec('git', ['rev-parse', '--show-toplevel'], { cwd: baseCwd, env: localGitEnv }).trim()
+    )
+  } catch {
+    throw new CliError(
+      `Current directory '${baseCwd}' is not inside a Git repository. Clone or 'git init' your repository first.`
+    )
+  }
+
+  const mainBranch = validateBranchNameInput(options.mainBranch || 'main', 'main-branch')
+  const devBranch = validateBranchNameInput(options.devBranch || 'dev', 'dev-branch')
+  if (mainBranch === devBranch) {
+    throw new CliError('--main-branch and --dev-branch must be distinct branches.')
+  }
+  const eggyAppSlug = validateEggyAppInput(options.eggyApp ?? DEFAULT_EGGY_APP_SLUG)
+  const ecosystem = detectPolyglotEcosystem(repoRoot)
+
+  let originUrl = ''
+  try {
+    originUrl = exec('git', ['remote', 'get-url', 'origin'], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+  } catch {
+    if (!options.repo) {
+      throw new CliError("Git remote 'origin' is not configured. Add an origin remote or pass '--repo <owner>/<repo>'.")
+    }
+  }
+  const safeOriginUrl = originUrl ? validateGitRemoteUrl(originUrl) : ''
+  const parsedRemote = options.repo
+    ? (() => {
+        const t = parseRepoTarget(options.repo)
+        if (!t.owner) throw new CliError("Pass '--repo <owner>/<repo>'.")
+        return { owner: t.owner, repo: t.name }
+      })()
+    : parseGitHubRepoFromRemoteUrl(safeOriginUrl)
+
+  if (!parsedRemote) {
+    throw new CliError('Could not determine GitHub <owner>/<repo> from origin remote. Pass --repo <owner>/<repo>.')
+  }
+  const fullRepo = `${parsedRemote.owner}/${parsedRemote.repo}`
+
+  const plannedGovernanceFiles = [
+    '.github/eggy.json',
+    '.coderabbit.yaml',
+    'codecov.yml',
+    '.github/release.yml',
+    '.github/workflows/ci.yml',
+    '.githooks/pre-commit',
+    '.githooks/pre-merge-commit',
+    '.githooks/reference-transaction'
+  ]
+
+  if (options.dryRun) {
+    const wouldWrite = plannedGovernanceFiles.filter(
+      (rel) => options.overwrite || !existsSync(join(repoRoot, rel))
+    )
+    return {
+      dryRun: true,
+      repository: fullRepo,
+      ecosystem,
+      mainBranch,
+      devBranch,
+      devBranchCreated: false,
+      rulesetsApplied: false,
+      eggyAppSlug,
+      writtenFiles: wouldWrite,
+      warnings,
+      actor: {
+        login: 'dry-run',
+        id: 0,
+        nodeId: '',
+        name: 'Dry Run',
+        email: '',
+        accountType: options.accountType ?? 'personal',
+        scopes: []
+      }
+    }
+  }
+
+  await checkOnlineAndApiAvailability({ apiUrl: env.GITHUB_API_URL, timeoutMs: options.timeoutMs })
+  const auth = resolveGitHubToken({ env, readGhCliToken: options.readGhCliToken })
+  const client = createGitHubClient({
+    token: auth.token,
+    apiUrl: env.GITHUB_API_URL,
+    graphqlUrl: env.GITHUB_GRAPHQL_URL,
+    timeoutMs: options.timeoutMs
+  })
+  const identity = await client.verifyAuthAndIdentity!(auth.hostname)
+  const repoPath = `/repos/${encodeURIComponent(parsedRemote.owner)}/${encodeURIComponent(parsedRemote.repo)}`
+
+  const repoMeta = await client.request<{
+    id?: unknown
+    private?: unknown
+    owner?: { id?: unknown; type?: unknown }
+  }>(repoPath)
+  if (!repoMeta.ok || !repoMeta.data) {
+    throw new CliError(`Repository '${fullRepo}' was not found or is inaccessible (${repoMeta.errorMessage}).`)
+  }
+
+  const detectedAccountType: GovernanceAccountMode =
+    options.accountType ??
+    (String(repoMeta.data.owner?.type || '').toLowerCase() === 'organization'
+      ? 'organization'
+      : 'personal')
+
+  log(`Detected '${ecosystem}' repository '${fullRepo}' (${detectedAccountType} governance mode)...`)
+
+  const mainSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, mainBranch)
+  let devBranchCreated = false
+  const devRef = await client.request(`${repoPath}/git/ref/heads/${encodeRefPath(devBranch)}`)
+  if (devRef.status === 404) {
+    log(`Creating integration branch '${devBranch}' from '${mainBranch}' (${mainSha.slice(0, 7)})...`)
+    await client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, devBranch, mainSha)
+    devBranchCreated = true
+  }
+
+  const secRes = await client.hardenRepositorySettings!(parsedRemote.owner, parsedRemote.repo, {
+    isPublic: !repoMeta.data.private
+  })
+  warnings.push(...secRes.warnings)
+
+  const rulesetRes = await client.applyRepositoryRulesets!(parsedRemote.owner, parsedRemote.repo, {
+    mode: detectedAccountType,
+    mainBranch,
+    devBranch,
+    statusCheckIntegrationId: eggyAppSlug === 'none' ? undefined : null
+  })
+  warnings.push(...rulesetRes.warnings)
+
+  if (
+    typeof repoMeta.data.id === 'number' &&
+    typeof repoMeta.data.owner?.id === 'number' &&
+    client.ensureGitHubAppInstalled
+  ) {
+    const appSlugsToEnsure = [
+      ...(eggyAppSlug !== 'none' ? [eggyAppSlug] : []),
+      CODERABBIT_GITHUB_APP_SLUG,
+      CODECOV_GITHUB_APP_SLUG
+    ]
+    for (const slug of appSlugsToEnsure) {
+      const appRes = await client.ensureGitHubAppInstalled({
+        appSlug: slug,
+        ownerLogin: parsedRemote.owner,
+        ownerId: repoMeta.data.owner.id,
+        ownerType: detectedAccountType,
+        repositoryId: repoMeta.data.id,
+        repositoryName: parsedRemote.repo
+      })
+      if (!appRes.installed && appRes.message) {
+        warnings.push(appRes.message)
+      }
+    }
+  }
+
+  const writtenFiles: string[] = []
+  const writeIfAllowed = (relPath: string, content: string, executable = false) => {
+    const abs = join(repoRoot, relPath)
+    let existingLst: ReturnType<typeof lstatSync> | null = null
+    try {
+      existingLst = lstatSync(abs)
+    } catch {
+      existingLst = null
+    }
+    if (existingLst?.isSymbolicLink()) {
+      throw new CliError(`Refusing to overwrite symbolic link '${relPath}' inside '${repoRoot}'.`)
+    }
+    if (existingLst && !options.overwrite) {
+      return
+    }
+    assertSafeRepoWriteTarget(repoRoot, abs, relPath)
+    const tmpFile = `${abs}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+    writeFileSync(tmpFile, content, {
+      encoding: 'utf8',
+      ...(executable ? { mode: 0o755 } : {})
+    })
+    if (executable) {
+      try {
+        chmodSync(tmpFile, 0o755)
+      } catch {
+        // Ignore Windows chmod non-op
+      }
+    }
+    renameSync(tmpFile, abs)
+    writtenFiles.push(relPath)
+  }
+
+  writeIfAllowed(
+    '.github/eggy.json',
+    `${JSON.stringify(
+      {
+        mainBranch,
+        devBranch,
+        releaseBranch: 'release/v*',
+        hotfixBranch: 'hotfix/v*',
+        accountType: detectedAccountType,
+        gitopsMode: eggyAppSlug === 'none' ? 'actions' : 'app',
+        devQueueLock: detectedAccountType === 'organization' ? 'ready-only' : 'all',
+        autoMerge: true,
+        syncFloatingTags: true,
+        requiredChecks: ['test']
+      },
+      null,
+      2
+    )}\n`
+  )
+  writeIfAllowed(
+    '.coderabbit.yaml',
+    [
+      '# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json',
+      'language: "en-US"',
+      'reviews:',
+      '  profile: "chill"',
+      '  high_level_summary: true',
+      '  auto_review:',
+      '    enabled: true',
+      '    drafts: false',
+      ''
+    ].join('\n')
+  )
+  writeIfAllowed(
+    'codecov.yml',
+    [
+      'coverage:',
+      '  status:',
+      '    project:',
+      '      default:',
+      '        target: auto',
+      '        threshold: 1%',
+      '    patch:',
+      '      default:',
+      '        target: auto',
+      ''
+    ].join('\n')
+  )
+  writeIfAllowed(
+    '.github/release.yml',
+    [
+      'changelog:',
+      '  categories:',
+      '    - title: "🚀 Features"',
+      '      labels: ["feat", "enhancement"]',
+      '    - title: "🐛 Bug Fixes"',
+      '      labels: ["fix", "bug"]',
+      '    - title: "🛡️ Security"',
+      '      labels: ["security"]',
+      '    - title: "🧰 Maintenance"',
+      '      labels: ["*"]',
+      ''
+    ].join('\n')
+  )
+  writeIfAllowed(
+    '.github/workflows/ci.yml',
+    renderPolyglotCiWorkflow({ ecosystem, mainBranch, devBranch, repoRoot })
+  )
+  if (eggyAppSlug === 'none') {
+    const gitopsWfs = renderStandaloneGitopsActionWorkflows({ mainBranch, devBranch })
+    writeIfAllowed('.github/workflows/issue.yml', gitopsWfs.issueYml)
+    writeIfAllowed('.github/workflows/pr.yml', gitopsWfs.prYml)
+    writeIfAllowed('.github/workflows/release.yml', gitopsWfs.releaseYml)
+  }
+  writeIfAllowed(
+    '.githooks/pre-commit',
+    renderPreCommitHook([mainBranch, devBranch, 'hotfix', 'release']),
+    true
+  )
+  writeIfAllowed(
+    '.githooks/pre-push',
+    renderPrePushHook([mainBranch, devBranch, 'hotfix', 'release']),
+    true
+  )
+  writeIfAllowed(
+    '.githooks/pre-merge-commit',
+    renderPreMergeCommitHook(devBranch, [mainBranch, 'hotfix', 'release']),
+    true
+  )
+  writeIfAllowed(
+    '.githooks/reference-transaction',
+    renderReferenceTransactionHook(devBranch, [mainBranch, 'hotfix', 'release']),
+    true
+  )
+
+  if (devBranchCreated && safeOriginUrl) {
+    try {
+      const credArgs = gitCredentialArgs(safeOriginUrl)
+      exec('git', [...credArgs, 'fetch', 'origin', devBranch], {
+        cwd: repoRoot,
+        env: {
+          ...localGitEnv,
+          GH_TOKEN: auth.token,
+          GH_HOST: auth.hostname || 'github.com'
+        }
+      })
+    } catch {
+      // Non-fatal if remote transport is custom/mocked
+    }
+  }
+
+  exec('git', ['config', '--local', 'eggy.hooksTrusted', 'true'], {
+    cwd: repoRoot,
+    env: localGitEnv
+  })
+  reinforceLocalBranchLocksAndTrustedHooks({
+    repoRoot,
+    repoOwner: parsedRemote.owner,
+    actorLogin: identity.login,
+    devBranch,
+    hotfixBranch: 'hotfix',
+    exec,
+    env: localGitEnv
+  })
+
+  return {
+    repository: fullRepo,
+    ecosystem,
+    mainBranch,
+    devBranch,
+    devBranchCreated,
+    rulesetsApplied: rulesetRes.applied,
+    eggyAppSlug,
+    writtenFiles,
+    warnings,
+    actor: identity
+  }
+}
+
+export interface StatusWorkflowOptions {
+  cwd?: string
+  repo?: string
+  devBranch?: string
+  offline?: boolean
+  timeoutMs?: string | number
+  env?: NodeJS.ProcessEnv
+  exec?: ExecRunner
+  readGhCliToken?: (hostname: string) => string | null
+}
+
+export interface StatusWorkflowResult {
+  repository: string | null
+  ecosystem: PolyglotEcosystem
+  currentBranch: string
+  baseBranch: string
+  mainBranch: string
+  devBranch: string
+  linkedIssueNumber: number | null
+  linkedIssueTitle: string | null
+  workingTreeClean: boolean
+  hasConflicts: boolean
+  inProgressGitOperation: string | null
+  aheadOfDev: number
+  behindDev: number
+  commitsSinceLatestTag: number
+  bumpType: string
+  latestTag: string | null
+  nextCalculatedTag: string
+  devQueueLocked: boolean
+  activeDevPrNumber: number | null
+  activeDevPrTitle: string | null
+  nextRecommendedCommand: string
+}
+
+/**
+ * `eggy status` — Fast local + remote GitOps telemetry snapshot (branch, Issue link,
+ * ahead/behind `dev`, `dev` queue lock state, and next calculated SemVer release version).
+ */
+export async function runStatusWorkflow(
+  options: StatusWorkflowOptions = {}
+): Promise<StatusWorkflowResult> {
+  const env = options.env ?? process.env
+  const localGitEnv = buildLocalGitSubprocessEnv(env)
+  const baseCwd = resolve(options.cwd ?? process.cwd())
+  const exec = options.exec ?? defaultExecRunner
+
+  let repoRoot: string
+  try {
+    repoRoot = resolve(
+      exec('git', ['rev-parse', '--show-toplevel'], { cwd: baseCwd, env: localGitEnv }).trim()
+    )
+  } catch {
+    throw new CliError(`Current directory '${baseCwd}' is not inside a Git repository.`)
+  }
+
+  const cfg = loadRepoEggyPushConfig(repoRoot, options.devBranch)
+  const ecosystem = detectPolyglotEcosystem(repoRoot)
+  let currentBranch = 'HEAD'
+  try {
+    currentBranch =
+      exec('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+        cwd: repoRoot,
+        env: localGitEnv
+      }).trim() || 'HEAD'
+  } catch {
+    currentBranch = 'HEAD'
+  }
+
+  let linkedIssueNumber: number | null = null
+  try {
+    const rawNum = exec('git', ['config', '--get', `branch.${currentBranch}.eggyIssue`], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+    const n = Number.parseInt(rawNum, 10)
+    if (Number.isSafeInteger(n) && n >= 1) linkedIssueNumber = n
+  } catch {
+    linkedIssueNumber = null
+  }
+
+  let linkedIssueTitle: string | null = null
+  try {
+    const rawTitle = exec('git', ['config', '--get', `branch.${currentBranch}.eggyTitle`], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+    if (rawTitle) linkedIssueTitle = stripControlChars(rawTitle)
+  } catch {
+    linkedIssueTitle = null
+  }
+
+  let baseBranch = cfg.devBranch
+  try {
+    const rawBase = exec('git', ['config', '--get', `branch.${currentBranch}.eggyBase`], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+    if (rawBase) baseBranch = stripControlChars(rawBase)
+  } catch {
+    baseBranch = cfg.devBranch
+  }
+
+  const conflicts = detectLocalConflicts({ repoRoot, exec, env: localGitEnv })
+  const inProgressOp = detectInProgressGitOperation({ repoRoot, exec, env: localGitEnv })
+  const dirty = exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: localGitEnv }).trim()
+  let repository: string | null = null
+  try {
+    const originUrl = exec('git', ['remote', 'get-url', 'origin'], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+    const parsed = parseGitHubRepoFromRemoteUrl(originUrl)
+    if (parsed) repository = `${parsed.owner}/${parsed.repo}`
+  } catch {
+    repository = null
+  }
+  if (options.repo) {
+    const t = parseRepoTarget(options.repo)
+    if (t.owner) repository = `${t.owner}/${t.name}`
+  }
+
+  let aheadOfDev = 0
+  let behindDev = 0
+  try {
+    const counts = exec(
+      'git',
+      ['rev-list', '--left-right', '--count', `origin/${baseBranch}...HEAD`],
+      { cwd: repoRoot, env: localGitEnv }
+    )
+      .trim()
+      .split(/\s+/)
+    behindDev = Number.parseInt(counts[0] || '0', 10) || 0
+    aheadOfDev = Number.parseInt(counts[1] || '0', 10) || 0
+  } catch {
+    aheadOfDev = 0
+    behindDev = 0
+  }
+
+  let rawTags: string[] = []
+  try {
+    rawTags = exec('git', ['tag', '--list', 'v*'], { cwd: repoRoot, env: localGitEnv })
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  } catch {
+    rawTags = []
+  }
+
+  const latestSemverTag = findLatestReleaseTag(rawTags)
+  let commitSubjects: Array<{ sha: string; subject: string; body: string }> = []
+  try {
+    const logRange = latestSemverTag ? `v${latestSemverTag.version}..HEAD` : 'HEAD'
+    const rawLog = exec('git', ['log', '--no-merges', '--format=%H%x1f%s%x1f%b%x1e', logRange], {
+      cwd: repoRoot,
+      env: localGitEnv
+    })
+    commitSubjects = rawLog
+      .split('\x1e')
+      .map((rec) => rec.trim())
+      .filter(Boolean)
+      .map((rec) => {
+        const [sha = '', subject = '', body = ''] = rec.split('\x1f')
+        return { sha: sha.trim(), subject: subject.trim(), body: body.trim() }
+      })
+  } catch {
+    commitSubjects = []
+  }
+
+  const versionPlan = calculateReleaseVersionPlan({
+    existingTagNames: rawTags,
+    commits: commitSubjects
+  })
+
+  let devQueueLocked = false
+  let activeDevPrNumber: number | null = null
+  let activeDevPrTitle: string | null = null
+
+  if (!options.offline && repository) {
+    try {
+      const auth = resolveGitHubToken({ env, readGhCliToken: options.readGhCliToken })
+      const client = createGitHubClient({
+        token: auth.token,
+        apiUrl: env.GITHUB_API_URL,
+        graphqlUrl: env.GITHUB_GRAPHQL_URL,
+        timeoutMs: options.timeoutMs
+      })
+      const [owner = '', repo = ''] = repository.split('/')
+      const prs = await client.request<
+        Array<{
+          number?: unknown
+          title?: unknown
+          draft?: unknown
+          head?: { ref?: unknown; label?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
+        }>
+      >(
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&per_page=20`
+      )
+      if (prs.ok && Array.isArray(prs.data)) {
+        const lockPr = prs.data.find(
+          (p) =>
+            typeof p.number === 'number' &&
+            isSameRepoPullRequestHead(p.head, repository!, owner) &&
+            (cfg.devQueueLock === 'ready-only' ? p.draft === false : true)
+        )
+        if (lockPr && typeof lockPr.number === 'number') {
+          devQueueLocked = cfg.devQueueLock !== 'off'
+          activeDevPrNumber = lockPr.number
+          activeDevPrTitle =
+            typeof lockPr.title === 'string' ? stripControlChars(lockPr.title) : null
+        }
+      }
+    } catch {
+      // Offline or unauthenticated fallback stays purely local
+    }
+  }
+
+  const isOnProtectedBase =
+    currentBranch === cfg.mainBranch ||
+    currentBranch === cfg.devBranch ||
+    currentBranch === cfg.hotfixBranch ||
+    Boolean(cfg.hotfixBranch && currentBranch.startsWith(`${cfg.hotfixBranch}/`)) ||
+    currentBranch.startsWith('release/') ||
+    currentBranch === 'HEAD'
+  const nextRecommendedCommand =
+    conflicts.length > 0 || inProgressOp
+      ? 'Resolve local Git conflicts first, then re-run eggy status'
+      : isOnProtectedBase
+        ? currentBranch === cfg.devBranch && commitSubjects.length > 0
+          ? 'eggy task (start a new work branch) or eggy release (stage next SemVer release)'
+          : 'eggy task (start a governed Issue + linked work branch)'
+        : dirty.length > 0 || aheadOfDev > 0 || behindDev > 0
+          ? 'eggy push'
+          : 'Implement your changes, then run eggy push'
+
+  return {
+    repository,
+    ecosystem,
+    currentBranch,
+    baseBranch,
+    mainBranch: cfg.mainBranch,
+    devBranch: cfg.devBranch,
+    linkedIssueNumber,
+    linkedIssueTitle,
+    workingTreeClean: dirty.length === 0,
+    hasConflicts: conflicts.length > 0,
+    inProgressGitOperation: inProgressOp,
+    aheadOfDev,
+    behindDev,
+    commitsSinceLatestTag: commitSubjects.length,
+    bumpType: versionPlan.bump,
+    latestTag: versionPlan.previousTag,
+    nextCalculatedTag: versionPlan.nextTag,
+    devQueueLocked,
+    activeDevPrNumber,
+    activeDevPrTitle,
+    nextRecommendedCommand
+  }
+}
+
+export interface SyncWorkflowOptions {
+  cwd?: string
+  repo?: string
+  devBranch?: string
+  carry?: boolean
+  dryRun?: boolean
+  env?: NodeJS.ProcessEnv
+  exec?: ExecRunner
+  fetch?: typeof globalThis.fetch
+  readGhCliToken?: (hostname: string) => string | null
+  log?: (line: string) => void
+}
+
+export interface SyncWorkflowResult {
+  dryRun?: boolean
+  currentBranch: string
+  devBranch: string
+  devSha: string
+  stashed: boolean
+  stashRestored: boolean
+  deletedLocalBranches: string[]
+  preservedLocalBranches: Array<{ branch: string; reason: string }>
+  reactivatedRulesets?: string[]
+  warnings: string[]
+}
+
+/**
+ * Self-heals any Eggy branch protection ruleset (`Eggy <dev> Protection`, `eggy-<dev>-governance`,
+ * or `Eggy release Protection`) if an earlier process crash ever left `enforcement: "disabled"`.
+ */
+export async function selfHealDisabledEggyRulesets(options: {
+  client: ReturnType<typeof createGitHubClient>
+  repoPath: string
+  mainBranch: string
+  devBranch: string
+}): Promise<string[]> {
+  const { client, repoPath, mainBranch, devBranch } = options
+  const listRes = await client.request<
+    Array<{ id?: unknown; name?: unknown; target?: unknown; enforcement?: unknown }>
+  >(`${repoPath}/rulesets?per_page=100`)
+  if (!listRes.ok || !Array.isArray(listRes.data)) return []
+
+  const watchedNames = new Set([
+    `Eggy ${mainBranch} Protection`,
+    `eggy-${mainBranch}-governance`,
+    `Eggy ${devBranch} Protection`,
+    `eggy-${devBranch}-governance`,
+    'Eggy release Protection'
+  ])
+  const reactivated: string[] = []
+  for (const item of listRes.data) {
+    if (
+      typeof item?.id !== 'number' ||
+      typeof item?.name !== 'string' ||
+      !watchedNames.has(item.name) ||
+      item.enforcement !== 'disabled'
+    ) {
+      continue
+    }
+    const fullRs = await client.request<Record<string, unknown>>(
+      `${repoPath}/rulesets/${item.id}`
+    )
+    if (!fullRs.ok || !fullRs.data || fullRs.data.enforcement !== 'disabled') continue
+    const putRes = await client.request(`${repoPath}/rulesets/${item.id}`, {
+      method: 'PUT',
+      body: {
+        name: fullRs.data.name,
+        target: fullRs.data.target ?? 'branch',
+        enforcement: 'active',
+        bypass_actors: Array.isArray(fullRs.data.bypass_actors)
+          ? fullRs.data.bypass_actors
+          : [],
+        conditions: fullRs.data.conditions,
+        rules: fullRs.data.rules
+      }
+    })
+    if (putRes.ok) {
+      reactivated.push(item.name)
+    }
+  }
+  return reactivated
+}
+
+/**
+ * `eggy sync` — Fetch & prune all remotes/tags, fast-forward local `dev` & `main`,
+ * safely prune merged local branches, and optionally keep uncommitted changes (`--carry`).
+ */
+export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promise<SyncWorkflowResult> {
+  const env = options.env ?? process.env
+  const localGitEnv = buildLocalGitSubprocessEnv(env)
+  const baseCwd = resolve(options.cwd ?? process.cwd())
+  const exec = options.exec ?? defaultExecRunner
+  const log = options.log ?? (() => {})
+  const warnings: string[] = []
+
+  let repoRoot: string
+  try {
+    repoRoot = resolve(
+      exec('git', ['rev-parse', '--show-toplevel'], { cwd: baseCwd, env: localGitEnv }).trim()
+    )
+  } catch {
+    throw new CliError(`Current directory '${baseCwd}' is not inside a Git repository.`)
+  }
+
+  const conflicts = detectLocalConflicts({ repoRoot, exec, env: localGitEnv })
+  if (conflicts.length > 0) {
+    throw new CliError(`Resolve local Git conflicts before syncing: ${conflicts.join(', ')}.`)
+  }
+  const activeOp = detectInProgressGitOperation({ repoRoot, exec, env: localGitEnv })
+  if (activeOp) {
+    throw new CliError(`Complete or abort the in-progress Git ${activeOp} before syncing.`)
+  }
+
+  const cfg = loadRepoEggyPushConfig(repoRoot, options.devBranch)
+  let originUrl = ''
+  try {
+    originUrl = exec('git', ['remote', 'get-url', 'origin'], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+  } catch {
+    throw new CliError("Git remote 'origin' is not configured in this repository.")
+  }
+  const safeOriginUrl = validateGitRemoteUrl(originUrl)
+  const credArgs = gitCredentialArgs(safeOriginUrl)
+
+  let gitNetEnv: NodeJS.ProcessEnv = { ...localGitEnv, GIT_TERMINAL_PROMPT: '0' }
+  let resolvedSyncToken: string | null = null
+  try {
+    const auth = resolveGitHubToken({ env, readGhCliToken: options.readGhCliToken })
+    resolvedSyncToken = auth.token
+    gitNetEnv = { ...gitNetEnv, GH_TOKEN: auth.token, GH_HOST: auth.hostname || 'github.com' }
+  } catch {
+    // Allow SSH remotes to sync without gh token
+  }
+
+  let currentBranch = cfg.devBranch
+  try {
+    currentBranch =
+      exec('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+        cwd: repoRoot,
+        env: localGitEnv
+      }).trim() || 'HEAD'
+  } catch {
+    currentBranch = 'HEAD'
+  }
+
+  const dirty = exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: localGitEnv }).trim()
+  if (options.dryRun) {
+    let previewDevSha = '0000000'
+    try {
+      previewDevSha = exec('git', ['rev-parse', `refs/remotes/origin/${cfg.devBranch}`], {
+        cwd: repoRoot,
+        env: localGitEnv
+      }).trim()
+    } catch {
+      previewDevSha = '0000000'
+    }
+    return {
+      dryRun: true,
+      currentBranch,
+      devBranch: cfg.devBranch,
+      devSha: previewDevSha,
+      stashed: dirty.length > 0,
+      stashRestored: dirty.length > 0 && (options.carry ?? true),
+      deletedLocalBranches: [],
+      preservedLocalBranches: [],
+      warnings
+    }
+  }
+
+  let stashed = false
+  let stashRestored = false
+  if (dirty.length > 0) {
+    log('Stashing uncommitted local changes before sync...')
+    exec(
+      'git',
+      ['stash', 'push', '--include-untracked', '-m', `eggy: sync auto-stash on ${currentBranch}`],
+      {
+        cwd: repoRoot,
+        env: localGitEnv
+      }
+    )
+    stashed = true
+  }
+
+  log('Fetching remote branches & tags with --prune...')
+  try {
+    exec('git', [...credArgs, 'fetch', '--all', '--prune', '--tags'], {
+      cwd: repoRoot,
+      env: gitNetEnv
+    })
+  } catch {
+    try {
+      warnings.push(
+        "Secondary remote fetch failed; synchronized strictly against primary 'origin' remote."
+      )
+      exec('git', [...credArgs, 'fetch', 'origin', '--prune', '--tags'], {
+        cwd: repoRoot,
+        env: gitNetEnv
+      })
+    } catch (originFetchErr) {
+      if (stashed) {
+        try {
+          exec('git', ['stash', 'pop'], { cwd: repoRoot, env: localGitEnv })
+        } catch {
+          // Leave stash entry intact if pop fails
+        }
+      }
+      throw originFetchErr
+    }
+  }
+
+  const deletedLocalBranches: string[] = []
+  const preservedLocalBranches: Array<{ branch: string; reason: string }> = []
+
+  for (const branchToFf of [cfg.mainBranch, cfg.devBranch]) {
+    try {
+      const remoteSha = exec('git', ['rev-parse', `refs/remotes/origin/${branchToFf}`], {
+        cwd: repoRoot,
+        env: localGitEnv
+      }).trim()
+      if (branchToFf === currentBranch) {
+        try {
+          exec('git', ['merge', '--ff-only', `origin/${branchToFf}`], {
+            cwd: repoRoot,
+            env: localGitEnv
+          })
+        } catch {
+          // If `origin/<devBranch>` was linearly replayed by 3-Tier Zero-Sync-Commit (and local working tree was already stashed above),
+          // align local `<branchToFf>` cleanly whenever zero unique unpushed local patches (`+` in `git cherry`) exist!
+          const cherryOut = exec('git', ['cherry', `origin/${branchToFf}`, 'HEAD'], {
+            cwd: repoRoot,
+            env: localGitEnv
+          })
+          const hasUnpushedLocalPatch = cherryOut
+            .split(/\r?\n/)
+            .some((line) => line.trim().startsWith('+'))
+          if (!hasUnpushedLocalPatch) {
+            exec('git', ['reset', '--hard', remoteSha], {
+              cwd: repoRoot,
+              env: localGitEnv
+            })
+          } else {
+            const reason = `contains unpushed local commits not in 'origin/${branchToFf}'`
+            preservedLocalBranches.push({ branch: branchToFf, reason })
+            warnings.push(`Preserved local '${branchToFf}' because it ${reason}.`)
+          }
+        }
+      } else {
+        let hasLocalBranch = false
+        try {
+          exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branchToFf}`], {
+            cwd: repoRoot,
+            env: localGitEnv
+          })
+          hasLocalBranch = true
+        } catch {
+          hasLocalBranch = false
+        }
+        let safeToMoveBranch = !hasLocalBranch
+        if (hasLocalBranch) {
+          try {
+            exec('git', ['merge-base', '--is-ancestor', branchToFf, remoteSha], {
+              cwd: repoRoot,
+              env: localGitEnv
+            })
+            safeToMoveBranch = true
+          } catch {
+            try {
+              const cherryOut = exec('git', ['cherry', remoteSha, branchToFf], {
+                cwd: repoRoot,
+                env: localGitEnv
+              })
+              const hasUnpushedLocalPatch = cherryOut
+                .split(/\r?\n/)
+                .some((line) => line.trim().startsWith('+'))
+              safeToMoveBranch = !hasUnpushedLocalPatch
+            } catch {
+              safeToMoveBranch = false
+            }
+          }
+        }
+        if (safeToMoveBranch) {
+          exec('git', ['branch', '-f', branchToFf, remoteSha], {
+            cwd: repoRoot,
+            env: localGitEnv
+          })
+        } else {
+          const reason = `contains unpushed local commits not in 'origin/${branchToFf}'`
+          preservedLocalBranches.push({ branch: branchToFf, reason })
+          warnings.push(`Preserved local '${branchToFf}' because it ${reason}.`)
+        }
+      }
+    } catch {
+      // Skip if remote branch doesn't exist yet
+    }
+  }
+
+  const devSha = exec('git', ['rev-parse', `refs/remotes/origin/${cfg.devBranch}`], {
+    cwd: repoRoot,
+    env: localGitEnv
+  }).trim()
+
+  const protectedSet = new Set(
+    [cfg.mainBranch, cfg.devBranch, cfg.hotfixBranch ?? '', currentBranch].filter(Boolean)
+  )
+
+  const rawBranches = exec(
+    'git',
+    ['for-each-ref', '--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)', 'refs/heads'],
+    { cwd: repoRoot, env: localGitEnv }
+  )
+  for (const line of rawBranches.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    const [localName = '', upstream = '', track = ''] = line.split('\t')
+    if (!localName || protectedSet.has(localName)) continue
+    const isGone =
+      track.includes('[gone]') || (upstream && !existsRemoteRef(exec, repoRoot, localGitEnv, upstream))
+    if (!isGone) continue
+    try {
+      exec('git', ['merge-base', '--is-ancestor', localName, `origin/${cfg.devBranch}`], {
+        cwd: repoRoot,
+        env: localGitEnv
+      })
+      exec('git', ['branch', '-d', localName], { cwd: repoRoot, env: localGitEnv })
+      deletedLocalBranches.push(localName)
+    } catch {
+      preservedLocalBranches.push({
+        branch: localName,
+        reason: `contains unmerged local commits not yet in 'origin/${cfg.devBranch}'`
+      })
+    }
+  }
+
+  if (stashed && (options.carry ?? true)) {
+    try {
+      exec('git', ['stash', 'pop'], { cwd: repoRoot, env: localGitEnv })
+      stashRestored = true
+    } catch {
+      stashRestored = false
+      warnings.push(
+        "Auto-stashed local changes conflicted when re-applying; your changes remain safely stored in 'git stash list' (run 'git stash pop' manually)."
+      )
+    }
+  }
+
+  let reactivatedRulesets: string[] = []
+  const originGhRepo = parseGitHubRepoFromRemoteUrl(safeOriginUrl)
+  if (resolvedSyncToken && (options.fetch || (env.GITHUB_API_URL ?? '').trim() || Boolean(originGhRepo))) {
+    try {
+      const parsedGhRepo = options.repo
+        ? (() => {
+            const t = parseRepoTarget(options.repo)
+            return t.owner ? { owner: t.owner, repo: t.name } : null
+          })()
+        : originGhRepo
+      if (parsedGhRepo) {
+        const ghClient = createGitHubClient({
+          token: resolvedSyncToken,
+          apiUrl: env.GITHUB_API_URL,
+          timeoutMs: 3_500,
+          fetch: options.fetch
+        })
+        reactivatedRulesets = await selfHealDisabledEggyRulesets({
+          client: ghClient,
+          repoPath: `/repos/${encodeURIComponent(parsedGhRepo.owner)}/${encodeURIComponent(parsedGhRepo.repo)}`,
+          mainBranch: cfg.mainBranch,
+          devBranch: cfg.devBranch
+        })
+        if (reactivatedRulesets.length > 0) {
+          warnings.push(
+            `Self-healed ${reactivatedRulesets.length} disabled Eggy governance ruleset(s) back to active: ${reactivatedRulesets.join(', ')}.`
+          )
+        }
+      }
+    } catch {
+      // Non-fatal offline / limited-scope token fallback
+    }
+  }
+
+  return {
+    currentBranch,
+    devBranch: cfg.devBranch,
+    devSha,
+    stashed,
+    stashRestored,
+    deletedLocalBranches,
+    preservedLocalBranches,
+    ...(reactivatedRulesets.length > 0 ? { reactivatedRulesets } : {}),
+    warnings
+  }
+}
+
+function existsRemoteRef(
+  exec: ExecRunner,
+  repoRoot: string,
+  env: NodeJS.ProcessEnv,
+  upstreamShort: string
+): boolean {
+  try {
+    exec('git', ['show-ref', '--verify', '--quiet', `refs/remotes/${upstreamShort}`], {
+      cwd: repoRoot,
+      env
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+export interface RollbackWorkflowOptions {
+  cwd?: string
+  repo?: string
+  targetTag?: string
+  dryRun?: boolean
+  timeoutMs?: string | number
+  env?: NodeJS.ProcessEnv
+  exec?: ExecRunner
+  readGhCliToken?: (hostname: string) => string | null
+  log?: (line: string) => void
+}
+
+export interface RollbackWorkflowResult {
+  dryRun?: boolean
+  repository: string
+  targetTag: string
+  targetCommitSha: string
+  nextRollbackTag: string
+  baseBranch: string
+  rollbackBranch: string
+  issue: CreatedIssue
+  revertCommitSha: string
+}
+
+/**
+ * `eggy rollback [tag]` — Immutable, cryptographically auditable production rollback!
+ * Never deletes protected SemVer tags or force-pushes `main`; instead prepares a linked
+ * `fix/rollback-<tag>` revert branch & Issue targeting `hotfix` (or `dev`) ready to ship
+ * as the next monotonic patch release (`vX.Y.(Z+1)`).
+ */
+export async function runRollbackWorkflow(
+  options: RollbackWorkflowOptions = {}
+): Promise<RollbackWorkflowResult> {
+  const env = options.env ?? process.env
+  const localGitEnv = buildLocalGitSubprocessEnv(env)
+  const baseCwd = resolve(options.cwd ?? process.cwd())
+  const exec = options.exec ?? defaultExecRunner
+  const log = options.log ?? (() => {})
+
+  if (options.targetTag !== undefined) {
+    const rawCandidate = options.targetTag.trim()
+    const normalizedCandidate = rawCandidate.startsWith('v') ? rawCandidate : `v${rawCandidate}`
+    if (!STRICT_STABLE_RELEASE_TAG_RE.test(normalizedCandidate)) {
+      throw new CliError(
+        `Invalid rollback release tag '${stripControlChars(rawCandidate)}'. Expected a stable SemVer tag in 'vX.Y.Z' format (e.g. 'v1.4.0').`
+      )
+    }
+  }
+
+  checkRequiredCommands({ exec, env: localGitEnv })
+
+  let repoRoot: string
+  try {
+    repoRoot = resolve(
+      exec('git', ['rev-parse', '--show-toplevel'], { cwd: baseCwd, env: localGitEnv }).trim()
+    )
+  } catch {
+    throw new CliError(`Current directory '${baseCwd}' is not inside a Git repository.`)
+  }
+
+  const conflicts = detectLocalConflicts({ repoRoot, exec, env: localGitEnv })
+  if (conflicts.length > 0) {
+    throw new CliError(
+      `Resolve local Git conflicts before preparing a production rollback: ${conflicts.join(', ')}.`
+    )
+  }
+  const activeOp = detectInProgressGitOperation({ repoRoot, exec, env: localGitEnv })
+  if (activeOp) {
+    throw new CliError(
+      `Complete or abort the in-progress Git ${activeOp} before preparing a production rollback.`
+    )
+  }
+
+  if (!options.dryRun) {
+    const dirty = exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: localGitEnv }).trim()
+    if (dirty.length > 0) {
+      throw new CliError('Working tree must be clean before preparing a production rollback.')
+    }
+  }
+
+  const cfg = loadRepoEggyPushConfig(repoRoot)
+  let originUrl = ''
+  try {
+    originUrl = exec('git', ['remote', 'get-url', 'origin'], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+  } catch {
+    if (!options.repo) {
+      throw new CliError("Git remote 'origin' is not configured in this repository.")
+    }
+  }
+  const safeOriginUrl = originUrl ? validateGitRemoteUrl(originUrl) : ''
+  const parsedRemote = options.repo
+    ? (() => {
+        const t = parseRepoTarget(options.repo)
+        if (!t.owner) throw new CliError("Pass '--repo <owner>/<repo>'.")
+        return { owner: t.owner, repo: t.name }
+      })()
+    : parseGitHubRepoFromRemoteUrl(safeOriginUrl)
+  if (!parsedRemote) {
+    throw new CliError('Could not determine GitHub <owner>/<repo>. Pass --repo <owner>/<repo>.')
+  }
+  const fullRepo = `${parsedRemote.owner}/${parsedRemote.repo}`
+
+  if (options.dryRun) {
+    const rawLocalDryTags = exec('git', ['tag', '--list', 'v*'], {
+      cwd: repoRoot,
+      env: localGitEnv
+    })
+      .split(/\r?\n/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+    const allDrySemverTags = rawLocalDryTags.filter((t) => Boolean(parseReleaseSemver(t)))
+    const localDryTags = rawLocalDryTags.filter((t) => STRICT_STABLE_RELEASE_TAG_RE.test(t))
+    if (localDryTags.length === 0) {
+      throw new CliError(`No stable SemVer release tags ('vX.Y.Z') found on '${fullRepo}' to roll back.`)
+    }
+    const latestStableDry = findLatestReleaseTag(localDryTags)!
+    const dryPlan = calculateReleaseVersionPlan({
+      existingTagNames: allDrySemverTags,
+      commits: [{ sha: '0000000', subject: 'fix: rollback release' }]
+    })
+    const dryTargetTag = options.targetTag?.trim()
+      ? options.targetTag.trim().startsWith('v')
+        ? options.targetTag.trim()
+        : `v${options.targetTag.trim()}`
+      : `v${latestStableDry.version}`
+    if (!localDryTags.includes(dryTargetTag)) {
+      throw new CliError(`Release tag '${dryTargetTag}' was not found in '${fullRepo}'.`)
+    }
+    const dryTargetSha = exec('git', ['rev-list', '-n', '1', dryTargetTag, '--'], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+    const dryTagSlug = dryTargetTag.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    return {
+      dryRun: true,
+      repository: fullRepo,
+      targetTag: dryTargetTag,
+      targetCommitSha: dryTargetSha,
+      nextRollbackTag: dryPlan.nextTag,
+      baseBranch: cfg.hotfixBranch ? `${cfg.hotfixBranch}/${dryPlan.nextTag}` : cfg.devBranch,
+      rollbackBranch: `fix/rollback-${dryTagSlug}`,
+      issue: {
+        number: 0,
+        nodeId: '',
+        title: `fix: rollback ${dryTargetTag}`,
+        htmlUrl: ''
+      },
+      revertCommitSha: ''
+    }
+  }
+
+  await checkOnlineAndApiAvailability({ apiUrl: env.GITHUB_API_URL, timeoutMs: options.timeoutMs })
+  const auth = resolveGitHubToken({ env, readGhCliToken: options.readGhCliToken })
+  const client = createGitHubClient({
+    token: auth.token,
+    apiUrl: env.GITHUB_API_URL,
+    graphqlUrl: env.GITHUB_GRAPHQL_URL,
+    timeoutMs: options.timeoutMs
+  })
+  const identity = await client.verifyAuthAndIdentity!(auth.hostname)
+  const repoPath = `/repos/${encodeURIComponent(parsedRemote.owner)}/${encodeURIComponent(parsedRemote.repo)}`
+
+  const gitNetEnv: NodeJS.ProcessEnv = {
+    ...localGitEnv,
+    GH_TOKEN: auth.token,
+    GH_HOST: auth.hostname || 'github.com',
+    GIT_TERMINAL_PROMPT: '0'
+  }
+  const credArgs = gitCredentialArgs(safeOriginUrl)
+
+  try {
+    exec('git', [...credArgs, 'fetch', '--all', '--prune', '--tags'], {
+      cwd: repoRoot,
+      env: gitNetEnv
+    })
+  } catch {
+    exec('git', [...credArgs, 'fetch', 'origin', '--prune', '--tags'], {
+      cwd: repoRoot,
+      env: gitNetEnv
+    })
+  }
+
+  const rawLocalTags = exec('git', ['tag', '--list', 'v*'], { cwd: repoRoot, env: localGitEnv })
+    .split(/\r?\n/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+  const allLocalSemverTags = rawLocalTags.filter((t) => Boolean(parseReleaseSemver(t)))
+  const localTags = rawLocalTags.filter((t) => STRICT_STABLE_RELEASE_TAG_RE.test(t))
+
+  if (localTags.length === 0) {
+    throw new CliError(`No stable SemVer release tags ('vX.Y.Z') found on '${fullRepo}' to roll back.`)
+  }
+
+  const latestStable = findLatestReleaseTag(localTags)!
+  const plan = calculateReleaseVersionPlan({
+    existingTagNames: allLocalSemverTags,
+    commits: [{ sha: '0000000', subject: 'fix: rollback release' }]
+  })
+
+  const targetTag = options.targetTag?.trim()
+    ? options.targetTag.trim().startsWith('v')
+      ? options.targetTag.trim()
+      : `v${options.targetTag.trim()}`
+    : `v${latestStable.version}`
+
+  if (!localTags.includes(targetTag)) {
+    throw new CliError(`Release tag '${targetTag}' was not found in '${fullRepo}'.`)
+  }
+
+  const targetCommitSha = exec('git', ['rev-list', '-n', '1', targetTag, '--'], {
+    cwd: repoRoot,
+    env: localGitEnv
+  }).trim()
+
+  const mainSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, cfg.mainBranch)
+  try {
+    exec('git', ['merge-base', '--is-ancestor', targetCommitSha, `origin/${cfg.mainBranch}`], {
+      cwd: repoRoot,
+      env: localGitEnv
+    })
+  } catch {
+    throw new CliError(
+      `Release tag '${targetTag}' (${targetCommitSha.slice(0, 7)}) is not an ancestor of 'origin/${cfg.mainBranch}'. Refusing unsafe rollback.`
+    )
+  }
+
+  let baseBranch = cfg.devBranch
+  let baseSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, cfg.devBranch)
+
+  if (cfg.hotfixBranch) {
+    const resolvedHfRollback = await resolveRemoteHotfixBranchTarget({
+      client,
+      owner: parsedRemote.owner,
+      repo: parsedRemote.repo,
+      mainBranch: cfg.mainBranch,
+      mainSha,
+      hotfixConfigValue: cfg.hotfixBranch,
+      repoRoot,
+      exec,
+      localGitEnv,
+      knownTagNames: allLocalSemverTags
+    })
+    for (const staleRef of resolvedHfRollback.staleBranchesToPrune) {
+      if (staleRef !== resolvedHfRollback.branchName) {
+        await client
+          .request(
+            `${repoPath}/git/refs/heads/${staleRef.split('/').map(encodeURIComponent).join('/')}`,
+            { method: 'DELETE' }
+          )
+          .catch(() => undefined)
+      }
+    }
+    const targetHfBranch = resolvedHfRollback.branchName
+    const hfRef = await client.request<{ object?: { sha?: unknown } }>(
+      `${repoPath}/git/ref/heads/${targetHfBranch.split('/').map(encodeURIComponent).join('/')}`
+    )
+    if (hfRef.status === 404) {
+      await client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, targetHfBranch, mainSha)
+      baseBranch = targetHfBranch
+      baseSha = mainSha
+    } else if (hfRef.ok && typeof hfRef.data?.object?.sha === 'string') {
+      const existingHfSha = hfRef.data.object.sha
+      if (existingHfSha === mainSha) {
+        baseBranch = targetHfBranch
+        baseSha = mainSha
+      } else {
+        const cmpRes = await client.request<{ behind_by?: unknown; ahead_by?: unknown }>(
+          `${repoPath}/compare/${encodeURIComponent(targetHfBranch)}...${encodeURIComponent(mainSha)}`
+        )
+        if (!cmpRes.ok) {
+          throw new CliError(
+            `Failed to compare '${targetHfBranch}' against '${cfg.mainBranch}' (${cmpRes.errorMessage}).`
+          )
+        }
+        const hfAheadOfMain = Number(cmpRes.data?.behind_by ?? 0)
+        const mainAheadOfHf = Number(cmpRes.data?.ahead_by ?? 0)
+        if (hfAheadOfMain > 0) {
+          throw new CliError(
+            `Remote '${targetHfBranch}' already has ${hfAheadOfMain} unreleased hotfix commit(s) ahead of '${cfg.mainBranch}'. Ship or reconcile '${targetHfBranch}' before creating a production rollback.`
+          )
+        }
+        if (mainAheadOfHf > 0) {
+          log(`Fast-forwarding remote '${targetHfBranch}' to latest '${cfg.mainBranch}' (${mainSha.slice(0, 7)})...`)
+          await client.updateRemoteBranch!(
+            parsedRemote.owner,
+            parsedRemote.repo,
+            targetHfBranch,
+            mainSha,
+            false
+          )
+        }
+        baseBranch = targetHfBranch
+        baseSha = mainSha
+      }
+    }
+  }
+
+  const tagSlug = targetTag.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  const issueTitle = `fix: rollback ${targetTag}`
+  const rollbackBranch = `fix/rollback-${tagSlug}`
+
+  const openIssues = await listOpenRepositoryIssues(client, repoPath)
+  let issue: CreatedIssue | null = null
+  if (openIssues.ok) {
+    const found = openIssues.items.find(
+      (it) => typeof it.number === 'number' && typeof it.title === 'string' && it.title.trim() === issueTitle
+    )
+    if (found && typeof found.number === 'number') {
+      issue = {
+        number: found.number,
+        nodeId: typeof found.node_id === 'string' ? found.node_id : '',
+        title: issueTitle,
+        htmlUrl: typeof found.html_url === 'string' ? found.html_url : ''
+      }
+    }
+  }
+  if (!issue) {
+    log(`Creating rollback Issue '${issueTitle}'...`)
+    issue = await client.createIssue!(
+      parsedRemote.owner,
+      parsedRemote.repo,
+      issueTitle,
+      `Automated forward-fix rollback of release \`${targetTag}\` (\`${targetCommitSha.slice(0, 7)}\`) preparing patch release \`${plan.nextTag}\`.`
+    )
+  }
+
+  await client
+    .request(`${repoPath}/issues/${issue.number}/assignees`, {
+      method: 'POST',
+      body: { assignees: [identity.login] }
+    })
+    .catch(() => undefined)
+
+  const existingRollbackRef = await client.request(
+    `${repoPath}/git/ref/heads/${rollbackBranch.split('/').map(encodeURIComponent).join('/')}`
+  )
+  if (existingRollbackRef.status === 404) {
+    await client.createLinkedBranch!({
+      owner: parsedRemote.owner,
+      repo: parsedRemote.repo,
+      issueNodeId: issue.nodeId || undefined,
+      issueNumber: issue.number,
+      baseSha,
+      branchName: rollbackBranch,
+      requireIssueLink: Boolean(issue.nodeId)
+    })
+  }
+
+  exec('git', [...credArgs, 'fetch', 'origin', baseBranch, rollbackBranch], {
+    cwd: repoRoot,
+    env: gitNetEnv
+  })
+  exec('git', ['checkout', '-B', rollbackBranch, '--track', `origin/${rollbackBranch}`], {
+    cwd: repoRoot,
+    env: localGitEnv
+  })
+  reinforceLocalBranchLocksAndTrustedHooks({
+    repoRoot,
+    repoOwner: parsedRemote.owner,
+    actorLogin: identity.login,
+    devBranch: cfg.devBranch,
+    hotfixBranch: cfg.hotfixBranch ?? 'hotfix',
+    exec,
+    env: localGitEnv
+  })
+  exec('git', ['config', '--local', `branch.${rollbackBranch}.eggyBase`, baseBranch], {
+    cwd: repoRoot,
+    env: localGitEnv
+  })
+  exec('git', ['config', '--local', `branch.${rollbackBranch}.eggyIssue`, String(issue.number)], {
+    cwd: repoRoot,
+    env: localGitEnv
+  })
+  exec('git', ['config', '--local', `branch.${rollbackBranch}.eggyTitle`, issueTitle], {
+    cwd: repoRoot,
+    env: localGitEnv
+  })
+
+  const parentsLine = exec('git', ['rev-list', '--parents', '-n', '1', targetCommitSha], {
+    cwd: repoRoot,
+    env: localGitEnv
+  }).trim()
+  const parentShas = parentsLine.split(/\s+/).slice(1)
+  const revertArgs =
+    parentShas.length >= 2
+      ? ['revert', '--no-commit', '-m', '1', targetCommitSha]
+      : ['revert', '--no-commit', targetCommitSha]
+
+  try {
+    exec('git', revertArgs, { cwd: repoRoot, env: localGitEnv })
+  } catch (err) {
+    throw new CliError(
+      `Git revert of '${targetTag}' encountered conflicts. Resolve conflicts on '${rollbackBranch}', then run 'eggy push${cfg.hotfixBranch && baseBranch.startsWith(`${cfg.hotfixBranch}/`) ? ' --hotfix' : ''}'. (${err instanceof Error ? err.message : String(err)})`
+    )
+  }
+
+  exec('git', ['commit', '-m', issueTitle], { cwd: repoRoot, env: localGitEnv })
+  const revertCommitSha = exec('git', ['rev-parse', 'HEAD'], {
+    cwd: repoRoot,
+    env: localGitEnv
+  }).trim()
+
+  return {
+    repository: fullRepo,
+    targetTag,
+    targetCommitSha,
+    nextRollbackTag: plan.nextTag,
+    baseBranch,
+    rollbackBranch,
+    issue,
+    revertCommitSha
+  }
+}

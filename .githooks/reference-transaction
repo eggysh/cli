@@ -1,0 +1,51 @@
+#!/bin/sh
+# Eggy reference-transaction guard (locks local 'dev hotfix' branch(es) against fast-forward, non-fast-forward, and --no-verify merges from anywhere; allows only atomic/fast-forward sync from 'origin/<branch>').
+set -eu
+
+if [ "${1:-}" != "prepared" ]; then
+  exit 0
+fi
+
+tx_lines=$(cat)
+if [ -z "$tx_lines" ]; then
+  exit 0
+fi
+
+resolve_expected_origin_sha() {
+  target_branch="$1"
+  in_tx_sha=$(printf '%s\n' "$tx_lines" | awk -v r="refs/remotes/origin/$target_branch" '$3 == r { val = $2 } END { if (val != "") print val }')
+  if [ -n "$in_tx_sha" ]; then
+    case "$in_tx_sha" in
+      *[!0]*) printf '%s\n' "$in_tx_sha"; return 0 ;;
+    esac
+  fi
+  git rev-parse --verify --quiet "refs/remotes/origin/$target_branch" 2>/dev/null || echo ""
+}
+
+while read -r old_val new_val ref_name; do
+  [ -z "$ref_name" ] && continue
+  for locked in dev hotfix; do
+    if [ "$ref_name" = "refs/heads/$locked" ]; then
+      case "$old_val" in
+        ""|*[!0]*) ;;
+        *) continue ;;
+      esac
+      case "$new_val" in
+        ""|*[!0]*) ;;
+        *) continue ;;
+      esac
+      if [ "$old_val" = "$new_val" ]; then
+        continue
+      fi
+      origin_sha=$(resolve_expected_origin_sha "$locked")
+      if [ -z "$origin_sha" ] || [ "$new_val" != "$origin_sha" ]; then
+        echo "eggy: local branch '$locked' is locked — rejecting local merge/update (only fast-forward sync from 'origin/$locked' is permitted; merge exclusively via remote Pull Request / 'eggy push')." >&2
+        exit 1
+      fi
+    fi
+  done
+done <<EOF
+$tx_lines
+EOF
+
+exit 0

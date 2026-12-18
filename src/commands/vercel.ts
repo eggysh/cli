@@ -1,0 +1,1822 @@
+import { randomBytes } from 'node:crypto'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync
+} from 'node:fs'
+import { isIP } from 'node:net'
+import { dirname, join, resolve } from 'node:path'
+import { CliError } from '../auth.js'
+import {
+  buildBackendMauDeployWorkflowYaml,
+  buildBackendMauJsonContent,
+  buildBackendVercelDeployWorkflowYaml,
+  buildBackendVercelJsonContent,
+  buildNestJsMauGuideMarkdown,
+  buildStandardVercelGitDeploymentEnabled,
+  buildVercelDeploymentGuideMarkdown,
+  validateBackendConfiguration
+} from '../backend-preset.js'
+import { defaultExecRunner, type ExecRunner } from '../git.js'
+import { assertPublicDnsResolution, isLoopbackHostname } from '../github.js'
+import type { Prompter } from '../prompts.js'
+
+const NATIVE_FETCH = globalThis.fetch
+import {
+  deriveRootDomain,
+  isPlaceholderExampleDomain,
+  isSslipOrMagicIpDomain,
+  normalizeUserRootDomain,
+  openCoolifyUrlInBrowser,
+  validateCoolifyBranchName,
+  validateCoolifyDomain,
+  validateCoolifyRepoSlug
+} from './coolify.js'
+import { parseGitHubRepoFromRemoteUrl } from './push.js'
+
+export const VERCEL_DB_PROVIDERS = ['supabase', 'neon', 'mongodb-atlas', 'none'] as const
+export type VercelDatabaseProvider = (typeof VERCEL_DB_PROVIDERS)[number]
+
+const PROJECT_NAME_RE = /^[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?$/
+
+const PUBLIC_PLAIN_ENV_KEYS = new Set<string>([
+  'NODE_ENV',
+  'APP_ENV',
+  'APP_VERSION',
+  'SEO_ALLOW_INDEXING',
+  'APP_URL',
+  'AUTH_BASE_URL',
+  'RESEND_FROM_EMAIL',
+  'RESEND_REPLY_TO_EMAIL',
+  'SENTRY_ENVIRONMENT',
+  'OTEL_SERVICE_NAME',
+  'OTEL_EXPORTER_OTLP_ENDPOINT',
+  'BETTERSTACK_STATUS_PAGE_URL',
+  'POSTHOG_HOST',
+  'POSTHOG_PROJECT_API_KEY',
+  'R2_ACCOUNT_ID',
+  'R2_BUCKET_NAME',
+  'SUPABASE_PROJECT_REF',
+  'NEON_PROJECT_ID',
+  'NEON_BRANCH_ID',
+  'MONGODB_ATLAS_PROJECT_ID',
+  'NESTJS_DEVTOOLS_ENABLED',
+  'NESTJS_DEVTOOLS_PORT',
+  'NESTJS_OBSERVE_ENABLED',
+  'NESTJS_OBSERVE_SLOW_THRESHOLD_MS',
+  'MAU_PROJECT_ENV',
+  'GEMINI_MODEL',
+  'ANTHROPIC_MODEL',
+  'OPENAI_MODEL',
+  'OPENAI_ORG_ID',
+  'SLACK_DEFAULT_CHANNEL',
+  'DISCORD_PUBLIC_KEY',
+  'DISCORD_APPLICATION_ID',
+  'LINEAR_TEAM_KEY',
+  'NOTION_DATABASE_ID',
+  'CLICKUP_LIST_ID',
+  'JIRA_SITE_URL',
+  'JIRA_USER_EMAIL',
+  'JIRA_PROJECT_KEY',
+  'DOCKER_REGISTRY',
+  'DOCKER_IMAGE_NAME',
+  'PLAYWRIGHT_BASE_URL'
+])
+
+export interface VercelThirdPartyReadiness {
+  vercelApiVerified: boolean
+  vercelAccountHandle: string | null
+  vercelProjectCreatedOrLinked: boolean
+  vercelProjectId: string | null
+  vercelOrgId: string | null
+  databaseProvider: VercelDatabaseProvider
+  supabaseVerified: boolean
+  neonVerified: boolean
+  mongodbAtlasConfigured: boolean
+  databaseConfigured: boolean
+  nestjsDevtoolsEnabled: boolean
+  nestjsObserveEnabled: boolean
+  nestjsMauEnabled: boolean
+  dockerVerified: boolean
+  aiProvidersConfigured: string[]
+  messagingProvidersConfigured: string[]
+  pmProvidersConfigured: string[]
+  upstashRedisVerified: boolean
+  queueConfigured: boolean
+  resendVerified: boolean
+  sentryConfigured: boolean
+  otelConfigured: boolean
+  betterStackMonitorCreated: boolean
+  turnstileConfigured: boolean
+  r2Configured: boolean
+  cloudflareDnsSynced: string[]
+  analyticsConfigured: boolean
+  billingConfigured: boolean
+  oauthConfigured: boolean
+  authSecretGenerated: boolean
+  syncedVercelEnvKeys: string[]
+  syncedGitHubSecrets: string[]
+}
+
+export interface VercelWorkflowOptions {
+  cwd?: string
+  repo?: string
+  mainBranch?: string
+  projectName?: string
+  team?: string
+  dbProvider?: string
+  userDomain?: string
+  appDomain?: string
+  nestjsDevtools?: boolean
+  nestjsObserve?: boolean
+  nestjsMau?: boolean
+  dedupeBuilds?: boolean
+  scaffoldOnly?: boolean
+  fallbackToScaffoldWhenNoToken?: boolean
+  dryRun?: boolean
+  openBrowser?: boolean
+  yes?: boolean
+  timeoutMs?: number
+  env?: NodeJS.ProcessEnv
+  exec?: ExecRunner
+  prompter?: Prompter
+  fetchFn?: typeof fetch
+  platform?: NodeJS.Platform
+  log?: (line: string) => void
+}
+
+export interface VercelWorkflowResult {
+  mode: 'dry-run' | 'scaffold-only' | 'provisioned'
+  repository: string | null
+  mainBranch: string
+  projectName: string
+  teamId: string | null
+  domains: {
+    userDomain: string | null
+    appDomain: string
+    devDomain: string
+    stgDomain: string
+    hotDomain: string
+    deploymentUrl: string
+    vercelDashboardUrl: string
+    customDomainConfigured: boolean
+    zeroDomainFallback: boolean
+  }
+  writtenFiles: string[]
+  browserOpened: boolean
+  browserOpenedUrl: string | null
+  tokenSetupUrl?: string
+  warnings: string[]
+  thirdPartyReadiness: VercelThirdPartyReadiness
+}
+
+function buildLocalGitSubprocessEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...baseEnv, GIT_TERMINAL_PROMPT: '0' }
+  for (const key of [
+    'GH_TOKEN',
+    'GITHUB_TOKEN',
+    'EGGY_TOKEN',
+    'NPM_TOKEN',
+    'VERCEL_TOKEN',
+    'COOLIFY_API_TOKEN',
+    'SUPABASE_ACCESS_TOKEN',
+    'NEON_API_KEY',
+    'RESEND_API_KEY',
+    'CLOUDFLARE_API_TOKEN',
+    'DIGITALOCEAN_ACCESS_TOKEN',
+    'HCLOUD_TOKEN'
+  ]) {
+    delete clean[key]
+  }
+  return clean
+}
+
+/**
+ * Validates `UPSTASH_REDIS_REST_URL` before sending `Authorization: Bearer <UPSTASH_REDIS_REST_TOKEN>`
+ * so untrusted env values cannot trigger SSRF or exfiltrate bearer tokens to plaintext HTTP or
+ * private/loopback/cloud-metadata IP ranges.
+ */
+const STRICT_UPSTASH_FQDN_RE =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
+
+export function validateSafeUpstashRestUrl(raw: string): string {
+  const rawTrimmed = String(raw ?? '').trim()
+  let end = rawTrimmed.length
+  while (end > 0 && rawTrimmed.charCodeAt(end - 1) === 47) end -= 1
+  const trimmed = rawTrimmed.slice(0, end)
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new CliError(
+      `Invalid UPSTASH_REDIS_REST_URL '${raw}'. Expected a valid HTTPS endpoint (e.g. 'https://<endpoint>.upstash.io').`
+    )
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new CliError(
+      `Insecure UPSTASH_REDIS_REST_URL '${raw}': HTTPS is strictly required before transmitting UPSTASH_REDIS_REST_TOKEN.`
+    )
+  }
+  if (parsed.username || parsed.password) {
+    throw new CliError('UPSTASH_REDIS_REST_URL must not embed URL credentials.')
+  }
+  if (parsed.search || parsed.hash) {
+    throw new CliError('UPSTASH_REDIS_REST_URL must not contain query parameters or fragments.')
+  }
+  const bareHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (
+    !bareHost ||
+    isIP(bareHost) !== 0 ||
+    !STRICT_UPSTASH_FQDN_RE.test(bareHost) ||
+    bareHost === 'localhost' ||
+    bareHost === 'metadata.google.internal' ||
+    bareHost.endsWith('.localhost') ||
+    bareHost.endsWith('.local') ||
+    bareHost.endsWith('.internal') ||
+    isSslipOrMagicIpDomain(bareHost)
+  ) {
+    throw new CliError(
+      `Unsafe UPSTASH_REDIS_REST_URL host '${bareHost}': private, loopback, IP-literal, and metadata endpoints are forbidden.`
+    )
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '')
+  return `${parsed.origin}${cleanPath}`
+}
+
+export function buildZeroDomainVercelEnvHost(baseProjectSlug: string, suffix: string): string {
+  const cleanSuffix =
+    String(suffix ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24) || 'env'
+  const cleanBase =
+    String(baseProjectSlug ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'my-app'
+  const maxBaseLen = Math.max(1, 63 - cleanSuffix.length - 1)
+  const clampedBase = cleanBase.slice(0, maxBaseLen).replace(/-+$/g, '') || 'app'
+  return `${clampedBase}-${cleanSuffix}.vercel.app`
+}
+
+export function validateVercelProjectName(raw: string): string {
+  const clean = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  if (!clean || clean.includes('..') || !PROJECT_NAME_RE.test(clean)) {
+    throw new CliError(
+      `Invalid Vercel project name '${raw}'. Use 1-100 lowercase alphanumeric, '.', '_', or '-' characters.`
+    )
+  }
+  return clean
+}
+
+function assertSafeVercelDbProvider(raw: string | undefined): VercelDatabaseProvider {
+  if (!raw || !raw.trim()) return 'supabase'
+  const clean = raw.trim().toLowerCase()
+  if (
+    clean === 'supabase' ||
+    clean === 'neon' ||
+    clean === 'mongodb-atlas' ||
+    clean === 'none'
+  ) {
+    return clean
+  }
+  throw new CliError(
+    `Invalid --db-provider '${raw}'. Supported values: ${VERCEL_DB_PROVIDERS.join(', ')}.`
+  )
+}
+
+function writeSafeWorkspaceFile(rootDir: string, relPath: string, content: string): string {
+  const resolvedRoot = resolve(rootDir)
+  const fullPath = resolve(resolvedRoot, relPath)
+  const relCheck = fullPath.slice(resolvedRoot.length)
+  if (
+    (fullPath !== resolvedRoot &&
+      !fullPath.startsWith(`${resolvedRoot}/`) &&
+      !fullPath.startsWith(`${resolvedRoot}\\`)) ||
+    relCheck.includes('..')
+  ) {
+    throw new CliError(`Refusing to write outside workspace root: '${relPath}'.`)
+  }
+  let existingLst: ReturnType<typeof lstatSync> | null = null
+  try {
+    existingLst = lstatSync(fullPath)
+  } catch {
+    existingLst = null
+  }
+  if (existingLst?.isSymbolicLink()) {
+    throw new CliError(`Refusing to overwrite symlink at '${relPath}'.`)
+  }
+  const parent = dirname(fullPath)
+  mkdirSync(parent, { recursive: true })
+  const realRoot = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot
+  const realParent = realpathSync(parent)
+  if (
+    realParent !== realRoot &&
+    !realParent.startsWith(`${realRoot}/`) &&
+    !realParent.startsWith(`${realRoot}\\`)
+  ) {
+    throw new CliError(`Refusing to write '${relPath}' through a symlink outside workspace root.`)
+  }
+  const tmpPath = `${fullPath}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+  writeFileSync(tmpPath, content, 'utf8')
+  renameSync(tmpPath, fullPath)
+  return relPath
+}
+
+function updateEggyJsonVercelDeploymentMetadata(params: {
+  cwd: string
+  projectName: string
+  appDomain: string
+  deploymentUrl: string
+}): void {
+  const eggyJsonPath = join(params.cwd, '.github/eggy.json')
+  if (!existsSync(eggyJsonPath)) return
+  try {
+    if (lstatSync(eggyJsonPath).isSymbolicLink()) return
+    const raw = JSON.parse(readFileSync(eggyJsonPath, 'utf8')) as Record<string, unknown>
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+    const nextBackend =
+      raw.backend && typeof raw.backend === 'object' && !Array.isArray(raw.backend)
+        ? { ...(raw.backend as Record<string, unknown>), deployment: 'vercel' }
+        : raw.backend
+    const updated: Record<string, unknown> = {
+      ...raw,
+      ...(nextBackend ? { backend: nextBackend } : {}),
+      deployment: {
+        provider: 'vercel',
+        projectName: params.projectName,
+        domain: params.appDomain,
+        productionUrl: params.deploymentUrl
+      }
+    }
+    writeSafeWorkspaceFile(params.cwd, '.github/eggy.json', `${JSON.stringify(updated, null, 2)}\n`)
+  } catch {
+    // Non-fatal if .github/eggy.json contains custom non-standard JSON
+  }
+}
+
+function detectWorkspaceMetadata(
+  cwd: string,
+  exec: ExecRunner,
+  env: NodeJS.ProcessEnv
+): {
+  repo: string | null
+  mainBranch: string
+  devBranch: string
+  hotfixBranch: string | null
+  monorepo: boolean
+  hasBackendApi: boolean
+  defaultProjectName: string
+} {
+  const localGitEnv = buildLocalGitSubprocessEnv(env)
+  let repo: string | null = null
+  try {
+    const remoteUrl = exec('git', ['remote', 'get-url', 'origin'], {
+      cwd,
+      env: localGitEnv
+    }).trim()
+    const parsed = parseGitHubRepoFromRemoteUrl(remoteUrl)
+    if (parsed) {
+      repo = `${parsed.owner}/${parsed.repo}`
+    }
+  } catch {
+    repo = null
+  }
+
+  let mainBranch = 'main'
+  let devBranch = 'dev'
+  let hotfixBranch: string | null = 'hotfix/v*'
+  let monorepo = existsSync(join(cwd, 'pnpm-workspace.yaml')) || existsSync(join(cwd, 'apps/api'))
+  let hasBackendApi = true
+  const eggyJsonPath = join(cwd, '.github/eggy.json')
+  if (existsSync(eggyJsonPath)) {
+    try {
+      if (!lstatSync(eggyJsonPath).isSymbolicLink()) {
+        const parsed = JSON.parse(readFileSync(eggyJsonPath, 'utf8')) as {
+          mainBranch?: unknown
+          devBranch?: unknown
+          hotfixBranch?: unknown
+          projectType?: unknown
+          backend?: { monorepo?: unknown } | null
+        }
+        if (typeof parsed.mainBranch === 'string' && parsed.mainBranch.trim()) {
+          mainBranch = validateCoolifyBranchName(parsed.mainBranch)
+        }
+        if (typeof parsed.devBranch === 'string' && parsed.devBranch.trim()) {
+          devBranch = validateCoolifyBranchName(parsed.devBranch)
+        }
+        if (parsed.hotfixBranch === null) {
+          hotfixBranch = null
+        } else if (typeof parsed.hotfixBranch === 'string' && parsed.hotfixBranch.trim()) {
+          hotfixBranch = parsed.hotfixBranch.trim()
+        }
+        if (typeof parsed.backend?.monorepo === 'boolean') {
+          monorepo = parsed.backend.monorepo
+        }
+        if (
+          typeof parsed.projectType === 'string' &&
+          (parsed.projectType === 'web-frontend' || parsed.projectType === 'github-app') &&
+          !parsed.backend &&
+          !existsSync(join(cwd, 'apps/api')) &&
+          !existsSync(join(cwd, 'nest-cli.json'))
+        ) {
+          hasBackendApi = false
+        }
+      }
+    } catch {
+      // Ignore malformed optional metadata and keep safe defaults
+    }
+  }
+
+  const fallbackDirName =
+    cwd
+      .split(/[\\/]/)
+      .filter(Boolean)
+      .pop() || 'eggy-app'
+  const rawBase = repo ? repo.split('/')[1] || fallbackDirName : fallbackDirName
+  const defaultProjectName =
+    (() => {
+      const r = rawBase.toLowerCase().replace(/[^a-z0-9-]+/g, '-')
+      let s = 0
+      let e = r.length
+      while (s < e && r.charCodeAt(s) === 45) s += 1
+      while (e > s && r.charCodeAt(e - 1) === 45) e -= 1
+      return r.slice(s, e)
+    })() || 'eggy-app'
+
+  return { repo, mainBranch, devBranch, hotfixBranch, monorepo, hasBackendApi, defaultProjectName }
+}
+
+async function fetchJsonSafe(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<{
+  reachable: boolean
+  ok: boolean
+  status: number
+  data: Record<string, unknown>
+}> {
+  try {
+    const res = await fetchFn(url, {
+      ...init,
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs)
+    })
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
+    return { reachable: true, ok: res.ok, status: res.status, data }
+  } catch {
+    return { reachable: false, ok: false, status: 0, data: {} }
+  }
+}
+
+async function syncCloudflareVercelCname(params: {
+  fetchFn: typeof fetch
+  cfToken: string
+  zoneIdHint?: string
+  fqdn: string
+  timeoutMs: number
+}): Promise<boolean> {
+  const { fetchFn, cfToken, fqdn, timeoutMs } = params
+  const headers = {
+    Authorization: `Bearer ${cfToken}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
+  }
+  let zoneId = params.zoneIdHint?.trim() || ''
+  if (!zoneId) {
+    const rootGuess = deriveRootDomain(fqdn)
+    const zonesRes = await fetchJsonSafe(
+      fetchFn,
+      `https://api.cloudflare.com/client/v4/zones?name=${encodeURIComponent(rootGuess)}&status=active`,
+      { headers },
+      timeoutMs
+    )
+    const list = Array.isArray(zonesRes.data.result)
+      ? (zonesRes.data.result as Array<{ id?: string }>)
+      : []
+    zoneId = list[0]?.id || ''
+  }
+  if (!zoneId) return false
+
+  const existing = await fetchJsonSafe(
+    fetchFn,
+    `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(fqdn)}`,
+    { headers },
+    timeoutMs
+  )
+  const records = Array.isArray(existing.data.result)
+    ? (existing.data.result as Array<{ id?: string; type?: string }>)
+    : []
+  const cnameMatch = records.find((r) => r.type === 'CNAME' && r.id)
+  const payload = {
+    type: 'CNAME',
+    name: fqdn,
+    content: 'cname.vercel-dns.com',
+    ttl: 1,
+    proxied: false
+  }
+
+  if (cnameMatch?.id) {
+    const upd = await fetchJsonSafe(
+      fetchFn,
+      `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(cnameMatch.id)}`,
+      { method: 'PUT', headers, body: JSON.stringify(payload) },
+      timeoutMs
+    )
+    return upd.ok
+  }
+
+  const created = await fetchJsonSafe(
+    fetchFn,
+    `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records`,
+    { method: 'POST', headers, body: JSON.stringify(payload) },
+    timeoutMs
+  )
+  return created.ok
+}
+
+export async function runVercelWorkflow(
+  options: VercelWorkflowOptions = {}
+): Promise<VercelWorkflowResult> {
+  const cwd = resolve(options.cwd ?? process.cwd())
+  const env = options.env ?? process.env
+  const exec = options.exec ?? defaultExecRunner
+  const fetchFn = options.fetchFn ?? globalThis.fetch
+  const timeoutMs = Math.min(30_000, Math.max(2_000, options.timeoutMs ?? 12_000))
+  const log = options.log ?? (() => {})
+  const yes = Boolean(options.yes)
+  const prompter = options.prompter
+
+  const detected = detectWorkspaceMetadata(cwd, exec, env)
+  const repository = options.repo?.trim()
+    ? validateCoolifyRepoSlug(options.repo)
+    : detected.repo
+  const mainBranch = options.mainBranch?.trim()
+    ? validateCoolifyBranchName(options.mainBranch)
+    : detected.mainBranch
+  const devBranch = detected.devBranch
+  const hotfixBranch = detected.hotfixBranch
+
+  const repoDerivedName = repository
+    ? (repository.split('/')[1] || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+    : ''
+  let rawProjectName =
+    options.projectName?.trim() || repoDerivedName || detected.defaultProjectName
+  let dbProvider = assertSafeVercelDbProvider(options.dbProvider)
+  let rawUserDomain = options.userDomain?.trim() || ''
+  let rawAppDomain = options.appDomain?.trim() || ''
+  let nestjsDevtools = options.nestjsDevtools ?? true
+  let nestjsObserve = options.nestjsObserve ?? true
+  let nestjsMau = Boolean(options.nestjsMau)
+
+  if (!yes && prompter && !options.scaffoldOnly && !options.dryRun) {
+    if (!options.projectName) {
+      rawProjectName = await prompter.askText({
+        label: 'Vercel project name',
+        defaultValue: rawProjectName
+      })
+    }
+    if (!options.dbProvider) {
+      dbProvider = await prompter.askChoice({
+        label: 'Serverless PostgreSQL provider for Vercel',
+        choices: VERCEL_DB_PROVIDERS,
+        defaultValue: dbProvider
+      })
+    }
+    if (!options.userDomain && !options.appDomain) {
+      rawUserDomain = await prompter.askText({
+        label: 'Your custom domain (optional — leave blank for free <project>.vercel.app HTTPS)',
+        defaultValue: ''
+      })
+    }
+    if (options.nestjsObserve === undefined && options.nestjsDevtools === undefined) {
+      const suiteAns = await prompter.askChoice({
+        label: 'Enable Official NestJS Devtools & Observe diagnostics',
+        choices: ['yes', 'no'] as const,
+        defaultValue: 'yes'
+      })
+      nestjsDevtools = suiteAns === 'yes'
+      nestjsObserve = suiteAns === 'yes'
+    }
+    if (options.nestjsMau === undefined) {
+      const mauAns = await prompter.askChoice({
+        label: 'Enable Official NestJS Mau Managed Cloud API deployment (.github/workflows/mau-deploy.yml)',
+        choices: ['no', 'yes'] as const,
+        defaultValue: 'no'
+      })
+      nestjsMau = mauAns === 'yes'
+    }
+  }
+
+  const projectName = validateVercelProjectName(rawProjectName)
+  const userDomain =
+    rawUserDomain && !isPlaceholderExampleDomain(rawUserDomain)
+      ? normalizeUserRootDomain(rawUserDomain)
+      : null
+  const customAppDomain =
+    rawAppDomain && !isPlaceholderExampleDomain(rawAppDomain)
+      ? validateCoolifyDomain(rawAppDomain, 'production app domain')
+      : userDomain
+        ? userDomain
+        : null
+
+  let appDomain = customAppDomain || `${projectName}.vercel.app`
+  let deploymentUrl = `https://${appDomain}`
+  const initialApexForCustom = customAppDomain
+    ? customAppDomain.replace(/^(?:www|stg|hot|dev)\./i, '')
+    : null
+  let resolvedStgDomain = initialApexForCustom
+    ? `stg.${initialApexForCustom}`
+    : buildZeroDomainVercelEnvHost(projectName, 'stg')
+  let resolvedHotDomain = initialApexForCustom
+    ? `hot.${initialApexForCustom}`
+    : buildZeroDomainVercelEnvHost(projectName, 'hot')
+  let resolvedDevDomain = initialApexForCustom
+    ? `dev.${initialApexForCustom}`
+    : buildZeroDomainVercelEnvHost(projectName, 'dev')
+  const zeroDomainFallback = !customAppDomain
+  const vercelDashboardUrl = `https://vercel.com/dashboard`
+
+  const backendCfg = validateBackendConfiguration({
+    monorepo: detected.monorepo,
+    database:
+      dbProvider === 'none'
+        ? 'none'
+        : dbProvider === 'mongodb-atlas'
+          ? 'mongodb'
+          : 'postgres',
+    orm: dbProvider === 'none' ? 'none' : 'prisma',
+    databaseProvider: dbProvider === 'none' ? 'none' : dbProvider,
+    deployment: 'vercel',
+    nestjsDevtools,
+    nestjsObserve,
+    nestjsMau
+  })
+
+  const readiness: VercelThirdPartyReadiness = {
+    vercelApiVerified: false,
+    vercelAccountHandle: null,
+    vercelProjectCreatedOrLinked: false,
+    vercelProjectId: (env.VERCEL_PROJECT_ID || '').trim() || null,
+    vercelOrgId: (options.team || env.VERCEL_ORG_ID || '').trim() || null,
+    databaseProvider: dbProvider,
+    supabaseVerified: false,
+    neonVerified: false,
+    mongodbAtlasConfigured: false,
+    databaseConfigured: false,
+    nestjsDevtoolsEnabled: nestjsDevtools,
+    nestjsObserveEnabled: nestjsObserve,
+    nestjsMauEnabled: nestjsMau,
+    dockerVerified: false,
+    aiProvidersConfigured: [],
+    messagingProvidersConfigured: [],
+    pmProvidersConfigured: [],
+    upstashRedisVerified: false,
+    queueConfigured: false,
+    resendVerified: false,
+    sentryConfigured: false,
+    otelConfigured: false,
+    betterStackMonitorCreated: false,
+    turnstileConfigured: false,
+    r2Configured: false,
+    cloudflareDnsSynced: [],
+    analyticsConfigured: false,
+    billingConfigured: false,
+    oauthConfigured: false,
+    authSecretGenerated: false,
+    syncedVercelEnvKeys: [],
+    syncedGitHubSecrets: []
+  }
+
+  const prefix = detected.monorepo ? 'apps/api/' : ''
+  const nonBackendVercelJsonPath = detected.monorepo ? 'apps/web/vercel.json' : 'vercel.json'
+  const plannedFiles: Array<[string, string]> = [
+    ...(detected.hasBackendApi
+      ? ([
+          [
+            `${prefix}vercel.json`,
+            buildBackendVercelJsonContent(backendCfg, {
+              mainBranch,
+              devBranch,
+              hotfixBranch,
+              dedupeBuilds: Boolean(options.dedupeBuilds)
+            })
+          ]
+        ] as Array<[string, string]>)
+      : !existsSync(join(cwd, 'vercel.json')) && !existsSync(join(cwd, nonBackendVercelJsonPath))
+        ? ([
+            [
+              nonBackendVercelJsonPath,
+              `${JSON.stringify(
+                {
+                  $schema: 'https://openapi.vercel.sh/vercel.json',
+                  version: 2,
+                  git: {
+                    deploymentEnabled: buildStandardVercelGitDeploymentEnabled({
+                      mainBranch,
+                      devBranch,
+                      hotfixBranch,
+                      dedupeBuilds: Boolean(options.dedupeBuilds)
+                    })
+                  }
+                },
+                null,
+                2
+              )}\n`
+            ]
+          ] as Array<[string, string]>)
+        : []),
+    [
+      '.github/workflows/vercel-deploy.yml',
+      buildBackendVercelDeployWorkflowYaml(mainBranch, devBranch)
+    ],
+    ['eggy/VERCEL_INTEGRATIONS.md', buildVercelDeploymentGuideMarkdown(projectName, mainBranch)]
+  ]
+  if (nestjsMau) {
+    plannedFiles.push(
+      [`${prefix}mau.json`, buildBackendMauJsonContent(backendCfg, projectName)],
+      [
+        '.github/workflows/mau-deploy.yml',
+        buildBackendMauDeployWorkflowYaml(backendCfg, mainBranch)
+      ],
+      ['eggy/NESTJS_MAU_DEPLOYMENT.md', buildNestJsMauGuideMarkdown(projectName, mainBranch)]
+    )
+  }
+
+  if (options.dryRun) {
+    return {
+      mode: 'dry-run',
+      repository,
+      mainBranch,
+      projectName,
+      teamId: readiness.vercelOrgId,
+      domains: {
+        userDomain,
+        appDomain,
+        devDomain: resolvedDevDomain,
+        stgDomain: resolvedStgDomain,
+        hotDomain: resolvedHotDomain,
+        deploymentUrl,
+        vercelDashboardUrl,
+        customDomainConfigured: Boolean(customAppDomain),
+        zeroDomainFallback
+      },
+      writtenFiles: plannedFiles.map(([rel]) => rel),
+      browserOpened: false,
+      browserOpenedUrl: null,
+      warnings: [],
+      thirdPartyReadiness: readiness
+    }
+  }
+
+  const warnings: string[] = []
+  const writtenFiles: string[] = []
+  for (const [relPath, content] of plannedFiles) {
+    writtenFiles.push(writeSafeWorkspaceFile(cwd, relPath, content))
+  }
+  updateEggyJsonVercelDeploymentMetadata({
+    cwd,
+    projectName,
+    appDomain,
+    deploymentUrl
+  })
+  log(`Scaffolded ${writtenFiles.length} Vercel & NestJS integration file(s).`)
+
+  if (options.scaffoldOnly) {
+    return {
+      mode: 'scaffold-only',
+      repository,
+      mainBranch,
+      projectName,
+      teamId: readiness.vercelOrgId,
+      domains: {
+        userDomain,
+        appDomain,
+        devDomain: resolvedDevDomain,
+        stgDomain: resolvedStgDomain,
+        hotDomain: resolvedHotDomain,
+        deploymentUrl,
+        vercelDashboardUrl,
+        customDomainConfigured: Boolean(customAppDomain),
+        zeroDomainFallback
+      },
+      writtenFiles,
+      browserOpened: false,
+      browserOpenedUrl: null,
+      tokenSetupUrl: 'https://vercel.com/account/tokens',
+      warnings,
+      thirdPartyReadiness: readiness
+    }
+  }
+
+  // Collect & verify credentials from env (or interactive prompt when !yes)
+  const askOptionalSecret = async (
+    envKey: string,
+    label: string,
+    tokenUrl?: string
+  ): Promise<string> => {
+    const fromEnv = (env[envKey] || '').trim()
+    if (fromEnv) return fromEnv
+    if (!yes && prompter) {
+      const urlHint = tokenUrl ? ` — get token: ${tokenUrl}` : ''
+      return (
+        await prompter.askText({
+          label: `${label} (${envKey}${urlHint} — press Enter to skip)`,
+          defaultValue: ''
+        })
+      ).trim()
+    }
+    return ''
+  }
+
+  const vercelToken = await askOptionalSecret(
+    'VERCEL_TOKEN',
+    'Vercel Access Token',
+    'https://vercel.com/account/tokens'
+  )
+  if (!vercelToken) {
+    if (options.fallbackToScaffoldWhenNoToken) {
+      warnings.push(
+        "VERCEL_TOKEN was not provided — generated Vercel Serverless & CI scaffolding locally. Create a token at https://vercel.com/account/tokens and run 'eggy vercel' anytime to link cloud APIs & GitHub Secrets."
+      )
+      return {
+        mode: 'scaffold-only',
+        repository,
+        mainBranch,
+        projectName,
+        teamId: readiness.vercelOrgId,
+        domains: {
+          userDomain,
+          appDomain,
+          devDomain: resolvedDevDomain,
+          stgDomain: resolvedStgDomain,
+          hotDomain: resolvedHotDomain,
+          deploymentUrl,
+          vercelDashboardUrl,
+          customDomainConfigured: Boolean(customAppDomain),
+          zeroDomainFallback
+        },
+        writtenFiles,
+        browserOpened: false,
+        browserOpenedUrl: null,
+        tokenSetupUrl: 'https://vercel.com/account/tokens',
+        warnings,
+        thirdPartyReadiness: readiness
+      }
+    }
+    throw new CliError(
+      "Missing VERCEL_TOKEN. Export VERCEL_TOKEN (from https://vercel.com/account/tokens) or run 'eggy vercel --scaffold-only'."
+    )
+  }
+
+  // 1. Verify Vercel token & resolve user/team
+  const userRes = await fetchJsonSafe(
+    fetchFn,
+    'https://api.vercel.com/v2/user',
+    { headers: { Authorization: `Bearer ${vercelToken}`, Accept: 'application/json' } },
+    timeoutMs
+  )
+  if (!userRes.reachable || !userRes.ok) {
+    throw new CliError(
+      userRes.reachable
+        ? `Vercel REST API rejected VERCEL_TOKEN (HTTP ${userRes.status}).`
+        : 'Unable to reach https://api.vercel.com. Verify your network connection.'
+    )
+  }
+  const vercelUser = (userRes.data.user ?? {}) as {
+    id?: string
+    username?: string
+    email?: string
+  }
+  readiness.vercelApiVerified = true
+  readiness.vercelAccountHandle = vercelUser.username || vercelUser.email || 'verified'
+  if (!readiness.vercelOrgId && vercelUser.id) {
+    readiness.vercelOrgId = vercelUser.id
+  }
+
+  const teamParam = options.team?.trim() || (env.VERCEL_ORG_ID || '').trim()
+  const teamOnlyQs = teamParam ? `?teamId=${encodeURIComponent(teamParam)}` : ''
+  const teamAmpQs = teamParam ? `&teamId=${encodeURIComponent(teamParam)}` : ''
+
+  // 2. Ensure Vercel Project exists
+  const projLookup = await fetchJsonSafe(
+    fetchFn,
+    `https://api.vercel.com/v9/projects/${encodeURIComponent(projectName)}${teamOnlyQs}`,
+    { headers: { Authorization: `Bearer ${vercelToken}`, Accept: 'application/json' } },
+    timeoutMs
+  )
+  if (projLookup.status === 404) {
+    const createBody: Record<string, unknown> = {
+      name: projectName,
+      framework: 'nextjs'
+    }
+    if (repository) {
+      createBody.gitRepository = {
+        type: 'github',
+        repo: repository
+      }
+    }
+    let createProj = await fetchJsonSafe(
+      fetchFn,
+      `https://api.vercel.com/v10/projects${teamOnlyQs}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${vercelToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify(createBody)
+      },
+      timeoutMs
+    )
+    // Fallback without gitRepository link if Vercel GitHub App is not installed on repo yet
+    if (!createProj.ok && repository) {
+      createProj = await fetchJsonSafe(
+        fetchFn,
+        `https://api.vercel.com/v10/projects${teamOnlyQs}`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${vercelToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify({ name: projectName, framework: 'nextjs' })
+        },
+        timeoutMs
+      )
+    }
+    if (!createProj.ok) {
+      throw new CliError(
+        `Failed to create Vercel project '${projectName}' (HTTP ${createProj.status}).`
+      )
+    }
+    readiness.vercelProjectId =
+      typeof createProj.data.id === 'string' ? createProj.data.id : projectName
+    readiness.vercelProjectCreatedOrLinked = true
+  } else if (projLookup.ok) {
+    readiness.vercelProjectId =
+      typeof projLookup.data.id === 'string' ? projLookup.data.id : projectName
+    readiness.vercelProjectCreatedOrLinked = true
+  } else {
+    throw new CliError(
+      `Failed to query Vercel project '${projectName}' (HTTP ${projLookup.status}).`
+    )
+  }
+
+  // 3. Build runtime environment variables map across all 3rd-party integrations
+  const runtimeEnv = new Map<string, string>()
+  runtimeEnv.set('APP_URL', deploymentUrl)
+  runtimeEnv.set('NEXT_PUBLIC_APP_URL', deploymentUrl)
+  runtimeEnv.set('AUTH_BASE_URL', deploymentUrl)
+
+  const existingAuthSecret = (env.AUTH_SECRET || '').trim()
+  if (existingAuthSecret.length >= 32) {
+    runtimeEnv.set('AUTH_SECRET', existingAuthSecret)
+  } else {
+    runtimeEnv.set('AUTH_SECRET', randomBytes(32).toString('base64url'))
+    readiness.authSecretGenerated = true
+  }
+
+  // Database: Supabase vs Neon
+  let databaseUrl = (env.DATABASE_URL || '').trim()
+  let directUrl = (env.DIRECT_URL || '').trim()
+
+  if (dbProvider === 'supabase') {
+    const supaToken = await askOptionalSecret(
+      'SUPABASE_ACCESS_TOKEN',
+      'Supabase Personal Access Token',
+      'https://supabase.com/dashboard/account/tokens'
+    )
+    if (supaToken) {
+      const supaRes = await fetchJsonSafe(
+        fetchFn,
+        'https://api.supabase.com/v1/projects',
+        { headers: { Authorization: `Bearer ${supaToken}`, Accept: 'application/json' } },
+        timeoutMs
+      )
+      if (supaRes.ok) {
+        readiness.supabaseVerified = true
+        const list = Array.isArray(supaRes.data)
+          ? (supaRes.data as Array<{ id?: string; name?: string }>)
+          : []
+        const matched =
+          list.find((p) => p.id === env.SUPABASE_PROJECT_REF || p.name === projectName) || list[0]
+        if (matched?.id) {
+          runtimeEnv.set('SUPABASE_PROJECT_REF', matched.id)
+          if (!env.NEXT_PUBLIC_SUPABASE_URL) {
+            runtimeEnv.set('NEXT_PUBLIC_SUPABASE_URL', `https://${matched.id}.supabase.co`)
+          }
+        }
+      }
+    }
+    if (!databaseUrl) {
+      databaseUrl = await askOptionalSecret('DATABASE_URL', 'Supabase Pooled DATABASE_URL (:6543)')
+    }
+    if (!directUrl && databaseUrl) {
+      directUrl = await askOptionalSecret('DIRECT_URL', 'Supabase Direct DIRECT_URL (:5432)')
+    }
+    for (const supaKey of [
+      'SUPABASE_PROJECT_REF',
+      'NEXT_PUBLIC_SUPABASE_URL',
+      'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+      'SUPABASE_SERVICE_ROLE_KEY'
+    ]) {
+      const val = (env[supaKey] || '').trim()
+      if (val) runtimeEnv.set(supaKey, val)
+    }
+  } else if (dbProvider === 'neon') {
+    const neonKey = await askOptionalSecret(
+      'NEON_API_KEY',
+      'Neon API Key',
+      'https://console.neon.tech/app/settings/api-keys'
+    )
+    let neonProjectId = (env.NEON_PROJECT_ID || '').trim()
+    if (neonKey) {
+      const neonList = await fetchJsonSafe(
+        fetchFn,
+        'https://console.neon.tech/api/v2/projects',
+        { headers: { Authorization: `Bearer ${neonKey}`, Accept: 'application/json' } },
+        timeoutMs
+      )
+      if (neonList.ok) {
+        readiness.neonVerified = true
+        const projects = Array.isArray(neonList.data.projects)
+          ? (neonList.data.projects as Array<{ id?: string; name?: string }>)
+          : []
+        let targetProj =
+          projects.find((p) => p.id === neonProjectId || p.name === projectName) || projects[0]
+        if (!targetProj) {
+          const createdNeon = await fetchJsonSafe(
+            fetchFn,
+            'https://console.neon.tech/api/v2/projects',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${neonKey}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
+              },
+              body: JSON.stringify({ project: { name: projectName } })
+            },
+            timeoutMs
+          )
+          if (createdNeon.ok) {
+            const projObj = (createdNeon.data.project ?? {}) as { id?: string }
+            if (projObj.id) targetProj = { id: projObj.id, name: projectName }
+            const uris = Array.isArray(createdNeon.data.connection_uris)
+              ? (createdNeon.data.connection_uris as Array<{
+                  connection_uri?: string
+                  pooler_connection_uri?: string
+                }>)
+              : []
+            if (!databaseUrl && (uris[0]?.pooler_connection_uri || uris[0]?.connection_uri)) {
+              databaseUrl = uris[0]!.pooler_connection_uri || uris[0]!.connection_uri || ''
+            }
+            if (!directUrl && uris[0]?.connection_uri) {
+              directUrl = uris[0]!.connection_uri || ''
+            }
+          }
+        }
+        if (targetProj?.id) {
+          neonProjectId = targetProj.id
+          runtimeEnv.set('NEON_PROJECT_ID', neonProjectId)
+          if (!databaseUrl) {
+            const pooledUriRes = await fetchJsonSafe(
+              fetchFn,
+              `https://console.neon.tech/api/v2/projects/${encodeURIComponent(neonProjectId)}/connection_uri?database_name=neondb&role_name=neondb_owner&pooled=true`,
+              { headers: { Authorization: `Bearer ${neonKey}`, Accept: 'application/json' } },
+              timeoutMs
+            )
+            if (pooledUriRes.ok && typeof pooledUriRes.data.uri === 'string') {
+              databaseUrl = pooledUriRes.data.uri
+            }
+            const directUriRes = await fetchJsonSafe(
+              fetchFn,
+              `https://console.neon.tech/api/v2/projects/${encodeURIComponent(neonProjectId)}/connection_uri?database_name=neondb&role_name=neondb_owner&pooled=false`,
+              { headers: { Authorization: `Bearer ${neonKey}`, Accept: 'application/json' } },
+              timeoutMs
+            )
+            if (directUriRes.ok && typeof directUriRes.data.uri === 'string') {
+              directUrl = directUriRes.data.uri
+            }
+          }
+        }
+      }
+    }
+    if (!databaseUrl) {
+      databaseUrl = await askOptionalSecret('DATABASE_URL', 'Neon Pooled DATABASE_URL (-pooler)')
+    }
+    if (!directUrl && databaseUrl) {
+      directUrl = databaseUrl.replace('-pooler.', '.')
+    }
+  } else if (dbProvider === 'mongodb-atlas') {
+    if (!databaseUrl) {
+      databaseUrl = await askOptionalSecret(
+        'DATABASE_URL',
+        'MongoDB Atlas SRV DATABASE_URL (mongodb+srv://...)'
+      )
+    }
+    if (env.MONGODB_ATLAS_PROJECT_ID?.trim()) {
+      runtimeEnv.set('MONGODB_ATLAS_PROJECT_ID', env.MONGODB_ATLAS_PROJECT_ID.trim())
+    }
+    if (databaseUrl && /^mongodb(?:\+srv)?:\/\//i.test(databaseUrl) && !databaseUrl.includes('[CLUSTER]')) {
+      readiness.mongodbAtlasConfigured = true
+    }
+  }
+
+  if (
+    databaseUrl &&
+    !databaseUrl.includes('[PROJECT-REF]') &&
+    !databaseUrl.includes('[ENDPOINT]') &&
+    !databaseUrl.includes('[CLUSTER]')
+  ) {
+    runtimeEnv.set('DATABASE_URL', databaseUrl)
+    if (
+      directUrl &&
+      !directUrl.includes('[PROJECT-REF]') &&
+      !directUrl.includes('[ENDPOINT]') &&
+      !directUrl.includes('[CLUSTER]')
+    ) {
+      runtimeEnv.set('DIRECT_URL', directUrl)
+    }
+    readiness.databaseConfigured = true
+  }
+
+  // Official NestJS Ecosystem: Devtools, Observe & Mau
+  if (nestjsDevtools) {
+    runtimeEnv.set('NESTJS_DEVTOOLS_ENABLED', 'true')
+    runtimeEnv.set('NESTJS_DEVTOOLS_PORT', (env.NESTJS_DEVTOOLS_PORT || '8000').trim() || '8000')
+  }
+  if (nestjsObserve) {
+    runtimeEnv.set('NESTJS_OBSERVE_ENABLED', 'true')
+    runtimeEnv.set(
+      'NESTJS_OBSERVE_SLOW_THRESHOLD_MS',
+      (env.NESTJS_OBSERVE_SLOW_THRESHOLD_MS || '250').trim() || '250'
+    )
+  }
+  const nestDevtoolsApiKey = (env.NESTJS_DEVTOOLS_API_KEY || '').trim()
+  if (nestDevtoolsApiKey) {
+    runtimeEnv.set('NESTJS_DEVTOOLS_API_KEY', nestDevtoolsApiKey)
+  }
+  const mauApiKey = nestjsMau ? await askOptionalSecret('MAU_API_KEY', 'NestJS Mau API Key') : (env.MAU_API_KEY || '').trim()
+
+  // Upstash Redis (strict HTTPS + non-private-IP SSRF guard before sending Bearer token)
+  const rawUpstashUrl = (env.UPSTASH_REDIS_REST_URL || '').trim()
+  const upstashToken = (env.UPSTASH_REDIS_REST_TOKEN || '').trim()
+  if (rawUpstashUrl && upstashToken) {
+    const upstashUrl = validateSafeUpstashRestUrl(rawUpstashUrl)
+    const upstashHost = new URL(upstashUrl).hostname
+    if (!isLoopbackHostname(upstashHost) && !options.fetchFn && fetchFn === NATIVE_FETCH) {
+      await assertPublicDnsResolution(upstashHost, 'UPSTASH_REDIS_REST_URL')
+    }
+    runtimeEnv.set('UPSTASH_REDIS_REST_URL', upstashUrl)
+    runtimeEnv.set('UPSTASH_REDIS_REST_TOKEN', upstashToken)
+    const pingRes = await fetchJsonSafe(
+      fetchFn,
+      `${upstashUrl}/ping`,
+      { headers: { Authorization: `Bearer ${upstashToken}` } },
+      timeoutMs
+    )
+    readiness.upstashRedisVerified = pingRes.ok
+  }
+
+  // Queues: QStash / Inngest / Trigger.dev
+  for (const qKey of [
+    'QSTASH_TOKEN',
+    'QSTASH_CURRENT_SIGNING_KEY',
+    'QSTASH_NEXT_SIGNING_KEY',
+    'INNGEST_EVENT_KEY',
+    'INNGEST_SIGNING_KEY',
+    'TRIGGER_SECRET_KEY'
+  ]) {
+    const val = (env[qKey] || '').trim()
+    if (val) {
+      runtimeEnv.set(qKey, val)
+      readiness.queueConfigured = true
+    }
+  }
+
+  // Resend + Svix
+  const resendKey = await askOptionalSecret(
+    'RESEND_API_KEY',
+    'Resend API Key',
+    'https://resend.com/api-keys'
+  )
+  if (resendKey) {
+    runtimeEnv.set('RESEND_API_KEY', resendKey)
+    let domainVerifiedInResend = false
+    const domRes = await fetchJsonSafe(
+      fetchFn,
+      'https://api.resend.com/domains',
+      { headers: { Authorization: `Bearer ${resendKey}`, Accept: 'application/json' } },
+      timeoutMs
+    )
+    if (domRes.ok) {
+      readiness.resendVerified = true
+      const list = Array.isArray(domRes.data.data)
+        ? (domRes.data.data as Array<{ name?: string; status?: string }>)
+        : []
+      if (
+        customAppDomain &&
+        list.some(
+          (d) =>
+            d.status === 'verified' &&
+            d.name &&
+            (customAppDomain === d.name || customAppDomain.endsWith(`.${d.name}`))
+        )
+      ) {
+        domainVerifiedInResend = true
+      }
+    }
+    const explicitFrom = (env.RESEND_FROM_EMAIL || '').trim()
+    runtimeEnv.set(
+      'RESEND_FROM_EMAIL',
+      explicitFrom ||
+        (domainVerifiedInResend && customAppDomain
+          ? `${projectName} <noreply@${customAppDomain}>`
+          : `${projectName} <onboarding@resend.dev>`)
+    )
+    if (env.RESEND_WEBHOOK_SECRET?.trim()) {
+      runtimeEnv.set('RESEND_WEBHOOK_SECRET', env.RESEND_WEBHOOK_SECRET.trim())
+    }
+  }
+
+  // Sentry + OpenTelemetry
+  if (env.SENTRY_DSN?.trim()) {
+    runtimeEnv.set('SENTRY_DSN', env.SENTRY_DSN.trim())
+    runtimeEnv.set(
+      'NEXT_PUBLIC_SENTRY_DSN',
+      (env.NEXT_PUBLIC_SENTRY_DSN || env.SENTRY_DSN).trim()
+    )
+    runtimeEnv.set('SENTRY_ENVIRONMENT', 'production')
+    readiness.sentryConfigured = true
+  }
+  if (env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) {
+    runtimeEnv.set('OTEL_EXPORTER_OTLP_ENDPOINT', env.OTEL_EXPORTER_OTLP_ENDPOINT.trim())
+    runtimeEnv.set('OTEL_SERVICE_NAME', (env.OTEL_SERVICE_NAME || projectName).trim())
+    if (env.OTEL_EXPORTER_OTLP_HEADERS?.trim()) {
+      runtimeEnv.set('OTEL_EXPORTER_OTLP_HEADERS', env.OTEL_EXPORTER_OTLP_HEADERS.trim())
+    }
+    readiness.otelConfigured = true
+  }
+
+  // Better Stack Uptime monitor auto-provisioning + Checkly
+  const betterStackKey = (env.BETTERSTACK_API_KEY || '').trim()
+  if (betterStackKey) {
+    const monRes = await fetchJsonSafe(
+      fetchFn,
+      'https://uptime.betterstack.com/api/v2/monitors',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${betterStackKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify({
+          monitor_type: 'status',
+          url: `${deploymentUrl}/api/health`,
+          pronounceable_name: `${projectName} (Vercel Production)`,
+          check_frequency: 180
+        })
+      },
+      timeoutMs
+    )
+    readiness.betterStackMonitorCreated = monRes.ok || monRes.status === 422
+  }
+  if (env.BETTERSTACK_STATUS_PAGE_URL?.trim()) {
+    runtimeEnv.set('BETTERSTACK_STATUS_PAGE_URL', env.BETTERSTACK_STATUS_PAGE_URL.trim())
+  }
+
+  // Turnstile, Cloudflare R2, UploadThing & Cloudflare DNS
+  if (env.NEXT_PUBLIC_TURNSTILE_SITE_KEY?.trim() && env.TURNSTILE_SECRET_KEY?.trim()) {
+    runtimeEnv.set('NEXT_PUBLIC_TURNSTILE_SITE_KEY', env.NEXT_PUBLIC_TURNSTILE_SITE_KEY.trim())
+    runtimeEnv.set('TURNSTILE_SECRET_KEY', env.TURNSTILE_SECRET_KEY.trim())
+    readiness.turnstileConfigured = true
+  }
+  if (
+    env.R2_ACCOUNT_ID?.trim() &&
+    env.R2_ACCESS_KEY_ID?.trim() &&
+    env.R2_SECRET_ACCESS_KEY?.trim() &&
+    env.R2_BUCKET_NAME?.trim()
+  ) {
+    runtimeEnv.set('R2_ACCOUNT_ID', env.R2_ACCOUNT_ID.trim())
+    runtimeEnv.set('R2_ACCESS_KEY_ID', env.R2_ACCESS_KEY_ID.trim())
+    runtimeEnv.set('R2_SECRET_ACCESS_KEY', env.R2_SECRET_ACCESS_KEY.trim())
+    runtimeEnv.set('R2_BUCKET_NAME', env.R2_BUCKET_NAME.trim())
+    readiness.r2Configured = true
+  }
+  if (env.UPLOADTHING_TOKEN?.trim()) {
+    runtimeEnv.set('UPLOADTHING_TOKEN', env.UPLOADTHING_TOKEN.trim())
+  }
+
+  // Analytics: PostHog / Plausible / Vercel Analytics
+  if (env.POSTHOG_PROJECT_API_KEY?.trim()) {
+    const phHost = (env.POSTHOG_HOST || 'https://us.i.posthog.com').trim()
+    runtimeEnv.set('POSTHOG_PROJECT_API_KEY', env.POSTHOG_PROJECT_API_KEY.trim())
+    runtimeEnv.set('POSTHOG_HOST', phHost)
+    runtimeEnv.set(
+      'NEXT_PUBLIC_POSTHOG_KEY',
+      (env.NEXT_PUBLIC_POSTHOG_KEY || env.POSTHOG_PROJECT_API_KEY).trim()
+    )
+    runtimeEnv.set('NEXT_PUBLIC_POSTHOG_HOST', phHost)
+    readiness.analyticsConfigured = true
+  } else if (env.NEXT_PUBLIC_PLAUSIBLE_DOMAIN?.trim()) {
+    runtimeEnv.set('NEXT_PUBLIC_PLAUSIBLE_DOMAIN', env.NEXT_PUBLIC_PLAUSIBLE_DOMAIN.trim())
+    readiness.analyticsConfigured = true
+  } else {
+    runtimeEnv.set('NEXT_PUBLIC_VERCEL_ANALYTICS_ENABLED', 'true')
+    readiness.analyticsConfigured = true
+  }
+
+  // Billing: Polar.sh / Stripe / Lemon Squeezy
+  for (const billKey of [
+    'POLAR_ACCESS_TOKEN',
+    'POLAR_WEBHOOK_SECRET',
+    'POLAR_PRO_PRODUCT_ID',
+    'STRIPE_SECRET_KEY',
+    'STRIPE_WEBHOOK_SECRET',
+    'STRIPE_PRO_PRICE_ID',
+    'LEMONSQUEEZY_API_KEY',
+    'LEMONSQUEEZY_WEBHOOK_SECRET',
+    'LEMONSQUEEZY_STORE_ID'
+  ]) {
+    const val = (env[billKey] || '').trim()
+    if (val) {
+      runtimeEnv.set(billKey, val)
+      readiness.billingConfigured = true
+    }
+  }
+
+  // OAuth (GitHub / Google) & Playwright
+  for (const authKey of [
+    'GITHUB_CLIENT_ID',
+    'GITHUB_CLIENT_SECRET',
+    'GOOGLE_CLIENT_ID',
+    'GOOGLE_CLIENT_SECRET'
+  ]) {
+    const val = (env[authKey] || '').trim()
+    if (val) {
+      runtimeEnv.set(authKey, val)
+      readiness.oauthConfigured = true
+    }
+  }
+
+  // AI & Foundation Models: Google Gemini (gemini-4-hydrogen), Anthropic Claude, OpenAI ChatGPT
+  const geminiKey = (env.GEMINI_API_KEY || '').trim()
+  if (geminiKey) {
+    const geminiModel = (env.GEMINI_MODEL || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen'
+    if (/^gemini-(?:1\.0|1\.5|2\.0|2\.5)\b/i.test(geminiModel)) {
+      throw new CliError(
+        `GEMINI_MODEL '${geminiModel}' is deprecated. Use 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', or 'gemini-3.5-flash-lite'.`
+      )
+    }
+    await fetchJsonSafe(
+      fetchFn,
+      'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+      { headers: { 'x-goog-api-key': geminiKey, Accept: 'application/json' } },
+      timeoutMs
+    )
+    runtimeEnv.set('GEMINI_API_KEY', geminiKey)
+    runtimeEnv.set('GEMINI_MODEL', geminiModel)
+    readiness.aiProvidersConfigured.push('gemini')
+  }
+
+  const claudeKey = (env.ANTHROPIC_API_KEY || '').trim()
+  if (claudeKey) {
+    await fetchJsonSafe(
+      fetchFn,
+      'https://api.anthropic.com/v1/models',
+      {
+        headers: {
+          'x-api-key': claudeKey,
+          'anthropic-version': '2023-06-01',
+          Accept: 'application/json'
+        }
+      },
+      timeoutMs
+    )
+    runtimeEnv.set('ANTHROPIC_API_KEY', claudeKey)
+    runtimeEnv.set(
+      'ANTHROPIC_MODEL',
+      (env.ANTHROPIC_MODEL || 'claude-sonnet-4-6').trim() || 'claude-sonnet-4-6'
+    )
+    readiness.aiProvidersConfigured.push('claude')
+  }
+
+  const openaiKey = (env.OPENAI_API_KEY || '').trim()
+  if (openaiKey) {
+    await fetchJsonSafe(
+      fetchFn,
+      'https://api.openai.com/v1/models',
+      { headers: { Authorization: `Bearer ${openaiKey}`, Accept: 'application/json' } },
+      timeoutMs
+    )
+    runtimeEnv.set('OPENAI_API_KEY', openaiKey)
+    runtimeEnv.set(
+      'OPENAI_MODEL',
+      (env.OPENAI_MODEL || 'gpt-4.1-mini').trim() || 'gpt-4.1-mini'
+    )
+    if (env.OPENAI_ORG_ID?.trim()) {
+      runtimeEnv.set('OPENAI_ORG_ID', env.OPENAI_ORG_ID.trim())
+    }
+    readiness.aiProvidersConfigured.push('chatgpt')
+  }
+
+  // Team ChatOps: Slack & Discord
+  const slackBotToken = (env.SLACK_BOT_TOKEN || '').trim()
+  const slackWebhookUrl = (env.SLACK_WEBHOOK_URL || '').trim()
+  if (slackBotToken || slackWebhookUrl) {
+    if (slackBotToken) {
+      await fetchJsonSafe(
+        fetchFn,
+        'https://slack.com/api/auth.test',
+        { method: 'POST', headers: { Authorization: `Bearer ${slackBotToken}` } },
+        timeoutMs
+      )
+      runtimeEnv.set('SLACK_BOT_TOKEN', slackBotToken)
+    }
+    if (slackWebhookUrl) runtimeEnv.set('SLACK_WEBHOOK_URL', slackWebhookUrl)
+    if (env.SLACK_SIGNING_SECRET?.trim()) {
+      runtimeEnv.set('SLACK_SIGNING_SECRET', env.SLACK_SIGNING_SECRET.trim())
+    }
+    if (env.SLACK_DEFAULT_CHANNEL?.trim()) {
+      runtimeEnv.set('SLACK_DEFAULT_CHANNEL', env.SLACK_DEFAULT_CHANNEL.trim())
+    }
+    readiness.messagingProvidersConfigured.push('slack')
+  }
+
+  const discordBotToken = (env.DISCORD_BOT_TOKEN || '').trim()
+  const discordWebhookUrl = (env.DISCORD_WEBHOOK_URL || '').trim()
+  if (discordBotToken || discordWebhookUrl) {
+    if (discordBotToken) runtimeEnv.set('DISCORD_BOT_TOKEN', discordBotToken)
+    if (discordWebhookUrl) runtimeEnv.set('DISCORD_WEBHOOK_URL', discordWebhookUrl)
+    if (env.DISCORD_PUBLIC_KEY?.trim()) {
+      runtimeEnv.set('DISCORD_PUBLIC_KEY', env.DISCORD_PUBLIC_KEY.trim())
+    }
+    if (env.DISCORD_APPLICATION_ID?.trim()) {
+      runtimeEnv.set('DISCORD_APPLICATION_ID', env.DISCORD_APPLICATION_ID.trim())
+    }
+    readiness.messagingProvidersConfigured.push('discord')
+  }
+
+  // Project Management: Linear, Notion, ClickUp, Jira Cloud
+  if (env.LINEAR_API_KEY?.trim()) {
+    runtimeEnv.set('LINEAR_API_KEY', env.LINEAR_API_KEY.trim())
+    if (env.LINEAR_TEAM_KEY?.trim()) runtimeEnv.set('LINEAR_TEAM_KEY', env.LINEAR_TEAM_KEY.trim())
+    if (env.LINEAR_WEBHOOK_SECRET?.trim()) {
+      runtimeEnv.set('LINEAR_WEBHOOK_SECRET', env.LINEAR_WEBHOOK_SECRET.trim())
+    }
+    readiness.pmProvidersConfigured.push('linear')
+  }
+  if (env.NOTION_API_KEY?.trim()) {
+    runtimeEnv.set('NOTION_API_KEY', env.NOTION_API_KEY.trim())
+    if (env.NOTION_DATABASE_ID?.trim()) {
+      runtimeEnv.set('NOTION_DATABASE_ID', env.NOTION_DATABASE_ID.trim())
+    }
+    readiness.pmProvidersConfigured.push('notion')
+  }
+  if (env.CLICKUP_API_TOKEN?.trim()) {
+    runtimeEnv.set('CLICKUP_API_TOKEN', env.CLICKUP_API_TOKEN.trim())
+    if (env.CLICKUP_LIST_ID?.trim()) runtimeEnv.set('CLICKUP_LIST_ID', env.CLICKUP_LIST_ID.trim())
+    if (env.CLICKUP_WEBHOOK_SECRET?.trim()) {
+      runtimeEnv.set('CLICKUP_WEBHOOK_SECRET', env.CLICKUP_WEBHOOK_SECRET.trim())
+    }
+    readiness.pmProvidersConfigured.push('clickup')
+  }
+  if (
+    env.JIRA_SITE_URL?.trim() &&
+    env.JIRA_USER_EMAIL?.trim() &&
+    env.JIRA_API_TOKEN?.trim()
+  ) {
+    runtimeEnv.set('JIRA_SITE_URL', env.JIRA_SITE_URL.trim())
+    runtimeEnv.set('JIRA_USER_EMAIL', env.JIRA_USER_EMAIL.trim())
+    runtimeEnv.set('JIRA_API_TOKEN', env.JIRA_API_TOKEN.trim())
+    if (env.JIRA_PROJECT_KEY?.trim()) {
+      runtimeEnv.set('JIRA_PROJECT_KEY', env.JIRA_PROJECT_KEY.trim())
+    }
+    readiness.pmProvidersConfigured.push('jira')
+  }
+
+  // Docker Hub Container Registry (CI/CD secret sync + live Hub v2 login check)
+  const dockerUsername = (env.DOCKERHUB_USERNAME || '').trim()
+  const dockerToken = (env.DOCKERHUB_TOKEN || '').trim()
+  if (dockerUsername && dockerToken) {
+    const dockerLogin = await fetchJsonSafe(
+      fetchFn,
+      'https://hub.docker.com/v2/users/login',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ username: dockerUsername, password: dockerToken })
+      },
+      timeoutMs
+    )
+    readiness.dockerVerified = dockerLogin.ok
+  }
+
+  // 4. Push all runtime env vars to Vercel REST API v10 (including baseline APP_VERSION=0.0.1 for pre-v1.0.0 SEO shield)
+  if (!runtimeEnv.has('APP_VERSION')) {
+    runtimeEnv.set('APP_VERSION', (env.APP_VERSION || '0.0.1').trim() || '0.0.1')
+  }
+  if (!runtimeEnv.has('NEXT_PUBLIC_APP_VERSION')) {
+    runtimeEnv.set(
+      'NEXT_PUBLIC_APP_VERSION',
+      (env.NEXT_PUBLIC_APP_VERSION || runtimeEnv.get('APP_VERSION') || '0.0.1').trim() || '0.0.1'
+    )
+  }
+  const targetProjectRef = readiness.vercelProjectId || projectName
+  for (const [key, value] of runtimeEnv.entries()) {
+    const isPlain = key.startsWith('NEXT_PUBLIC_') || PUBLIC_PLAIN_ENV_KEYS.has(key)
+    const upsertRes = await fetchJsonSafe(
+      fetchFn,
+      `https://api.vercel.com/v10/projects/${encodeURIComponent(targetProjectRef)}/env?upsert=true${teamAmpQs}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${vercelToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify({
+          key,
+          value,
+          type: isPlain ? 'plain' : 'encrypted',
+          target: ['production', 'preview']
+        })
+      },
+      timeoutMs
+    )
+    if (!upsertRes.ok) {
+      throw new CliError(
+        `Failed to sync '${key}' to Vercel project '${projectName}' (HTTP ${upsertRes.status}).`
+      )
+    }
+    readiness.syncedVercelEnvKeys.push(key)
+  }
+
+  // 5. Attach domains on Vercel (custom `<domain>`, `dev.<domain>`, `stg.<domain>`, `hot.<domain>` OR zero-domain `<slug>-dev.vercel.app`, `<slug>-stg.vercel.app`, `<slug>-hot.vercel.app`) + optional Cloudflare DNS CNAME
+  let customDomainConfigured = false
+  if (customAppDomain) {
+    // Best-effort attach `stg.<domain>`, `hot.<domain>`, & `dev.<domain>` on the Vercel project for 4-environment routing first
+    for (const extraEnvDomain of [resolvedStgDomain, resolvedHotDomain, resolvedDevDomain]) {
+      const isDevDom = extraEnvDomain === resolvedDevDomain
+      const attachExtra = await fetchJsonSafe(
+        fetchFn,
+        `https://api.vercel.com/v10/projects/${encodeURIComponent(targetProjectRef)}/domains${teamOnlyQs}`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${vercelToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify(
+            isDevDom ? { name: extraEnvDomain, gitBranch: devBranch } : { name: extraEnvDomain }
+          )
+        },
+        timeoutMs
+      ).catch(() => null)
+      if (isDevDom && attachExtra && !attachExtra.ok && attachExtra.status !== 409) {
+        await fetchJsonSafe(
+          fetchFn,
+          `https://api.vercel.com/v10/projects/${encodeURIComponent(targetProjectRef)}/domains${teamOnlyQs}`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${vercelToken}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json'
+            },
+            body: JSON.stringify({ name: extraEnvDomain })
+          },
+          timeoutMs
+        ).catch(() => undefined)
+      }
+    }
+
+    const domAttach = await fetchJsonSafe(
+      fetchFn,
+      `https://api.vercel.com/v10/projects/${encodeURIComponent(targetProjectRef)}/domains${teamOnlyQs}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${vercelToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify({ name: customAppDomain })
+      },
+      timeoutMs
+    )
+    customDomainConfigured = domAttach.ok || domAttach.status === 409
+
+    const cfToken = (env.CLOUDFLARE_API_TOKEN || '').trim()
+    if (cfToken) {
+      for (const fqdn of [customAppDomain, resolvedStgDomain, resolvedHotDomain, resolvedDevDomain]) {
+        const synced = await syncCloudflareVercelCname({
+          fetchFn,
+          cfToken,
+          zoneIdHint: env.CLOUDFLARE_ZONE_ID,
+          fqdn,
+          timeoutMs
+        })
+        if (synced) {
+          readiness.cloudflareDnsSynced.push(fqdn)
+        }
+      }
+    }
+  } else {
+    // Zero-Domain Best Practice on Vercel: attach deterministic `<slug>-stg.vercel.app`, `<slug>-hot.vercel.app`, & `<slug>-dev.vercel.app`
+    // (with automatic collision fallback to `<slug>-<owner>` if another Vercel account globally owns `<slug>-*.vercel.app`) and NEVER call Cloudflare DNS!
+    let collidedOnZeroDomainVercel = false
+    for (const extraEnvDomain of [resolvedStgDomain, resolvedHotDomain, resolvedDevDomain]) {
+      const isDevDom = extraEnvDomain === resolvedDevDomain
+      const attachRes = await fetchJsonSafe(
+        fetchFn,
+        `https://api.vercel.com/v10/projects/${encodeURIComponent(targetProjectRef)}/domains${teamOnlyQs}`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${vercelToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify(
+            isDevDom ? { name: extraEnvDomain, gitBranch: devBranch } : { name: extraEnvDomain }
+          )
+        },
+        timeoutMs
+      )
+      if (attachRes.status === 403) {
+        collidedOnZeroDomainVercel = true
+        break
+      }
+      if (isDevDom && !attachRes.ok && attachRes.status !== 409) {
+        await fetchJsonSafe(
+          fetchFn,
+          `https://api.vercel.com/v10/projects/${encodeURIComponent(targetProjectRef)}/domains${teamOnlyQs}`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${vercelToken}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json'
+            },
+            body: JSON.stringify({ name: extraEnvDomain })
+          },
+          timeoutMs
+        ).catch(() => undefined)
+      }
+    }
+
+    if (collidedOnZeroDomainVercel) {
+      const ownerSuffix =
+        (readiness.vercelAccountHandle || repository?.split('/')[0] || 'app')
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'app'
+      const namespacedSlug = `${projectName.slice(0, 40)}-${ownerSuffix.slice(0, 16)}`.replace(
+        /-+/g,
+        '-'
+      )
+      appDomain = `${namespacedSlug}.vercel.app`
+      deploymentUrl = `https://${appDomain}`
+      resolvedStgDomain = buildZeroDomainVercelEnvHost(namespacedSlug, 'stg')
+      resolvedHotDomain = buildZeroDomainVercelEnvHost(namespacedSlug, 'hot')
+      resolvedDevDomain = buildZeroDomainVercelEnvHost(namespacedSlug, 'dev')
+      for (const dom of [appDomain, resolvedStgDomain, resolvedHotDomain, resolvedDevDomain]) {
+        const isDevDom = dom === resolvedDevDomain
+        await fetchJsonSafe(
+          fetchFn,
+          `https://api.vercel.com/v10/projects/${encodeURIComponent(targetProjectRef)}/domains${teamOnlyQs}`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${vercelToken}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json'
+            },
+            body: JSON.stringify(isDevDom ? { name: dom, gitBranch: devBranch } : { name: dom })
+          },
+          timeoutMs
+        ).catch(() => undefined)
+      }
+      for (const urlKey of ['APP_URL', 'NEXT_PUBLIC_APP_URL', 'AUTH_BASE_URL'] as const) {
+        await fetchJsonSafe(
+          fetchFn,
+          `https://api.vercel.com/v10/projects/${encodeURIComponent(targetProjectRef)}/env?upsert=true${teamAmpQs}`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${vercelToken}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json'
+            },
+            body: JSON.stringify({
+              key: urlKey,
+              value: deploymentUrl,
+              type: 'plain',
+              target: ['production', 'preview']
+            })
+          },
+          timeoutMs
+        ).catch(() => undefined)
+      }
+    }
+  }
+
+  // 6. Sync GitHub Actions Secrets via `gh secret set` over stdin (zero secrets in argv)
+  if (repository) {
+    const ghSecrets: Array<[string, string]> = [
+      ['VERCEL_TOKEN', vercelToken],
+      ...(readiness.vercelOrgId ? [['VERCEL_ORG_ID', readiness.vercelOrgId] as [string, string]] : []),
+      ...(readiness.vercelProjectId
+        ? [['VERCEL_PROJECT_ID', readiness.vercelProjectId] as [string, string]]
+        : []),
+      ['VERCEL_HEALTHCHECK_URL', `${deploymentUrl}/api/health`],
+      ...(resolvedStgDomain ? [['VERCEL_STG_DOMAIN', resolvedStgDomain] as [string, string]] : []),
+      ...(resolvedHotDomain ? [['VERCEL_HOT_DOMAIN', resolvedHotDomain] as [string, string]] : []),
+      ...(resolvedDevDomain ? [['VERCEL_DEV_DOMAIN', resolvedDevDomain] as [string, string]] : []),
+      ...(mauApiKey ? [['MAU_API_KEY', mauApiKey] as [string, string]] : []),
+      ...(nestDevtoolsApiKey
+        ? [['NESTJS_DEVTOOLS_API_KEY', nestDevtoolsApiKey] as [string, string]]
+        : []),
+      ...(dockerUsername && dockerToken
+        ? [
+            ['DOCKERHUB_USERNAME', dockerUsername] as [string, string],
+            ['DOCKERHUB_TOKEN', dockerToken] as [string, string]
+          ]
+        : [])
+    ]
+    for (const [secretName, secretVal] of ghSecrets) {
+      try {
+        exec('gh', ['secret', 'set', secretName, '--repo', repository], {
+          cwd,
+          env,
+          input: secretVal
+        })
+        readiness.syncedGitHubSecrets.push(secretName)
+      } catch {
+        // Non-fatal if `gh` is not authenticated to remote secrets yet
+      }
+    }
+  }
+
+  // 7. Auto-open live deployment URL in a new browser tab
+  let browserOpened = false
+  let browserOpenedUrl: string | null = null
+  if (options.openBrowser !== false) {
+    browserOpened = openCoolifyUrlInBrowser(
+      deploymentUrl,
+      exec,
+      options.platform ?? process.platform
+    )
+    if (browserOpened) {
+      browserOpenedUrl = deploymentUrl
+    }
+  }
+
+  return {
+    mode: 'provisioned',
+    repository,
+    mainBranch,
+    projectName,
+    teamId: readiness.vercelOrgId,
+    domains: {
+      userDomain,
+      appDomain,
+      devDomain: resolvedDevDomain,
+      stgDomain: resolvedStgDomain,
+      hotDomain: resolvedHotDomain,
+      deploymentUrl,
+      vercelDashboardUrl,
+      customDomainConfigured,
+      zeroDomainFallback
+    },
+    writtenFiles,
+    browserOpened,
+    browserOpenedUrl,
+    warnings,
+    thirdPartyReadiness: readiness
+  }
+}

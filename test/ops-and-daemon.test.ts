@@ -1,0 +1,853 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import {
+  detectPolyglotEcosystem,
+  getScaffoldingPaths,
+  listOpenRepositoryIssues,
+  queryLocalDaemonStatus,
+  readStoredDaemonState,
+  renderPolyglotCiWorkflow,
+  runCli,
+  startInProcessDaemonServer,
+  stopLocalDaemon,
+  validateSafeDeviceVerificationUrl,
+  writeCommonScaffoldingFiles,
+} from '../src/index.js'
+
+test('listOpenRepositoryIssues paginates past 100 open PRs/Issues and filters pull_request items', async () => {
+  const requestedUrls: string[] = []
+  const mockClient = {
+    request: async <T = unknown>(url: string) => {
+      requestedUrls.push(url)
+      if (url === '/repos/eggysh/big-repo/issues?state=open&per_page=100') {
+        // 100 open Pull Requests flooding page 1
+        const prs = Array.from({ length: 100 }, (_, idx) => ({
+          number: idx + 1,
+          title: `feat: pr ${idx + 1}`,
+          pull_request: { url: 'https://api.github.com/...' },
+        }))
+        return { status: 200, ok: true, data: prs as unknown as T, errorMessage: '' }
+      }
+      if (url === '/repos/eggysh/big-repo/issues?state=open&per_page=100&page=2') {
+        const page2 = [
+          {
+            number: 142,
+            node_id: 'I_142',
+            title: 'feat: Support OAuth2.0 PKCE',
+            html_url: 'https://github.com/eggysh/big-repo/issues/142',
+          },
+        ]
+        return { status: 200, ok: true, data: page2 as unknown as T, errorMessage: '' }
+      }
+      return { status: 404, ok: false, data: null, errorMessage: 'Not found' }
+    },
+  }
+
+  const res = await listOpenRepositoryIssues(mockClient, '/repos/eggysh/big-repo')
+  assert.equal(res.ok, true)
+  assert.equal(requestedUrls.length, 2)
+  assert.equal(res.items.length, 1)
+  assert.equal(res.items[0]!.number, 142)
+})
+
+test('polyglot detection, eggy status, eggy login/whoami/logout, and v0.2.0 background loopback daemon security work end-to-end', async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-ops-daemon-'))
+  const homeDir = join(sandbox, 'home')
+  const goRepo = join(sandbox, 'go-service')
+  const rustRepo = join(sandbox, 'rust-engine')
+
+  try {
+    execFileSync('git', ['init', '-b', 'main', goRepo], { stdio: 'ignore' })
+    writeFileSync(join(goRepo, 'go.mod'), 'module example.com/svc\n\ngo 1.24\n', 'utf8')
+    execFileSync(
+      'git',
+      ['-c', 'user.name=Dev', '-c', 'user.email=dev@eggy.sh', '-c', 'commit.gpgsign=false', 'add', '.'],
+      { cwd: goRepo }
+    )
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Dev',
+        '-c',
+        'user.email=dev@eggy.sh',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-m',
+        'feat: initial go module',
+      ],
+      { cwd: goRepo, stdio: 'ignore' }
+    )
+
+    execFileSync('git', ['init', '-b', 'main', rustRepo], { stdio: 'ignore' })
+    writeFileSync(join(rustRepo, 'Cargo.toml'), '[package]\nname = "engine"\nversion = "0.1.0"\n', 'utf8')
+
+    // 1. Polyglot detector & SHA-pinned CI generator
+    assert.equal(detectPolyglotEcosystem(goRepo), 'go')
+    assert.equal(detectPolyglotEcosystem(rustRepo), 'rust')
+    const goCi = renderPolyglotCiWorkflow({
+      ecosystem: 'go',
+      mainBranch: 'main',
+      devBranch: 'dev',
+    })
+    assert.match(goCi, /go test \.\//)
+    assert.match(goCi, /actions\/checkout@[0-9a-f]{40}/)
+    assert.match(goCi, /persist-credentials: false/)
+
+    // 2. `eggy status --offline --json` calculates v0.1.0 next SemVer release cleanly
+    const statusOut: string[] = []
+    const statusErr: string[] = []
+    const statusCode = await runCli(['status', '--offline', '--json'], {
+      cwd: goRepo,
+      homeDirectory: homeDir,
+      stdout: (l) => statusOut.push(l),
+      stderr: (l) => statusErr.push(l),
+    })
+    assert.equal(statusCode, 0, statusErr.join('\n'))
+    const statusJson = JSON.parse(statusOut.join('\n')) as {
+      ecosystem: string
+      currentBranch: string
+      nextCalculatedTag: string
+      workingTreeClean: boolean
+    }
+    assert.equal(statusJson.ecosystem, 'go')
+    assert.equal(statusJson.currentBranch, 'main')
+    assert.equal(statusJson.nextCalculatedTag, 'v0.1.0')
+    assert.equal(statusJson.workingTreeClean, true)
+
+    // 3. `eggy login`, `eggy whoami`, and `eggy logout` Device Flow with 0o600 permissions
+    let pollCalls = 0
+    const saasServer = createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json')
+      if (req.method === 'POST' && req.url === '/device/start') {
+        res.end(
+          JSON.stringify({
+            deviceCode: 'devcode_0123456789abcdef0123456789',
+            userCode: 'EGGY-2026',
+            verificationUri: 'http://127.0.0.1/device',
+            verificationUriComplete: 'http://127.0.0.1/device?code=EGGY-2026',
+            expiresInSeconds: 60,
+            intervalSeconds: 0.05,
+          })
+        )
+        return
+      }
+      if (req.method === 'POST' && req.url === '/device/poll') {
+        pollCalls += 1
+        if (pollCalls === 1) {
+          res.end(JSON.stringify({ status: 'pending', expiresInSeconds: 55 }))
+          return
+        }
+        res.end(
+          JSON.stringify({
+            status: 'approved',
+            accessToken: 'eggy_cli_verifiedToken0123456789abcdef',
+            tokenType: 'Bearer',
+            expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+            plan: 'pro',
+            user: {
+              id: 'usr_1',
+              username: 'mnrendra',
+              email: 'mnrendra@eggy.sh',
+              name: 'Muhammad Nur Rendra',
+              githubLogin: 'mnrendra',
+            },
+          })
+        )
+        return
+      }
+      if (req.method === 'GET' && req.url === '/device/me') {
+        res.end(
+          JSON.stringify({
+            authenticated: true,
+            plan: 'pro',
+            workspacesCount: 2,
+            user: {
+              id: 'usr_1',
+              username: 'mnrendra',
+              email: 'mnrendra@eggy.sh',
+              name: 'Muhammad Nur Rendra',
+              githubLogin: 'mnrendra',
+            },
+          })
+        )
+        return
+      }
+      res.statusCode = 404
+      res.end(JSON.stringify({ error: 'Not found' }))
+    })
+    await new Promise<void>((r) => saasServer.listen(0, '127.0.0.1', r))
+    const saasOrigin = `http://127.0.0.1:${(saasServer.address() as AddressInfo).port}`
+
+    try {
+      const loginOut: string[] = []
+      const loginCode = await runCli(
+        ['login', '--url', saasOrigin, '--no-browser', '--json'],
+        {
+          homeDirectory: homeDir,
+          stdout: (l) => loginOut.push(l),
+          stderr: () => {},
+        }
+      )
+      assert.equal(loginCode, 0)
+      const credMode = statSync(join(homeDir, '.config', 'eggy', 'credentials.json')).mode & 0o777
+      assert.equal(credMode, 0o600)
+
+      const whoamiOut: string[] = []
+      const whoamiCode = await runCli(['whoami', '--json'], {
+        homeDirectory: homeDir,
+        stdout: (l) => whoamiOut.push(l),
+        stderr: () => {},
+      })
+      assert.equal(whoamiCode, 0)
+      const whoamiJson = JSON.parse(whoamiOut.join('\n')) as {
+        authenticated: boolean
+        plan: string
+        workspacesCount: number
+      }
+      assert.equal(whoamiJson.authenticated, true)
+      assert.equal(whoamiJson.plan, 'pro')
+      assert.equal(whoamiJson.workspacesCount, 2)
+
+      // 4. Local Background Daemon IPC (`v0.2.0` Desktop App foundation): health, workspace registration, DNS-rebinding & Origin CSRF defense
+      const daemon = await startInProcessDaemonServer({
+        homeDirectory: homeDir,
+        refreshIntervalMs: 60_000,
+      })
+      try {
+        const status = await queryLocalDaemonStatus({ homeDirectory: homeDir })
+        assert.equal(status.running, true)
+        assert.equal(status.health?.cloudAuthenticated, true)
+        assert.equal(status.health?.cloudPlan, 'pro')
+
+        // Unauthenticated IPC call -> 401
+        const unauthRes = await fetch(`http://127.0.0.1:${daemon.port}/v1/health`)
+        assert.equal(unauthRes.status, 401)
+
+        // Browser drive-by Origin attack -> 403
+        const csrfRes = await fetch(`http://127.0.0.1:${daemon.port}/v1/health`, {
+          headers: {
+            Authorization: `Bearer ${daemon.token}`,
+            Origin: 'https://malicious-site.example',
+          },
+        })
+        assert.equal(csrfRes.status, 403)
+
+        // Trusted Tauri v2 Desktop App webview Origin -> 200 + strict CORS preflight 204 on shortened /exec, /health, /repos/*
+        const preflightEvil = await fetch(`http://127.0.0.1:${daemon.port}/exec`, {
+          method: 'OPTIONS',
+          headers: {
+            Origin: 'https://evil.example',
+          },
+        })
+        assert.equal(preflightEvil.status, 403)
+
+        const preflightTauri = await fetch(`http://127.0.0.1:${daemon.port}/exec`, {
+          method: 'OPTIONS',
+          headers: {
+            Origin: 'tauri://localhost',
+          },
+        })
+        assert.equal(preflightTauri.status, 204)
+        assert.equal(preflightTauri.headers.get('access-control-allow-origin'), 'tauri://localhost')
+
+        const tauriRes = await fetch(`http://127.0.0.1:${daemon.port}/health`, {
+          headers: {
+            Authorization: `Bearer ${daemon.token}`,
+            Origin: 'tauri://localhost',
+          },
+        })
+        assert.equal(tauriRes.status, 200)
+
+        // Executing local action on an UNREGISTERED path MUST fail closed with 403!
+        const unregActRes = await fetch(`http://127.0.0.1:${daemon.port}/exec`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${daemon.token}`,
+            Origin: 'tauri://localhost',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            workspacePath: rustRepo,
+            action: 'status',
+          }),
+        })
+        assert.equal(unregActRes.status, 403)
+
+        // Register Go workspace over shortened IPC (/spaces/add) and read telemetry
+        const regRes = await fetch(`http://127.0.0.1:${daemon.port}/spaces/add`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${daemon.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ path: goRepo }),
+        })
+        assert.equal(regRes.status, 200)
+        const regBody = (await regRes.json()) as {
+          ok: boolean
+          workspaces: Array<{ currentBranch: string }>
+        }
+        assert.equal(regBody.ok, true)
+        assert.equal(regBody.workspaces.length, 1)
+        assert.equal(regBody.workspaces[0]!.currentBranch, 'main')
+
+        // Execute status & multi-cloud coolify-scaffold via Desktop IPC (/exec) on registered Go workspace
+        const statusActRes = await fetch(`http://127.0.0.1:${daemon.port}/exec`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${daemon.token}`,
+            Origin: 'tauri://localhost',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            workspacePath: goRepo,
+            action: 'status',
+          }),
+        })
+        assert.equal(statusActRes.status, 200)
+
+        const coolifyActRes = await fetch(`http://127.0.0.1:${daemon.port}/exec`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${daemon.token}`,
+            Origin: 'tauri://localhost',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            workspacePath: goRepo,
+            action: 'coolify-scaffold',
+            coolifyProvider: 'google-cloud',
+            coolifyAppDomain: 'go-svc.eggy.sh',
+          }),
+        })
+        assert.equal(coolifyActRes.status, 200)
+        assert.equal(existsSync(join(goRepo, 'infra/coolify-cloud-init.yaml')), true)
+        assert.equal(existsSync(join(goRepo, 'infra/provision-coolify-vm.sh')), true)
+
+        const stopped = await stopLocalDaemon({ homeDirectory: homeDir })
+        assert.equal(stopped, true)
+      } finally {
+        await daemon.close()
+      }
+
+      const logoutOut: string[] = []
+      await runCli(['logout', '--json'], {
+        homeDirectory: homeDir,
+        stdout: (l) => logoutOut.push(l),
+        stderr: () => {},
+      })
+      assert.equal((JSON.parse(logoutOut.join('\n')) as { cleared: boolean }).cleared, true)
+    } finally {
+      await new Promise<void>((r) => saasServer.close(() => r()))
+    }
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('eggy-cli Monitoring & World-Class Stack scaffolding preset writes centralized eggy/ directory, .env.example, and .github/eggy.json', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'eggy-mon-scaffold-'))
+  try {
+    const expectedPaths = getScaffoldingPaths('app', {
+      projectType: 'general',
+      monitoringProvider: 'sentry',
+    })
+    assert.ok(expectedPaths.includes('eggy/FEATURES_SETUP.md'))
+    assert.ok(expectedPaths.includes('eggy/AI_AUTOPILOT.md'))
+    assert.ok(expectedPaths.includes('eggy/THIRD_PARTY_STACK.md'))
+    assert.ok(expectedPaths.includes('eggy/scaffolding/integrations-blueprint.ts'))
+    assert.ok(expectedPaths.includes('.env.example'))
+
+    const written = writeCommonScaffoldingFiles({
+      localPath: dir,
+      owner: 'eggysh',
+      repoName: 'monitored-service',
+      description: 'Monitored with Sentry + OpenTelemetry + World-Class Stack',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      mode: 'app',
+      monitoring: {
+        provider: 'sentry',
+        plan: 'free',
+        errorTracking: true,
+        performanceTracing: true,
+        uptimeHealthCheck: true,
+      },
+      stack: {
+        botProtection: 'turnstile',
+        uptime: 'betterstack',
+        analytics: 'posthog',
+        cache: 'upstash-redis',
+        queue: 'inngest',
+        billing: 'polar',
+        storage: 'cloudflare-r2',
+        e2e: 'playwright',
+      },
+    })
+    assert.ok(written.includes('eggy/FEATURES_SETUP.md'))
+    assert.ok(existsSync(join(dir, 'eggy/FEATURES_SETUP.md')))
+    assert.ok(existsSync(join(dir, 'eggy/AI_AUTOPILOT.md')))
+    assert.ok(existsSync(join(dir, 'eggy/THIRD_PARTY_STACK.md')))
+    assert.ok(existsSync(join(dir, 'eggy/scaffolding/integrations-blueprint.ts')))
+    assert.ok(existsSync(join(dir, 'eggy/scaffolding/playwright.config.ts')))
+    assert.ok(existsSync(join(dir, '.env.example')))
+
+    const guide = readFileSync(join(dir, 'eggy/FEATURES_SETUP.md'), 'utf8')
+    assert.ok(guide.includes('Sentry Developer Free Plan'))
+    assert.ok(guide.includes('sendDefaultPii: false'))
+    assert.ok(guide.includes('Cloudflare Turnstile'))
+    assert.ok(guide.includes('Polar.sh'))
+    assert.ok(guide.includes('Cloudflare R2'))
+
+    const envEx = readFileSync(join(dir, '.env.example'), 'utf8')
+    assert.ok(envEx.includes('SENTRY_DSN='))
+    assert.ok(envEx.includes('OTEL_EXPORTER_OTLP_ENDPOINT='))
+    assert.ok(envEx.includes('TURNSTILE_SECRET_KEY='))
+    assert.ok(envEx.includes('POLAR_WEBHOOK_SECRET='))
+    assert.ok(envEx.includes('R2_BUCKET_NAME='))
+
+    const eggyJson = JSON.parse(readFileSync(join(dir, '.github/eggy.json'), 'utf8')) as {
+      monitoring?: { provider: string; plan: string }
+      stack?: { botProtection: string; billing: string; storage: string }
+    }
+    assert.equal(eggyJson.monitoring?.provider, 'sentry')
+    assert.equal(eggyJson.monitoring?.plan, 'free')
+    assert.equal(eggyJson.stack?.botProtection, 'turnstile')
+    assert.equal(eggyJson.stack?.billing, 'polar')
+    assert.equal(eggyJson.stack?.storage, 'cloudflare-r2')
+
+    // CLI help exposes --monitoring-provider and all 8 world-class stack flags
+    const helpLines: string[] = []
+    const helpCode = await runCli(['create', '--help'], {
+      stdout: (l) => helpLines.push(l),
+      stderr: () => {},
+    })
+    assert.equal(helpCode, 0)
+    const helpJoined = helpLines.join('\n')
+    assert.ok(helpJoined.includes('--monitoring-provider'))
+    assert.ok(helpJoined.includes('--bot-protection'))
+    assert.ok(helpJoined.includes('--billing-provider'))
+    assert.ok(helpJoined.includes('--storage-provider'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('TODO 9-19 security & DX hardening: SemVer status sorting (v0.10.0 > v0.9.0), dry-run modes, symlink/phishing/PID guards, HTTP 413/400 daemon bounds, online logout revoke, daemon list, & eggy man topics', async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-todo9-19-'))
+  const homeDir = join(sandbox, 'home')
+  const repoDir = join(sandbox, 'poly-dotnet')
+  mkdirSync(homeDir, { recursive: true })
+  mkdirSync(repoDir, { recursive: true })
+
+  try {
+    // 1. TODO 9: .NET polyglot detection + `eggy init --dry-run` + symlink overwrite block
+    execFileSync('git', ['init', '-b', 'main', repoDir], { stdio: 'ignore' })
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/eggysh/poly-dotnet.git'], {
+      cwd: repoDir
+    })
+    writeFileSync(join(repoDir, 'global.json'), '{"sdk":{"version":"9.0.100"}}\n', 'utf8')
+    assert.equal(detectPolyglotEcosystem(repoDir), 'dotnet')
+    assert.match(
+      renderPolyglotCiWorkflow({ ecosystem: 'dotnet', mainBranch: 'main', devBranch: 'dev' }),
+      /dotnet test --nologo/
+    )
+
+    const initDryOut: string[] = []
+    assert.equal(
+      await runCli(['init', '--dry-run', '--json'], {
+        cwd: repoDir,
+        stdout: (l) => initDryOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    const initDryJson = JSON.parse(initDryOut.join('\n')) as {
+      dryRun: boolean
+      ecosystem: string
+      repository: string
+    }
+    assert.equal(initDryJson.dryRun, true)
+    assert.equal(initDryJson.ecosystem, 'dotnet')
+    assert.equal(initDryJson.repository, 'eggysh/poly-dotnet')
+
+    // 2. TODO 10: `eggy status` accurately orders v0.10.0 above v0.9.0 (SemVer 2.0 vs lexicographical bug)
+    execFileSync(
+      'git',
+      ['-c', 'user.name=Dev', '-c', 'user.email=dev@eggy.sh', '-c', 'commit.gpgsign=false', 'add', '.'],
+      { cwd: repoDir }
+    )
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Dev',
+        '-c',
+        'user.email=dev@eggy.sh',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-m',
+        'feat: initial release'
+      ],
+      { cwd: repoDir, stdio: 'ignore' }
+    )
+    execFileSync('git', ['tag', 'v0.9.0'], { cwd: repoDir })
+    writeFileSync(join(repoDir, 'v10.txt'), 'ten\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: repoDir })
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Dev',
+        '-c',
+        'user.email=dev@eggy.sh',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-m',
+        'feat: tenth minor'
+      ],
+      { cwd: repoDir, stdio: 'ignore' }
+    )
+    execFileSync('git', ['tag', 'v0.10.0'], { cwd: repoDir })
+    writeFileSync(join(repoDir, 'patch.txt'), 'fix\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: repoDir })
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Dev',
+        '-c',
+        'user.email=dev@eggy.sh',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-m',
+        'fix: post v0.10.0 patch'
+      ],
+      { cwd: repoDir, stdio: 'ignore' }
+    )
+
+    const stOut: string[] = []
+    assert.equal(
+      await runCli(['status', '--offline', '--json'], {
+        cwd: repoDir,
+        stdout: (l) => stOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    const stJson = JSON.parse(stOut.join('\n')) as {
+      latestTag: string
+      nextCalculatedTag: string
+      commitsSinceLatestTag: number
+      nextRecommendedCommand: string
+    }
+    assert.equal(stJson.latestTag, 'v0.10.0')
+    assert.equal(stJson.nextCalculatedTag, 'v0.10.1')
+    assert.equal(stJson.commitsSinceLatestTag, 1)
+    assert.ok(stJson.nextRecommendedCommand.length > 0)
+
+    // 3. TODO 11, 12, 13: `sync --dry-run`, `hotfix --dry-run`, `rollback --dry-run`, and invalid rollback tag guard
+    const syncConflictErr: string[] = []
+    assert.equal(
+      await runCli(['sync', '--carry', '--no-carry'], {
+        cwd: repoDir,
+        stdout: () => {},
+        stderr: (l) => syncConflictErr.push(l)
+      }),
+      1
+    )
+    assert.match(syncConflictErr.join('\n'), /Cannot specify both --carry and --no-carry/)
+
+    const syncDryOut: string[] = []
+    assert.equal(
+      await runCli(['sync', '--dry-run', '--json'], {
+        cwd: repoDir,
+        stdout: (l) => syncDryOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    assert.equal((JSON.parse(syncDryOut.join('\n')) as { dryRun: boolean }).dryRun, true)
+
+    const hfDryOut: string[] = []
+    assert.equal(
+      await runCli(['hotfix', 'auth-bypass', '--dry-run', '--json'], {
+        cwd: repoDir,
+        stdout: (l) => hfDryOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    assert.equal((JSON.parse(hfDryOut.join('\n')) as { fixBranch: string }).fixBranch, 'fix/auth-bypass')
+
+    const rbBadErr: string[] = []
+    assert.equal(
+      await runCli(['rollback', 'v1.0.0;rm'], {
+        cwd: repoDir,
+        stdout: () => {},
+        stderr: (l) => rbBadErr.push(l)
+      }),
+      1
+    )
+    assert.match(rbBadErr.join('\n'), /Invalid rollback release tag/)
+
+    const rbDryOut: string[] = []
+    assert.equal(
+      await runCli(['rollback', '--dry-run', '--json'], {
+        cwd: repoDir,
+        stdout: (l) => rbDryOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    const rbDryJson = JSON.parse(rbDryOut.join('\n')) as {
+      targetTag: string
+      nextRollbackTag: string
+      rollbackBranch: string
+    }
+    assert.equal(rbDryJson.targetTag, 'v0.10.0')
+    assert.equal(rbDryJson.nextRollbackTag, 'v0.10.1')
+    assert.equal(rbDryJson.rollbackBranch, 'fix/rollback-v0-10-0')
+
+    // 4. TODO 15, 16, 17: anti-phishing verification URL, masked login --json, expired whoami, & online /device/revoke logout
+    assert.equal(
+      validateSafeDeviceVerificationUrl('https://eggy.sh/device?code=ABCD', 'https://api.eggy.sh'),
+      'https://eggy.sh/device?code=ABCD'
+    )
+    assert.throws(
+      () => validateSafeDeviceVerificationUrl('https://evil-phish.example/device', 'https://api.eggy.sh'),
+      /Untrusted device verification host/
+    )
+    assert.throws(
+      () => validateSafeDeviceVerificationUrl('javascript:alert(1)', 'https://api.eggy.sh'),
+      /Invalid|Insecure|Untrusted/
+    )
+
+    let revokeCalled = false
+    const authSrv = createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json')
+      if (req.url === '/device/start') {
+        res.end(
+          JSON.stringify({
+            deviceCode: 'dc_test_123456',
+            userCode: 'SAFE-1234',
+            verificationUri: 'http://127.0.0.1/device',
+            verificationUriComplete: 'http://127.0.0.1/device?code=SAFE-1234',
+            expiresInSeconds: 60,
+            intervalSeconds: 0.02
+          })
+        )
+        return
+      }
+      if (req.url === '/device/poll') {
+        res.end(
+          JSON.stringify({
+            status: 'approved',
+            accessToken: 'eggy_cli_superSecretTokenValue987654321',
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            plan: 'enterprise',
+            user: {
+              id: 'u_9',
+              username: 'eggysec',
+              email: 'sec@eggy.sh',
+              name: 'Eggy Sec',
+              githubLogin: 'eggysec'
+            }
+          })
+        )
+        return
+      }
+      if (req.url === '/device/revoke' && req.method === 'POST') {
+        revokeCalled = req.headers.authorization === 'Bearer eggy_cli_superSecretTokenValue987654321'
+        res.end(JSON.stringify({ revoked: true }))
+        return
+      }
+      res.statusCode = 404
+      res.end('{}')
+    })
+    await new Promise<void>((r) => authSrv.listen(0, '127.0.0.1', r))
+    const authOrigin = `http://127.0.0.1:${(authSrv.address() as AddressInfo).port}`
+
+    try {
+      const loginJsonOut: string[] = []
+      assert.equal(
+        await runCli(['login', '--url', authOrigin, '--no-browser', '--json'], {
+          homeDirectory: homeDir,
+          stdout: (l) => loginJsonOut.push(l),
+          stderr: () => {}
+        }),
+        0
+      )
+      const loginParsed = JSON.parse(loginJsonOut.join('\n')) as Record<string, unknown>
+      assert.equal(loginParsed.authenticated, true)
+      assert.equal('accessToken' in loginParsed, false, 'Raw accessToken must be redacted from stdout JSON')
+      assert.match(String(loginParsed.accessTokenMasked), /^eggy_cli_/)
+
+      const logoutOut: string[] = []
+      assert.equal(
+        await runCli(['logout', '--json'], {
+          homeDirectory: homeDir,
+          stdout: (l) => logoutOut.push(l),
+          stderr: () => {}
+        }),
+        0
+      )
+      assert.equal(revokeCalled, true)
+      assert.equal((JSON.parse(logoutOut.join('\n')) as { revokedOnline: boolean }).revokedOnline, true)
+
+      // Expired credentials reported clearly by `eggy whoami`
+      const cfgDir = join(homeDir, '.config', 'eggy')
+      writeFileSync(
+        join(cfgDir, 'credentials.json'),
+        JSON.stringify({
+          platformUrl: 'https://api.eggy.sh',
+          accessToken: 'eggy_cli_expiredToken1234567890',
+          expiresAt: '2020-01-01T00:00:00.000Z',
+          plan: 'pro',
+          user: { id: '1', username: 'old', email: 'old@eggy.sh', name: 'Old', githubLogin: null },
+          savedAt: '2019-12-31T00:00:00.000Z'
+        }),
+        { mode: 0o600 }
+      )
+      const expiredWhoOut: string[] = []
+      assert.equal(
+        await runCli(['whoami', '--offline', '--json'], {
+          homeDirectory: homeDir,
+          stdout: (l) => expiredWhoOut.push(l),
+          stderr: () => {}
+        }),
+        0
+      )
+      assert.equal((JSON.parse(expiredWhoOut.join('\n')) as { expired?: boolean }).expired, true)
+
+      // Symlinked credentials.json rejected on clear
+      rmSync(join(cfgDir, 'credentials.json'), { force: true })
+      const decoyTarget = join(sandbox, 'keep-important.txt')
+      writeFileSync(decoyTarget, 'DO NOT DELETE\n', 'utf8')
+      symlinkSync(decoyTarget, join(cfgDir, 'credentials.json'))
+      const symLogoutErr: string[] = []
+      assert.equal(
+        await runCli(['logout'], {
+          homeDirectory: homeDir,
+          stdout: () => {},
+          stderr: (l) => symLogoutErr.push(l)
+        }),
+        1
+      )
+      assert.equal(existsSync(decoyTarget), true)
+      rmSync(join(cfgDir, 'credentials.json'), { force: true })
+    } finally {
+      await new Promise<void>((r) => authSrv.close(() => r()))
+    }
+
+    // 5. TODO 18: `eggy daemon` rejects forged `pid <= 1`, returns HTTP 413/400, enforces strict flags, and supports `daemon list`
+    const cfgDir = join(homeDir, '.config', 'eggy')
+    mkdirSync(cfgDir, { recursive: true })
+    writeFileSync(
+      join(cfgDir, 'daemon.json'),
+      JSON.stringify({ pid: -1, port: 4321, token: 'eggy_daemon_123456789012345678901234', protocolVersion: '1.0', startedAt: '' }),
+      { mode: 0o600 }
+    )
+    assert.equal(readStoredDaemonState(process.env, homeDir), null, 'Forged pid <= 1 must be rejected')
+    rmSync(join(cfgDir, 'daemon.json'), { force: true })
+
+    assert.equal(
+      await runCli(['daemon', 'register', repoDir, '--json'], {
+        homeDirectory: homeDir,
+        stdout: () => {},
+        stderr: () => {}
+      }),
+      0
+    )
+    const listOut: string[] = []
+    assert.equal(
+      await runCli(['daemon', 'list', '--json'], {
+        homeDirectory: homeDir,
+        stdout: (l) => listOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    const listJson = JSON.parse(listOut.join('\n')) as {
+      count: number
+      workspaces: Array<{ repository: string }>
+    }
+    assert.equal(listJson.count, 1)
+    assert.equal(listJson.workspaces[0]!.repository, 'eggysh/poly-dotnet')
+
+    const dmBadFlagErr: string[] = []
+    assert.equal(
+      await runCli(['daemon', 'status', '--bogus-flag'], {
+        homeDirectory: homeDir,
+        stdout: () => {},
+        stderr: (l) => dmBadFlagErr.push(l)
+      }),
+      1
+    )
+    assert.match(dmBadFlagErr.join('\n'), /Unknown option/)
+
+    const daemon = await startInProcessDaemonServer({ homeDirectory: homeDir, refreshIntervalMs: 60_000 })
+    try {
+      const badJsonRes = await fetch(`http://127.0.0.1:${daemon.port}/spaces/add`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, 'Content-Type': 'application/json' },
+        body: '{not-valid-json'
+      })
+      assert.equal(badJsonRes.status, 400)
+
+      const hugeRes = await fetch(`http://127.0.0.1:${daemon.port}/spaces/add`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: 'x'.repeat(70_000) })
+      })
+      assert.equal(hugeRes.status, 413)
+    } finally {
+      await daemon.close()
+    }
+
+    // 6. TODO 19: `eggy man create`, `eggy man --plain`, and `eggy man --json`
+    const manTopicOut: string[] = []
+    assert.equal(
+      await runCli(['man', 'coolify'], {
+        stdout: (l) => manTopicOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    assert.match(manTopicOut.join('\n'), /EGGY-COOLIFY\(1\)/)
+
+    const manJsonOut: string[] = []
+    assert.equal(
+      await runCli(['man', '--json'], {
+        stdout: (l) => manJsonOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    const manJson = JSON.parse(manJsonOut.join('\n')) as { section: number; title: string }
+    assert.equal(manJson.section, 1)
+    assert.equal(manJson.title, 'EGGY(1)')
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})

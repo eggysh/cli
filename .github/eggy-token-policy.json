@@ -1,0 +1,31 @@
+{
+  "policies": [
+    {
+      "workflow": "issue.yml",
+      "branch": "main",
+      "events": ["issues"],
+      "permissions": {
+        "contents": "write",
+        "issues": "write"
+      }
+    },
+    {
+      "workflow": "pr.yml",
+      "branch": "main",
+      "events": ["issue_comment"],
+      "permissions": {
+        "contents": "write",
+        "issues": "write",
+        "pull_requests": "write"
+      }
+    },
+    {
+      "workflow": "release.yml",
+      "branch": "main",
+      "events": ["push"],
+      "permissions": {
+        "contents": "write"
+      }
+    }
+  ]
+}

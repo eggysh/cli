@@ -1,0 +1,8 @@
+{
+  "mainBranch": "main",
+  "devBranch": "dev",
+  "releaseBranch": "release/v*",
+  "hotfixBranch": "hotfix/v*",
+  "syncFloatingTags": true,
+  "requiredChecks": ["validate", "test"]
+}
