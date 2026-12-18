@@ -1,0 +1,39 @@
+#!/bin/sh
+# Eggy pre-commit guard (blocks direct commits on protected branches, staged secrets, and Trojan Source characters).
+set -eu
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
+for protected in main dev hotfix release; do
+  if [ "$branch" = "$protected" ]; then
+    echo "eggy: direct commits to '$branch' are blocked. Work on a micro branch (<type>/<slug>) and open a Pull Request." >&2
+    exit 1
+  fi
+done
+
+added_lines=$(git diff --cached --no-color -U0 --diff-filter=ACMR | grep -E '^\+' | grep -Ev '^\+\+\+' || true)
+
+secret_pattern='(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"private_key"[[:space:]]*:[[:space:]]*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_live_[A-Za-z0-9]{20,}|_authToken[[:space:]]*=[[:space:]]*[^[:space:]]+)'
+if [ -n "$added_lines" ] && printf '%s\n' "$added_lines" | grep -Eq "$secret_pattern"; then
+  echo "eggy: potential secret or credential detected in staged changes. Remove it before committing." >&2
+  exit 1
+fi
+
+if [ -n "$added_lines" ] && command -v node >/dev/null 2>&1; then
+  if ! printf '%s\n' "$added_lines" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{if(/[\u202A-\u202E\u2066-\u2069]/.test(d))process.exit(1)})'; then
+    echo "eggy: bidirectional Unicode control characters (Trojan Source CVE-2021-42574) detected in staged changes." >&2
+    exit 1
+  fi
+fi
+
+sensitive_files=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '(^|/)(\.env(\..+)?|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa))$' | grep -Ev '\.env\.example$' || true)
+if [ -n "$sensitive_files" ]; then
+  echo "eggy: refusing to commit sensitive files:" >&2
+  echo "$sensitive_files" >&2
+  exit 1
+fi
+
+if [ -f "scripts/verify-production-readiness.mjs" ] && command -v node >/dev/null 2>&1; then
+  node scripts/verify-production-readiness.mjs
+fi
+
+exit 0

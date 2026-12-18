@@ -1,0 +1,14 @@
+# Protect repository governance, centralized eggy/ AI & architecture specs, CI/GitOps workflows, and security hooks
+/.github/ @mnrendra
+/.githooks/ @mnrendra
+/.gitattributes @mnrendra
+/.editorconfig @mnrendra
+/eggy/ @mnrendra
+/SECURITY.md @mnrendra
+/AGENTS.md @mnrendra
+/CLAUDE.md @mnrendra
+/GEMINI.md @mnrendra
+/eggy/PRODUCTION_READINESS.md @mnrendra
+/eggy/AI_AUTOPILOT.md @mnrendra
+/eggy/THIRD_PARTY_STACK.md @mnrendra
+/scripts/verify-production-readiness.mjs @mnrendra

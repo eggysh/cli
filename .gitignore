@@ -1,0 +1,30 @@
+# Operating System
+.DS_Store
+Thumbs.db
+
+# Dependencies & Build Outputs
+node_modules/
+dist/
+build/
+out/
+coverage/
+.test-build/
+.vercel/
+
+# Logs & Runtime Data
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Environment & Secret Keys
+*.pem
+*.key
+.env*
+!.env.example
+
+# Editor & IDE Directories
+.idea/
+.vscode/*
+!.vscode/extensions.json

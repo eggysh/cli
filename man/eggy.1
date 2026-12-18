@@ -1,0 +1,266 @@
+.TH EGGY 1 "December 2026" "@eggysh/cli" "Eggy CLI Manual"
+.SH NAME
+eggy \- zero-dependency Node 24 CLI to create, harden, protect, scaffold, and ship GitHub repositories
+.SH SYNOPSIS
+.B eggy
+.I <command>
+.RI [ options ]
+.br
+.B eggy create
+.RI [ name | owner/name ]
+.RI [ options ]
+.br
+.B eggy clone
+.I <owner/repo|url>
+.RI [ directory ]
+.RI [ options ]
+.br
+.B eggy task
+.RI [ commit-convention ]
+.RI [ """<task-title>""" ]
+.RI [ \-\-scope " " scope-name ]
+.RI [ \-\-desc " " description ]
+.RI [ \-\-breaking | \-b ]
+.RI [ \-\-hotfix | \-\-release " [" vX.Y.Z ]]
+.RI [ \-\-carry | \-\-pop\-stash ]
+.br
+.B eggy push
+.RI [ options ]
+.br
+.B eggy release
+.RI [ options ]
+.br
+.B eggy production
+.RI [ options ]
+.br
+.B eggy hotfix
+.I <slug>
+.RI [ options ]
+.br
+.B eggy vercel
+.RI [ options ]
+.br
+.B eggy coolify
+.RI [ options ]
+.br
+.B eggy version
+.RI [ \-\-short | \-\-verbose | \-\-doctor | \-\-json ]
+.br
+.B eggy help
+.RI [ command ]
+.RI [ \-\-all ]
+.RI [ \-\-json ]
+.br
+.B eggy man
+.RI [ command ]
+.RI [ \-\-raw | \-\-plain | \-\-no\-pager | \-\-json ]
+.SH DESCRIPTION
+.B eggy
+provisions a new GitHub repository end-to-end following strict GitOps and security governance:
+.IP 1. 4
+Verifies local prerequisites (\fBgit\fR and \fBgh\fR), internet connectivity, GitHub API availability, authentication, and required OAuth/token permissions.
+.IP 2. 4
+Validates repository naming (1\-100 chars across Git, GitHub, and OS directory rules; empty input defaults to the current directory name), checks availability on GitHub, and safely prepares the local folder.
+.IP 3. 4
+Creates an empty GitHub repository (\fBauto_init: false\fR), immediately hardens repository security settings and tag rulesets, then commits \fBREADME.md\fR via GitHub's Contents API (\fBchore: init commit\fR, \fBVerified\fR).
+.IP 4. 4
+Creates \fBdev\fR from \fBmain\fR (or custom e.g. \fBmaster\fR) and applies Branch Rulesets enforcing mandatory signed commits (\fBrequired_signatures\fR), \fBmerge-commit-only\fR on \fBmain\fR, and \fBsquash-only\fR + linear history on \fBdev\fR/\fBhotfix\fR/\fBrelease\fR.
+.IP 5. 4
+Auto-installs or attaches the Eggy GitHub App (\fBeggy\fR by default), CodeRabbit (\fBcoderabbitai\fR, Free plan), Codecov (\fBcodecov\fR, Free plan), and optional Mergify (\fBmergify\fR) onto the newly secured repository via GitHub's Installations API (or opens/prints a pre-filled installation link if first-time browser approval is needed).
+.IP 6. 4
+Creates Issue \fBfeat: init feat\fR, links branch \fBfeat/init-feat\fR from \fBdev\fR, initializes local Git, runs \fBgit fetch \-\-all \-\-prune\fR, checks out \fBdev\fR then \fBfeat/init-feat\fR, activates \fB.githooks/pre-commit\fR, and populates \fB.gitignore\fR, \fBLICENSE\fR (\fBMIT\fR default), \fB.coderabbit.yaml\fR, \fBcodecov.yml\fR, \fB.editorconfig\fR, \fB.gitattributes\fR, \fB.github/*\fR, and Eggy GitOps scaffolding files.
+.SH COMMANDS
+.TP
+.B create \fR[\fIname\fR|\fIowner/name\fR] [\fB\-\-deployment\fR \fI<vercel|coolify|mau|none>\fR]
+Run the interactive (or flag-driven) end-to-end repository creation, hardening, GitOps bootstrap, and automatic deployment provisioning workflow (auto-running \fBeggy vercel\fR or \fBeggy coolify\fR immediately after deployment selection).
+.TP
+.B clone \fI<owner/repo|url>\fR [\fIdirectory\fR] [\fIoptions\fR]
+Clone an Eggy-governed repository created via Web Dashboard (\fB/create\fR) or \fBeggy create\fR, automatically track \fBdev\fR, check out active feature branch \fBfeat/init-feat\fR, enable trusted \fB.githooks/*\fR, and bootstrap a \fB0600\fR \fB.env\fR file ready for immediate coding.
+.TP
+.B task \fR[\fIcommit-convention\fR] [\fI"<task-title>"\fR] [\fB\-\-scope\fR \fI<scope-name>\fR] [\fB\-\-desc\fR \fI<description|file|@file>\fR] [\fB\-\-breaking\fR|\fB\-b\fR] [\fB\-\-hotfix\fR|\fB\-\-release\fR [\fIvX.Y.Z\fR]] [\fB\-\-carry\fR|\fB\-\-pop\-stash\fR]
+Run interactively with \fBeggy task\fR (prompting to pick \fBfeat\fR, \fBfix\fR, \fBfix \-\-hotfix\fR, \fBfix \-\-release\fR, \fBchore\fR, etc.) or non-interactively with \fBeggy task <type> "<task-title>"\fR. Checks for local conflicts, auto-stashes dirty changes, checks out \fBdev\fR (or \fBhotfix\fR / active \fBrelease/v*\fR when \fBeggy task fix\fR is invoked with \fB\-\-hotfix\fR or \fB\-\-release\fR), creates (or idempotently reuses) and self-assigns GitHub Issue \fB<type>(<scope>): <task-title>\fR (or \fB<type>(<scope>)!: <task-title>\fR with \fB\-\-breaking\fR; reading \fB\-\-desc\fR inline or from a symlink/secret-guarded external file), creates strictly linked branch \fB<type>/<scope>/<task-slug>\fR (always \fBfix/...\fR on \fB\-\-hotfix\fR and \fB\-\-release\fR), runs \fBgit fetch \-\-all \-\-prune\fR and \fBgit pull \-\-all \-\-prune\fR, prunes remote-deleted local branches, checks out the created branch, and optionally pops auto-stashed WIP changes onto it when \fB\-\-carry\fR is passed.
+.TP
+.B push \fR[\fIoptions\fR]
+Sync \fBorigin/dev\fR (or \fBorigin/hotfix\fR / \fBorigin/release/v*\fR), stage and commit local work (\fBfeat/init-feat\fR \-> \fBfeat: init feat\fR), push, open/update a Draft PR linked to a matching Issue using standardized \fBBREAKING CHANGE\fR (top) + \fBissues:\fR + \fBcommits:\fR sections, wait for CI & Codecov on Draft, promote to Ready for Review, wait for CodeRabbit review, squash-merge into the target base branch, and safely prune merged remote & local branches.
+.TP
+.B release \fR[\fIoptions\fR]
+Calculate the next monotonic SemVer 2.0 tag from commits ahead of \fBmain\fR (\fB\-\-breaking\fR/\fB!\fR \-> Major, \fBfeat:\fR \-> Minor, any other commit including \fBfix:\fR/\fBchore:\fR/\fBdocs:\fR \-> Patch), display a complete release preview, require re-typing \fB<owner>/<repo> v<version>\fR (or one-line \fB\-\-confirm <owner>/<repo>@v<version>\fR), create Issue \fBrelease: v<version>\fR, create temporary branch \fBrelease/v<version>\fR from \fBdev\fR (deploying Staging \fBstg\fR), open a Draft PR targeting \fBmain\fR, and gate Codecov/CI & CodeRabbit ready for \fBeggy production\fR (or merge immediately with \fB\-\-merge\fR).
+.TP
+.B production \fR[\fIoptions\fR]
+Promote an active staged \fBrelease/v<version>\fR PR (or \fBhotfix\fR) into \fBmain\fR strictly via Signed Merge Commit, automatically delete ephemeral \fBrelease/v<version>\fR / \fBhotfix\fR, verify Signed Annotated Tag + Signed GitHub Release + SLSA package workflow, optionally wait for deployment (\fB\-\-wait\-deploy\fR) and verify live anti-SSRF HTTPS health (\fB\-\-health\-check\fR), and sync 100% of \fBmain\fR commit hashes back into \fBdev\fR.
+.TP
+.B hotfix \fI<slug>\fR [\fIoptions\fR]
+Create or fast-forward remote \fBhotfix\fR from \fBmain\fR, find/create Issue \fBfix: <summary>\fR, create & check out linked branch \fBfix/<slug>\fR, and configure \fBeggy push\fR to squash-merge into \fBhotfix\fR (producing a GitHub-signed \fBVerified\fR commit even when local commits are unsigned).
+.TP
+.B vercel \fR[\fIoptions\fR]
+Link or create a non-self-hosted Vercel project, verify & wire Serverless PostgreSQL (Supabase Management API / Neon API v2 / MongoDB Atlas), Official NestJS Devtools/Observe/Mau, Upstash, Resend, Sentry+OTel, Better Stack, Turnstile, Cloudflare R2 & DNS, encrypt & sync Vercel env vars + GitHub Actions secrets, and auto-open the live HTTPS deployment URL.
+.TP
+.B coolify \fR[\fIoptions\fR]
+Provision and harden a self-hosted Linux server running Coolify v4 over Ed25519 SSH key authentication (blocking secret CLI flags, validating HTTPS/private \fB\-\-coolify\-url\fR, applying Fail2ban, 2 GB swap, Docker log rotation, Tailscale Zero-Trust Mesh VPN locking port \fB:8000\fR, optional Cloudflare Tunnel zero-inbound-port ingress, Resend SMTP + HTTP email, Cloudflare R2 daily encrypted S3 backups, Sentry+OTel, Better Stack \fB/api/health\fR, Turnstile, PostHog, and Polar.sh), and scaffold \fBDockerfile\fR, \fBcoolify.compose.yaml\fR, \fBeggy/COOLIFY_SELF_HOSTING.md\fR, and \fB.github/workflows/coolify-deploy.yml\fR to auto-deploy exclusively when a Release merges into \fBmain\fR.
+.TP
+.B spaces\fR | \fBorg\fR | \fBteam\fR | \fBrepo\fR | \fBgraph\fR | \fBintegrations\fR | \fBconfig\fR | \fBmonitoring\fR | \fBaudit\fR | \fBnotifications\fR | \fBchat\fR | \fBprofile\fR | \fBbilling\fR | \fBdevice\fR
+Synchronize and operate every Eggy Studio Cloud capability directly from the terminal (with clear \fBavailable on Eggy desktop app\fR notices for interactive GUI/biometric ceremonies).
+.TP
+.B version \fR[\fB\-\-short\fR|\fB\-\-verbose\fR|\fB\-\-doctor\fR|\fB\-\-json\fR]
+Print the installed \fBeggy\fR CLI SemVer version (aliases: \fB\-v\fR, \fB\-\-version\fR), or inspect local Node 24+, \fBgit\fR, \fBgh\fR, OS/architecture, and workspace governance readiness offline with \fB\-\-verbose\fR or \fB\-\-doctor\fR.
+.TP
+.B help \fR[\fIcommand\fR] [\fB\-\-all\fR] [\fB\-\-json\fR]
+Show usage help for \fBeggy\fR or a specific subcommand (aliases: \fB\-h\fR, \fB\-\-help\fR), print the complete consolidated CLI reference (\fB\-\-all\fR), or export a structured machine-readable JSON catalog (\fB\-\-json\fR).
+.TP
+.B man \fR[\fIcommand\fR] [\fB\-\-raw\fR|\fB\-\-plain\fR|\fB\-\-no\-pager\fR|\fB\-\-json\fR]
+Display this manual page using the system \fBman\fR viewer with a credential-stripped environment (or formatted plain-text / subcommand manual section; pass \fB\-\-raw\fR to print troff source or \fB\-\-json\fR for structured metadata).
+.SH CREATE OPTIONS
+.TP
+.B \-\-dir \fI<path>\fR
+Local target directory (\fB.\fR for current directory, defaults to repository name).
+.TP
+.B \-d, \-\-description \fI<text>\fR
+Repository description (default: \fB"Created by Eggy."\fR).
+.TP
+.B \-\-public \fR|\fB \-\-private
+Repository visibility (default: \fBpublic\fR).
+.TP
+.B \-\-homepage \fI<url>\fR
+Optional repository homepage URL (\fBhttp://\fR or \fBhttps://\fR).
+.TP
+.B \-\-hash \fI<sha-1|sha-256>\fR
+Local Git object hash format (default: \fBsha-1\fR).
+.TP
+.B \-\-license \fI<MIT|Apache-2.0|ISC|BSD-3-Clause|MPL-2.0|GPL-3.0|Unlicense|none>\fR
+License file placed on \fBfeat/init-feat\fR (default: \fBMIT\fR).
+.TP
+.B \-\-main\-branch \fI<name>\fR
+Primary release branch name, e.g. \fBmain\fR or \fBmaster\fR (default: \fBmain\fR).
+.TP
+.B \-\-dev\-branch \fI<name>\fR
+Integration branch created from main (default: \fBdev\fR).
+.TP
+.B \-\-commit\-message \fI<text>\fR
+Initial GitHub-signed commit subject (default: \fB"chore: init commit"\fR).
+.TP
+.B \-\-commit\-description \fI<text>\fR
+Initial GitHub-signed commit body (default: \fB"Initial commit."\fR).
+.TP
+.B \-\-account\-type \fI<personal|organization>\fR
+Ruleset governance preset (defaults to the authenticated/target GitHub account type).
+.TP
+.B \-\-bot\-reviewer \fI<app-slug>\fR
+Optional GitHub App bot reviewer name (e.g. \fBcoderabbit\fR).
+.TP
+.B \-\-eggy \fI<slug|none>\fR
+Eggy GitHub App slug to auto-install/attach after securing the repository (default: \fBeggy\fR; pass \fBnone\fR to skip).
+.TP
+.B \-\-reviewer \fI<coderabbit|none>\fR, \fB\-\-reviewer\-plan \fI<free|pro>\fR, \fB\-\-[no\-]reviewer\-drafts\fR
+Configure automated CodeRabbit PR reviews and \fB.coderabbit.yaml\fR scaffolding (defaults: \fBprovider=coderabbit\fR, \fBplan=free\fR, \fBdrafts=false\fR).
+.TP
+.B \-\-tester \fI<codecov|none>\fR, \fB\-\-tester\-plan \fI<free|pro>\fR
+Configure automated Codecov coverage reporting, OIDC CI upload, and \fBcodecov.yml\fR scaffolding (defaults: \fBprovider=codecov\fR, \fBplan=free\fR).
+.TP
+.B \-\-merger \fI<builtin|mergify|none>\fR, \fB\-\-merger\-plan \fI<free|pro>\fR
+Configure squash-merge automation (\fBbuiltin\fR via \fBeggy push\fR by default, or \fBmergify\fR with \fB.mergify.yml\fR).
+.TP
+.B \-\-gitops\-mode \fI<app|actions>\fR
+Scaffolding mode: \fBapp\fR (default with \fB\-\-eggy\fR) or \fBactions\fR (default with \fB\-\-eggy none\fR).
+.TP
+.B \-\-project\-type \fI<fullstack|web-frontend|backend|cli|npm-library|mobile|desktop|general>\fR
+Project scaffolding profile (default: \fBfullstack\fR). Supports \fBfullstack\fR, \fBweb-frontend\fR (strict \fBshadcn\fR UI Design System), \fBbackend\fR (NestJS + \fBpnpm\fR + PostgreSQL/Prisma/Supabase + Vercel/Coolify), \fBcli\fR, \fBnpm-library\fR, \fBmobile\fR (Expo/React Native), \fBdesktop\fR (Tauri v2), and \fBgeneral\fR.
+.TP
+.B \-\-eggy\-preset \fI<eBase62>\fR, \fB\-\-preset \fI<eBase62>\fR
+Apply an ultra-short Base62 Eggy Preset-Token (\fBe09m\fR, etc.) copied from \fBhttps://eggy.sh/create\fR (including multi-database \fB\-\-add\-db\fR, \fB\-\-default\-theme\fR, \fB\-\-payment\-gateways\fR, \fB\-\-surfaces\fR, \fB\-\-subdomains\fR, notifications, and \fB\-\-ai\-prompt\fR).
+.TP
+.B \-\-shadcn\-preset \fI<token|style>\fR
+Official \fBshadcn\fR Base62 preset token (\fBb...\fR or \fBa...\fR) or named style (default: \fBb44FiwNyC\fR).
+.TP
+.B \-\-shadcn\-style\fR, \fB\-\-shadcn\-base\fR, \fB\-\-shadcn\-base\-color\fR, \fB\-\-shadcn\-theme\fR, \fB\-\-shadcn\-chart\-color\fR, \fB\-\-shadcn\-heading\fR, \fB\-\-shadcn\-font\fR, \fB\-\-shadcn\-icon\-library\fR, \fB\-\-shadcn\-radius\fR, \fB\-\-shadcn\-menu\-color\fR, \fB\-\-shadcn\-menu\-accent\fR, \fB\-\-shadcn\-template\fR, \fB\-\-[no\-]shadcn\-monorepo\fR, \fB\-\-[no\-]shadcn\-pointer\fR, \fB\-\-[no\-]shadcn\-rtl\fR
+Override individual official \fBshadcn\fR preset enumerables and flags (defaults: \fBstyle=maia\fR, \fBbase=base\fR, \fBbaseColor=neutral\fR, \fBtheme=pink\fR, \fBchartColor=pink\fR, \fBheading=outfit\fR, \fBfont=outfit\fR, \fBiconLibrary=lucide\fR, \fBradius=default\fR, \fBmenuColor=default\fR, \fBmenuAccent=subtle\fR, \fBtemplate=next\fR, \fBmonorepo=true\fR, \fBpointer=true\fR, \fBrtl=false\fR).
+.TP
+.B \-\-backend\-database\fR, \fB\-\-backend\-orm\fR, \fB\-\-backend\-db\-provider\fR, \fB\-\-backend\-deployment\fR, \fB\-\-[no\-]backend\-monorepo\fR, \fB\-\-[no\-]backend\-strict\fR
+Configure NestJS backend scaffolding options (defaults: \fBframework=nestjs\fR, \fBpackageManager=pnpm\fR, \fBmonorepo=true\fR, \fBstrict=true\fR, \fBdatabase=postgres\fR, \fBorm=prisma\fR, \fBdatabaseProvider=supabase\fR, \fBdeployment=vercel\fR).
+.TP
+.B \-\-monitoring\-provider \fI<sentry|otel|none>\fR, \fB\-\-monitoring \fI<sentry|otel|none>\fR, \fB\-\-monitoring\-plan \fI<free|team>\fR, \fB\-\-[no\-]monitoring\-tracing\fR, \fB\-\-[no\-]monitoring\-uptime\fR
+Scaffold zero\-PII Sentry Envelope v7 (\fBsendDefaultPii: false\fR, Developer Free Plan: 5,000 errors/mo) + W3C OpenTelemetry (\fBtraceparent\fR) observability and \fB/api/health\fR uptime probes into \fB.github/eggy.json\fR, \fB.env.example\fR, and \fBeggy/FEATURES_SETUP.md\fR.
+.TP
+.B \-\-bot\-protection \fI<turnstile|none>\fR, \fB\-\-uptime\-provider \fI<betterstack|checkly|none>\fR, \fB\-\-analytics\-provider \fI<posthog|vercel|plausible|none>\fR, \fB\-\-cache\-provider \fI<upstash-redis|none>\fR, \fB\-\-queue\-provider \fI<inngest|qstash|triggerdev|none>\fR, \fB\-\-billing\-provider \fI<polar|stripe|lemonsqueezy|none>\fR, \fB\-\-storage\-provider \fI<cloudflare-r2|supabase-storage|uploadthing|none>\fR, \fB\-\-e2e\-provider \fI<playwright|none>\fR
+Configure the zero\-upfront ($0 Free\-Tier First) world\-class 3rd\-party production stack. All AI specifications and zero\-dependency reference code blueprints are centralized inside the \fBeggy/\fR directory while \fBeggy\fR CLI remains 100% deterministic and non\-AI.
+.TP
+.B \-y, \-\-yes
+Accept default values for all unspecified prompts (non-interactive mode).
+.TP
+.B \-\-dry\-run
+Preview the repository creation endpoint and payload without making changes.
+.TP
+.B \-\-json
+Emit structured JSON summary output.
+.TP
+.B \-\-timeout\-ms \fI<ms>\fR
+HTTP timeout in milliseconds (\fB1000\fR\-\fB120000\fR, default: \fB15000\fR).
+.SH PUSH OPTIONS
+.TP
+.B \-\-repo \fI<owner/repo>\fR
+Explicit GitHub repository target (inferred from \fBorigin\fR remote URL by default).
+.TP
+.B \-\-base \fI<name>\fR, \fB\-\-hotfix\fR, \fB\-\-dev\-branch \fI<name>\fR
+Target base branch override (defaults to \fBbranch.<current>.eggyBase\fR if set by \fBeggy hotfix\fR, otherwise \fBdevBranch\fR in \fB.github/eggy.json\fR or \fBdev\fR).
+.TP
+.B \-\-[no\-]create\-issue
+Automatically create a matching GitHub Issue when none exists (default: \fBtrue\fR). When \fB\-\-no\-create\-issue\fR is passed and no Issue matches, the PR omits \fBCloses #<n>\fR and includes an advisory note recommending linking an Issue with the identical title.
+.TP
+.B \-\-draft\-only
+Push and open/update the linked Draft Pull Request, then exit \fB0\fR immediately without waiting for CI, Codecov, or CodeRabbit.
+.TP
+.B \-\-ready\-only
+Run Draft CI & Codecov checks, mark the Pull Request Ready for Review, wait for CodeRabbit review, and exit \fB0\fR right before squash-merging (ideal for organization human peer review).
+.TP
+.B \-\-async
+Push, open/update the linked Draft Pull Request, and return immediately while the Eggy Cloud Auto-Merge Engine completes Draft CI, Ready for Review promotion, CodeRabbit review, and Squash & Merge in the background.
+.TP
+.B \-\-wait\-timeout\-ms \fI<ms>\fR, \fB\-\-poll\-interval\-ms \fI<ms>\fR
+Configure check/review gate timeout and polling cadence (defaults: \fB900000\fR ms and \fB5000\fR ms).
+.SH RELEASE OPTIONS
+.TP
+.B \-b, \-\-breaking, \-\-major
+Force a Major SemVer bump (e.g. \fBv0.1.0\fR \-> \fBv1.0.0\fR or \fBv1.2.3\fR \-> \fBv2.0.0\fR).
+.TP
+.B \-\-minor\fR, \fB\-\-prerelease \fI<alpha|beta|rc>\fR, \fB\-\-version \fI<vX.Y.Z>\fR
+Override SemVer bump tier, pre-release channel, or explicit version (strictly higher than latest tag).
+.TP
+.B \-\-confirm \fI<owner/repo@vX.Y.Z|vX.Y.Z>\fR
+One-line confirmation bypass that fails closed if the calculated release version or repository differs.
+.TP
+.B \-\-stage\fR, \fB\-\-draft\-only\fR, \fB\-\-ready\-only\fR, \fB\-\-hotfix\fR, \fB\-\-dry\-run
+Control UAT staging pause (\fB\-\-stage\fR), Draft/Ready exit points, \fBhotfix \-> main\fR release source, or dry-run preview.
+.SH HOTFIX OPTIONS
+.TP
+.B \-\-main\-branch \fI<name>\fR, \fB\-\-hotfix\-branch \fI<name>\fR
+Override the release source branch (\fBmain\fR) or hotfix staging branch (\fBhotfix\fR).
+.TP
+.B \-\-allow\-stacked
+Allow branching a new \fBfix/<slug>\fR onto \fBhotfix\fR when unreleased hotfix commits already exist ahead of \fBmain\fR.
+.SH SAAS, OPERATIONS & BACKGROUND DAEMON COMMANDS
+.TP
+.B eggy init \fR[\fB\-\-repo \fI<owner/repo>\fR] [\fB\-\-overwrite\fR]
+Adopt an existing brownfield or polyglot repository (Node, Go, Rust, Python, JVM, Ruby, PHP) into Eggy 5-Ruleset governance.
+.TP
+.B eggy status \fR[\fB\-\-offline\fR] [\fB\-\-json\fR]
+Display current branch, linked Issue, ahead/behind counts vs \fBdev\fR, remote \fBdev\fR queue lock status, and next calculated SemVer tag.
+.TP
+.B eggy sync \fR[\fB\-\-no\-carry\fR] [\fB\-\-json\fR]
+Fetch and prune remotes/tags, fast-forward local \fBmain\fR and \fBdev\fR, prune merged local branches, and preserve uncommitted work.
+.TP
+.B eggy rollback \fR[\fIvX.Y.Z\fR]
+Prepare an immutable, signed monotonic patch revert branch (\fBfix/rollback\-<tag>\fR) and linked Issue without force-pushing or deleting tags.
+.TP
+.B eggy login\fR, \fBeggy whoami\fR, \fBeggy logout \fR[\fB\-\-offline\fR]
+Authenticate your workstation with Eggy SaaS Cloud (\fBhttps://eggy.sh\fR) via OAuth Device Authorization Flow (\fB0600\fR symlink-guarded credentials storage and online session revocation).
+.TP
+.B eggy daemon \fI<start|stop|status|list|register|unregister>
+Run and manage the local loopback (\fB127.0.0.1\fR) background IPC daemon (protocol v1.0 foundation for Eggy Desktop v0.2.0).
+.SH ENVIRONMENT
+.TP
+.B GH_TOKEN\fR, \fBGITHUB_TOKEN
+GitHub access token (takes precedence over \fBgh auth token\fR).
+.TP
+.B GITHUB_API_URL
+Custom HTTPS GitHub REST API base URL (e.g. GitHub Enterprise Server).
+.SH AUTHOR
+Muhammad Nur Rendra <https://github.com/mnrendra>

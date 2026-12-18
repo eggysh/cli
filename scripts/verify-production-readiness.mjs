@@ -1,0 +1,140 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const errors = [];
+
+function fail(msg) {
+  errors.push(msg);
+}
+
+for (const reqFile of [
+  "eggy/README.md",
+  "eggy/AI_AUTOPILOT.md",
+  "eggy/PRODUCTION_READINESS.md",
+  "eggy/THIRD_PARTY_STACK.md",
+  "eggy/FEATURES_SETUP.md",
+  "eggy/scaffolding/integrations-blueprint.ts",
+  "eggy/scaffolding/playwright.config.ts",
+  "SECURITY.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "GEMINI.md",
+  ".github/CODEOWNERS",
+  ".github/dependabot.yml",
+  ".github/copilot-instructions.md",
+  ".githooks/pre-commit",
+  ".githooks/pre-push",
+  ".githooks/pre-merge-commit",
+  ".githooks/reference-transaction",
+]) {
+  if (!existsSync(join(ROOT_DIR, reqFile))) {
+    fail(`Missing required GitHub/production governance file: ${reqFile}`);
+  }
+}
+
+for (const [docPath, marker] of [
+  ["AGENTS.md", "eggy/PRODUCTION_READINESS.md"],
+  ["AGENTS.md", "eggy/AI_AUTOPILOT.md"],
+  ["CLAUDE.md", "@eggy/PRODUCTION_READINESS.md"],
+  ["CLAUDE.md", "@eggy/AI_AUTOPILOT.md"],
+  ["GEMINI.md", "@eggy/PRODUCTION_READINESS.md"],
+  ["GEMINI.md", "@eggy/AI_AUTOPILOT.md"],
+  [".github/copilot-instructions.md", "eggy/PRODUCTION_READINESS.md"],
+]) {
+  const full = join(ROOT_DIR, docPath);
+  if (existsSync(full)) {
+    const txt = readFileSync(full, "utf8");
+    if (!txt.includes(marker)) {
+      fail(`${docPath}: must reference '${marker}'.`);
+    }
+  }
+}
+
+const codeownersFull = join(ROOT_DIR, ".github/CODEOWNERS");
+if (existsSync(codeownersFull)) {
+  const co = readFileSync(codeownersFull, "utf8");
+  for (const protectedEntry of [
+    "/.github/",
+    "/.githooks/",
+    "/eggy/",
+    "/SECURITY.md",
+    "/eggy/PRODUCTION_READINESS.md",
+    "/scripts/verify-production-readiness.mjs",
+  ]) {
+    if (!co.includes(protectedEntry)) {
+      fail(`.github/CODEOWNERS: must protect '${protectedEntry}'.`);
+    }
+  }
+}
+
+for (const lockName of ["package-lock.json", "yarn.lock"]) {
+  if (existsSync(join(ROOT_DIR, lockName))) {
+    fail(`${lockName}: forbidden lockfile; use pnpm exclusively.`);
+  }
+}
+
+const workflowsDir = join(ROOT_DIR, ".github/workflows");
+if (!existsSync(join(workflowsDir, "ci.yml"))) {
+  fail("Missing required .github/workflows/ci.yml.");
+}
+if (!existsSync(join(workflowsDir, "codeql.yml"))) {
+  fail("Missing required .github/workflows/codeql.yml for automated SAST scanning.");
+}
+
+if (existsSync(workflowsDir)) {
+  const workflowFiles = readdirSync(workflowsDir).filter(
+    (name) => name.endsWith(".yml") || name.endsWith(".yaml")
+  );
+
+  const usesLineRe = /^\s*(?:-\s*)?uses:\s*([^\s#]+)/gm;
+  const pinnedShaRe = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}$/;
+  const unsafeExprInRunRe =
+    /run:\s*(?:\|[\s\S]*?(?=\n\s*-\s|\n\S|$)|[^\n]*)\$\{\{\s*github\.(?:head_ref|event\.(?:issue|pull_request|comment|discussion|commits|head_commit)\b[^}]*)\}\}/m;
+
+  for (const wfName of workflowFiles) {
+    const relWf = `.github/workflows/${wfName}`;
+    const wfTxt = readFileSync(join(workflowsDir, wfName), "utf8");
+
+    if (!/^permissions:/m.test(wfTxt)) {
+      fail(`${relWf}: must declare top-level 'permissions:' for least-privilege GITHUB_TOKEN.`);
+    }
+    if (!/\btimeout-minutes:\s*\d+/m.test(wfTxt)) {
+      fail(`${relWf}: jobs must set explicit 'timeout-minutes:'.`);
+    }
+
+    let match;
+    while ((match = usesLineRe.exec(wfTxt)) !== null) {
+      const actionRef = match[1].replace(/^["']|["']$/g, "");
+      if (actionRef.startsWith("./")) continue;
+      if (!pinnedShaRe.test(actionRef) || /@0{40}$/.test(actionRef)) {
+        fail(
+          `${relWf}: unpinned or placeholder GitHub Action '${actionRef}'; pin every external action to a valid 40-char commit SHA.`
+        );
+      }
+    }
+
+    const checkoutCount = (wfTxt.match(/uses:\s*actions\/checkout@/g) || []).length;
+    const persistFalseCount = (wfTxt.match(/persist-credentials:\s*false\b/g) || []).length;
+    if (checkoutCount > 0 && persistFalseCount < checkoutCount) {
+      fail(`${relWf}: every 'actions/checkout' step must set 'persist-credentials: false'.`);
+    }
+
+    if (unsafeExprInRunRe.test(wfTxt)) {
+      fail(
+        `${relWf}: untrusted GitHub event expression interpolated directly inside 'run:'; pass via 'env:' instead.`
+      );
+    }
+  }
+}
+
+if (errors.length > 0) {
+  console.error("GitHub & Production Readiness verification failed:");
+  for (const err of errors) {
+    console.error(`  - ${err}`);
+  }
+  process.exit(1);
+}
+
+console.log("GitHub & Production Readiness best practices verified cleanly.");
