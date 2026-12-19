@@ -2220,7 +2220,7 @@ export function runFastUncommittedFileChecks(options: {
         try {
           execFileSync(
             eslintTool.bin,
-            [...eslintTool.prefixArgs, '--max-warnings=0', ...wsFiles],
+            [...eslintTool.prefixArgs, '--no-warn-ignored', '--max-warnings=0', ...wsFiles],
             {
               cwd: wsAbs,
               env,
