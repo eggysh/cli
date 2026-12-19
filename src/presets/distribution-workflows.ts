@@ -1308,9 +1308,15 @@ export function buildGitHubAppManifestJson(params: {
     )
       ? params.permissionPreset
       : 'checks-and-prs'
-  const events = sanitizeGitHubWebhookEventsCsv(params.webhookEvents)
+  const UNSUPPORTED_MANIFEST_DEFAULT_EVENTS = new Set([
+    'marketplace_purchase',
+    'installation',
+    'installation_repositories',
+  ])
+  const filteredEvents = sanitizeGitHubWebhookEventsCsv(params.webhookEvents)
     .split(',')
-    .filter(Boolean)
+    .filter((ev) => ev && !UNSUPPORTED_MANIFEST_DEFAULT_EVENTS.has(ev))
+  const events = filteredEvents.length > 0 ? filteredEvents : ['pull_request', 'push']
   const resolvedWebhookUrl =
     params.webhookUrl?.trim() || `${cleanUrl}/api/github/webhooks`
   const resolvedCallbackUrl =
