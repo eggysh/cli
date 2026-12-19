@@ -1602,30 +1602,61 @@ export function runFastUncommittedFileChecks(options: {
   }
 
   if (runDeepChecks) {
-    const localTscBin = join(
-      repoRoot,
-      'node_modules',
-      '.bin',
-      process.platform === 'win32' ? 'tsc.cmd' : 'tsc'
-    )
-    if (
-      hasUncommittedTypeScript &&
-      existsSync(join(repoRoot, 'tsconfig.json')) &&
-      existsSync(localTscBin) &&
-      process.platform !== 'win32'
-    ) {
-      log('Running TypeScript typecheck (tsc --noEmit) for uncommitted changes...')
+    const isMonorepoWorkspace = existsSync(join(repoRoot, 'pnpm-workspace.yaml'))
+    const tsconfigDirsToCheck = new Set<string>()
+
+    if (hasUncommittedTypeScript) {
+      if (isMonorepoWorkspace) {
+        for (const relPath of safeExistingFiles) {
+          const ext = extname(relPath.toLowerCase())
+          if (ext !== '.ts' && ext !== '.tsx') continue
+          const segs = relPath.replace(/\\/g, '/').split('/').filter(Boolean)
+          if (segs.length >= 2 && (segs[0] === 'apps' || segs[0] === 'packages')) {
+            const pkgDir = `${segs[0]}/${segs[1]}`
+            if (existsSync(join(repoRoot, pkgDir, 'tsconfig.json'))) {
+              tsconfigDirsToCheck.add(pkgDir)
+            }
+          }
+        }
+      } else if (existsSync(join(repoRoot, 'tsconfig.json'))) {
+        tsconfigDirsToCheck.add('.')
+      }
+    }
+
+    for (const tsDirRel of tsconfigDirsToCheck) {
+      const tsDirAbs = tsDirRel === '.' ? repoRoot : join(repoRoot, tsDirRel)
+      const pkgTscBin = join(
+        tsDirAbs,
+        'node_modules',
+        '.bin',
+        process.platform === 'win32' ? 'tsc.cmd' : 'tsc'
+      )
+      const rootTscBin = join(
+        repoRoot,
+        'node_modules',
+        '.bin',
+        process.platform === 'win32' ? 'tsc.cmd' : 'tsc'
+      )
+      const effectiveTscBin = existsSync(pkgTscBin)
+        ? pkgTscBin
+        : existsSync(rootTscBin)
+          ? rootTscBin
+          : ''
+      if (!effectiveTscBin || process.platform === 'win32') continue
+      const label = tsDirRel === '.' ? 'tsconfig.json' : `${tsDirRel}/tsconfig.json`
+      log(`Running TypeScript typecheck (tsc --noEmit) on '${label}' for uncommitted changes...`)
       try {
-        execFileSync(localTscBin, ['-p', 'tsconfig.json', '--noEmit'], {
-          cwd: repoRoot,
+        execFileSync(effectiveTscBin, ['-p', join(tsDirAbs, 'tsconfig.json'), '--noEmit'], {
+          cwd: tsDirAbs,
           env,
-          timeout: 90_000,
+          timeout: 120_000,
+          maxBuffer: 16 * 1024 * 1024,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe']
         })
       } catch (err) {
         throw new CliError(
-          `TypeScript typecheck failed for uncommitted changes: ${formatGitExecError(err)}`
+          `TypeScript typecheck failed in '${label}' for uncommitted changes: ${formatGitExecError(err)}`
         )
       }
     }
