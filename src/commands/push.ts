@@ -72,12 +72,15 @@ export interface PushWorkflowOptions {
   asyncMode?: boolean
   dryRun?: boolean
   stagedOnly?: boolean
+  trackedOnly?: boolean
+  targetPaths?: string[]
   skipVerify?: boolean
   runUncommittedChecks?: boolean
   title?: string
   description?: string
   scope?: string
   noScope?: boolean
+  breaking?: boolean
   ai?: boolean
   fetchImpl?: typeof fetch
   nextBranch?: string
@@ -272,6 +275,11 @@ export async function runPushWorkflow(
   const createIssue = options.createIssue ?? true
   const waitTimeoutMs = Math.max(2_000, options.waitTimeoutMs ?? 900_000)
   const pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 5_000)
+  const parsedTimeoutOpt = Number(options.timeoutMs ?? 0)
+  const gitNetworkTimeoutMs = Math.max(
+    120_000,
+    Number.isFinite(parsedTimeoutOpt) && parsedTimeoutOpt > 0 ? parsedTimeoutOpt : 0
+  )
   const warnings: string[] = []
 
   if (
@@ -291,14 +299,18 @@ export async function runPushWorkflow(
     hotfix: options.hotfix,
     dryRun: true,
     stagedOnly: options.stagedOnly,
+    trackedOnly: options.trackedOnly,
+    targetPaths: options.targetPaths,
     skipVerify: options.skipVerify,
     runUncommittedChecks: options.runUncommittedChecks,
     title: options.title,
     description: options.description,
     scope: options.scope,
     noScope: options.noScope,
+    breaking: options.breaking,
     ai: options.ai,
     fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs,
     commandName: 'eggy push',
     requireOriginRemote: true,
     requireRemoteBaseSync: true,
@@ -527,7 +539,7 @@ export async function runPushWorkflow(
   )
 
   // Steps 1–4: Delegate 100% of conflict check, remote base-branch sync, fast governance/uncommitted verification,
-  // staging (`git add` / `--staged`), secret/BiDi/symlink security guards, and Conventional Commit + description creation to `eggy commit`!
+  // staging (`git add` / `--staged` / `--tracked`), secret/BiDi/symlink security guards, and Conventional Commit + description creation to `eggy commit`!
   const committed = await runCommitWorkflow({
     cwd: baseCwd,
     repo: options.repo,
@@ -536,14 +548,18 @@ export async function runPushWorkflow(
     hotfix: options.hotfix,
     dryRun: false,
     stagedOnly: options.stagedOnly,
+    trackedOnly: options.trackedOnly,
+    targetPaths: options.targetPaths,
     skipVerify: options.skipVerify,
     runUncommittedChecks: options.runUncommittedChecks,
     title: options.title,
     description: options.description,
     scope: options.scope,
     noScope: options.noScope,
+    breaking: options.breaking,
     ai: options.ai,
     fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs,
     commandName: 'eggy push',
     requireOriginRemote: true,
     requireRemoteBaseSync: true,
@@ -567,6 +583,7 @@ export async function runPushWorkflow(
     gitNetEnv,
     commitCreated,
     commitTitle: branchCommitTitle,
+    commitDescription: branchCommitDescription,
     canonicalTaskTitle: firstCommitTitle,
     porcelainBeforeCommit,
     needsForceWithLease
@@ -602,7 +619,8 @@ export async function runPushWorkflow(
       : [...credArgs, 'push', '--set-upstream', 'origin', currentBranch]
     exec('git', pushArgs, {
       cwd: repoRoot,
-      env: gitNetEnv
+      env: gitNetEnv,
+      timeoutMs: gitNetworkTimeoutMs
     })
   } catch (err) {
     throw new CliError(
@@ -647,8 +665,7 @@ export async function runPushWorkflow(
         `Previously linked Issue #${configuredEggyIssueNumber} on '${currentBranch}' is no longer open; re-binding branch to an open matching Issue.`
       )
     }
-    const exact =
-      (validatedExplicitTitle ? undefined : configuredOpenMatch) ??
+    const exactByTitle =
       issuesRes.items.find(
         (it) =>
           typeof it.number === 'number' &&
@@ -660,15 +677,63 @@ export async function runPushWorkflow(
           typeof it.number === 'number' &&
           typeof it.title === 'string' &&
           it.title.trim().toLowerCase() === firstCommitTitle.toLowerCase()
-      ) ??
-      configuredOpenMatch
+      )
 
-    if (exact && typeof exact.number === 'number') {
-      matchedIssue = {
-        number: exact.number,
-        nodeId: typeof exact.node_id === 'string' ? exact.node_id : '',
-        title: typeof exact.title === 'string' ? exact.title.trim() : firstCommitTitle,
-        htmlUrl: typeof exact.html_url === 'string' ? exact.html_url : ''
+    if (
+      validatedExplicitTitle &&
+      configuredOpenMatch &&
+      typeof configuredOpenMatch.number === 'number' &&
+      !exactByTitle &&
+      String(configuredOpenMatch.title ?? '').trim() !== firstCommitTitle
+    ) {
+      log(
+        `Updating linked GitHub Issue #${configuredOpenMatch.number} title to '${firstCommitTitle}' so Issue Title = PR Title = Squash Title...`
+      )
+      const renameIssueRes = await client.request<{
+        number?: unknown
+        node_id?: unknown
+        title?: unknown
+        html_url?: unknown
+      }>(`${repoPath}/issues/${configuredOpenMatch.number}`, {
+        method: 'PATCH',
+        body: { title: firstCommitTitle }
+      })
+      if (renameIssueRes.ok) {
+        matchedIssue = {
+          number: configuredOpenMatch.number,
+          nodeId:
+            typeof renameIssueRes.data?.node_id === 'string'
+              ? renameIssueRes.data.node_id
+              : typeof configuredOpenMatch.node_id === 'string'
+                ? configuredOpenMatch.node_id
+                : '',
+          title:
+            typeof renameIssueRes.data?.title === 'string' && renameIssueRes.data.title.trim()
+              ? renameIssueRes.data.title.trim()
+              : firstCommitTitle,
+          htmlUrl:
+            typeof renameIssueRes.data?.html_url === 'string'
+              ? renameIssueRes.data.html_url
+              : typeof configuredOpenMatch.html_url === 'string'
+                ? configuredOpenMatch.html_url
+                : ''
+        }
+      }
+    }
+
+    if (!matchedIssue) {
+      const exact =
+        (validatedExplicitTitle ? undefined : configuredOpenMatch) ??
+        exactByTitle ??
+        configuredOpenMatch
+
+      if (exact && typeof exact.number === 'number') {
+        matchedIssue = {
+          number: exact.number,
+          nodeId: typeof exact.node_id === 'string' ? exact.node_id : '',
+          title: typeof exact.title === 'string' ? exact.title.trim() : firstCommitTitle,
+          htmlUrl: typeof exact.html_url === 'string' ? exact.html_url : ''
+        }
       }
     }
   }
@@ -830,6 +895,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -1025,12 +1091,16 @@ export async function runPushWorkflow(
       `Waiting for CI${repoCfg.tester.provider === 'codecov' ? ' & Codecov' : ''} checks on ${stageLabel} PR #${prNumber} — watch live at ${actionsWebOrigin}/${fullRepo}/actions ...`
     )
     const waitStart = Date.now()
+    let lastHeartbeatAt = waitStart
+    let lastPendingSig = ''
+    let pollCount = 0
     let emptyCheckPolls = 0
     let missingRequiredPolls = 0
     const maxEmptyCheckPolls = pollIntervalMs >= 1_000 ? 8 : 2
     const maxMissingRequiredPolls = pollIntervalMs >= 1_000 ? 12 : 2
 
     while (true) {
+      pollCount += 1
       const snap = await inspectCommitChecks(false)
       if (snap.failures.length > 0) {
         return snap.failures
@@ -1055,7 +1125,27 @@ export async function runPushWorkflow(
         }
       }
 
-      if (Date.now() - waitStart >= waitTimeoutMs) {
+      const now = Date.now()
+      const pendingItems =
+        snap.pending.length > 0
+          ? snap.pending
+          : missingRequired.length > 0
+            ? missingRequired
+            : ['CI checks']
+      const pendingSig = [...pendingItems].sort().join(', ')
+      if (
+        (pollIntervalMs >= 1_000 && pollCount > 1 && pendingSig !== lastPendingSig) ||
+        now - lastHeartbeatAt >= 30_000
+      ) {
+        const elapsedSec = Math.max(1, Math.round((now - waitStart) / 1000))
+        log(
+          `Still waiting for checks [${pendingSig}] on ${stageLabel} PR #${prNumber} (${elapsedSec}s elapsed)...`
+        )
+        lastHeartbeatAt = now
+      }
+      lastPendingSig = pendingSig
+
+      if (now - waitStart >= waitTimeoutMs) {
         const waitingFor =
           snap.pending.length > 0
             ? snap.pending.join(', ')
@@ -1080,6 +1170,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -1347,6 +1438,7 @@ export async function runPushWorkflow(
     }
 
     const reviewWaitStart = Date.now()
+    let lastReviewHeartbeatAt = reviewWaitStart
     const maxReviewGracePolls = pollIntervalMs >= 1_000 ? 6 : 3
     let reviewPolls = 0
     while (true) {
@@ -1389,7 +1481,16 @@ export async function runPushWorkflow(
         return { outcome: 'passed' }
       }
 
-      if (Date.now() - reviewWaitStart >= waitTimeoutMs) {
+      const now = Date.now()
+      if (now - lastReviewHeartbeatAt >= 30_000) {
+        const elapsedSec = Math.max(1, Math.round((now - reviewWaitStart) / 1000))
+        log(
+          `Still waiting for CodeRabbit review on Pull Request #${prNumber} (${elapsedSec}s elapsed)...`
+        )
+        lastReviewHeartbeatAt = now
+      }
+
+      if (now - reviewWaitStart >= waitTimeoutMs) {
         throw new CliError(
           `Timed out waiting for CodeRabbit review on Pull Request #${prNumber}. Check ${prHtmlUrl} and re-run 'eggy push'.`
         )
@@ -1407,6 +1508,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -1436,6 +1538,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -1467,6 +1570,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -1543,7 +1647,8 @@ export async function runPushWorkflow(
       try {
         exec('git', [...credArgs, 'fetch', '--prune', 'origin'], {
           cwd: repoRoot,
-          env: gitNetEnv
+          env: gitNetEnv,
+          timeoutMs: gitNetworkTimeoutMs
         })
         newlyBehind = countCommitsBehindBase()
       } catch {
@@ -1581,7 +1686,8 @@ export async function runPushWorkflow(
         headSha = exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv }).trim()
         exec('git', [...credArgs, 'push', '--set-upstream', 'origin', currentBranch], {
           cwd: repoRoot,
-          env: gitNetEnv
+          env: gitNetEnv,
+          timeoutMs: gitNetworkTimeoutMs
         })
         // Refresh `commits:` list in PR description so merged squash message & GitHub PR reflect the synced HEAD
         try {
@@ -1636,6 +1742,7 @@ export async function runPushWorkflow(
             devBranch: targetBaseBranch,
             commitCreated,
             commitTitle: branchCommitTitle,
+            commitDescription: branchCommitDescription,
             firstCommitTitle,
             headSha,
             issue: matchedIssue,
@@ -1666,6 +1773,7 @@ export async function runPushWorkflow(
             devBranch: targetBaseBranch,
             commitCreated,
             commitTitle: branchCommitTitle,
+            commitDescription: branchCommitDescription,
             firstCommitTitle,
             headSha,
             issue: matchedIssue,
@@ -1695,6 +1803,7 @@ export async function runPushWorkflow(
             devBranch: targetBaseBranch,
             commitCreated,
             commitTitle: branchCommitTitle,
+            commitDescription: branchCommitDescription,
             firstCommitTitle,
             headSha,
             issue: matchedIssue,
@@ -1731,6 +1840,7 @@ export async function runPushWorkflow(
         devBranch: targetBaseBranch,
         commitCreated,
         commitTitle: branchCommitTitle,
+        commitDescription: branchCommitDescription,
         firstCommitTitle,
         headSha,
         issue: matchedIssue,
@@ -1814,6 +1924,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -1840,7 +1951,11 @@ export async function runPushWorkflow(
   log(
     `Fetching latest refs, switching local repository to '${targetBaseBranch}', pulling latest 'origin/${targetBaseBranch}', and pruning merged branches...`
   )
-  exec('git', [...credArgs, 'fetch', '--all', '--prune'], { cwd: repoRoot, env: gitNetEnv })
+  exec('git', [...credArgs, 'fetch', '--all', '--prune'], {
+    cwd: repoRoot,
+    env: gitNetEnv,
+    timeoutMs: gitNetworkTimeoutMs
+  })
 
   let hasLocalBaseBranch = false
   try {
@@ -1865,7 +1980,8 @@ export async function runPushWorkflow(
   // Pull `origin/<targetBaseBranch>` (--ff-only) FIRST before deleting `<currentBranch>` so zero work can be lost if pull fails!
   exec('git', [...credArgs, 'pull', '--ff-only', 'origin', targetBaseBranch], {
     cwd: repoRoot,
-    env: gitNetEnv
+    env: gitNetEnv,
+    timeoutMs: gitNetworkTimeoutMs
   })
 
   const localRefsRaw = exec(
@@ -1979,6 +2095,7 @@ export async function runPushWorkflow(
     devBranch: targetBaseBranch,
     commitCreated,
     commitTitle: branchCommitTitle,
+    commitDescription: branchCommitDescription,
     firstCommitTitle,
     headSha,
     issue: matchedIssue,

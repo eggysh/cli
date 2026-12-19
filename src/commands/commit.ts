@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
@@ -13,6 +14,7 @@ import {
 import {
   checkRequiredCommands,
   defaultExecRunner,
+  isRepositoryTrustedLocally,
   reinforceLocalBranchLocksAndTrustedHooks,
   validateGitRemoteUrl,
   type ExecRunner
@@ -26,12 +28,17 @@ import {
 
 const CONFLICT_MARKER_RE = /^(?:<{7}(?:\s|$)|={7}\s*$|>{7}(?:\s|$))/m
 const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024 // 50 MiB hard guard before git commit
+const MAX_EGGY_CONFIG_BYTES = 65_536 // 64 KiB cap on .github/eggy.json
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const FORBIDDEN_SECRET_PATH_RE =
-  /(?:^|\/)(?:\.env(?:\..+)?|\.netrc|\.git-credentials|(?:credentials|auth)\.json|[^/]*service-account[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks)|id_(?:rsa|ed25519|ecdsa))$/i
-const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\/)\.env\.(?:example|sample|template|test)$/i
+  /(?:^|\/)(?:\.env(?:\..+)?|[^/]+\.env|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
+const ALLOWED_ENV_TEMPLATE_RE =
+  /(?:^|\/)(?:\.env|[^/]+\.env)\.(?:example|sample|template|test)$/i
 const FORBIDDEN_NODE_MODULES_RE = /(?:^|\/)node_modules(?:\/|$)/
 const STAGED_SECRET_CONTENT_RE =
-  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"private_key"\s*:\s*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_live_[A-Za-z0-9]{20,}|_authToken\s*=\s*\S+)/
+  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"private_key"\s*:\s*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}\b|\bsbp_[a-f0-9]{40}\b|_authToken\s*=\s*\S+|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/[^/\s:@"'`]+:(?!password\b|postgres\b|root\b|secret\b|changeme\b|example\b|<[^>]+>|\$\{[^}]+\})[^/\s@"'`]{8,}@(?!localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b|::1\b|example\.com\b|db\b|redis\b|mongo\b|postgres\b|mysql\b|host\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,})/
+const AI_EXTRA_CREDENTIAL_SCRUB_RE =
+  /(?:Authorization\s*:\s*Bearer\s+\S+|(?:x-api-key|x-goog-api-key)\s*:\s*\S+|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/[^/\s:@"'`]+:[^/\s@"'`]+@[^\s"'`]+)/gi
 const TROJAN_SOURCE_BIDI_RE = /[\u202A-\u202E\u2066-\u2069]/
 
 export const DEFAULT_PUSH_ALLOWED_TYPES = [
@@ -104,6 +111,8 @@ export interface CommitWorkflowOptions {
   hotfix?: boolean
   dryRun?: boolean
   stagedOnly?: boolean
+  trackedOnly?: boolean
+  targetPaths?: string[]
   skipVerify?: boolean
   runUncommittedChecks?: boolean
   noSync?: boolean
@@ -487,9 +496,102 @@ export function validateWorkBranchForPush(
 
 export const validateWorkBranchForCommit = validateWorkBranchForPush
 
+function lowercaseLeadingSentenceWord(summary: string): string {
+  const trimmed = summary.trim()
+  if (/^[A-Z][a-z]/.test(trimmed)) {
+    return `${trimmed.charAt(0).toLowerCase()}${trimmed.slice(1)}`
+  }
+  return trimmed
+}
+
+/**
+ * Normalize human/beginner commit message input (such as `-m "Add user profile."`,
+ * `-m "FEAT: Add OAuth2 callback."`, or `-m "feature: add login"`) into strict
+ * Eggy Conventional Commits 1.0.0 format while preserving strict validation on explicit types.
+ */
+export function normalizeExplicitCommitTitleInput(
+  rawTitle: string,
+  expectedBaseType: string,
+  allowedTypes: readonly string[] = DEFAULT_PUSH_ALLOWED_TYPES,
+  options?: {
+    defaultScope?: string | null
+    defaultBreaking?: boolean
+    enforceBranchPrefixMatch?: boolean
+  }
+): string {
+  const clean = String(rawTitle ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+  if (!clean || clean.length > 140 || /[\x00-\x1f\x7f]/.test(clean) || TROJAN_SOURCE_BIDI_RE.test(clean)) {
+    throw new CliError(
+      'Invalid --title: commit/PR title must be 1–72 printable characters without control or BiDi characters.'
+    )
+  }
+  if (STAGED_SECRET_CONTENT_RE.test(clean)) {
+    throw new CliError('Invalid --title: potential secret or credential token detected in commit title.')
+  }
+
+  const allowedSet = new Set(allowedTypes.map((t) => t.toLowerCase()))
+  const headerMatch = clean.match(
+    /^([A-Za-z][A-Za-z0-9-]{0,31})(?:\(([A-Za-z0-9][A-Za-z0-9._-]{0,31})\))?(!)?:\s+(\S.*)$/
+  )
+  if (headerMatch) {
+    const rawTypeLower = (headerMatch[1] ?? '').toLowerCase()
+    const mappedType =
+      !allowedSet.has(rawTypeLower) &&
+      COMMON_TYPE_ALIASES[rawTypeLower] &&
+      allowedSet.has(COMMON_TYPE_ALIASES[rawTypeLower]!)
+        ? COMMON_TYPE_ALIASES[rawTypeLower]!
+        : rawTypeLower
+    const rawScopeLower = headerMatch[2] ? headerMatch[2].toLowerCase() : null
+    const isBang = headerMatch[3] === '!' || Boolean(options?.defaultBreaking)
+    const rawSummary = (headerMatch[4] ?? '').replace(/[.,;:!?]+$/g, '').trim()
+    const normalizedSummary =
+      headerMatch[1] !== rawTypeLower ? lowercaseLeadingSentenceWord(rawSummary) : rawSummary
+
+    if (!allowedSet.has(mappedType)) {
+      throw new CliError(
+        `Invalid commit type '${rawTypeLower}' in --title. Allowed types: ${allowedTypes.join(', ')}.`
+      )
+    }
+    if (options?.enforceBranchPrefixMatch && mappedType !== expectedBaseType) {
+      throw new CliError(
+        `--title type '${mappedType}' must match current branch prefix '${expectedBaseType}/' (or rename branch to '${mappedType}/...').`
+      )
+    }
+
+    const formatted = formatConventionalCommitHeader({
+      type: mappedType,
+      scope: rawScopeLower,
+      breaking: isBang,
+      summary: normalizedSummary
+    })
+    return validateExplicitCommitTitle(formatted, expectedBaseType, allowedTypes, {
+      enforceBranchPrefixMatch: options?.enforceBranchPrefixMatch
+    })
+  }
+
+  // Plain summary without `<type>:` prefix (e.g. beginner typed `eggy commit -m "Tambah fitur login."`)
+  const plainSummary = lowercaseLeadingSentenceWord(clean.replace(/[.,;:!?]+$/g, '').trim())
+  if (!plainSummary) {
+    throw new CliError(
+      `Invalid --title '${clean}'. Expected Conventional Commit format '<type>[(<scope>)]: <summary>' (e.g. '${expectedBaseType}: implement checkout flow').`
+    )
+  }
+  const formattedPlain = formatConventionalCommitHeader({
+    type: expectedBaseType,
+    scope: options?.defaultScope ?? null,
+    breaking: Boolean(options?.defaultBreaking),
+    summary: plainSummary
+  })
+  return validateExplicitCommitTitle(formattedPlain, expectedBaseType, allowedTypes, {
+    enforceBranchPrefixMatch: options?.enforceBranchPrefixMatch
+  })
+}
+
 /**
  * Validate an explicit `--title "<type>[(<scope>)][!]: <summary>"` override.
- * - On `eggy push`, `enforceBranchPrefixMatch = true` ensures the PR/Squash title matches `<expectedBaseType>/*`.
+ * - On `eggy push` (or `eggy commit --set-task-title`), `enforceBranchPrefixMatch = true` ensures the PR/Squash title matches `<expectedBaseType>/*`.
  * - On `eggy commit`, `enforceBranchPrefixMatch = false` (default) allows any allowed Conventional Commit type
  *   (e.g. `test: ...`, `fix: ...`, `docs: ...`, `feat: ...`) on a task branch since commits squash on merge.
  */
@@ -606,9 +708,14 @@ export function loadRepoEggyPushConfig(
   const cfgPath = join(repoRoot, '.github/eggy.json')
   if (existsSync(cfgPath)) {
     try {
-      const parsed = JSON.parse(readFileSync(cfgPath, 'utf8')) as unknown
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        rawObj = parsed as Record<string, unknown>
+      const cfgStat = lstatSync(cfgPath)
+      if (!cfgStat.isSymbolicLink() && cfgStat.isFile() && cfgStat.size <= MAX_EGGY_CONFIG_BYTES) {
+        const parsed = JSON.parse(readFileSync(cfgPath, 'utf8'), (key, val) =>
+          FORBIDDEN_OBJECT_KEYS.has(key) ? undefined : val
+        ) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          rawObj = parsed as Record<string, unknown>
+        }
       }
     } catch {
       // Fall back to standard defaults if .github/eggy.json is malformed
@@ -716,6 +823,59 @@ export function loadRepoEggyPushConfig(
   }
 }
 
+function parsePorcelainNullEntries(raw: string): Array<{
+  xy: string
+  path: string
+  previousPath?: string
+}> {
+  const out: Array<{ xy: string; path: string; previousPath?: string }> = []
+  if (!raw) return out
+  const tokens = raw.split('\0')
+  let idx = 0
+  while (idx < tokens.length) {
+    const rec = tokens[idx] ?? ''
+    idx += 1
+    if (rec.length < 4) continue
+    const xy = rec.slice(0, 2)
+    const filePath = rec.slice(3)
+    if (!filePath) continue
+    if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+      const origPath = tokens[idx] ?? ''
+      idx += 1
+      out.push({ xy, path: filePath, ...(origPath ? { previousPath: origPath } : {}) })
+    } else {
+      out.push({ xy, path: filePath })
+    }
+  }
+  return out
+}
+
+function readStoredEggyUserHint(
+  env: NodeJS.ProcessEnv = process.env
+): { login: string; name: string; email: string } | null {
+  try {
+    const configBase = (env.XDG_CONFIG_HOME || '').trim() || join(homedir(), '.config')
+    const credPath = join(configBase, 'eggy', 'credentials.json')
+    if (!existsSync(credPath)) return null
+    const lst = lstatSync(credPath)
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 65_536) return null
+    const parsed = JSON.parse(readFileSync(credPath, 'utf8')) as Record<string, unknown>
+    const userObj =
+      parsed.user && typeof parsed.user === 'object' && !Array.isArray(parsed.user)
+        ? (parsed.user as Record<string, unknown>)
+        : parsed
+    const login = String(
+      userObj.githubLogin ?? userObj.login ?? userObj.username ?? ''
+    ).trim()
+    const name = String(userObj.name ?? userObj.displayName ?? login).trim()
+    const email = String(userObj.email ?? '').trim()
+    if (!login && !name && !email) return null
+    return { login, name, email }
+  } catch {
+    return null
+  }
+}
+
 export function detectLocalConflicts(options: {
   repoRoot: string
   exec: ExecRunner
@@ -727,12 +887,11 @@ export function detectLocalConflicts(options: {
 
   if (!ignoreIndexUnmergedIfMarkersClean) {
     try {
-      const unmergedOut = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
+      const unmergedOut = exec('git', ['diff', '-z', '--name-only', '--diff-filter=U'], {
         cwd: repoRoot,
         env
       })
-      for (const line of unmergedOut.split(/\r?\n/)) {
-        const file = line.trim()
+      for (const file of unmergedOut.split('\0')) {
         if (file) conflicted.add(file)
       }
     } catch {
@@ -741,15 +900,12 @@ export function detectLocalConflicts(options: {
   }
 
   try {
-    const statusOut = exec('git', ['status', '--porcelain', '--untracked-files=all'], {
+    const statusOut = exec('git', ['status', '--porcelain', '-z', '--untracked-files=all'], {
       cwd: repoRoot,
       env
     })
-    for (const rawLine of statusOut.split(/\r?\n/)) {
-      if (rawLine.length < 4) continue
-      const xy = rawLine.slice(0, 2)
-      const relFile = rawLine.slice(3).trim()
-      if (!relFile || relFile.includes(' -> ')) continue
+    for (const item of parsePorcelainNullEntries(statusOut)) {
+      const { xy, path: relFile } = item
       if (
         !ignoreIndexUnmergedIfMarkersClean &&
         (xy.includes('U') || xy === 'AA' || xy === 'DD')
@@ -826,6 +982,7 @@ export function assertNoLocalConflictsOrInProgressGitOp(options: {
   stageLabel: string
   commandName?: 'eggy commit' | 'eggy push'
   allowCleanMergeHead?: boolean
+  localChangesAlreadyCommitted?: boolean
 }): void {
   const commandName = options.commandName ?? 'eggy push'
   const activeOp = detectInProgressGitOperation(options)
@@ -834,10 +991,16 @@ export function assertNoLocalConflictsOrInProgressGitOp(options: {
     ...options,
     ignoreIndexUnmergedIfMarkersClean: allowCleanMerge
   })
+  const safeCommitNote = options.localChangesAlreadyCommitted
+    ? [
+        `Note: Your local changes were already safely committed prior to ${options.stageLabel} — zero local work was lost.`
+      ]
+    : []
   if (conflicts.length > 0) {
     throw new CliError(
       [
         `Unresolved Git merge conflicts detected (${options.stageLabel}): ${conflicts.join(', ')}.`,
+        ...safeCommitNote,
         'Automatic conflict resolution in CLI is disabled for safety. Resolve manually or ask your AI coding agent (see AGENTS.md):',
         `  1. Resolve all '<<<<<<< / ======= / >>>>>>>' markers in [${conflicts.join(', ')}] while preserving both 'origin/${options.devBranch}' changes and your branch intent.`,
         "  2. Stage the resolved files and conclude any active merge/rebase (e.g. 'eggy commit' or 'git add -A && git commit --no-edit').",
@@ -850,10 +1013,31 @@ export function assertNoLocalConflictsOrInProgressGitOp(options: {
     throw new CliError(
       [
         `In-progress Git ${activeOp} operation detected (${options.stageLabel}).`,
+        ...safeCommitNote,
         `Conclude it first (e.g. 'eggy commit' or 'git add -A && git commit --no-edit' or 'git ${activeOp} --continue', or abort via 'git ${activeOp} --abort'), then run '${commandName}' again.`
       ].join('\n')
     )
   }
+}
+
+function parseDeclaredGitmodulesPaths(repoRoot: string): Set<string> {
+  const declared = new Set<string>()
+  const gitmodulesPath = join(repoRoot, '.gitmodules')
+  if (!existsSync(gitmodulesPath)) return declared
+  try {
+    const lst = lstatSync(gitmodulesPath)
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 1024 * 1024) return declared
+    const txt = readFileSync(gitmodulesPath, 'utf8')
+    for (const line of txt.split(/\r?\n/)) {
+      const m = line.match(/^\s*path\s*=\s*(.+?)\s*$/)
+      if (m?.[1]) {
+        declared.add(m[1].replace(/^["']|["']$/g, '').replace(/\\/g, '/').replace(/\/+$/g, ''))
+      }
+    }
+  } catch {
+    // Ignore unreadable .gitmodules
+  }
+  return declared
 }
 
 export function assertSafeStagedFilesBeforeCommit(options: {
@@ -861,31 +1045,56 @@ export function assertSafeStagedFilesBeforeCommit(options: {
   exec: ExecRunner
   env?: NodeJS.ProcessEnv
   preStagedFiles?: ReadonlySet<string>
+  scopedPaths?: readonly string[]
   commandName?: 'eggy commit' | 'eggy push'
 }): void {
-  const { repoRoot, exec, env, preStagedFiles } = options
+  const { repoRoot, exec, env, preStagedFiles, scopedPaths } = options
   const commandName = options.commandName ?? 'eggy push'
-  const stagedRaw = exec('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR'], {
+  const diffNameArgs = [
+    'diff',
+    '--cached',
+    '-z',
+    '--name-only',
+    '--diff-filter=ACMR',
+    ...(scopedPaths && scopedPaths.length > 0 ? ['--', ...scopedPaths] : [])
+  ]
+  const stagedRaw = exec('git', diffNameArgs, {
     cwd: repoRoot,
     env
   })
   const stagedPaths: string[] = []
   const violations: string[] = []
+  const violatingRelPathSet = new Set<string>()
 
-  for (const line of stagedRaw.split(/\r?\n/)) {
-    const relPath = line.trim()
+  const recordViolation = (relPath: string, reason: string): void => {
+    violatingRelPathSet.add(relPath)
+    violations.push(`${relPath} (${reason})`)
+  }
+
+  for (const relPath of stagedRaw.split('\0')) {
     if (!relPath) continue
     stagedPaths.push(relPath)
+    const normalizedPath = relPath.replace(/\\/g, '/')
+    const trimmedNormalizedPath = normalizedPath.trim()
 
-    if (FORBIDDEN_NODE_MODULES_RE.test(relPath)) {
-      violations.push(
-        `${relPath} (unignored node_modules artifact — add 'node_modules/' to .gitignore)`
+    if (
+      FORBIDDEN_NODE_MODULES_RE.test(normalizedPath) ||
+      FORBIDDEN_NODE_MODULES_RE.test(trimmedNormalizedPath)
+    ) {
+      recordViolation(
+        relPath,
+        "unignored node_modules artifact — add 'node_modules/' to .gitignore"
       )
       continue
     }
 
-    if (FORBIDDEN_SECRET_PATH_RE.test(relPath) && !ALLOWED_ENV_TEMPLATE_RE.test(relPath)) {
-      violations.push(`${relPath} (sensitive credential/private-key file)`)
+    const isForbiddenSecretPath =
+      (FORBIDDEN_SECRET_PATH_RE.test(normalizedPath) &&
+        !ALLOWED_ENV_TEMPLATE_RE.test(normalizedPath)) ||
+      (FORBIDDEN_SECRET_PATH_RE.test(trimmedNormalizedPath) &&
+        !ALLOWED_ENV_TEMPLATE_RE.test(trimmedNormalizedPath))
+    if (isForbiddenSecretPath) {
+      recordViolation(relPath, 'sensitive credential/private-key file')
       continue
     }
 
@@ -894,12 +1103,16 @@ export function assertSafeStagedFilesBeforeCommit(options: {
       const lst = lstatSync(absPath)
       if (lst.isSymbolicLink()) {
         const linkTarget = readlinkSync(absPath).replace(/\\/g, '/')
+        const trimmedTarget = linkTarget.trim()
         if (
-          FORBIDDEN_SECRET_PATH_RE.test(linkTarget) &&
-          !ALLOWED_ENV_TEMPLATE_RE.test(linkTarget)
+          (FORBIDDEN_SECRET_PATH_RE.test(linkTarget) &&
+            !ALLOWED_ENV_TEMPLATE_RE.test(linkTarget)) ||
+          (FORBIDDEN_SECRET_PATH_RE.test(trimmedTarget) &&
+            !ALLOWED_ENV_TEMPLATE_RE.test(trimmedTarget))
         ) {
-          violations.push(
-            `${relPath} (symlink targeting sensitive credential/private-key path '${linkTarget}')`
+          recordViolation(
+            relPath,
+            `symlink targeting sensitive credential/private-key path '${linkTarget}'`
           )
           continue
         }
@@ -911,77 +1124,169 @@ export function assertSafeStagedFilesBeforeCommit(options: {
             FORBIDDEN_SECRET_PATH_RE.test(normalizedReal) &&
             !ALLOWED_ENV_TEMPLATE_RE.test(normalizedReal)
           ) {
-            violations.push(
-              `${relPath} (symlink resolving to sensitive credential/private-key file)`
-            )
+            recordViolation(relPath, 'symlink resolving to sensitive credential/private-key file')
             continue
           }
           const relToRoot = relative(rootReal, targetReal)
           if (relToRoot.startsWith('..') || relToRoot.startsWith(sep)) {
-            violations.push(`${relPath} (symlink escapes repository root boundary)`)
+            recordViolation(relPath, 'symlink escapes repository root boundary')
             continue
           }
         }
       } else if (lst.isFile() && lst.size > MAX_STAGED_FILE_BYTES) {
         const sizeMb = (lst.size / (1024 * 1024)).toFixed(1)
-        violations.push(`${relPath} (${sizeMb} MiB exceeds 50 MiB safe Git file limit)`)
+        recordViolation(relPath, `${sizeMb} MiB exceeds 50 MiB safe Git file limit`)
       }
     } catch {
       // Ignore stat race on transient files
     }
   }
 
-  // Content-level secret & Trojan Source BiDi Unicode scan (protects repos even when `.githooks` is disabled!)
+  // Guard against accidental nested `.git` directories staged as orphan `160000` gitlinks without `.gitmodules`
   if (stagedPaths.length > 0) {
+    try {
+      const stagedSet = new Set(stagedPaths)
+      const lsStageRaw = exec(
+        'git',
+        [
+          'ls-files',
+          '--stage',
+          '-z',
+          ...(scopedPaths && scopedPaths.length > 0 ? ['--', ...scopedPaths] : [])
+        ],
+        { cwd: repoRoot, env }
+      )
+      let declaredSubmodules: Set<string> | null = null
+      for (const rec of lsStageRaw.split('\0')) {
+        if (!rec.startsWith('160000 ')) continue
+        const tabIdx = rec.indexOf('\t')
+        if (tabIdx < 0) continue
+        const gitlinkPath = rec.slice(tabIdx + 1)
+        if (!gitlinkPath || !stagedSet.has(gitlinkPath)) continue
+        if (!declaredSubmodules) {
+          declaredSubmodules = parseDeclaredGitmodulesPaths(repoRoot)
+        }
+        const normGitlink = gitlinkPath.replace(/\\/g, '/').replace(/\/+$/g, '')
+        if (!declaredSubmodules.has(normGitlink)) {
+          recordViolation(
+            gitlinkPath,
+            `nested '.git' directory / uninitialized submodule gitlink without .gitmodules — remove '${gitlinkPath}/.git' or register via 'git submodule add' so your files are not committed as an empty folder`
+          )
+        }
+      }
+    } catch {
+      // Ignore if ls-files --stage is unavailable on synthetic runner
+    }
+  }
+
+  // Content-level secret & Trojan Source BiDi Unicode scan (fail-closed even on >64 MiB diffs or when `.githooks` is disabled!)
+  if (stagedPaths.length > 0) {
+    const flaggedSecretInFile = new Set<string>()
+    const flaggedBidiInFile = new Set<string>()
+
+    const inspectAddedLine = (filePath: string, lineContent: string): void => {
+      const normFile = filePath.replace(/\\/g, '/')
+      if (
+        !ALLOWED_ENV_TEMPLATE_RE.test(normFile) &&
+        !ALLOWED_ENV_TEMPLATE_RE.test(normFile.trim()) &&
+        !flaggedSecretInFile.has(filePath) &&
+        STAGED_SECRET_CONTENT_RE.test(lineContent)
+      ) {
+        flaggedSecretInFile.add(filePath)
+        recordViolation(
+          filePath,
+          'potential hardcoded secret, private key, or auth token detected in staged diff'
+        )
+      }
+      if (!flaggedBidiInFile.has(filePath) && TROJAN_SOURCE_BIDI_RE.test(lineContent)) {
+        flaggedBidiInFile.add(filePath)
+        recordViolation(
+          filePath,
+          'bidirectional Unicode control character / Trojan Source CVE-2021-42574 detected'
+        )
+      }
+    }
+
+    const scanUnifiedDiffOutput = (diffRaw: string, defaultFile: string): void => {
+      let currentDiffFile = defaultFile
+      for (const line of diffRaw.split(/\r?\n/)) {
+        if (line.startsWith('+++ b/')) {
+          currentDiffFile = line.slice('+++ b/'.length) || defaultFile
+          continue
+        }
+        if (!line.startsWith('+') || line.startsWith('+++')) continue
+        inspectAddedLine(currentDiffFile, line.slice(1))
+      }
+    }
+
     try {
       const diffRaw = exec(
         'git',
-        ['diff', '--cached', '--no-color', '-U0', '--diff-filter=ACMR'],
+        [
+          '-c',
+          'core.quotePath=false',
+          'diff',
+          '--cached',
+          '--no-ext-diff',
+          '--no-color',
+          '-U0',
+          '--diff-filter=ACMR',
+          ...(scopedPaths && scopedPaths.length > 0 ? ['--', ...scopedPaths] : [])
+        ],
         {
           cwd: repoRoot,
           env
         }
       )
-      let currentDiffFile = 'staged changes'
-      const flaggedSecretInFile = new Set<string>()
-      const flaggedBidiInFile = new Set<string>()
-      for (const line of diffRaw.split(/\r?\n/)) {
-        if (line.startsWith('+++ b/')) {
-          currentDiffFile = line.slice('+++ b/'.length).trim() || 'staged changes'
-          continue
-        }
-        if (!line.startsWith('+') || line.startsWith('+++')) continue
-        const addedContent = line.slice(1)
-        if (
-          !ALLOWED_ENV_TEMPLATE_RE.test(currentDiffFile) &&
-          !flaggedSecretInFile.has(currentDiffFile) &&
-          STAGED_SECRET_CONTENT_RE.test(addedContent)
-        ) {
-          flaggedSecretInFile.add(currentDiffFile)
-          violations.push(
-            `${currentDiffFile} (potential hardcoded secret, private key, or auth token detected in staged diff)`
+      scanUnifiedDiffOutput(diffRaw, 'staged changes')
+    } catch {
+      // Fail-closed per-file fallback when combined unified diff exceeds maxBuffer or contains binary stream errors
+      for (const relPath of stagedPaths) {
+        if (violatingRelPathSet.has(relPath)) continue
+        try {
+          const singleDiff = exec(
+            'git',
+            [
+              '-c',
+              'core.quotePath=false',
+              'diff',
+              '--cached',
+              '--no-ext-diff',
+              '--no-color',
+              '-U0',
+              '--',
+              relPath
+            ],
+            { cwd: repoRoot, env }
           )
-        }
-        if (!flaggedBidiInFile.has(currentDiffFile) && TROJAN_SOURCE_BIDI_RE.test(addedContent)) {
-          flaggedBidiInFile.add(currentDiffFile)
-          violations.push(
-            `${currentDiffFile} (bidirectional Unicode control character / Trojan Source CVE-2021-42574 detected)`
-          )
+          scanUnifiedDiffOutput(singleDiff, relPath)
+        } catch {
+          const absFile = join(repoRoot, relPath)
+          try {
+            if (existsSync(absFile)) {
+              const st = lstatSync(absFile)
+              if (st.isFile() && st.size <= MAX_STAGED_FILE_BYTES) {
+                const buf = readFileSync(absFile)
+                if (!buf.includes(0)) {
+                  for (const line of buf.toString('utf8').split(/\r?\n/)) {
+                    inspectAddedLine(relPath, line)
+                  }
+                }
+              }
+            }
+          } catch {
+            recordViolation(relPath, 'unable to scan staged file content safely (fail-closed)')
+          }
         }
       }
-    } catch {
-      // Non-fatal if binary diff output cannot be decoded as UTF-8
     }
   }
 
   if (violations.length > 0) {
     try {
       if (preStagedFiles && preStagedFiles.size > 0) {
-        const violatingRelPaths = new Set(
-          violations.map((v) => v.split(' (')[0]?.trim() || '').filter(Boolean)
-        )
         const pathsToUnstage = stagedPaths.filter(
-          (p) => !preStagedFiles.has(p) || violatingRelPaths.has(p)
+          (p) => !preStagedFiles.has(p) || violatingRelPathSet.has(p)
         )
         if (pathsToUnstage.length > 0) {
           exec('git', ['reset', '--', ...pathsToUnstage], { cwd: repoRoot, env })
@@ -1006,36 +1311,44 @@ export function collectStagedDiffEntries(options: {
   repoRoot: string
   exec: ExecRunner
   env?: NodeJS.ProcessEnv
+  scopedPaths?: readonly string[]
 }): StagedFileChangeEntry[] {
-  const { repoRoot, exec, env } = options
+  const { repoRoot, exec, env, scopedPaths } = options
+  const pathTail = scopedPaths && scopedPaths.length > 0 ? ['--', ...scopedPaths] : []
   const statusByPath = new Map<
     string,
     { status: 'A' | 'M' | 'D' | 'R' | 'C'; previousPath?: string }
   >()
   try {
-    const nameStatusRaw = exec('git', ['diff', '--cached', '--name-status'], {
+    const nameStatusRaw = exec('git', ['diff', '--cached', '-z', '--name-status', ...pathTail], {
       cwd: repoRoot,
       env
     })
-    for (const rawLine of nameStatusRaw.split(/\r?\n/)) {
-      const line = rawLine.trim()
-      if (!line) continue
-      const parts = line.split('\t')
-      const code = (parts[0]?.trim().charAt(0).toUpperCase() || 'M') as
-        | 'A'
-        | 'M'
-        | 'D'
-        | 'R'
-        | 'C'
+    const tokens = nameStatusRaw.split('\0')
+    let idx = 0
+    while (idx < tokens.length) {
+      const rawCode = (tokens[idx] ?? '').trim()
+      idx += 1
+      if (!rawCode) continue
+      const code = (rawCode.charAt(0).toUpperCase() || 'M') as 'A' | 'M' | 'D' | 'R' | 'C'
       const normalizedStatus: 'A' | 'M' | 'D' | 'R' | 'C' =
         code === 'A' || code === 'M' || code === 'D' || code === 'R' || code === 'C' ? code : 'M'
-      if ((normalizedStatus === 'R' || normalizedStatus === 'C') && parts[1] && parts[2]) {
-        statusByPath.set(parts[2].trim(), {
-          status: normalizedStatus,
-          previousPath: parts[1].trim()
-        })
-      } else if (parts[1]) {
-        statusByPath.set(parts[1].trim(), { status: normalizedStatus })
+      if (normalizedStatus === 'R' || normalizedStatus === 'C') {
+        const origPath = tokens[idx] ?? ''
+        const newPath = tokens[idx + 1] ?? ''
+        idx += 2
+        if (newPath) {
+          statusByPath.set(newPath, {
+            status: normalizedStatus,
+            ...(origPath ? { previousPath: origPath } : {})
+          })
+        }
+      } else {
+        const filePath = tokens[idx] ?? ''
+        idx += 1
+        if (filePath) {
+          statusByPath.set(filePath, { status: normalizedStatus })
+        }
       }
     }
   } catch {
@@ -1044,32 +1357,31 @@ export function collectStagedDiffEntries(options: {
 
   const numstatByPath = new Map<string, { additions: number; deletions: number }>()
   try {
-    const numstatRaw = exec('git', ['diff', '--cached', '--numstat'], {
+    const numstatRaw = exec('git', ['diff', '--cached', '-z', '--numstat', ...pathTail], {
       cwd: repoRoot,
       env
     })
-    for (const rawLine of numstatRaw.split(/\r?\n/)) {
-      const line = rawLine.trim()
-      if (!line) continue
-      const parts = line.split('\t')
+    const tokens = numstatRaw.split('\0')
+    let idx = 0
+    while (idx < tokens.length) {
+      const rec = tokens[idx] ?? ''
+      idx += 1
+      if (!rec) continue
+      const parts = rec.split('\t')
       if (parts.length < 3) continue
       const additions = Number.parseInt(parts[0] ?? '0', 10) || 0
       const deletions = Number.parseInt(parts[1] ?? '0', 10) || 0
-      let filePath = parts.slice(2).join('\t').trim()
-      // Handle rename notation like `src/{old.ts => new.ts}` or `old.ts => new.ts`
-      if (filePath.includes(' => ')) {
-        const braceMatch = filePath.match(/^(.*)\{([^{}]*)\s=>\s([^{}]*)\}(.*)$/)
-        if (braceMatch) {
-          filePath = `${braceMatch[1] ?? ''}${braceMatch[3] ?? ''}${braceMatch[4] ?? ''}`.replace(
-            /\/+/g,
-            '/'
-          )
-        } else {
-          const arrowParts = filePath.split(' => ')
-          filePath = arrowParts[arrowParts.length - 1]?.trim() || filePath
+      const inlinePath = parts.slice(2).join('\t')
+      if (inlinePath) {
+        numstatByPath.set(inlinePath, { additions, deletions })
+      } else {
+        // Rename/copy with `-z --numstat`: `<add>\t<del>\t\0<origPath>\0<newPath>\0`
+        const newPath = tokens[idx + 1] ?? ''
+        idx += 2
+        if (newPath) {
+          numstatByPath.set(newPath, { additions, deletions })
         }
       }
-      numstatByPath.set(filePath, { additions, deletions })
     }
   } catch {
     // Fallback to zero counts
@@ -1178,12 +1490,21 @@ export function buildCommitDescriptionFromStagedEntries(options: {
   return bodyBlock
 }
 
-function scrubDiffForAiPrompt(rawDiff: string, maxChars = 10_000): string {
+export function scrubDiffForAiPrompt(rawDiff: string, maxChars = 10_000): string {
+  const globalSecretRe = new RegExp(STAGED_SECRET_CONTENT_RE.source, 'g')
+  const globalBidiRe = new RegExp(TROJAN_SOURCE_BIDI_RE.source, 'g')
   const scrubbed = rawDiff
-    .replace(STAGED_SECRET_CONTENT_RE, '[REDACTED_SECRET]')
-    .replace(TROJAN_SOURCE_BIDI_RE, '')
+    .replace(globalSecretRe, '[REDACTED_SECRET]')
+    .replace(AI_EXTRA_CREDENTIAL_SCRUB_RE, '[REDACTED_CREDENTIAL]')
+    .replace(globalBidiRe, '')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
   return scrubbed.length > maxChars ? `${scrubbed.slice(0, maxChars)}\n...[truncated]` : scrubbed
+}
+
+function sanitizeAiModelOverride(rawModel: string | undefined, fallback: string): string {
+  const clean = String(rawModel ?? '').trim()
+  if (!clean) return fallback
+  return /^[A-Za-z0-9._:-]{2,80}$/.test(clean) ? clean : fallback
 }
 
 async function tryGenerateAiCommitTitleAndDescription(options: {
@@ -1196,15 +1517,23 @@ async function tryGenerateAiCommitTitleAndDescription(options: {
   allowedTypes: readonly string[]
   env: NodeJS.ProcessEnv
   fetchImpl?: typeof fetch
-}): Promise<{ title: string; description: string } | null> {
+}): Promise<{
+  result: { title: string; description: string } | null
+  failureReason: string
+}> {
   const fetchFn = options.fetchImpl ?? globalThis.fetch
-  if (typeof fetchFn !== 'function') return null
+  if (typeof fetchFn !== 'function') {
+    return { result: null, failureReason: 'fetch API unavailable in runtime' }
+  }
 
   const geminiKey = (options.env.GEMINI_API_KEY || options.env.GOOGLE_API_KEY || '').trim()
   const openaiKey = (options.env.OPENAI_API_KEY || '').trim()
   const anthropicKey = (options.env.ANTHROPIC_API_KEY || '').trim()
   if (!geminiKey && !openaiKey && !anthropicKey) {
-    return null
+    return {
+      result: null,
+      failureReason: 'no GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY configured'
+    }
   }
 
   const scopeHint = options.effectiveScope
@@ -1227,88 +1556,33 @@ async function tryGenerateAiCommitTitleAndDescription(options: {
     scrubDiffForAiPrompt(options.diffSnippet)
   ].join('\n')
 
-  let rawJsonText = ''
-  try {
-    if (geminiKey) {
-      const res = await fetchFn(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
-        {
-          method: 'POST',
-          redirect: 'error',
-          signal: AbortSignal.timeout(12_000),
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': geminiKey
-          },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemInstruction }] },
-            contents: [{ role: 'user', parts: [{ text: userPayload }] }],
-            generationConfig: { responseMimeType: 'application/json', temperature: 0.2 }
-          })
-        }
-      )
-      if (!res.ok) return null
-      const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
-      }
-      rawJsonText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? ''
-    } else if (anthropicKey) {
-      const res = await fetchFn('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        redirect: 'error',
-        signal: AbortSignal.timeout(12_000),
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': anthropicKey,
-          'anthropic-version': '2023-06-01'
-        },
-        body: JSON.stringify({
-          model: 'claude-3-5-haiku-latest',
-          max_tokens: 400,
-          system: systemInstruction,
-          messages: [{ role: 'user', content: userPayload }]
-        })
-      })
-      if (!res.ok) return null
-      const data = (await res.json()) as { content?: Array<{ text?: string }> }
-      rawJsonText = data.content?.[0]?.text ?? ''
-    } else if (openaiKey) {
-      const res = await fetchFn('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        redirect: 'error',
-        signal: AbortSignal.timeout(12_000),
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${openaiKey}`
-        },
-        body: JSON.stringify({
-          model: 'gpt-4o-mini',
-          temperature: 0.2,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: systemInstruction },
-            { role: 'user', content: userPayload }
-          ]
-        })
-      })
-      if (!res.ok) return null
-      const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>
-      }
-      rawJsonText = data.choices?.[0]?.message?.content ?? ''
-    }
-  } catch {
-    return null
+  type AiProviderId = 'gemini' | 'anthropic' | 'openai'
+  const availableProviders: AiProviderId[] = []
+  const preferredProvider = (options.env.EGGY_AI_PROVIDER || '').trim().toLowerCase()
+  const orderedCandidates: Array<{ id: AiProviderId; key: string }> = [
+    { id: 'gemini', key: geminiKey },
+    { id: 'anthropic', key: anthropicKey },
+    { id: 'openai', key: openaiKey }
+  ]
+  if (preferredProvider === 'gemini' || preferredProvider === 'anthropic' || preferredProvider === 'openai') {
+    orderedCandidates.sort((a, b) => (a.id === preferredProvider ? -1 : b.id === preferredProvider ? 1 : 0))
+  }
+  for (const item of orderedCandidates) {
+    if (item.key) availableProviders.push(item.id)
   }
 
-  const trimmed = rawJsonText
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/, '')
-    .trim()
-  if (!trimmed) return null
+  const modelOverride = options.env.EGGY_AI_MODEL
+  const providerErrors: string[] = []
 
-  try {
+  const parseAiJsonCandidate = (
+    rawText: string
+  ): { title: string; description: string } | null => {
+    const trimmed = rawText
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim()
+    if (!trimmed) return null
     const parsed = JSON.parse(trimmed) as { summary?: unknown; description?: unknown }
     const rawSummary = typeof parsed.summary === 'string' ? parsed.summary.trim() : ''
     const rawDesc = typeof parsed.description === 'string' ? parsed.description.trim() : ''
@@ -1336,9 +1610,160 @@ async function tryGenerateAiCommitTitleAndDescription(options: {
           summaryText: strippedSummary
         })
     return { title: validatedTitle, description: validatedDesc }
-  } catch {
-    return null
   }
+
+  for (const provider of availableProviders) {
+    try {
+      let rawJsonText = ''
+      if (provider === 'gemini') {
+        const model = sanitizeAiModelOverride(modelOverride, 'gemini-2.5-flash')
+        const res = await fetchFn(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST',
+            redirect: 'error',
+            signal: AbortSignal.timeout(12_000),
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': geminiKey
+            },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemInstruction }] },
+              contents: [{ role: 'user', parts: [{ text: userPayload }] }],
+              generationConfig: { responseMimeType: 'application/json', temperature: 0.2 }
+            })
+          }
+        )
+        if (!res.ok) {
+          providerErrors.push(`gemini HTTP ${res.status}`)
+          continue
+        }
+        const data = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        }
+        rawJsonText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? ''
+      } else if (provider === 'anthropic') {
+        const model = sanitizeAiModelOverride(modelOverride, 'claude-3-5-haiku-latest')
+        const res = await fetchFn('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(12_000),
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': anthropicKey,
+            'anthropic-version': '2023-06-01'
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: 400,
+            system: systemInstruction,
+            messages: [{ role: 'user', content: userPayload }]
+          })
+        })
+        if (!res.ok) {
+          providerErrors.push(`anthropic HTTP ${res.status}`)
+          continue
+        }
+        const data = (await res.json()) as { content?: Array<{ text?: string }> }
+        rawJsonText = data.content?.[0]?.text ?? ''
+      } else {
+        const model = sanitizeAiModelOverride(modelOverride, 'gpt-4o-mini')
+        const res = await fetchFn('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(12_000),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${openaiKey}`
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.2,
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: userPayload }
+            ]
+          })
+        })
+        if (!res.ok) {
+          providerErrors.push(`openai HTTP ${res.status}`)
+          continue
+        }
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>
+        }
+        rawJsonText = data.choices?.[0]?.message?.content ?? ''
+      }
+
+      const parsedResult = parseAiJsonCandidate(rawJsonText)
+      if (parsedResult) {
+        return { result: parsedResult, failureReason: '' }
+      }
+      providerErrors.push(`${provider} returned empty or invalid JSON summary`)
+    } catch (err) {
+      const reason =
+        err instanceof Error && err.name === 'TimeoutError'
+          ? `${provider} request timed out`
+          : `${provider} network error`
+      providerErrors.push(reason)
+    }
+  }
+
+  return {
+    result: null,
+    failureReason: providerErrors.join('; ') || 'AI provider unavailable'
+  }
+}
+
+function synthesizeIncrementalCommitSummary(
+  entries: readonly StagedFileChangeEntry[],
+  taskSummary: string,
+  existingSubjects: ReadonlySet<string>,
+  headerTemplate: { type: string; scope: string | null; breaking: boolean }
+): string {
+  const allAdded = entries.every((e) => e.status === 'A' || e.status === 'C')
+  const allDeleted = entries.every((e) => e.status === 'D')
+  const allRenamed = entries.every((e) => e.status === 'R')
+  const verb = allAdded ? 'add' : allDeleted ? 'remove' : allRenamed ? 'rename' : 'update'
+
+  const paths = entries.map((e) => e.path.replace(/\\/g, '/'))
+  const allTests = paths.every((p) => /(?:^|\/)(?:test|tests|__tests__|e2e)\/|\.(?:test|spec)\.[a-z0-9]+$/i.test(p))
+  const allDocs = paths.every((p) => /(?:^|\/)docs\/|\.md$/i.test(p))
+
+  let target = ''
+  if (paths.length === 1) {
+    target = basename(paths[0]!)
+  } else if (allTests) {
+    target = 'tests'
+  } else if (allDocs) {
+    target = 'docs'
+  } else {
+    const firstTwo = paths.slice(0, 2).map((p) => basename(p))
+    target = paths.length === 2 ? firstTwo.join(' and ') : summarizeTopAreas(paths).split(',')[0]!.trim()
+  }
+
+  const cleanTarget = target.replace(/[^A-Za-z0-9._/-]+/g, ' ').trim() || 'files'
+  const candidateSummaries = [
+    `${verb} ${cleanTarget} for ${taskSummary}`,
+    `refine ${cleanTarget} for ${taskSummary}`,
+    `${verb} ${cleanTarget} (${entries.length} files)`
+  ]
+
+  for (const cand of candidateSummaries) {
+    const formatted = formatConventionalCommitHeader({
+      ...headerTemplate,
+      summary: cand
+    })
+    if (!existingSubjects.has(formatted)) {
+      return formatted
+    }
+  }
+
+  return formatConventionalCommitHeader({
+    ...headerTemplate,
+    summary: `${verb} ${cleanTarget} checkpoint ${existingSubjects.size + 1}`
+  })
 }
 
 export async function resolveAutoCommitTitleAndDescription(options: {
@@ -1352,6 +1777,8 @@ export async function resolveAutoCommitTitleAndDescription(options: {
   explicitScope?: string
   noScope?: boolean
   explicitBreaking?: boolean
+  forgivePlainExplicitTitle?: boolean
+  existingBranchCommitSubjects?: readonly string[]
   ai?: boolean
   entries: readonly StagedFileChangeEntry[]
   diffSnippet?: string
@@ -1385,13 +1812,43 @@ export async function resolveAutoCommitTitleAndDescription(options: {
   const isBreaking =
     Boolean(options.explicitBreaking) || options.branchBreaking || parsedCanonical.breaking
 
+  let defaultContextualScope: string | null = null
+  let scopeOmittedAsUnrelated = false
+  if (options.noScope) {
+    defaultContextualScope = null
+  } else if (options.explicitScope !== undefined && options.explicitScope.trim()) {
+    defaultContextualScope = validateScopeToken(options.explicitScope)
+  } else if (taskScope) {
+    if (options.preserveCanonicalTaskScope) {
+      defaultContextualScope = taskScope
+    } else {
+      const related = shouldIncludeTaskScopeForStagedFiles(
+        taskScope,
+        options.entries.map((e) => e.path)
+      )
+      defaultContextualScope = related ? taskScope : null
+      scopeOmittedAsUnrelated = !related
+    }
+  }
+
   if (options.explicitTitle !== undefined) {
-    let validatedTitle = validateExplicitCommitTitle(
-      options.explicitTitle,
-      options.branchBaseType,
-      options.allowedTypes,
-      { enforceBranchPrefixMatch: options.enforceBranchPrefixOnExplicitTitle }
-    )
+    let validatedTitle = options.forgivePlainExplicitTitle
+      ? normalizeExplicitCommitTitleInput(
+          options.explicitTitle,
+          options.branchBaseType,
+          options.allowedTypes,
+          {
+            defaultScope: defaultContextualScope,
+            defaultBreaking: isBreaking,
+            enforceBranchPrefixMatch: options.enforceBranchPrefixOnExplicitTitle
+          }
+        )
+      : validateExplicitCommitTitle(
+          options.explicitTitle,
+          options.branchBaseType,
+          options.allowedTypes,
+          { enforceBranchPrefixMatch: options.enforceBranchPrefixOnExplicitTitle }
+        )
     const parsedExplicit = parseConventionalCommitHeader(validatedTitle)
     let effectiveScope = parsedExplicit?.scope ?? null
     if (parsedExplicit && (options.noScope || options.explicitScope !== undefined || options.explicitBreaking)) {
@@ -1427,27 +1884,10 @@ export async function resolveAutoCommitTitleAndDescription(options: {
     }
   }
 
-  let effectiveScope: string | null = null
-  let scopeOmittedAsUnrelated = false
-  if (options.noScope) {
-    effectiveScope = null
-  } else if (options.explicitScope !== undefined && options.explicitScope.trim()) {
-    effectiveScope = validateScopeToken(options.explicitScope)
-  } else if (taskScope) {
-    if (options.preserveCanonicalTaskScope) {
-      effectiveScope = taskScope
-    } else {
-      const related = shouldIncludeTaskScopeForStagedFiles(
-        taskScope,
-        options.entries.map((e) => e.path)
-      )
-      effectiveScope = related ? taskScope : null
-      scopeOmittedAsUnrelated = !related
-    }
-  }
+  const effectiveScope = defaultContextualScope
 
   if (options.ai) {
-    const aiGenerated = await tryGenerateAiCommitTitleAndDescription({
+    const aiOutcome = await tryGenerateAiCommitTitleAndDescription({
       branchType: parsedCanonical.type,
       effectiveScope,
       breaking: isBreaking,
@@ -1458,13 +1898,13 @@ export async function resolveAutoCommitTitleAndDescription(options: {
       env: options.env ?? process.env,
       fetchImpl: options.fetchImpl
     })
-    if (aiGenerated) {
+    if (aiOutcome.result) {
       return {
-        commitTitle: aiGenerated.title,
+        commitTitle: aiOutcome.result.title,
         commitDescription:
           options.explicitDescription !== undefined
             ? sanitizeCommitDescriptionInput(options.explicitDescription)
-            : aiGenerated.description,
+            : aiOutcome.result.description,
         canonicalTaskTitle,
         taskScope,
         effectiveScope,
@@ -1472,16 +1912,35 @@ export async function resolveAutoCommitTitleAndDescription(options: {
       }
     }
     options.warnings?.push(
-      'AI commit message generation unavailable (no GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY configured or offline); fell back to deterministic branch-convention message and diff description.'
+      `AI commit message generation unavailable (${aiOutcome.failureReason}); fell back to deterministic branch-convention message and diff description.`
     )
   }
 
-  const commitTitle = formatConventionalCommitHeader({
+  const baseCommitTitle = formatConventionalCommitHeader({
     type: parsedCanonical.type,
     scope: effectiveScope,
     breaking: isBreaking,
     summary: parsedCanonical.summary
   })
+
+  const existingSubjectSet = new Set(
+    (options.existingBranchCommitSubjects ?? []).map((s) => s.trim()).filter(Boolean)
+  )
+  const commitTitle =
+    !options.preserveCanonicalTaskScope &&
+    options.entries.length > 0 &&
+    existingSubjectSet.has(baseCommitTitle)
+      ? synthesizeIncrementalCommitSummary(
+          options.entries,
+          parsedCanonical.summary,
+          existingSubjectSet,
+          {
+            type: parsedCanonical.type,
+            scope: effectiveScope,
+            breaking: isBreaking
+          }
+        )
+      : baseCommitTitle
 
   const commitDescription =
     options.explicitDescription !== undefined
@@ -1504,6 +1963,52 @@ export async function resolveAutoCommitTitleAndDescription(options: {
 
 const STRICT_JSON_EXCLUDE_RE = /(?:^|\/)(?:tsconfig(?:\.[^/]+)?\.json|\.vscode\/[^/]+\.json)$/i
 
+function isPathContainedInRepoRoot(rootReal: string, candidateAbs: string): boolean {
+  if (!existsSync(candidateAbs)) return false
+  try {
+    const resolvedReal = realpathSync(candidateAbs)
+    const st = statSync(resolvedReal)
+    if (!st.isFile()) return false
+    const rel = relative(rootReal, resolvedReal)
+    return Boolean(rel && !rel.startsWith('..') && !rel.startsWith(sep))
+  } catch {
+    return false
+  }
+}
+
+function resolveSafeNodeToolInvocation(
+  rootReal: string,
+  searchDirsAbs: readonly string[],
+  jsEntryRelSegments: readonly string[],
+  posixBinName: string
+): { bin: string; prefixArgs: string[] } | null {
+  // Prefer cross-platform JS entrypoint via `process.execPath` (works on Windows, macOS, & Linux without shell:true!)
+  for (const dirAbs of searchDirsAbs) {
+    const jsCandidate = join(dirAbs, 'node_modules', ...jsEntryRelSegments)
+    if (isPathContainedInRepoRoot(rootReal, jsCandidate)) {
+      return { bin: process.execPath, prefixArgs: [jsCandidate] }
+    }
+  }
+  if (process.platform !== 'win32') {
+    for (const dirAbs of searchDirsAbs) {
+      const binCandidate = join(dirAbs, 'node_modules', '.bin', posixBinName)
+      if (isPathContainedInRepoRoot(rootReal, binCandidate)) {
+        return { bin: binCandidate, prefixArgs: [] }
+      }
+    }
+  }
+  return null
+}
+
+function hasEslintFlatConfigInDir(dirAbs: string): boolean {
+  return (
+    existsSync(join(dirAbs, 'eslint.config.js')) ||
+    existsSync(join(dirAbs, 'eslint.config.mjs')) ||
+    existsSync(join(dirAbs, 'eslint.config.cjs')) ||
+    existsSync(join(dirAbs, 'eslint.config.ts'))
+  )
+}
+
 /**
  * Fast incremental verification scoped strictly to uncommitted / modified files so post-sync
  * and pre-commit re-checks run in milliseconds while catching syntax, JSON, lint, and targeted test regressions.
@@ -1512,10 +2017,20 @@ export function runFastUncommittedFileChecks(options: {
   repoRoot: string
   candidateRelPaths: readonly string[]
   runDeepChecks?: boolean
+  repoTrusted?: boolean
+  warnings?: string[]
   env?: NodeJS.ProcessEnv
   log?: (line: string) => void
 }): void {
-  const { repoRoot, candidateRelPaths, runDeepChecks, env, log = () => {} } = options
+  const {
+    repoRoot,
+    candidateRelPaths,
+    runDeepChecks,
+    repoTrusted = true,
+    warnings,
+    env,
+    log = () => {}
+  } = options
   if (candidateRelPaths.length === 0) return
 
   let rootReal = repoRoot
@@ -1527,7 +2042,7 @@ export function runFastUncommittedFileChecks(options: {
 
   const safeExistingFiles: string[] = []
   for (const relPath of candidateRelPaths) {
-    if (!relPath || FORBIDDEN_NODE_MODULES_RE.test(relPath)) continue
+    if (!relPath || FORBIDDEN_NODE_MODULES_RE.test(relPath.replace(/\\/g, '/'))) continue
     const absPath = join(repoRoot, relPath)
     if (!existsSync(absPath)) continue
     try {
@@ -1558,7 +2073,7 @@ export function runFastUncommittedFileChecks(options: {
     }
 
     // 1. Fast strict JSON syntax check on changed `.json` files (excluding JSONC tsconfig/.vscode)
-    if (ext === '.json' && !STRICT_JSON_EXCLUDE_RE.test(relPath)) {
+    if (ext === '.json' && !STRICT_JSON_EXCLUDE_RE.test(relPath.replace(/\\/g, '/'))) {
       try {
         JSON.parse(readFileSync(absPath, 'utf8'))
       } catch (err) {
@@ -1568,7 +2083,7 @@ export function runFastUncommittedFileChecks(options: {
       }
     }
 
-    // 2. Fast Node 24 syntax check on changed pure JavaScript files (`.js` / `.mjs` / `.cjs`)
+    // 2. Fast Node 24 AST syntax check on changed pure JavaScript files (`.js` / `.mjs` / `.cjs` — never executes user code!)
     if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
       try {
         execFileSync(process.execPath, ['--check', absPath], {
@@ -1584,7 +2099,7 @@ export function runFastUncommittedFileChecks(options: {
       }
     }
 
-    if (runDeepChecks) {
+    if (runDeepChecks && repoTrusted) {
       if (ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.ts' || ext === '.tsx') {
         lintTargets.push(relPath)
       }
@@ -1593,7 +2108,7 @@ export function runFastUncommittedFileChecks(options: {
       } else if (ext === '.mjs' || ext === '.js') {
         const stem = basename(relPath, ext)
         for (const candidateTest of [`test/${stem}.test.mjs`, `test/${stem}.test.js`]) {
-          if (existsSync(join(repoRoot, candidateTest))) {
+          if (isPathContainedInRepoRoot(rootReal, join(repoRoot, candidateTest))) {
             directTestFiles.add(candidateTest)
           }
         }
@@ -1601,7 +2116,14 @@ export function runFastUncommittedFileChecks(options: {
     }
   }
 
-  if (runDeepChecks) {
+  if (runDeepChecks && !repoTrusted) {
+    warnings?.push(
+      "Skipped deep tool execution (--check: tsc/eslint/unit-tests) on untrusted third-party repository; ran safe AST/JSON syntax checks only. Audit the repository and run 'git config --local eggy.hooksTrusted true' to enable deep checks."
+    )
+    return
+  }
+
+  if (runDeepChecks && repoTrusted) {
     const isMonorepoWorkspace = existsSync(join(repoRoot, 'pnpm-workspace.yaml'))
     const tsconfigDirsToCheck = new Set<string>()
 
@@ -1625,35 +2147,28 @@ export function runFastUncommittedFileChecks(options: {
 
     for (const tsDirRel of tsconfigDirsToCheck) {
       const tsDirAbs = tsDirRel === '.' ? repoRoot : join(repoRoot, tsDirRel)
-      const pkgTscBin = join(
-        tsDirAbs,
-        'node_modules',
-        '.bin',
-        process.platform === 'win32' ? 'tsc.cmd' : 'tsc'
+      const tscTool = resolveSafeNodeToolInvocation(
+        rootReal,
+        tsDirAbs === repoRoot ? [repoRoot] : [tsDirAbs, repoRoot],
+        ['typescript', 'bin', 'tsc'],
+        'tsc'
       )
-      const rootTscBin = join(
-        repoRoot,
-        'node_modules',
-        '.bin',
-        process.platform === 'win32' ? 'tsc.cmd' : 'tsc'
-      )
-      const effectiveTscBin = existsSync(pkgTscBin)
-        ? pkgTscBin
-        : existsSync(rootTscBin)
-          ? rootTscBin
-          : ''
-      if (!effectiveTscBin || process.platform === 'win32') continue
+      if (!tscTool) continue
       const label = tsDirRel === '.' ? 'tsconfig.json' : `${tsDirRel}/tsconfig.json`
       log(`Running TypeScript typecheck (tsc --noEmit) on '${label}' for uncommitted changes...`)
       try {
-        execFileSync(effectiveTscBin, ['-p', join(tsDirAbs, 'tsconfig.json'), '--noEmit'], {
-          cwd: tsDirAbs,
-          env,
-          timeout: 120_000,
-          maxBuffer: 16 * 1024 * 1024,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe']
-        })
+        execFileSync(
+          tscTool.bin,
+          [...tscTool.prefixArgs, '-p', join(tsDirAbs, 'tsconfig.json'), '--noEmit'],
+          {
+            cwd: tsDirAbs,
+            env,
+            timeout: 120_000,
+            maxBuffer: 16 * 1024 * 1024,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe']
+          }
+        )
       } catch (err) {
         throw new CliError(
           `TypeScript typecheck failed in '${label}' for uncommitted changes: ${formatGitExecError(err)}`
@@ -1661,46 +2176,78 @@ export function runFastUncommittedFileChecks(options: {
       }
     }
 
-    const localEslintBin = join(
-      repoRoot,
-      'node_modules',
-      '.bin',
-      process.platform === 'win32' ? 'eslint.cmd' : 'eslint'
-    )
-    const hasRootEslintConfig =
-      existsSync(join(repoRoot, 'eslint.config.js')) ||
-      existsSync(join(repoRoot, 'eslint.config.mjs')) ||
-      existsSync(join(repoRoot, 'eslint.config.cjs'))
-    if (
-      lintTargets.length > 0 &&
-      hasRootEslintConfig &&
-      existsSync(localEslintBin) &&
-      process.platform !== 'win32'
-    ) {
-      log(`Running incremental ESLint check on ${lintTargets.length} uncommitted file(s)...`)
-      try {
-        execFileSync(localEslintBin, ['--max-warnings=0', ...lintTargets], {
-          cwd: repoRoot,
-          env,
-          timeout: 60_000,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe']
-        })
-      } catch (err) {
-        throw new CliError(
-          `Incremental ESLint check failed on uncommitted files: ${formatGitExecError(err)}`
+    if (lintTargets.length > 0) {
+      const lintGroups = new Map<string, string[]>()
+      const hasRootEslint = hasEslintFlatConfigInDir(repoRoot)
+      for (const relPath of lintTargets) {
+        const norm = relPath.replace(/\\/g, '/')
+        const segs = norm.split('/').filter(Boolean)
+        if (
+          isMonorepoWorkspace &&
+          segs.length >= 3 &&
+          (segs[0] === 'apps' || segs[0] === 'packages')
+        ) {
+          const wsRel = `${segs[0]}/${segs[1]}`
+          const wsAbs = join(repoRoot, wsRel)
+          if (hasEslintFlatConfigInDir(wsAbs)) {
+            const subRel = segs.slice(2).join('/')
+            const list = lintGroups.get(wsRel) ?? []
+            list.push(subRel)
+            lintGroups.set(wsRel, list)
+            continue
+          }
+        }
+        if (hasRootEslint) {
+          const list = lintGroups.get('.') ?? []
+          list.push(relPath)
+          lintGroups.set('.', list)
+        }
+      }
+
+      for (const [wsRel, wsFiles] of lintGroups.entries()) {
+        const wsAbs = wsRel === '.' ? repoRoot : join(repoRoot, wsRel)
+        const eslintTool = resolveSafeNodeToolInvocation(
+          rootReal,
+          wsAbs === repoRoot ? [repoRoot] : [wsAbs, repoRoot],
+          ['eslint', 'bin', 'eslint.js'],
+          'eslint'
         )
+        if (!eslintTool) continue
+        const scopeLabel = wsRel === '.' ? 'repository' : wsRel
+        log(
+          `Running incremental ESLint check (${scopeLabel}) on ${wsFiles.length} uncommitted file(s)...`
+        )
+        try {
+          execFileSync(
+            eslintTool.bin,
+            [...eslintTool.prefixArgs, '--max-warnings=0', ...wsFiles],
+            {
+              cwd: wsAbs,
+              env,
+              timeout: 60_000,
+              maxBuffer: 16 * 1024 * 1024,
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe']
+            }
+          )
+        } catch (err) {
+          throw new CliError(
+            `Incremental ESLint check failed on uncommitted files (${scopeLabel}): ${formatGitExecError(err)}`
+          )
+        }
       }
     }
 
     for (const testRel of directTestFiles) {
       const absTest = join(repoRoot, testRel)
+      if (!isPathContainedInRepoRoot(rootReal, absTest)) continue
       log(`Running targeted unit test '${testRel}' for uncommitted changes...`)
       try {
         execFileSync(process.execPath, ['--test', absTest], {
           cwd: repoRoot,
           env,
           timeout: 120_000,
+          maxBuffer: 16 * 1024 * 1024,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe']
         })
@@ -1760,32 +2307,155 @@ function listUncommittedCandidatePaths(options: {
   repoRoot: string
   exec: ExecRunner
   env?: NodeJS.ProcessEnv
+  scopedPaths?: readonly string[]
 }): string[] {
-  const { repoRoot, exec, env } = options
+  const { repoRoot, exec, env, scopedPaths } = options
   const paths = new Set<string>()
   try {
-    const statusRaw = exec('git', ['status', '--porcelain', '--untracked-files=all'], {
-      cwd: repoRoot,
-      env
-    })
-    for (const rawLine of statusRaw.split(/\r?\n/)) {
-      if (rawLine.length < 4) continue
-      const xy = rawLine.slice(0, 2)
-      if (xy.includes('D')) continue
-      let relPath = rawLine.slice(3).trim()
-      if (relPath.includes(' -> ')) {
-        const parts = relPath.split(' -> ')
-        relPath = parts[parts.length - 1]?.trim() || relPath
+    const statusRaw = exec(
+      'git',
+      [
+        'status',
+        '--porcelain',
+        '-z',
+        '--untracked-files=all',
+        ...(scopedPaths && scopedPaths.length > 0 ? ['--', ...scopedPaths] : [])
+      ],
+      {
+        cwd: repoRoot,
+        env
       }
-      if (relPath.startsWith('"') && relPath.endsWith('"')) {
-        relPath = relPath.slice(1, -1)
-      }
-      if (relPath) paths.add(relPath)
+    )
+    for (const item of parsePorcelainNullEntries(statusRaw)) {
+      if (item.xy.includes('D')) continue
+      if (item.path) paths.add(item.path)
     }
   } catch {
     // Ignore
   }
   return [...paths].sort()
+}
+
+function validateAndNormalizeRepoTargetPaths(options: {
+  repoRoot: string
+  baseCwd: string
+  rawPaths: readonly string[]
+  exec: ExecRunner
+  env: NodeJS.ProcessEnv
+}): string[] {
+  const { repoRoot, baseCwd, rawPaths, exec, env } = options
+  let canonicalRoot = repoRoot
+  let canonicalCwd = baseCwd
+  try {
+    canonicalRoot = realpathSync(repoRoot)
+  } catch {
+    canonicalRoot = repoRoot
+  }
+  try {
+    canonicalCwd = realpathSync(baseCwd)
+  } catch {
+    canonicalCwd = baseCwd
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of rawPaths) {
+    const trimmed = String(raw ?? '').trim()
+    if (!trimmed || trimmed.startsWith('-')) {
+      throw new CliError(`Invalid file path '${raw}'.`)
+    }
+    const resolvedAbs = resolve(canonicalCwd, trimmed)
+    const relToRoot = relative(canonicalRoot, resolvedAbs).replace(/\\/g, '/')
+    if (!relToRoot || relToRoot === '.' || relToRoot.startsWith('..') || relToRoot.startsWith('/')) {
+      throw new CliError(
+        `File path '${raw}' must be a relative file or subdirectory inside repository '${repoRoot}'.`
+      )
+    }
+    let trackedInGit = false
+    if (!existsSync(resolvedAbs)) {
+      try {
+        const trackedOut = exec('git', ['ls-files', '--', relToRoot], { cwd: repoRoot, env }).trim()
+        trackedInGit = trackedOut.length > 0
+      } catch {
+        trackedInGit = false
+      }
+    }
+    if (!existsSync(resolvedAbs) && !trackedInGit) {
+      throw new CliError(
+        `File path '${raw}' was not found in repository '${repoRoot}' (if you meant a commit summary, pass '-m "<summary>"' or '--title "<type>: <summary>"').`
+      )
+    }
+    if (!seen.has(relToRoot)) {
+      seen.add(relToRoot)
+      out.push(relToRoot)
+    }
+  }
+  return out
+}
+
+function ensureGitAuthorIdentityBeforeCommit(options: {
+  repoRoot: string
+  exec: ExecRunner
+  env: NodeJS.ProcessEnv
+  commandName: string
+  preResolvedIdentity?: AuthenticatedIdentity
+  storedUserHint?: { login: string; name: string; email: string } | null
+}): void {
+  const { repoRoot, exec, env, commandName, preResolvedIdentity, storedUserHint } = options
+  let currentName = ''
+  let currentEmail = ''
+  try {
+    currentName = exec('git', ['config', '--get', 'user.name'], { cwd: repoRoot, env }).trim()
+  } catch {
+    currentName = ''
+  }
+  try {
+    currentEmail = exec('git', ['config', '--get', 'user.email'], { cwd: repoRoot, env }).trim()
+  } catch {
+    currentEmail = ''
+  }
+  if (currentName && currentEmail) return
+
+  const fallbackName =
+    preResolvedIdentity?.name ||
+    preResolvedIdentity?.login ||
+    storedUserHint?.name ||
+    storedUserHint?.login ||
+    ''
+  const fallbackEmail =
+    preResolvedIdentity?.email ||
+    (preResolvedIdentity?.id && preResolvedIdentity?.login
+      ? `${preResolvedIdentity.id}+${preResolvedIdentity.login}@users.noreply.github.com`
+      : '') ||
+    storedUserHint?.email ||
+    (storedUserHint?.login ? `${storedUserHint.login}@users.noreply.github.com` : '')
+
+  if (!currentName && fallbackName) {
+    try {
+      exec('git', ['config', 'user.name', fallbackName], { cwd: repoRoot, env })
+      currentName = fallbackName
+    } catch {
+      // Ignore read-only config
+    }
+  }
+  if (!currentEmail && fallbackEmail) {
+    try {
+      exec('git', ['config', 'user.email', fallbackEmail], { cwd: repoRoot, env })
+      currentEmail = fallbackEmail
+    } catch {
+      // Ignore read-only config
+    }
+  }
+
+  if (!currentName || !currentEmail) {
+    throw new CliError(
+      [
+        'Git author identity (user.name / user.email) is not configured yet on this machine.',
+        `Configure your Git author identity once, then run '${commandName}' again:`,
+        '  git config --global user.name "Your Name"',
+        '  git config --global user.email "you@example.com"'
+      ].join('\n')
+    )
+  }
 }
 
 export async function runCommitWorkflow(
@@ -1804,12 +2474,29 @@ export async function runCommitWorkflow(
     options.concludeActiveMergeIfClean ?? commandName === 'eggy commit'
   const persistBranchEggyTitle =
     options.persistBranchEggyTitle ?? commandName === 'eggy push'
-  const enforceBranchPrefixOnExplicitTitle =
-    options.enforceBranchPrefixOnExplicitTitle ?? commandName === 'eggy push'
+  const enforceBranchPrefixOnExplicitTitle = Boolean(
+    (options.enforceBranchPrefixOnExplicitTitle ?? commandName === 'eggy push') ||
+      persistBranchEggyTitle
+  )
+  const parsedCustomTimeout = Number(options.timeoutMs ?? 0)
+  const gitNetworkTimeoutMs = Math.max(
+    120_000,
+    Number.isFinite(parsedCustomTimeout) && parsedCustomTimeout > 0 ? parsedCustomTimeout : 0
+  )
   const warnings: string[] = []
 
   if (options.scope !== undefined && options.noScope) {
     throw new CliError('Cannot combine --scope with --no-scope.')
+  }
+  const hasExplicitTargetPaths = Boolean(options.targetPaths && options.targetPaths.length > 0)
+  if (
+    [options.stagedOnly, options.trackedOnly, hasExplicitTargetPaths, options.allowEmpty].filter(
+      Boolean
+    ).length > 1
+  ) {
+    throw new CliError(
+      'Specify at most one of --staged, --tracked (-u), explicit file paths (--file), or --allow-empty.'
+    )
   }
 
   if (commandName === 'eggy push') {
@@ -1850,8 +2537,18 @@ export async function runCommitWorkflow(
     [repoCfg.mainBranch, repoCfg.devBranch, repoCfg.hotfixBranch ?? '', 'release'].filter(Boolean)
   )
   if (protectedBranches.has(currentBranch)) {
+    let hasDirtyEditsOnProtected = false
+    try {
+      hasDirtyEditsOnProtected =
+        exec('git', ['status', '--porcelain'], { cwd: repoRoot, env }).trim().length > 0
+    } catch {
+      hasDirtyEditsOnProtected = false
+    }
+    const rescueHint = hasDirtyEditsOnProtected
+      ? `\nYour uncommitted local changes are safe — move them onto a governed task branch in one command:\n  eggy task feat "<short-task-title>" --carry`
+      : `\nStart a governed task branch first:\n  eggy task feat "<short-task-title>"`
     throw new CliError(
-      `Refusing to run '${commandName}' directly on protected branch '${currentBranch}'. Switch to a feature/fix branch ('<type>/<slug>') first.`
+      `Refusing to run '${commandName}' directly on protected branch '${currentBranch}'. Switch to a feature/fix branch ('<type>/<slug>') first.${rescueHint}`
     )
   }
   if (currentBranch.startsWith('release/')) {
@@ -1953,16 +2650,6 @@ export async function runCommitWorkflow(
     ? { baseType: 'chore', breaking: false }
     : validateWorkBranchForPush(currentBranch, repoCfg.allowedTypes)
 
-  let validatedExplicitTitle: string | undefined
-  if (options.title !== undefined) {
-    validatedExplicitTitle = validateExplicitCommitTitle(
-      options.title,
-      branchSpec.baseType,
-      repoCfg.allowedTypes,
-      { enforceBranchPrefixMatch: enforceBranchPrefixOnExplicitTitle }
-    )
-  }
-
   let rawOriginUrl = ''
   let hasOriginRemote = false
   try {
@@ -2008,24 +2695,16 @@ export async function runCommitWorkflow(
   delete gitLocalEnv.EGGY_TOKEN
   delete gitLocalEnv.NPM_TOKEN
 
-  let resolvedAuth = options.preResolvedAuth ?? null
-  if (!resolvedAuth && !options.dryRun && hasOriginRemote) {
-    try {
-      resolvedAuth = resolveGitHubToken({ env, readGhCliToken: options.readGhCliToken })
-    } catch {
-      resolvedAuth = null
-    }
-  }
-
-  const gitNetEnv: NodeJS.ProcessEnv = resolvedAuth
-    ? {
-        ...gitLocalEnv,
-        GH_TOKEN: resolvedAuth.token,
-        GH_HOST: resolvedAuth.hostname || 'github.com',
-        GIT_TERMINAL_PROMPT: '0'
-      }
-    : gitLocalEnv
-  const credArgs = safeOriginUrl && resolvedAuth ? gitCredentialArgs(safeOriginUrl) : []
+  const validatedTargetPaths =
+    options.targetPaths && options.targetPaths.length > 0
+      ? validateAndNormalizeRepoTargetPaths({
+          repoRoot,
+          baseCwd,
+          rawPaths: options.targetPaths,
+          exec,
+          env: gitLocalEnv
+        })
+      : []
 
   let configuredEggyTitle = ''
   try {
@@ -2047,6 +2726,50 @@ export async function runCommitWorkflow(
     configuredEggyScope = ''
   }
 
+  const parsedCanonicalForEarlyScope = parseConventionalCommitHeader(
+    configuredEggyTitle || deriveCommitTitleFromBranch(currentBranch)
+  )
+  const earlyDefaultScope = options.noScope
+    ? null
+    : options.scope !== undefined && options.scope.trim()
+      ? validateScopeToken(options.scope)
+      : (configuredEggyScope ? validateScopeToken(configuredEggyScope) : null) ??
+        parsedCanonicalForEarlyScope?.scope ??
+        null
+
+  let validatedExplicitTitle: string | undefined
+  if (options.title !== undefined) {
+    validatedExplicitTitle = normalizeExplicitCommitTitleInput(
+      options.title,
+      branchSpec.baseType,
+      repoCfg.allowedTypes,
+      {
+        defaultScope: earlyDefaultScope,
+        defaultBreaking: Boolean(options.breaking) || branchSpec.breaking,
+        enforceBranchPrefixMatch: enforceBranchPrefixOnExplicitTitle
+      }
+    )
+  }
+
+  let resolvedAuth = options.preResolvedAuth ?? null
+  if (!resolvedAuth && !options.dryRun && hasOriginRemote) {
+    try {
+      resolvedAuth = resolveGitHubToken({ env, readGhCliToken: options.readGhCliToken })
+    } catch {
+      resolvedAuth = null
+    }
+  }
+
+  const gitNetEnv: NodeJS.ProcessEnv = resolvedAuth
+    ? {
+        ...gitLocalEnv,
+        GH_TOKEN: resolvedAuth.token,
+        GH_HOST: resolvedAuth.hostname || 'github.com',
+        GIT_TERMINAL_PROMPT: '0'
+      }
+    : gitLocalEnv
+  const credArgs = safeOriginUrl && resolvedAuth ? gitCredentialArgs(safeOriginUrl) : []
+
   if (options.dryRun) {
     assertNoLocalConflictsOrInProgressGitOp({
       repoRoot,
@@ -2060,7 +2783,8 @@ export async function runCommitWorkflow(
     const candidatePaths = listUncommittedCandidatePaths({
       repoRoot,
       exec,
-      env: gitLocalEnv
+      env: gitLocalEnv,
+      ...(validatedTargetPaths.length > 0 ? { scopedPaths: validatedTargetPaths } : {})
     })
     const previewEntries: StagedFileChangeEntry[] = candidatePaths.map((p) => ({
       status: 'M',
@@ -2079,6 +2803,7 @@ export async function runCommitWorkflow(
       explicitScope: options.scope,
       noScope: options.noScope,
       explicitBreaking: options.breaking,
+      forgivePlainExplicitTitle: true,
       ai: false,
       entries: previewEntries,
       allowedTypes: repoCfg.allowedTypes,
@@ -2129,13 +2854,16 @@ export async function runCommitWorkflow(
     }
   }
 
-  // Reinforce local dev/hotfix branch merge locks & activate `.githooks` on trusted repositories
+  const storedUserHint = readStoredEggyUserHint(env)
+  const effectiveActorLogin = options.preResolvedIdentity?.login || storedUserHint?.login || ''
+
+  // Reinforce local dev/hotfix branch merge locks & activate `.githooks` ONLY on trusted repositories
   let hooksActivated = false
-  if (options.preResolvedIdentity && owner) {
+  if (effectiveActorLogin && owner) {
     const hooksSetup = reinforceLocalBranchLocksAndTrustedHooks({
       repoRoot,
       repoOwner: owner,
-      actorLogin: options.preResolvedIdentity.login,
+      actorLogin: effectiveActorLogin,
       devBranch: repoCfg.devBranch,
       hotfixBranch:
         repoCfg.hotfixBranch && targetBaseBranch.startsWith(`${repoCfg.hotfixBranch}/`)
@@ -2150,7 +2878,7 @@ export async function runCommitWorkflow(
     }
   } else {
     try {
-      const configuredHooksPath = exec('git', ['config', '--get', 'core.hooksPath'], {
+      const configuredHooksPath = exec('git', ['config', '--local', '--get', 'core.hooksPath'], {
         cwd: repoRoot,
         env: gitLocalEnv
       }).trim()
@@ -2159,6 +2887,14 @@ export async function runCommitWorkflow(
       hooksActivated = false
     }
   }
+
+  const repoTrusted = isRepositoryTrustedLocally({
+    repoRoot,
+    repoOwner: owner,
+    actorLogin: effectiveActorLogin,
+    exec,
+    env: gitLocalEnv
+  })
 
   // Step 1: Fail-closed preflight check for unresolved conflicts or unfinished merge/rebase
   log('Checking local workspace for unresolved merge conflicts...')
@@ -2196,7 +2932,8 @@ export async function runCommitWorkflow(
       try {
         exec('git', [...credArgs, 'fetch', '--prune', 'origin'], {
           cwd: repoRoot,
-          env: gitNetEnv
+          env: gitNetEnv,
+          timeoutMs: requireRemoteBaseSync ? gitNetworkTimeoutMs : 12_000
         })
         fetchedRemoteOk = true
       } catch (err) {
@@ -2274,23 +3011,28 @@ export async function runCommitWorkflow(
   const preCommitCandidateFiles = listUncommittedCandidatePaths({
     repoRoot,
     exec,
-    env: gitLocalEnv
+    env: gitLocalEnv,
+    ...(validatedTargetPaths.length > 0 ? { scopedPaths: validatedTargetPaths } : {})
   })
+  let localVerifiersAlreadyRan = false
   if (!options.skipVerify) {
     runFastUncommittedFileChecks({
       repoRoot,
       candidateRelPaths: preCommitCandidateFiles,
       runDeepChecks: Boolean(options.runUncommittedChecks),
+      repoTrusted,
+      warnings,
       env: gitLocalEnv,
       log
     })
-    if (hooksActivated) {
+    if (hooksActivated && repoTrusted) {
       runLocalGovernanceVerifiers({
         repoRoot,
         env: gitLocalEnv,
         commandName,
         log
       })
+      localVerifiersAlreadyRan = true
     }
   }
 
@@ -2311,12 +3053,11 @@ export async function runCommitWorkflow(
     cwd: repoRoot,
     env: gitLocalEnv
   }).trim()
-  const preStagedList = exec('git', ['diff', '--cached', '--name-only'], {
+  const preStagedList = exec('git', ['diff', '--cached', '-z', '--name-only'], {
     cwd: repoRoot,
     env: gitLocalEnv
   })
-    .split(/\r?\n/)
-    .map((s) => s.trim())
+    .split('\0')
     .filter(Boolean)
   const preStagedFiles = new Set(preStagedList)
   const activeMergeBeforeCommit = detectInProgressGitOperation({
@@ -2324,6 +3065,22 @@ export async function runCommitWorkflow(
     exec,
     env: gitLocalEnv
   })
+
+  let existingBranchCommitSubjects: string[] = []
+  if (baseSyncRef) {
+    try {
+      existingBranchCommitSubjects = exec(
+        'git',
+        ['log', '--no-merges', '--format=%s', `${baseSyncRef}..HEAD`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    } catch {
+      existingBranchCommitSubjects = []
+    }
+  }
 
   let commitCreated = false
   let stagedEntries: StagedFileChangeEntry[] = []
@@ -2334,9 +3091,16 @@ export async function runCommitWorkflow(
   let effectiveScope: string | null = null
   let scopeOmittedAsUnrelated = false
 
-  const executeStagedCommit = async (modeLabel: 'staged' | 'all' | 'empty'): Promise<void> => {
+  const executeStagedCommit = async (
+    modeLabel: 'staged' | 'tracked' | 'paths' | 'all' | 'empty'
+  ): Promise<void> => {
+    const scopedCommitPaths = modeLabel === 'paths' ? validatedTargetPaths : undefined
     if (modeLabel === 'all') {
       exec('git', ['add', '-A'], { cwd: repoRoot, env: gitLocalEnv })
+    } else if (modeLabel === 'tracked') {
+      exec('git', ['add', '-u'], { cwd: repoRoot, env: gitLocalEnv })
+    } else if (modeLabel === 'paths' && scopedCommitPaths && scopedCommitPaths.length > 0) {
+      exec('git', ['add', '-A', '--', ...scopedCommitPaths], { cwd: repoRoot, env: gitLocalEnv })
     }
     if (modeLabel !== 'empty') {
       assertSafeStagedFilesBeforeCommit({
@@ -2344,6 +3108,7 @@ export async function runCommitWorkflow(
         exec,
         env: gitLocalEnv,
         preStagedFiles,
+        scopedPaths: scopedCommitPaths,
         commandName
       })
     }
@@ -2351,20 +3116,45 @@ export async function runCommitWorkflow(
     stagedEntries = collectStagedDiffEntries({
       repoRoot,
       exec,
-      env: gitLocalEnv
+      env: gitLocalEnv,
+      scopedPaths: scopedCommitPaths
     })
 
     if (modeLabel !== 'empty' && stagedEntries.length === 0 && activeMergeBeforeCommit !== 'merge') {
       return
     }
 
+    ensureGitAuthorIdentityBeforeCommit({
+      repoRoot,
+      exec,
+      env: gitLocalEnv,
+      commandName,
+      preResolvedIdentity: options.preResolvedIdentity,
+      storedUserHint
+    })
+
     let diffSnippet = ''
     if (options.ai && stagedEntries.length > 0) {
       try {
-        diffSnippet = exec('git', ['diff', '--cached', '--no-color', '-U2'], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
+        diffSnippet = exec(
+          'git',
+          [
+            '-c',
+            'core.quotePath=false',
+            'diff',
+            '--cached',
+            '--no-ext-diff',
+            '--no-color',
+            '-U2',
+            ...(scopedCommitPaths && scopedCommitPaths.length > 0
+              ? ['--', ...scopedCommitPaths]
+              : [])
+          ],
+          {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          }
+        )
       } catch {
         diffSnippet = ''
       }
@@ -2381,6 +3171,8 @@ export async function runCommitWorkflow(
       explicitScope: options.scope,
       noScope: options.noScope,
       explicitBreaking: options.breaking,
+      forgivePlainExplicitTitle: true,
+      existingBranchCommitSubjects,
       ai: options.ai,
       entries: stagedEntries,
       diffSnippet,
@@ -2403,6 +3195,14 @@ export async function runCommitWorkflow(
       log(
         `Committing ${stagedEntries.length} pre-staged file(s) (--staged) as '${resolvedCommitTitle}'...`
       )
+    } else if (modeLabel === 'tracked') {
+      log(
+        `Committing ${stagedEntries.length} tracked file(s) (--tracked) as '${resolvedCommitTitle}'...`
+      )
+    } else if (modeLabel === 'paths') {
+      log(
+        `Committing ${stagedEntries.length} specified file(s) as '${resolvedCommitTitle}'...`
+      )
     } else {
       log(`Staging and committing local changes as '${resolvedCommitTitle}'...`)
     }
@@ -2413,9 +3213,22 @@ export async function runCommitWorkflow(
     if (resolvedCommitDescription) {
       commitArgs.push('-m', resolvedCommitDescription)
     }
+    if (
+      modeLabel === 'paths' &&
+      scopedCommitPaths &&
+      scopedCommitPaths.length > 0 &&
+      activeMergeBeforeCommit !== 'merge'
+    ) {
+      commitArgs.push('--', ...scopedCommitPaths)
+    }
+
+    const commitSubprocessEnv: NodeJS.ProcessEnv =
+      localVerifiersAlreadyRan || options.skipVerify
+        ? { ...gitLocalEnv, EGGY_VERIFIERS_ALREADY_RAN: '1' }
+        : gitLocalEnv
 
     try {
-      exec('git', commitArgs, { cwd: repoRoot, env: gitLocalEnv })
+      exec('git', commitArgs, { cwd: repoRoot, env: commitSubprocessEnv })
       commitCreated = true
     } catch (err) {
       const errDetail = formatGitExecError(err)
@@ -2432,6 +3245,22 @@ export async function runCommitWorkflow(
     } else if (!allowZeroChangesIfAheadOfBase) {
       throw new CliError(
         `No staged changes found for '--staged' on '${currentBranch}'. Stage files with 'git add <file>' first or omit '--staged'.`
+      )
+    }
+  } else if (options.trackedOnly) {
+    if (porcelainBeforeCommit.length > 0 || (concludeActiveMergeIfClean && activeMergeBeforeCommit === 'merge')) {
+      await executeStagedCommit('tracked')
+    }
+    if (!commitCreated && !allowZeroChangesIfAheadOfBase) {
+      throw new CliError(
+        `No modified/deleted tracked files found for '--tracked' on '${currentBranch}'. Omit '--tracked' to include untracked files.`
+      )
+    }
+  } else if (validatedTargetPaths.length > 0) {
+    await executeStagedCommit('paths')
+    if (!commitCreated && !allowZeroChangesIfAheadOfBase) {
+      throw new CliError(
+        `No uncommitted changes found in specified path(s) [${validatedTargetPaths.join(', ')}] on '${currentBranch}'.`
       )
     }
   } else if (
@@ -2455,6 +3284,7 @@ export async function runCommitWorkflow(
       explicitScope: options.scope,
       noScope: options.noScope,
       explicitBreaking: options.breaking,
+      forgivePlainExplicitTitle: true,
       ai: false,
       entries: [],
       allowedTypes: repoCfg.allowedTypes,
@@ -2497,11 +3327,62 @@ export async function runCommitWorkflow(
     }
   }
 
-  const shaBeforePostCommitSync = exec('git', ['rev-parse', 'HEAD'], {
-    cwd: repoRoot,
-    env: gitLocalEnv
-  }).trim()
+  let shaBeforePostCommitSync = ''
+  try {
+    shaBeforePostCommitSync = exec('git', ['rev-parse', 'HEAD'], {
+      cwd: repoRoot,
+      env: gitLocalEnv
+    }).trim()
+  } catch {
+    shaBeforePostCommitSync = ''
+  }
   let rebasedOntoReplayedBase = false
+
+  // Protect any remaining unstaged/untracked working-tree edits (from `--staged`, `--tracked`, or `--file`) during post-commit base sync!
+  const withTemporarySyncStash = <T>(stageDesc: string, fn: () => T): T => {
+    const partialMode =
+      Boolean(options.stagedOnly) || Boolean(options.trackedOnly) || validatedTargetPaths.length > 0
+    if (!partialMode) return fn()
+    let hasRemainingDirty = false
+    try {
+      hasRemainingDirty =
+        exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: gitLocalEnv }).trim().length >
+        0
+    } catch {
+      hasRemainingDirty = false
+    }
+    if (!hasRemainingDirty) return fn()
+
+    exec('git', ['stash', 'push', '--include-untracked', '-m', 'eggy-commit-post-sync'], {
+      cwd: repoRoot,
+      env: gitLocalEnv
+    })
+    let syncSucceeded = false
+    try {
+      const res = fn()
+      syncSucceeded = true
+      return res
+    } finally {
+      if (syncSucceeded || !detectInProgressGitOperation({ repoRoot, exec, env: gitLocalEnv })) {
+        try {
+          exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
+        } catch (popErr) {
+          assertNoLocalConflictsOrInProgressGitOp({
+            repoRoot,
+            exec,
+            env: gitLocalEnv,
+            devBranch: targetBaseBranch,
+            stageLabel: `restoring unstaged changes after ${stageDesc}`,
+            commandName,
+            localChangesAlreadyCommitted: commitCreated
+          })
+          throw new CliError(
+            `Failed to restore unstaged changes after ${stageDesc}: ${formatGitExecError(popErr)}`
+          )
+        }
+      }
+    }
+  }
 
   if (!options.noSync && baseSyncSource === 'remote' && remoteBranchSha && !isCommitAncestorOfHead(remoteBranchSha)) {
     let baseIsAncestorOfRemoteBranch = false
@@ -2564,46 +3445,13 @@ export async function runCommitWorkflow(
           log(
             `'origin/${currentBranch}' was already cascade-replayed onto 'origin/${targetBaseBranch}' on GitHub with zero unpushed local commits; fast-resetting local '${currentBranch}' to preserve server-verified commits...`
           )
-          let stashedUnstagedForReset = false
-          if (options.stagedOnly) {
-            const unstagedNow = exec('git', ['status', '--porcelain'], {
+          withTemporarySyncStash(`syncing 'origin/${currentBranch}'`, () => {
+            exec('git', ['reset', '--hard', `origin/${currentBranch}`], {
               cwd: repoRoot,
               env: gitLocalEnv
-            }).trim()
-            if (unstagedNow.length > 0) {
-              exec(
-                'git',
-                ['stash', 'push', '--include-untracked', '-m', 'eggy-commit-cascade-reset'],
-                {
-                  cwd: repoRoot,
-                  env: gitLocalEnv
-                }
-              )
-              stashedUnstagedForReset = true
-            }
-          }
-          exec('git', ['reset', '--hard', `origin/${currentBranch}`], {
-            cwd: repoRoot,
-            env: gitLocalEnv
+            })
+            baseSynced = true
           })
-          baseSynced = true
-          if (stashedUnstagedForReset) {
-            try {
-              exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
-            } catch (popErr) {
-              assertNoLocalConflictsOrInProgressGitOp({
-                repoRoot,
-                exec,
-                env: gitLocalEnv,
-                devBranch: targetBaseBranch,
-                stageLabel: `restoring unstaged changes onto 'origin/${currentBranch}'`,
-                commandName
-              })
-              throw new CliError(
-                `Failed to restore unstaged changes after syncing 'origin/${currentBranch}': ${formatGitExecError(popErr)}`
-              )
-            }
-          }
           remoteBranchSha = exec('git', ['rev-parse', 'HEAD'], {
             cwd: repoRoot,
             env: gitLocalEnv
@@ -2623,30 +3471,33 @@ export async function runCommitWorkflow(
           const rebaseArgs = lastMinusSha
             ? ['rebase', '--onto', `origin/${currentBranch}`, lastMinusSha]
             : ['rebase', `origin/${currentBranch}`]
-          try {
-            exec('git', rebaseArgs, {
-              cwd: repoRoot,
-              env: gitLocalEnv
-            })
-            baseSynced = true
-          } catch (err) {
-            assertNoLocalConflictsOrInProgressGitOp({
-              repoRoot,
-              exec,
-              env: gitLocalEnv,
-              devBranch: targetBaseBranch,
-              stageLabel: `rebasing '${currentBranch}' onto cascade-replayed 'origin/${currentBranch}'`,
-              commandName
-            })
+          withTemporarySyncStash(`rebasing onto 'origin/${currentBranch}'`, () => {
             try {
-              exec('git', ['rebase', '--abort'], { cwd: repoRoot, env: gitLocalEnv })
-            } catch {
-              // Ignore if no rebase state active
+              exec('git', rebaseArgs, {
+                cwd: repoRoot,
+                env: gitLocalEnv
+              })
+              baseSynced = true
+            } catch (err) {
+              assertNoLocalConflictsOrInProgressGitOp({
+                repoRoot,
+                exec,
+                env: gitLocalEnv,
+                devBranch: targetBaseBranch,
+                stageLabel: `rebasing '${currentBranch}' onto cascade-replayed 'origin/${currentBranch}'`,
+                commandName,
+                localChangesAlreadyCommitted: commitCreated
+              })
+              try {
+                exec('git', ['rebase', '--abort'], { cwd: repoRoot, env: gitLocalEnv })
+              } catch {
+                // Ignore if no rebase state active
+              }
+              throw new CliError(
+                `Failed to rebase '${currentBranch}' onto cascade-replayed 'origin/${currentBranch}': ${formatGitExecError(err)}`
+              )
             }
-            throw new CliError(
-              `Failed to rebase '${currentBranch}' onto cascade-replayed 'origin/${currentBranch}': ${formatGitExecError(err)}`
-            )
-          }
+          })
         }
       }
     }
@@ -2671,54 +3522,60 @@ export async function runCommitWorkflow(
       log(
         `'${baseSyncRef}' was linearly replayed after a release; rebasing unique commits on '${currentBranch}' onto '${baseSyncRef}'...`
       )
-      try {
-        exec('git', ['rebase', baseSyncRef], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
-        rebasedOntoReplayedBase = true
-        baseSynced = true
-      } catch (err) {
-        assertNoLocalConflictsOrInProgressGitOp({
-          repoRoot,
-          exec,
-          env: gitLocalEnv,
-          devBranch: targetBaseBranch,
-          stageLabel: `rebasing '${currentBranch}' onto '${baseSyncRef}'`,
-          commandName
-        })
+      withTemporarySyncStash(`rebasing onto '${baseSyncRef}'`, () => {
         try {
-          exec('git', ['rebase', '--abort'], { cwd: repoRoot, env: gitLocalEnv })
-        } catch {
-          // Ignore if no rebase state active
+          exec('git', ['rebase', baseSyncRef], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+          rebasedOntoReplayedBase = true
+          baseSynced = true
+        } catch (err) {
+          assertNoLocalConflictsOrInProgressGitOp({
+            repoRoot,
+            exec,
+            env: gitLocalEnv,
+            devBranch: targetBaseBranch,
+            stageLabel: `rebasing '${currentBranch}' onto '${baseSyncRef}'`,
+            commandName,
+            localChangesAlreadyCommitted: commitCreated
+          })
+          try {
+            exec('git', ['rebase', '--abort'], { cwd: repoRoot, env: gitLocalEnv })
+          } catch {
+            // Ignore if no rebase state active
+          }
+          throw new CliError(
+            `Failed to rebase '${currentBranch}' onto linearly replayed '${baseSyncRef}': ${formatGitExecError(err)}`
+          )
         }
-        throw new CliError(
-          `Failed to rebase '${currentBranch}' onto linearly replayed '${baseSyncRef}': ${formatGitExecError(err)}`
-        )
-      }
+      })
     } else if (countCommitsBehindBase() > 0) {
       log(
         `'${baseSyncRef}' is ahead by ${stillBehindBase} commit(s); merging '${baseSyncRef}' into '${currentBranch}'...`
       )
-      try {
-        exec('git', ['merge', '--no-edit', baseSyncRef], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
-        baseSynced = true
-      } catch (err) {
-        assertNoLocalConflictsOrInProgressGitOp({
-          repoRoot,
-          exec,
-          env: gitLocalEnv,
-          devBranch: targetBaseBranch,
-          stageLabel: `merging '${baseSyncRef}' into '${currentBranch}'`,
-          commandName
-        })
-        throw new CliError(
-          `Failed to merge '${baseSyncRef}' into '${currentBranch}': ${formatGitExecError(err)}`
-        )
-      }
+      withTemporarySyncStash(`merging '${baseSyncRef}' into '${currentBranch}'`, () => {
+        try {
+          exec('git', ['merge', '--no-edit', baseSyncRef], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+          baseSynced = true
+        } catch (err) {
+          assertNoLocalConflictsOrInProgressGitOp({
+            repoRoot,
+            exec,
+            env: gitLocalEnv,
+            devBranch: targetBaseBranch,
+            stageLabel: `merging '${baseSyncRef}' into '${currentBranch}'`,
+            commandName,
+            localChangesAlreadyCommitted: commitCreated
+          })
+          throw new CliError(
+            `Failed to merge '${baseSyncRef}' into '${currentBranch}': ${formatGitExecError(err)}`
+          )
+        }
+      })
     }
   }
 
@@ -2731,24 +3588,33 @@ export async function runCommitWorkflow(
       commandName === 'eggy push'
         ? 'pre-push up-to-date verification'
         : 'post-sync verification',
-    commandName
+    commandName,
+    localChangesAlreadyCommitted: commitCreated
   })
 
-  const finalSha = exec('git', ['rev-parse', 'HEAD'], {
-    cwd: repoRoot,
-    env: gitLocalEnv
-  }).trim()
+  let finalSha = ''
+  try {
+    finalSha = exec('git', ['rev-parse', 'HEAD'], {
+      cwd: repoRoot,
+      env: gitLocalEnv
+    }).trim()
+  } catch {
+    finalSha = '0000000'
+  }
 
   // If post-commit sync merged/rebased new upstream base commits into HEAD, re-run fast checks on the newly integrated delta!
-  if (!options.skipVerify && finalSha !== shaBeforePostCommitSync) {
+  if (!options.skipVerify && shaBeforePostCommitSync && finalSha !== shaBeforePostCommitSync) {
     let integratedPaths: string[] = []
     try {
-      integratedPaths = exec('git', ['diff', '--name-only', shaBeforePostCommitSync, finalSha], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-        .split(/\r?\n/)
-        .map((s) => s.trim())
+      integratedPaths = exec(
+        'git',
+        ['diff', '-z', '--name-only', shaBeforePostCommitSync, finalSha],
+        {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        }
+      )
+        .split('\0')
         .filter(Boolean)
     } catch {
       integratedPaths = []
@@ -2757,10 +3623,12 @@ export async function runCommitWorkflow(
       repoRoot,
       candidateRelPaths: integratedPaths,
       runDeepChecks: Boolean(options.runUncommittedChecks),
+      repoTrusted,
+      warnings,
       env: gitLocalEnv,
       log
     })
-    if (hooksActivated) {
+    if (hooksActivated && repoTrusted) {
       runLocalGovernanceVerifiers({
         repoRoot,
         env: gitLocalEnv,
@@ -2795,7 +3663,7 @@ export async function runCommitWorkflow(
     aheadOfBase = commitCreated ? 1 : 0
   }
 
-  if (!commitCreated && !baseSynced && !allowZeroChangesIfAheadOfBase) {
+  if (!commitCreated && !baseSynced && !allowZeroChangesIfAheadOfBase && aheadOfBase === 0) {
     throw new CliError(
       `No uncommitted local file changes found on '${currentBranch}' to commit.`
     )

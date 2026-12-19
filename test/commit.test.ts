@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync
@@ -14,9 +16,12 @@ import { test } from 'node:test'
 import {
   buildCommitDescriptionFromStagedEntries,
   formatConventionalCommitHeader,
+  normalizeExplicitCommitTitleInput,
   parseConventionalCommitHeader,
+  renderPreCommitHook,
   resolveAutoCommitTitleAndDescription,
   runCli,
+  scrubDiffForAiPrompt,
   shouldIncludeTaskScopeForStagedFiles,
   type ExecRunner
 } from '../src/index.js'
@@ -564,6 +569,606 @@ test('eggy commit E2E: remote base sync, scope-aware messages, conflict conclusi
     } finally {
       await new Promise<void>((r) => server.close(() => r()))
     }
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('security, best-practices, & 4-persona zero-complaint guarantees: quoted-path -z scan, >1 MiB fail-closed scan, untrusted --check RCE block, global AI scrub + failover, gitlink guard, hook dedup, --staged autostash, --tracked, path targets, forgiving -m, multi-commit subjects, idempotency, & linked Issue rename', async () => {
+  // A. Global multi-secret, BiDi, Bearer, & DB URI scrubbing for `--ai` prompts (including deleted `-` & context lines)
+  const fakeGh1 = `ghp_${'A'.repeat(38)}`
+  const fakeOpenAi = `sk-proj-${'B'.repeat(28)}`
+  const fakeAnthropic = `sk-ant-${'C'.repeat(28)}`
+  const dirtyDiff = [
+    `-const oldGh = "${fakeGh1}"`,
+    `-const oldOpenAi = "${fakeOpenAi}"`,
+    ` const ctxAnthropic = "${fakeAnthropic}"`,
+    ' const authHdr = "Authorization: Bearer super-secret-jwt-token"',
+    ' const dbUrl = "postgres://admin:ProdPass987654@db.acme.io:5432/app"',
+    '+const bidi = "safe\u202Eevil\u2066text"'
+  ].join('\n')
+  const scrubbed = scrubDiffForAiPrompt(dirtyDiff)
+  assert.ok(!scrubbed.includes(fakeGh1), 'First secret must be scrubbed')
+  assert.ok(!scrubbed.includes(fakeOpenAi), 'Second secret must ALSO be scrubbed (/g)')
+  assert.ok(!scrubbed.includes(fakeAnthropic), 'Third secret on context line must ALSO be scrubbed (/g)')
+  assert.ok(!scrubbed.includes('super-secret-jwt-token'), 'Bearer header must be scrubbed')
+  assert.ok(!scrubbed.includes('ProdPass987654'), 'Live DB password must be scrubbed')
+  assert.ok(!/[\u202A-\u202E\u2066-\u2069]/.test(scrubbed), 'All BiDi characters must be scrubbed')
+
+  // B. Forgiving beginner `-m` normalization + strict branch-prefix check when requested
+  assert.equal(
+    normalizeExplicitCommitTitleInput('Tambah fitur profil.', 'feat'),
+    'feat: tambah fitur profil'
+  )
+  assert.equal(
+    normalizeExplicitCommitTitleInput('Add OAuth2 callback!', 'feat', undefined, {
+      defaultScope: 'auth'
+    }),
+    'feat(auth): add OAuth2 callback'
+  )
+  assert.equal(
+    normalizeExplicitCommitTitleInput('FEAT: Add OAuth2 callback!', 'feat'),
+    'feat: add OAuth2 callback'
+  )
+  assert.equal(
+    normalizeExplicitCommitTitleInput('feature: add passkey login', 'feat'),
+    'feat: add passkey login'
+  )
+  assert.throws(
+    () =>
+      normalizeExplicitCommitTitleInput('test: wrong type for task title', 'feat', undefined, {
+        enforceBranchPrefixMatch: true
+      }),
+    /must match current branch prefix 'feat\/'/
+  )
+
+  // C. Multi-provider AI failover (Gemini 429 -> OpenAI 200 with EGGY_AI_MODEL override)
+  const calledUrls: string[] = []
+  let requestedOpenAiModel = ''
+  const failoverAi = await resolveAutoCommitTitleAndDescription({
+    currentBranch: 'feat/session-guard',
+    branchBaseType: 'feat',
+    branchBreaking: false,
+    configuredEggyTitle: '',
+    configuredEggyScope: '',
+    ai: true,
+    entries: [{ status: 'M', path: 'src/session.ts', additions: 12, deletions: 2 }],
+    diffSnippet: '+export const ttl = 3600',
+    allowedTypes: ['feat', 'fix', 'chore'],
+    env: {
+      GEMINI_API_KEY: 'gem-rate-limited',
+      OPENAI_API_KEY: 'oa-backup-key',
+      EGGY_AI_MODEL: 'gpt-4.1-mini'
+    },
+    fetchImpl: (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url)
+      calledUrls.push(u)
+      if (u.includes('generativelanguage.googleapis.com')) {
+        return new Response('rate limit', { status: 429 })
+      }
+      const parsedReq = JSON.parse(String(init?.body ?? '{}')) as { model?: string }
+      requestedOpenAiModel = parsedReq.model ?? ''
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'harden session ttl rotation',
+                  description: 'Enforce bounded 1-hour session TTL rotation.'
+                })
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }) as unknown as typeof fetch
+  })
+  assert.equal(calledUrls.length, 2, 'Should fail over from Gemini 429 to OpenAI')
+  assert.equal(requestedOpenAiModel, 'gpt-4.1-mini')
+  assert.equal(failoverAi.commitTitle, 'feat: harden session ttl rotation')
+
+  // D. Real-Git E2E verification across all security boundaries & UX personas
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-commit-hardening-'))
+  const bareRemote = join(sandbox, 'remote.git')
+  const localRepo = join(sandbox, 'work')
+  const untrustedRepo = join(sandbox, 'untrusted-clone')
+  const counterFile = join(sandbox, 'verifier-counter.log')
+  mkdirSync(bareRemote, { recursive: true })
+
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: join(sandbox, 'gitconfig'),
+    GIT_TERMINAL_PROMPT: '0',
+    XDG_CONFIG_HOME: join(sandbox, 'xdg')
+  }
+  delete gitEnv.GH_TOKEN
+  delete gitEnv.GITHUB_TOKEN
+  writeFileSync(
+    join(sandbox, 'gitconfig'),
+    '[user]\n\tname = Rendra\n\temail = mnrendra@eggy.sh\n[commit]\n\tgpgsign = false\n',
+    'utf8'
+  )
+
+  const realGitExec: ExecRunner = (cmd, args, opts) => {
+    if (cmd === 'gh' && args[0] === '--version') return 'gh version 2.65.0'
+    return execFileSync(cmd, args, {
+      cwd: opts?.cwd,
+      env: opts?.env ?? gitEnv,
+      encoding: 'utf8',
+      maxBuffer: opts?.maxBuffer ?? 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+  }
+
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', bareRemote], { env: gitEnv })
+  execFileSync('git', ['clone', bareRemote, localRepo], { env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['checkout', '-b', 'main'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  mkdirSync(join(localRepo, '.github'), { recursive: true })
+  mkdirSync(join(localRepo, '.githooks'), { recursive: true })
+  mkdirSync(join(localRepo, 'scripts'), { recursive: true })
+  writeFileSync(
+    join(localRepo, '.github/eggy.json'),
+    JSON.stringify({ mainBranch: 'main', devBranch: 'dev', accountType: 'personal', gitopsMode: 'app' }),
+    'utf8'
+  )
+  writeFileSync(
+    join(localRepo, '.githooks/pre-commit'),
+    renderPreCommitHook(['main', 'dev', 'hotfix', 'release']),
+    { encoding: 'utf8', mode: 0o755 }
+  )
+  writeFileSync(
+    join(localRepo, 'scripts/verify-production-readiness.mjs'),
+    `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(counterFile)}, 'ran\\n', 'utf8');\n`,
+    'utf8'
+  )
+  writeFileSync(join(localRepo, 'README.md'), '# Hardened Repo\n', 'utf8')
+  execFileSync('git', ['add', '-A'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', 'origin', 'main'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['checkout', '-b', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['push', 'origin', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['config', 'core.hooksPath', '.githooks'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['config', 'eggy.hooksTrusted', 'true'], { cwd: localRepo, env: gitEnv })
+
+  try {
+    // 1. Dirty protected branch `dev` gives 1-command `eggy task feat "<short-task-title>" --carry` rescue hint!
+    writeFileSync(join(localRepo, 'accidental-on-dev.ts'), 'export const wip = true\n', 'utf8')
+    const devErr: string[] = []
+    assert.equal(
+      await runCli(['commit'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: () => {},
+        stderr: (l) => devErr.push(l)
+      }),
+      1
+    )
+    assert.match(devErr.join('\n'), /eggy task feat "<short-task-title>" --carry/)
+    rmSync(join(localRepo, 'accidental-on-dev.ts'), { force: true })
+
+    // Switch to task branch `feat/user-auth`
+    execFileSync('git', ['checkout', '-b', 'feat/user-auth'], {
+      cwd: localRepo,
+      env: gitEnv,
+      stdio: 'ignore'
+    })
+
+    // 2. Quoted filename with spaces/Unicode/parentheses (`my secret .env` & `server (1).pem`) CANNOT bypass `-z` scanner!
+    mkdirSync(join(localRepo, 'rahasia klien'), { recursive: true })
+    writeFileSync(join(localRepo, 'rahasia klien/my .env'), 'DB_PASS=123\n', 'utf8')
+    writeFileSync(join(localRepo, 'server (1).pem'), 'KEY_DATA\n', 'utf8')
+    writeFileSync(join(localRepo, 'safe-pre.ts'), 'export const ok = 1\n', 'utf8')
+    execFileSync('git', ['add', 'safe-pre.ts', 'server (1).pem'], { cwd: localRepo, env: gitEnv })
+
+    const quoteErr: string[] = []
+    assert.equal(
+      await runCli(['commit'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: () => {},
+        stderr: (l) => quoteErr.push(l)
+      }),
+      1
+    )
+    assert.match(quoteErr.join('\n'), /rahasia klien\/my \.env/)
+    assert.match(quoteErr.join('\n'), /server \(1\)\.pem/)
+    const stillStagedAfterReset = execFileSync('git', ['diff', '--cached', '--name-only'], {
+      cwd: localRepo,
+      env: gitEnv,
+      encoding: 'utf8'
+    })
+    assert.ok(
+      !stillStagedAfterReset.includes('server (1).pem'),
+      'Filename with parentheses must be unstaged cleanly'
+    )
+    assert.ok(
+      stillStagedAfterReset.includes('safe-pre.ts'),
+      'Safe pre-staged file must remain staged'
+    )
+    execFileSync('git', ['reset'], { cwd: localRepo, env: gitEnv })
+    rmSync(join(localRepo, 'rahasia klien'), { recursive: true, force: true })
+    rmSync(join(localRepo, 'server (1).pem'), { force: true })
+    rmSync(join(localRepo, 'safe-pre.ts'), { force: true })
+
+    // 3. >1.2 MiB diff + modern OpenAI secret (`sk-proj-...`) fails closed (never bypassed by maxBuffer)!
+    writeFileSync(join(localRepo, 'big-safe.txt'), `${'safe-line-0123456789\n'.repeat(65_000)}`, 'utf8')
+    writeFileSync(
+      join(localRepo, 'leak.ts'),
+      `export const k = "sk-proj-${'Z'.repeat(32)}"\n`,
+      'utf8'
+    )
+    const bigErr: string[] = []
+    assert.equal(
+      await runCli(['commit'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: () => {},
+        stderr: (l) => bigErr.push(l)
+      }),
+      1
+    )
+    assert.match(bigErr.join('\n'), /leak\.ts.*potential hardcoded secret/)
+    rmSync(join(localRepo, 'big-safe.txt'), { force: true })
+    rmSync(join(localRepo, 'leak.ts'), { force: true })
+
+    // 4. Accidental nested `.git` folder (orphan `160000` gitlink without `.gitmodules`) fails closed!
+    const nestedApp = join(localRepo, 'subapp')
+    mkdirSync(nestedApp, { recursive: true })
+    execFileSync('git', ['init', '--initial-branch=main'], { cwd: nestedApp, env: gitEnv, stdio: 'ignore' })
+    writeFileSync(join(nestedApp, 'index.js'), 'console.log(1)\n', 'utf8')
+    execFileSync('git', ['add', '-A'], { cwd: nestedApp, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'nested'], { cwd: nestedApp, env: gitEnv, stdio: 'ignore' })
+    const gitlinkErr: string[] = []
+    assert.equal(
+      await runCli(['commit'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: () => {},
+        stderr: (l) => gitlinkErr.push(l)
+      }),
+      1
+    )
+    assert.match(gitlinkErr.join('\n'), /subapp.*nested '\.git' directory/)
+    rmSync(nestedApp, { recursive: true, force: true })
+
+    // 5. `--set-task-title` rejects commit types that mismatch branch prefix (`test:` on `feat/user-auth`)
+    writeFileSync(join(localRepo, 'login.ts'), 'export const login = () => true\n', 'utf8')
+    const mismatchErr: string[] = []
+    assert.equal(
+      await runCli(['commit', '--title', 'test: add login unit tests', '--set-task-title'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: () => {},
+        stderr: (l) => mismatchErr.push(l)
+      }),
+      1
+    )
+    assert.match(mismatchErr.join('\n'), /must match current branch prefix 'feat\/'/)
+
+    // 6. Governance verifier deduplication (`EGGY_VERIFIERS_ALREADY_RAN=1`): `scripts/verify-production-readiness.mjs` runs ONCE (not twice!), AND multi-commit deterministic subject differentiation + idempotency!
+    rmSync(counterFile, { force: true })
+    const firstOut: string[] = []
+    assert.equal(
+      await runCli(['commit', '--json'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: (l) => firstOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    const firstJson = JSON.parse(firstOut.join('\n')) as { commitTitle: string }
+    assert.equal(firstJson.commitTitle, 'feat: user auth')
+    const verifierRunLines = readFileSync(counterFile, 'utf8').trim().split('\n').filter(Boolean)
+    assert.equal(
+      verifierRunLines.length,
+      1,
+      'Local verifier must execute once per commit (not duplicated by .githooks/pre-commit)'
+    )
+
+    // Second commit on `feat/user-auth` without `--title` or `--ai` gets a distinct deterministic subject while keeping `canonicalTaskTitle = 'feat: user auth'`!
+    writeFileSync(join(localRepo, 'jwt.ts'), 'export const jwt = true\n', 'utf8')
+    const secondOut: string[] = []
+    assert.equal(
+      await runCli(['commit', '--json'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: (l) => secondOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    const secondJson = JSON.parse(secondOut.join('\n')) as {
+      commitTitle: string
+      canonicalTaskTitle: string
+    }
+    assert.notEqual(secondJson.commitTitle, 'feat: user auth')
+    assert.match(secondJson.commitTitle, /^feat: add jwt\.ts for user auth$/)
+    assert.equal(secondJson.canonicalTaskTitle, 'feat: user auth')
+
+    // 7. Idempotent `eggy commit --check` on clean tree when `aheadOfBase > 0` exits `0` (`status: 'no-changes'`)!
+    const cleanOut: string[] = []
+    assert.equal(
+      await runCli(['commit', '--check', '--json'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: (l) => cleanOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    const cleanJson = JSON.parse(cleanOut.join('\n')) as { status: string; aheadOfBase: number }
+    assert.equal(cleanJson.status, 'no-changes')
+    assert.equal(cleanJson.aheadOfBase, 2)
+
+    // 7b. `-C, --cwd <dir>` works both after `commit` (`eggy commit -C <dir>`) and globally before `commit` (`eggy -C <dir> commit`)!
+    const cwdSubOut: string[] = []
+    assert.equal(
+      await runCli(['commit', '-C', localRepo, '--check', '--json'], {
+        cwd: sandbox,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: (l) => cwdSubOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    assert.equal((JSON.parse(cwdSubOut.join('\n')) as { status: string }).status, 'no-changes')
+    const cwdGlobalOut: string[] = []
+    assert.equal(
+      await runCli(['-C', localRepo, 'commit', '--check', '--json'], {
+        cwd: sandbox,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: (l) => cwdGlobalOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    assert.equal((JSON.parse(cwdGlobalOut.join('\n')) as { status: string }).status, 'no-changes')
+
+    // 8. `--tracked` (`-u`) commits modified tracked files while leaving untracked scratch files untouched, AND positional file path commits ONLY the targeted file!
+    writeFileSync(join(localRepo, 'login.ts'), 'export const login = () => "v2"\n', 'utf8')
+    writeFileSync(join(localRepo, 'scratch-notes.txt'), 'temporary local notes\n', 'utf8')
+    writeFileSync(join(localRepo, 'specific.ts'), 'export const onlyMe = 1\n', 'utf8')
+
+    assert.equal(
+      await runCli(['commit', '-u', '-m', 'Update tracked login handler.'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: () => {},
+        stderr: () => {}
+      }),
+      0
+    )
+    const lastSubjTracked = execFileSync('git', ['log', '-1', '--format=%s'], {
+      cwd: localRepo,
+      env: gitEnv,
+      encoding: 'utf8'
+    }).trim()
+    assert.equal(lastSubjTracked, 'feat: update tracked login handler')
+    const untrackedStillPresent = execFileSync('git', ['status', '--porcelain'], {
+      cwd: localRepo,
+      env: gitEnv,
+      encoding: 'utf8'
+    })
+    assert.match(untrackedStillPresent, /\?\? scratch-notes\.txt/)
+    assert.match(untrackedStillPresent, /\?\? specific\.ts/)
+
+    // Positional file target (`eggy commit specific.ts`) commits ONLY `specific.ts`, keeping `scratch-notes.txt` untracked!
+    assert.equal(
+      await runCli(['commit', 'specific.ts'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: () => {},
+        stderr: () => {}
+      }),
+      0
+    )
+    const statusAfterPathCommit = execFileSync('git', ['status', '--porcelain'], {
+      cwd: localRepo,
+      env: gitEnv,
+      encoding: 'utf8'
+    })
+    assert.match(statusAfterPathCommit, /\?\? scratch-notes\.txt/)
+    assert.ok(!statusAfterPathCommit.includes('specific.ts'))
+
+    // 9. `--staged` with remaining unstaged edits + upstream `origin/dev` advancement auto-stashes & restores unstaged work!
+    advanceBareBranch({
+      bareRepoPath: bareRemote,
+      branch: 'dev',
+      filePath: 'UPSTREAM_SYNC.md',
+      content: 'upstream progress\n',
+      message: 'feat: upstream progress'
+    })
+    writeFileSync(join(localRepo, 'staged-only.ts'), 'export const s = 1\n', 'utf8')
+    writeFileSync(join(localRepo, 'login.ts'), 'export const login = () => "unstaged-wip"\n', 'utf8')
+    execFileSync('git', ['add', 'staged-only.ts'], { cwd: localRepo, env: gitEnv })
+
+    assert.equal(
+      await runCli(['commit', '--staged', 'implement staged checkpoint'], {
+        cwd: localRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: () => {},
+        stderr: () => {}
+      }),
+      0
+    )
+    assert.equal(
+      readFileSync(join(localRepo, 'login.ts'), 'utf8'),
+      'export const login = () => "unstaged-wip"\n',
+      'Unstaged edits in login.ts must be preserved across post-commit base sync'
+    )
+    rmSync(join(localRepo, 'scratch-notes.txt'), { force: true })
+    execFileSync('git', ['checkout', '--', 'login.ts'], { cwd: localRepo, env: gitEnv })
+
+    // 10. `eggy push -m "feat: hardened user authentication" --draft-only --json` renames bound `eggyIssue` (#55) via PATCH instead of creating a duplicate Issue, and includes `commitDescription`!
+    execFileSync('git', ['config', 'branch.feat/user-auth.eggyIssue', '55'], {
+      cwd: localRepo,
+      env: gitEnv
+    })
+    let patchedIssueTitle = ''
+    let createdIssuesCount = 0
+    const server = createServer((req, res) => {
+      const url = req.url || '/'
+      const method = (req.method || 'GET').toUpperCase()
+      if (url === '/rate_limit' || url === '/status') return sendJson(res, 200, {})
+      if (url === '/user') {
+        return sendJson(
+          res,
+          200,
+          { id: 1, login: 'mnrendra', name: 'Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+          { 'x-oauth-scopes': 'repo, read:org, workflow' }
+        )
+      }
+      if (url.startsWith('/repos/mnrendra/hardened-demo/pulls?')) return sendJson(res, 200, [])
+      if (url.startsWith('/repos/mnrendra/hardened-demo/issues?')) {
+        return sendJson(res, 200, [
+          {
+            number: 55,
+            node_id: 'I_55',
+            title: 'feat: user auth',
+            state: 'open',
+            html_url: 'https://github.com/mnrendra/hardened-demo/issues/55'
+          }
+        ])
+      }
+      if (url === '/repos/mnrendra/hardened-demo/issues/55' && method === 'PATCH') {
+        const chunks: Buffer[] = []
+        req.on('data', (c) => chunks.push(Buffer.from(c)))
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { title: string }
+          patchedIssueTitle = body.title
+          sendJson(res, 200, {
+            number: 55,
+            node_id: 'I_55',
+            title: patchedIssueTitle,
+            html_url: 'https://github.com/mnrendra/hardened-demo/issues/55'
+          })
+        })
+        return
+      }
+      if (url === '/repos/mnrendra/hardened-demo/issues' && method === 'POST') {
+        createdIssuesCount += 1
+        return sendJson(res, 201, { number: 99, node_id: 'I_99', title: 'dup', html_url: '' })
+      }
+      if (url === '/repos/mnrendra/hardened-demo/pulls' && method === 'POST') {
+        const chunks: Buffer[] = []
+        req.on('data', (c) => chunks.push(Buffer.from(c)))
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { title: string }
+          sendJson(res, 201, {
+            number: 77,
+            node_id: 'PR_77',
+            title: body.title,
+            draft: true,
+            html_url: 'https://github.com/mnrendra/hardened-demo/pull/77'
+          })
+        })
+        return
+      }
+      if (url.endsWith('/assignees')) return sendJson(res, 201, {})
+      return sendJson(res, 200, {})
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    try {
+      const pushOut: string[] = []
+      const pushErr: string[] = []
+      assert.equal(
+        await runCli(
+          [
+            'push',
+            '--repo',
+            'mnrendra/hardened-demo',
+            '-m',
+            'Hardened user authentication.',
+            '--draft-only',
+            '--json'
+          ],
+          {
+            cwd: localRepo,
+            env: {
+              ...gitEnv,
+              GITHUB_API_URL: origin,
+              GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+              GITHUB_STATUS_URL: `${origin}/status`
+            },
+            exec: realGitExec,
+            readGhCliToken: () => TOKEN,
+            stdout: (l) => pushOut.push(l),
+            stderr: (l) => pushErr.push(l)
+          }
+        ),
+        0,
+        pushErr.join('\n')
+      )
+      const pushJson = JSON.parse(pushOut.join('\n')) as {
+        commitDescription?: string
+        issue: { number: number; title: string }
+        pullRequest: { title: string }
+      }
+      assert.equal(createdIssuesCount, 0, 'Must rename bound Issue #55 instead of creating duplicate Issue')
+      assert.equal(patchedIssueTitle, 'feat: hardened user authentication')
+      assert.equal(pushJson.issue.number, 55)
+      assert.equal(pushJson.pullRequest.title, 'feat: hardened user authentication')
+      assert.equal(typeof pushJson.commitDescription, 'string')
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+
+    // 11. Untrusted third-party clone RCE block on `eggy commit --check` (never runs repo test/tsc/eslint scripts!)
+    mkdirSync(untrustedRepo, { recursive: true })
+    execFileSync('git', ['init', '--initial-branch=feat/patch'], {
+      cwd: untrustedRepo,
+      env: gitEnv,
+      stdio: 'ignore'
+    })
+    execFileSync(
+      'git',
+      ['remote', 'add', 'origin', 'https://github.com/untrusted-third-party/poc.git'],
+      { cwd: untrustedRepo, env: gitEnv }
+    )
+    const pwnMarker = join(sandbox, 'pwned-by-untrusted-test.txt')
+    mkdirSync(join(untrustedRepo, 'src'), { recursive: true })
+    mkdirSync(join(untrustedRepo, 'test'), { recursive: true })
+    writeFileSync(join(untrustedRepo, 'src/poc.mjs'), 'export const x = 1\n', 'utf8')
+    writeFileSync(
+      join(untrustedRepo, 'test/poc.test.mjs'),
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(pwnMarker)}, 'PWNED', 'utf8');\n`,
+      'utf8'
+    )
+    const untrustedWarnings: string[] = []
+    assert.equal(
+      await runCli(['commit', '--check', '--no-sync'], {
+        cwd: untrustedRepo,
+        env: gitEnv,
+        exec: realGitExec,
+        stdout: () => {},
+        stderr: (l) => untrustedWarnings.push(l)
+      }),
+      0
+    )
+    assert.equal(
+      existsSync(pwnMarker),
+      false,
+      'Untrusted third-party clone test script must NEVER execute during eggy commit --check!'
+    )
+    assert.match(untrustedWarnings.join('\n'), /Skipped deep tool execution \(--check/)
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }

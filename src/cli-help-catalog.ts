@@ -83,6 +83,7 @@ Lifecycle Quick-Start:
   eggy create my-app  ->  eggy task feat "user login"  ->  eggy commit  ->  eggy push  ->  eggy release  ->  eggy production
 
 Global Options:
+  -C, --cwd <dir>            Run as if started in <dir> (like 'git -C <dir>')
   -h, --help                 Show help
   -v, --version              Show CLI version
 `
@@ -295,43 +296,50 @@ Examples:
 `
 
 export const COMMIT_HELP = `Usage:
-  eggy commit [options]
+  eggy commit [options] ["<summary>" | <file>...]
 
 Description:
   Governed local staging, remote-first base-branch sync, fast uncommitted file
-  verification, secret/BiDi/symlink protection, and automatic Eggy Conventional
-  Commit + code-change description generation (without pushing):
+  verification, secret/BiDi/symlink/gitlink protection, and automatic Eggy
+  Conventional Commit + code-change description generation (without pushing):
     1. Rejects detached HEAD or direct commits on protected branches (<main-branch>,
-       <dev-branch>, release/*, hotfix/*) and verifies '<type>/<slug>' branch governance.
+       <dev-branch>, release/*, hotfix/*) with a 1-command '--carry' rescue hint,
+       and verifies '<type>/<slug>' branch governance.
     2. Syncs latest base branch first — prioritizing remote 'origin/<base-branch>'
        (falling back to local '<base-branch>' when offline) — and fails closed on
        unresolved Git conflict markers ('<<<<<<< / ======= / >>>>>>>').
-    3. Runs fast incremental checks on uncommitted files (JSON/JS/TS syntax, optional
-       '--check' incremental ESLint + targeted unit tests) and local governance verifiers.
-    4. Stages changes ('git add -A' or '--staged'), scans staged paths/content for
-       secrets, 50 MiB limits, symlink escapes, and Trojan Source BiDi characters,
+    3. Runs fast incremental checks on uncommitted files (JSON/JS AST syntax, plus
+       trust-gated cross-platform '--check' TypeScript/ESLint/targeted unit tests)
+       and local governance verifiers without redundant pre-commit hook re-runs.
+    4. Stages changes ('git add -A', '--staged', '--tracked', or specific '<file>...'
+       paths), scans NUL-delimited staged paths/content for secrets, 50 MiB limits,
+       symlink escapes, orphan nested '.git' gitlinks, and Trojan Source BiDi chars,
        and commits using Eggy's commit convention ('<type>[(<scope>)]: <summary>' —
-       inheriting task scope when relevant or omitting unrelated scope; following
-       branch name when run without AI) plus an auto-generated code-change description.
+       inheriting task scope when relevant or omitting unrelated scope; auto-prefixing
+       plain '-m' summaries; differentiating consecutive branch commits) plus an
+       auto-generated code-change description.
 
 Options:
-  -t, --title <type: summary>  Explicit Conventional Commit header ('<type>[(<scope>)]: <summary>')
-  -m, --message <header>       Alias for --title
+  -t, --title <summary>        Explicit Conventional Commit header or plain summary (auto-prefixed with branch type)
+  -m, --message <summary>      Alias for --title
   -d, --desc <text>            Explicit multi-line commit body description (default: auto-summarized from staged diff)
       --description <text>     Alias for --desc
   -s, --scope <scope-name>     Explicit Conventional Commit scope override
       --no-scope               Omit Conventional Commit scope even when task branch has a scope
   -b, --breaking               Mark commit as a Conventional Commits 1.0.0 breaking change ('!' + BREAKING CHANGE footer)
-      --ai                     Synthesize commit summary & description from scrubbed staged diff when AI API key is set (falls back to branch convention)
+      --ai                     Synthesize commit summary & description via configured AI provider (with multi-key failover & global secret redaction)
       --staged                 Commit only pre-staged Git index files instead of running 'git add -A'
-      --check                  Run incremental ESLint & targeted unit tests on uncommitted files before committing
+  -u, --tracked                Stage & commit only modified/deleted tracked files ('git add -u'), leaving untracked files untouched
+  -f, --file <path>            Stage & commit only the specified repository file/path (repeatable)
+      --check                  Run incremental TypeScript, ESLint, & targeted unit tests on uncommitted files before committing
       --skip-verify            Skip fast local governance & syntax verifier checks before committing
       --no-sync                Skip fetching/merging latest base branch before committing
       --allow-empty            Allow creating an empty checkpoint commit when no files changed
-      --set-task-title         Persist explicit --title as the branch's canonical PR/Squash task title
+      --set-task-title         Persist explicit --title as the branch's canonical PR/Squash task title (must match branch '<type>/')
       --base <name>            Target base branch override (auto-detected from branch.<name>.eggyBase or dev)
       --hotfix                 Target the configured hotfix branch (requires a 'fix/<slug>' work branch)
       --dev-branch <name>      Target integration branch override (default: from .github/eggy.json or dev)
+  -C, --cwd <dir>              Run as if started in <dir> (like 'git -C <dir>')
       --repo <owner/repo>      Explicit GitHub repository override (default: inferred from origin)
       --dry-run                Preview resolved commit title, auto-generated description, scope decision, & files without committing
   -y, --yes                    Non-interactive flag (accepted for CI/script parity)
@@ -341,8 +349,10 @@ Options:
 Examples:
   eggy commit
   eggy commit --check
+  eggy commit -m "implement passkey session rotation"
+  eggy commit --tracked --check
+  eggy commit src/auth/pkce.ts test/auth.test.ts
   eggy commit --staged --desc "Refactor OAuth PKCE verifier and add replay unit tests"
-  eggy commit --title "feat: implement preset token registry"
   eggy commit --dry-run
 `
 
@@ -354,43 +364,55 @@ Description:
   Squash & Merge into dev, and local/remote branch cleanup:
     1. Executes 'eggy commit' first — failing closed on unresolved conflicts,
        syncing latest 'origin/<dev-branch>', running fast governance verifiers,
-       guarding against secrets/BiDi/symlinks, and committing local changes with
-       Eggy Conventional Commit header + code-change description (or keeping
+       guarding against secrets/BiDi/symlinks/gitlinks, and committing local changes
+       with Eggy Conventional Commit header + code-change description (or keeping
        existing ahead commits when working tree is already clean).
-    2. Pushes the up-to-date branch to origin, resolves or auto-creates a matching
-       Issue (PR Title = First Commit Title = Issue Title), opens/updates a Draft PR
-       targeting <dev-branch>, and assigns the committing user.
-    4. Waits while Draft for CI & Codecov checks; stops with an actionable report
-       if tests fail so you can fix locally and re-run 'eggy push'.
-    5. Promotes Draft PR to Ready for Review and requests CodeRabbit review; stops
+    2. Pushes the up-to-date branch to origin, resolves/updates or auto-creates a
+       matching Issue (PR Title = First Commit Title = Issue Title), opens/updates a
+       Draft PR targeting <dev-branch>, and assigns the committing user.
+    3. Waits while Draft for CI & Codecov checks with live progress heartbeats; stops
+       with an actionable report if tests fail so you can fix locally and re-run 'eggy push'.
+    4. Promotes Draft PR to Ready for Review and requests CodeRabbit review; stops
        with file/line findings if changes are requested or review threads remain open.
-    6. Squash-merges into <dev-branch>, deletes the merged remote branch, checks out
+    5. Squash-merges into <dev-branch>, deletes the merged remote branch, checks out
        <dev-branch> locally, runs 'git fetch --all --prune', safely deletes stale local
        branches (preserving any with unmerged commits), and pulls latest <dev-branch>.
 
 Options:
+  -C, --cwd <dir>              Run as if started in <dir> (like 'git -C <dir>')
   --repo <owner/repo>          Explicit GitHub repository override (default: inferred from origin)
   --base <name>                Target base branch override (e.g. dev or hotfix; auto-detected from branch.<name>.eggyBase)
   --hotfix                     Target the configured hotfix branch (requires a 'fix/<slug>' work branch)
   --dev-branch <name>          Target integration branch override (default: from .github/eggy.json or dev)
-  -t, --title <type: summary>  Override Conventional Commit / Issue / PR / Squash title for current branch
-  --staged                     Commit only pre-staged Git index files instead of staging all working-tree changes
-  --skip-verify                Skip fast local governance verifier scripts (scripts/verify-*.mjs) before pushing
-  --next <type/slug>           Automatically check out a fresh local work branch after squash-merging
-  --draft-only                 Commit, push, and open/update Draft PR without waiting for checks or merging
-  --ready-only                 Gate CI/Codecov & CodeRabbit and mark Ready for Review without auto-merging (ideal for org human review)
-  --async                      Commit, push, open/update Draft PR, and return immediately while Eggy Cloud Auto-Merge completes in background
-  --dry-run                    Validate branch governance, local conflicts, and planned PR/Squash title without committing or calling network APIs
-  --[no-]create-issue          Auto-create matching Issue when none exists (default: true)
-  --wait-timeout-ms <ms>       Max wait time per CI/review gate in milliseconds (default: 900000)
-  --poll-interval-ms <ms>      Polling interval in milliseconds (default: 5000)
-  --timeout-ms <ms>            Per-request HTTP timeout in milliseconds (default: 15000)
+  -t, --title <summary>        Override Conventional Commit / Issue / PR / Squash title for current branch
+  -m, --message <summary>      Alias for --title
+  -d, --desc <text>            Explicit multi-line commit body description when committing local changes
+      --description <text>     Alias for --desc
+  -s, --scope <scope-name>     Explicit Conventional Commit scope override
+      --no-scope               Omit Conventional Commit scope
+  -b, --breaking               Mark commit/PR as a Conventional Commits 1.0.0 breaking change ('!')
+      --ai                     Synthesize commit summary & description from scrubbed staged diff when AI API key is set
+      --staged                 Commit only pre-staged Git index files instead of staging all working-tree changes
+  -u, --tracked                Commit only modified/deleted tracked files ('git add -u'), leaving untracked files untouched
+  -f, --file <path>            Commit only the specified repository file/path (repeatable)
+      --check                  Run incremental TypeScript, ESLint, & targeted unit tests on uncommitted files before pushing
+      --skip-verify            Skip fast local governance verifier scripts (scripts/verify-*.mjs) before pushing
+      --next <type/slug>       Automatically check out a fresh local work branch after squash-merging
+      --draft-only             Commit, push, and open/update Draft PR without waiting for checks or merging
+      --ready-only             Gate CI/Codecov & CodeRabbit and mark Ready for Review without auto-merging (ideal for org human review)
+      --async                  Commit, push, open/update Draft PR, and return immediately while Eggy Cloud Auto-Merge completes in background
+      --dry-run                Validate branch governance, local conflicts, and planned PR/Squash title without committing or calling network APIs
+      --[no-]create-issue      Auto-create matching Issue when none exists (default: true)
+      --wait-timeout-ms <ms>   Max wait time per CI/review gate in milliseconds (default: 900000)
+      --poll-interval-ms <ms>  Polling interval in milliseconds (default: 5000)
+      --timeout-ms <ms>        Per-request HTTP timeout in milliseconds (default: 15000)
   -y, --yes                    Non-interactive flag (accepted for CI/script parity)
-  --json                       Output structured JSON result
+      --json                   Output structured JSON result
   -h, --help                   Show this help message
 
 Examples:
   eggy push
+  eggy push --check
   eggy push --async
   eggy push --staged --ready-only
   eggy push --dry-run

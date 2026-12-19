@@ -212,7 +212,7 @@ import {
   runStatusWorkflow,
   runSyncWorkflow
 } from './commands/ops.js'
-import { runCommitWorkflow } from './commands/commit.js'
+import { parseConventionalCommitHeader, runCommitWorkflow } from './commands/commit.js'
 import { loadRepoEggyPushConfig, runPushWorkflow } from './commands/push.js'
 import {
   runProductionWorkflow,
@@ -306,12 +306,39 @@ export interface CliIo {
   openBrowserImpl?: (url: string) => boolean
 }
 
-export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<number> {
-  const stdout = io?.stdout ?? ((line: string) => console.log(line))
-  const stderr = io?.stderr ?? ((line: string) => console.error(line))
-  const env = io?.env ?? process.env
+export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise<number> {
+  const stdout = rawIo?.stdout ?? ((line: string) => console.log(line))
+  const stderr = rawIo?.stderr ?? ((line: string) => console.error(line))
+  const env = rawIo?.env ?? process.env
 
   try {
+    let argv = rawArgv
+    let io = rawIo
+    while (argv.length > 0) {
+      const head = argv[0]!
+      if (head === '-C' || head === '--cwd') {
+        const nextDir = argv[1]
+        if (!nextDir || !nextDir.trim()) {
+          throw new CliError(`Option '${head}' requires a directory path (e.g. 'eggy -C ./my-repo commit').`)
+        }
+        const resolvedDir = resolve(io?.cwd ?? process.cwd(), nextDir.trim())
+        io = { ...(io ?? {}), cwd: resolvedDir }
+        argv = argv.slice(2)
+        continue
+      }
+      if (head.startsWith('--cwd=')) {
+        const eqDir = head.slice('--cwd='.length).trim()
+        if (!eqDir) {
+          throw new CliError("Option '--cwd' requires a directory path (e.g. 'eggy --cwd=./my-repo commit').")
+        }
+        const resolvedDir = resolve(io?.cwd ?? process.cwd(), eqDir)
+        io = { ...(io ?? {}), cwd: resolvedDir }
+        argv = argv.slice(1)
+        continue
+      }
+      break
+    }
+
     if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help') {
       stdout(ROOT_HELP.trimEnd())
       return 0
@@ -713,7 +740,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
@@ -2697,6 +2728,7 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           allowPositionals: true,
           strict: true,
           options: {
+            cwd: { type: 'string', short: 'C' },
             repo: { type: 'string' },
             base: { type: 'string' },
             hotfix: { type: 'boolean' },
@@ -2710,6 +2742,8 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
             breaking: { type: 'boolean', short: 'b' },
             ai: { type: 'boolean' },
             staged: { type: 'boolean' },
+            tracked: { type: 'boolean', short: 'u' },
+            file: { type: 'string', short: 'f', multiple: true },
             check: { type: 'boolean' },
             'skip-verify': { type: 'boolean' },
             'no-sync': { type: 'boolean' },
@@ -2727,11 +2761,6 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
       }
 
       const { values, positionals } = parsed
-      if (positionals.length > 0) {
-        throw new CliError(
-          `Unexpected positional argument '${positionals[0]}' on 'eggy commit'. Use '--title "<type>: <summary>"' and '--desc "<description>"' instead.`
-        )
-      }
       if (values.title !== undefined && values.message !== undefined) {
         throw new CliError('Specify at most one of --title (-t) or --message (-m).')
       }
@@ -2748,19 +2777,61 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
         throw new CliError('Cannot combine --check with --skip-verify.')
       }
 
-      const explicitTitle =
+      let explicitTitle =
         (values.title as string | undefined) ?? (values.message as string | undefined)
       const explicitDesc =
         (values.desc as string | undefined) ?? (values.description as string | undefined)
+      const explicitFileFlags = Array.isArray(values.file) ? (values.file as string[]) : []
+      const targetPaths: string[] = [...explicitFileFlags]
+
+      const effectiveCommitCwd =
+        typeof values.cwd === 'string' && values.cwd.trim()
+          ? resolve(io?.cwd ?? process.cwd(), values.cwd.trim())
+          : io?.cwd
+
+      if (positionals.length > 0) {
+        const commitCwd = resolve(effectiveCommitCwd ?? process.cwd())
+        const singlePos = positionals.length === 1 ? positionals[0]!.trim() : ''
+        const looksLikeCommitMessage =
+          positionals.length === 1 &&
+          explicitTitle === undefined &&
+          explicitFileFlags.length === 0 &&
+          Boolean(singlePos) &&
+          !existsSync(resolve(commitCwd, singlePos)) &&
+          (parseConventionalCommitHeader(singlePos) !== null ||
+            /^[A-Za-z][A-Za-z0-9-]{0,31}(?:\([^)]+\))?!?:\s+\S/.test(singlePos) ||
+            singlePos.includes(' '))
+
+        if (looksLikeCommitMessage) {
+          explicitTitle = singlePos
+        } else {
+          targetPaths.push(...positionals)
+        }
+      }
+
+      if (
+        [
+          Boolean(values.staged),
+          Boolean(values.tracked),
+          targetPaths.length > 0,
+          Boolean(values['allow-empty'])
+        ].filter(Boolean).length > 1
+      ) {
+        throw new CliError(
+          'Specify at most one of --staged, --tracked (-u), explicit file paths (--file), or --allow-empty.'
+        )
+      }
 
       const result = await runCommitWorkflow({
-        cwd: io?.cwd,
+        cwd: effectiveCommitCwd,
         repo: values.repo as string | undefined,
         baseBranch: values.base as string | undefined,
         hotfix: Boolean(values.hotfix),
         devBranch: values['dev-branch'] as string | undefined,
         dryRun: Boolean(values['dry-run']),
         stagedOnly: Boolean(values.staged),
+        trackedOnly: Boolean(values.tracked),
+        ...(targetPaths.length > 0 ? { targetPaths } : {}),
         skipVerify: Boolean(values['skip-verify']),
         runUncommittedChecks: Boolean(values.check),
         noSync: Boolean(values['no-sync']),
@@ -2825,6 +2896,10 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
         stdout(
           `✅ Committed on '${stripControlChars(result.featureBranch)}' (${stripControlChars(result.commitSha.slice(0, 7))}) — local only, not pushed!`
         )
+      } else if (result.aheadOfBase > 0) {
+        stdout(
+          `✅ Workspace on '${stripControlChars(result.featureBranch)}' is clean and synced with '${stripControlChars(result.baseBranch)}' (${stripControlChars(result.commitSha.slice(0, 7))}) — ${result.aheadOfBase} local commit(s) ready (not pushed).`
+        )
       } else {
         stdout(
           `✅ Synced '${stripControlChars(result.featureBranch)}' with '${stripControlChars(result.baseBranch)}' (${stripControlChars(result.commitSha.slice(0, 7))}) — no new local file changes to commit.`
@@ -2875,7 +2950,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
@@ -2892,18 +2971,23 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           allowPositionals: true,
           strict: true,
           options: {
+            cwd: { type: 'string', short: 'C' },
             repo: { type: 'string' },
             base: { type: 'string' },
             hotfix: { type: 'boolean' },
             'dev-branch': { type: 'string' },
             title: { type: 'string', short: 't' },
+            message: { type: 'string', short: 'm' },
             desc: { type: 'string', short: 'd' },
             description: { type: 'string' },
             scope: { type: 'string', short: 's' },
             'no-scope': { type: 'boolean' },
+            breaking: { type: 'boolean', short: 'b' },
             ai: { type: 'boolean' },
             check: { type: 'boolean' },
             staged: { type: 'boolean' },
+            tracked: { type: 'boolean', short: 'u' },
+            file: { type: 'string', short: 'f', multiple: true },
             'skip-verify': { type: 'boolean' },
             next: { type: 'string' },
             'draft-only': { type: 'boolean' },
@@ -2927,6 +3011,27 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
       const { values, positionals } = parsed
       if (positionals.length > 0) {
         throw new CliError(`Unexpected extra argument '${positionals[0]}'.`)
+      }
+      if (values.title !== undefined && values.message !== undefined) {
+        throw new CliError('Specify at most one of --title (-t) or --message (-m).')
+      }
+      if (values.desc !== undefined && values.description !== undefined) {
+        throw new CliError('Specify at most one of --desc (-d) or --description.')
+      }
+      if (values.scope !== undefined && values['no-scope']) {
+        throw new CliError('Cannot combine --scope with --no-scope.')
+      }
+      if (values.check && values['skip-verify']) {
+        throw new CliError('Cannot combine --check with --skip-verify.')
+      }
+      const pushFileFlags = Array.isArray(values.file) ? (values.file as string[]) : []
+      if (
+        [Boolean(values.staged), Boolean(values.tracked), pushFileFlags.length > 0].filter(Boolean)
+          .length > 1
+      ) {
+        throw new CliError(
+          'Specify at most one of --staged, --tracked (-u), or explicit --file (-f) paths.'
+        )
       }
       if (values['create-issue'] && values['no-create-issue']) {
         throw new CliError('Cannot specify both --create-issue and --no-create-issue.')
@@ -2964,8 +3069,13 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
       const isInteractiveTty =
         io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
 
+      const effectivePushCwd =
+        typeof values.cwd === 'string' && values.cwd.trim()
+          ? resolve(io?.cwd ?? process.cwd(), values.cwd.trim())
+          : io?.cwd
+
       const result = await runPushWorkflow({
-        cwd: io?.cwd,
+        cwd: effectivePushCwd,
         repo: values.repo as string | undefined,
         baseBranch: values.base as string | undefined,
         hotfix: Boolean(values.hotfix),
@@ -2974,13 +3084,16 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
         asyncMode: Boolean(values.async),
         dryRun: Boolean(values['dry-run']),
         stagedOnly: Boolean(values.staged),
+        trackedOnly: Boolean(values.tracked),
+        ...(pushFileFlags.length > 0 ? { targetPaths: pushFileFlags } : {}),
         skipVerify: Boolean(values['skip-verify']),
         runUncommittedChecks: Boolean(values.check),
-        title: values.title as string | undefined,
+        title: (values.title as string | undefined) ?? (values.message as string | undefined),
         description:
           (values.desc as string | undefined) ?? (values.description as string | undefined),
         scope: values.scope as string | undefined,
         noScope: Boolean(values['no-scope']),
+        breaking: Boolean(values.breaking),
         ai: Boolean(values.ai),
         fetchImpl: io?.fetchImpl,
         nextBranch: values.next as string | undefined,
@@ -3180,7 +3293,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
@@ -3502,7 +3619,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
@@ -3743,7 +3864,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
@@ -4521,7 +4646,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(

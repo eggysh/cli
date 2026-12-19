@@ -10,18 +10,31 @@ export type HashAlgorithm = 'sha-1' | 'sha-256'
 export type ExecRunner = (
   file: string,
   args: string[],
-  options?: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; timeoutMs?: number }
+  options?: {
+    cwd?: string
+    env?: NodeJS.ProcessEnv
+    input?: string
+    timeoutMs?: number
+    maxBuffer?: number
+  }
 ) => string
 
 export function defaultExecRunner(
   file: string,
   args: string[],
-  options?: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; timeoutMs?: number }
+  options?: {
+    cwd?: string
+    env?: NodeJS.ProcessEnv
+    input?: string
+    timeoutMs?: number
+    maxBuffer?: number
+  }
 ): string {
   return execFileSync(file, args, {
     cwd: options?.cwd,
     env: options?.env ?? process.env,
     encoding: 'utf8',
+    maxBuffer: options?.maxBuffer ?? 64 * 1024 * 1024,
     ...(options?.input !== undefined
       ? { input: options.input, stdio: ['pipe', 'pipe', 'pipe'] as const }
       : { stdio: ['ignore', 'pipe', 'pipe'] as const }),
@@ -637,6 +650,52 @@ export function listRepositoryBranches(options: {
   return { localBranches, remoteBranches, currentBranch }
 }
 
+function readLocalGitConfig(
+  exec: ExecRunner,
+  cwd: string,
+  key: string,
+  env?: NodeJS.ProcessEnv
+): string {
+  try {
+    return exec('git', ['config', '--local', '--get', key], { cwd, env }).trim()
+  } catch {
+    return readGitConfig(exec, cwd, key, env)
+  }
+}
+
+export function isRepositoryTrustedLocally(options: {
+  repoRoot: string
+  repoOwner?: string
+  actorLogin?: string
+  exec?: ExecRunner
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  const exec = options.exec ?? defaultExecRunner
+  const { repoRoot, env } = options
+  const hooksTrustedFlag = readLocalGitConfig(exec, repoRoot, 'eggy.hooksTrusted', env).toLowerCase()
+  if (hooksTrustedFlag === 'false') {
+    return false
+  }
+  const currentHooksPath = readLocalGitConfig(exec, repoRoot, 'core.hooksPath', env)
+  if (
+    hooksTrustedFlag === 'true' ||
+    currentHooksPath === '.githooks' ||
+    currentHooksPath === './.githooks'
+  ) {
+    return true
+  }
+  const cleanOwner = (options.repoOwner ?? '').trim().toLowerCase()
+  const cleanActor = (options.actorLogin ?? '').trim().toLowerCase()
+  if (cleanOwner && cleanActor && cleanOwner === cleanActor) {
+    return true
+  }
+  // Purely local repository without a remote third-party GitHub owner is owned by the local workstation user
+  if (!cleanOwner) {
+    return true
+  }
+  return false
+}
+
 /**
  * Safely reinforce local integration-branch merge locks (`branch.<locked>.mergeOptions = --no-ff`
  * and `rebase = true`) and ONLY auto-enable `core.hooksPath = .githooks` when the repository is
@@ -684,20 +743,18 @@ export function reinforceLocalBranchLocksAndTrustedHooks(options: {
     return { hooksActivated: false, untrustedHooksWarning: null }
   }
 
-  const currentHooksPath = readGitConfig(exec, repoRoot, 'core.hooksPath', env)
-  const hooksTrustedFlag = readGitConfig(exec, repoRoot, 'eggy.hooksTrusted', env).toLowerCase()
-  const isOwnerMatch =
-    Boolean(options.repoOwner.trim()) &&
-    options.repoOwner.trim().toLowerCase() === options.actorLogin.trim().toLowerCase()
+  const trusted = isRepositoryTrustedLocally({
+    repoRoot,
+    repoOwner: options.repoOwner,
+    actorLogin: options.actorLogin,
+    exec,
+    env
+  })
 
-  if (
-    currentHooksPath === '.githooks' ||
-    currentHooksPath === './.githooks' ||
-    hooksTrustedFlag === 'true' ||
-    isOwnerMatch
-  ) {
+  if (trusted) {
     try {
       exec('git', ['config', 'core.hooksPath', '.githooks'], { cwd: repoRoot, env })
+      exec('git', ['config', 'eggy.hooksTrusted', 'true'], { cwd: repoRoot, env })
       hooksActivated = true
     } catch {
       hooksActivated = false
