@@ -1400,7 +1400,10 @@ trim_trailing_whitespace = false
       codeownersLines.push(`/action.yml @${owner}`)
     }
     if (hasGitHubApp) {
-      codeownersLines.push(`/app-manifest.json @${owner}`)
+      codeownersLines.push(
+        `/app-manifest.json @${owner}`,
+        `/github-apps/ @${owner}`
+      )
     }
   }
   const codeowners = `${codeownersLines.join('\n')}\n`

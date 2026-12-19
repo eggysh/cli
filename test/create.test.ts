@@ -2064,3 +2064,50 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
   assert.match(npmYaml, /GH_PKG_TOKEN: \$\{\{ secrets\.GITHUB_TOKEN \}\}/)
   assert.match(npmYaml, /NPM_CONFIG_USERCONFIG="\$GHPKG_NPMRC" npm publish/)
 })
+
+test('github-app scaffolding emits 5-stage GitHub App manifests (1 Public + 4 Private) & provisioner', async () => {
+  const { existsSync, mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { writeRunnableProjectFiles } = await import('../src/scaffolds/runnable-project.js')
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'eggy-cli-ghapp-'))
+  try {
+    writeRunnableProjectFiles({
+      localPath: tempDir,
+      projectType: 'github-app',
+      owner: 'acme',
+      repoName: 'acme-bot',
+      description: '5-stage GitHub App bot',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      domains: {
+        production: 'bot.acme.dev',
+        hotfix: 'hot.bot.acme.dev',
+        staging: 'stg.bot.acme.dev',
+        development: 'dev.bot.acme.dev',
+      },
+    })
+
+    assert.equal(existsSync(join(tempDir, 'app-manifest.json')), true)
+    assert.equal(existsSync(join(tempDir, 'scripts/provision-github-apps.mjs')), true)
+    for (const [stage, expectedPublic] of [
+      ['prod', true],
+      ['hot', false],
+      ['stg', false],
+      ['dev', false],
+      ['local', false],
+    ] as const) {
+      const manifestPath = join(tempDir, `github-apps/app-manifest.${stage}.json`)
+      assert.equal(existsSync(manifestPath), true, `Missing ${stage} manifest`)
+      const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as { public: boolean }
+      assert.equal(parsed.public, expectedPublic)
+    }
+    const pkg = JSON.parse(readFileSync(join(tempDir, 'package.json'), 'utf8')) as {
+      scripts: Record<string, string>
+    }
+    assert.equal(pkg.scripts['github-apps:provision'], 'node scripts/provision-github-apps.mjs')
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+})
