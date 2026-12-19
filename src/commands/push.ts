@@ -1110,8 +1110,17 @@ export async function runPushWorkflow(
     for (const raw of allCheckRuns) {
       const name = typeof raw.name === 'string' ? raw.name.trim() : ''
       if (!name) continue
+      const candidateId = typeof raw.id === 'number' ? raw.id : undefined
+      const existing = latestByName.get(name)
+      if (
+        existing?.id !== undefined &&
+        candidateId !== undefined &&
+        candidateId < existing.id
+      ) {
+        continue
+      }
       latestByName.set(name, {
-        id: typeof raw.id === 'number' ? raw.id : undefined,
+        id: candidateId,
         name,
         status: typeof raw.status === 'string' ? raw.status : 'queued',
         conclusion: typeof raw.conclusion === 'string' ? raw.conclusion : null,
@@ -1220,8 +1229,10 @@ export async function runPushWorkflow(
     let pollCount = 0
     let emptyCheckPolls = 0
     let missingRequiredPolls = 0
+    let cancelledGracePolls = 0
     const maxEmptyCheckPolls = pollIntervalMs >= 1_000 ? 8 : 2
     const maxMissingRequiredPolls = pollIntervalMs >= 1_000 ? 12 : 2
+    const maxCancelledGracePolls = pollIntervalMs >= 1_000 ? 6 : 2
 
     while (true) {
       pollCount += 1
@@ -1239,8 +1250,17 @@ export async function runPushWorkflow(
         )
       }
       if (snap.failures.length > 0) {
-        const enrichedFailures = await enrichCheckFailuresWithAnnotations(snap.failures)
-        return { outcome: 'failed', failures: enrichedFailures }
+        const onlyCancelled = snap.failures.every(
+          (f) => f.conclusion.toLowerCase() === 'cancelled'
+        )
+        if (onlyCancelled && cancelledGracePolls < maxCancelledGracePolls) {
+          cancelledGracePolls += 1
+        } else {
+          const enrichedFailures = await enrichCheckFailuresWithAnnotations(snap.failures)
+          return { outcome: 'failed', failures: enrichedFailures }
+        }
+      } else {
+        cancelledGracePolls = 0
       }
 
       const missingRequired = repoCfg.expectedRequiredChecks.filter(
