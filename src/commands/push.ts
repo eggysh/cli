@@ -787,7 +787,9 @@ export async function runPushWorkflow(
       [
         '## Summary',
         '',
-        `Track implementation and delivery for branch \`${currentBranch}\` (\`${firstCommitTitle}\`).`
+        `Track implementation and delivery for branch \`${currentBranch}\` (\`${firstCommitTitle}\`).`,
+        '',
+        `<!-- eggy-existing-branch: ${currentBranch} -->`
       ].join('\n')
     )
     issueAutoCreated = true
@@ -2148,6 +2150,30 @@ export async function runPushWorkflow(
     })
   } catch {
     // Expected 99% of the time on GitHub where REST DELETE above already removed the ref
+  }
+
+  // Clean up any empty orphan `<branch>-<issueNumber>` branch created by older remote issue hooks
+  if (matchedIssue && matchedIssue.number >= 1) {
+    const orphanBranch = `${currentBranch}-${matchedIssue.number}`
+    if (!protectedBranches.has(orphanBranch)) {
+      try {
+        const orphanRefRes = await client.request<{ object?: { sha?: unknown } }>(
+          `${repoPath}/git/ref/heads/${encodeRefPath(orphanBranch)}`
+        )
+        if (orphanRefRes.ok && typeof orphanRefRes.data?.object?.sha === 'string') {
+          const cmpRes = await client.request<{ ahead_by?: unknown }>(
+            `${repoPath}/compare/${encodeURIComponent(targetBaseBranch)}...${encodeURIComponent(orphanBranch)}`
+          )
+          if (cmpRes.ok && cmpRes.data?.ahead_by === 0) {
+            await client.request(`${repoPath}/git/refs/heads/${encodeRefPath(orphanBranch)}`, {
+              method: 'DELETE'
+            })
+          }
+        }
+      } catch {
+        // Best-effort non-fatal orphan branch cleanup
+      }
+    }
   }
 
   // Step 13: Local workspace sync (`checkout dev`, `fetch --all --prune`, safe stale-branch cleanup, `pull origin dev`)

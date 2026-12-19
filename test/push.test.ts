@@ -2419,3 +2419,140 @@ test('eggy push enriches CodeQL failure annotations & category and prints clicka
     rmSync(sb, { recursive: true, force: true })
   }
 })
+
+test('eggy push embeds <!-- eggy-existing-branch --> in auto-created issues and prunes empty orphan <branch>-<issue> remote refs', async () => {
+  const sb = mkdtempSync(join(tmpdir(), 'eggy-push-orphan-'))
+  const localGitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Eggy Test',
+    GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+    GIT_COMMITTER_NAME: 'Eggy Test',
+    GIT_COMMITTER_EMAIL: 'test@eggy.sh'
+  }
+  try {
+    const bare = join(sb, 'bare.git')
+    execFileSync('git', ['init', '--bare', bare], { env: localGitEnv })
+    const seed = join(sb, 'seed')
+    execFileSync('git', ['init', '-b', 'dev', seed], { env: localGitEnv })
+    writeFileSync(join(seed, 'README.md'), '# Seed\n', 'utf8')
+    execFileSync('git', ['add', 'README.md'], { cwd: seed, env: localGitEnv })
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: seed, env: localGitEnv })
+    execFileSync('git', ['push', bare, 'dev:refs/heads/dev'], { cwd: seed, env: localGitEnv })
+
+    const work = join(sb, 'work')
+    execFileSync('git', ['clone', '--branch', 'dev', bare, work], { env: localGitEnv })
+    execFileSync('git', ['checkout', '-b', 'chore/orphan-check'], { cwd: work, env: localGitEnv })
+    writeFileSync(join(work, 'note.txt'), 'ok\n', 'utf8')
+
+    let createdIssueBody = ''
+    const deletedPaths: string[] = []
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const path = url.pathname
+      let raw = ''
+      req.on('data', (c) => {
+        raw += c
+      })
+      req.on('end', () => {
+        const body = raw ? JSON.parse(raw) : null
+        if (path === '/rate_limit' || path === '/status') return sendJson(res, 200, {})
+        if (path === '/user') {
+          return sendJson(
+            res,
+            200,
+            { id: 1, node_id: 'U_1', login: 'mnrendra', type: 'User' },
+            { 'x-oauth-scopes': 'repo, read:org, workflow' }
+          )
+        }
+        if (path === '/repos/mnrendra/orphan-repo/issues' && req.method === 'GET') {
+          return sendJson(res, 200, [])
+        }
+        if (path === '/repos/mnrendra/orphan-repo/issues' && req.method === 'POST') {
+          createdIssueBody = String(body?.body ?? '')
+          return sendJson(res, 201, {
+            number: 19,
+            node_id: 'I_19',
+            title: 'chore: orphan check',
+            html_url: 'https://github.com/mnrendra/orphan-repo/issues/19'
+          })
+        }
+        if (path === '/repos/mnrendra/orphan-repo/pulls' && req.method === 'GET') {
+          return sendJson(res, 200, [])
+        }
+        if (path === '/repos/mnrendra/orphan-repo/pulls' && req.method === 'POST') {
+          return sendJson(res, 201, {
+            number: 20,
+            node_id: 'PR_20',
+            title: 'chore: orphan check',
+            html_url: 'https://github.com/mnrendra/orphan-repo/pull/20',
+            draft: true
+          })
+        }
+        if (path === '/repos/mnrendra/orphan-repo/pulls/20' && req.method === 'GET') {
+          return sendJson(res, 200, { number: 20, state: 'open', merged: false, merge_commit_sha: null })
+        }
+        if (path.endsWith('/check-runs') && req.method === 'GET') {
+          return sendJson(res, 200, {
+            total_count: 2,
+            check_runs: [
+              { id: 1, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+              { id: 2, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }
+            ]
+          })
+        }
+        if (path.endsWith('/status') && req.method === 'GET') {
+          return sendJson(res, 200, { state: 'success', statuses: [] })
+        }
+        if (path === '/graphql' && req.method === 'POST') {
+          return sendJson(res, 200, {
+            data: {
+              markPullRequestReadyForReview: { pullRequest: { isDraft: false } },
+              repository: { pullRequest: { reviewThreads: { nodes: [] } } }
+            }
+          })
+        }
+        if (path === '/repos/mnrendra/orphan-repo/pulls/20/merge' && req.method === 'PUT') {
+          return sendJson(res, 200, { merged: true, sha: 'feedface1234567' })
+        }
+        if (path.startsWith('/repos/mnrendra/orphan-repo/git/ref/heads/') && req.method === 'GET') {
+          return sendJson(res, 200, { ref: 'refs/heads/chore/orphan-check-19', object: { sha: 'dead0001' } })
+        }
+        if (path.startsWith('/repos/mnrendra/orphan-repo/compare/')) {
+          return sendJson(res, 200, { ahead_by: 0 })
+        }
+        if (path.startsWith('/repos/mnrendra/orphan-repo/git/refs/heads/') && req.method === 'DELETE') {
+          deletedPaths.push(path)
+          return sendJson(res, 204, {})
+        }
+        return sendJson(res, 200, {})
+      })
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    try {
+      const result = await runPushWorkflow({
+        cwd: work,
+        repo: 'mnrendra/orphan-repo',
+        pollIntervalMs: 30,
+        waitTimeoutMs: 5_000,
+        env: {
+          ...localGitEnv,
+          GITHUB_API_URL: origin,
+          GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+          GITHUB_STATUS_URL: `${origin}/status`
+        },
+        readGhCliToken: () => TOKEN
+      })
+      assert.equal(result.status, 'merged')
+      assert.match(createdIssueBody, /<!-- eggy-existing-branch: chore\/orphan-check -->/)
+      assert.equal(
+        deletedPaths.some((p) => p.endsWith('/chore/orphan-check-19')),
+        true
+      )
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  } finally {
+    rmSync(sb, { recursive: true, force: true })
+  }
+})
