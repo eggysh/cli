@@ -52,6 +52,7 @@ export const RESERVED_CLI_COMMANDS = new Set([
   'clone',
   'init',
   'task',
+  'commit',
   'push',
   'status',
   'sync',
@@ -1615,6 +1616,12 @@ export async function runTaskWorkflow(
       cwd: repoRoot,
       env: gitLocalEnv
     })
+    if (taskSpec.scope) {
+      exec('git', ['config', `branch.${taskSpec.branchName}.eggyScope`, taskSpec.scope], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+    }
   } catch (err) {
     throw new CliError(
       `Failed to check out '${taskSpec.branchName}' locally: ${formatGitExecError(err)}`

@@ -15,6 +15,7 @@ import {
 import {
   buildDefaultMarketplaceIconSvg,
   buildDesktopDownloadRouteTsContent,
+  buildFiveStageGitHubAppManifests,
   buildFourStageDesktopReleaseWorkflowYaml,
   buildFourStageDockerPublishWorkflowYaml,
   buildFourStageGitHubMarketplaceReleaseWorkflowYaml,
@@ -24,6 +25,7 @@ import {
   buildGitHubActionStarterTestMjs,
   buildGitHubActionYaml,
   buildGitHubAppManifestJson,
+  buildGitHubAppProvisionScriptMjs,
   buildGitHubAppStarterServerMjs,
   buildGitHubAppStarterTestMjs,
   buildGitHubMarketplaceGuideMd,
@@ -3851,6 +3853,31 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       options.domains?.production
         ? `https://${options.domains.production}`
         : `https://${npmRepo}.vercel.app`
+    const appHotUrl =
+      options.domains?.hotfix
+        ? `https://${options.domains.hotfix}`
+        : `https://hot-${npmRepo}.vercel.app`
+    const appStgUrl =
+      options.domains?.staging
+        ? `https://${options.domains.staging}`
+        : `https://stg-${npmRepo}.vercel.app`
+    const appDevUrl =
+      options.domains?.development
+        ? `https://${options.domains.development}`
+        : `https://dev-${npmRepo}.vercel.app`
+    const fiveStageSpecs = buildFiveStageGitHubAppManifests({
+      repoName,
+      description: options.description,
+      stageUrls: {
+        prod: appPublicUrl,
+        hot: appHotUrl,
+        stg: appStgUrl,
+        dev: appDevUrl,
+        local: 'http://localhost:3000',
+      },
+      permissionPreset: dist.githubMarketplace.appPermissionPreset,
+      webhookEvents: dist.githubMarketplace.appWebhookEvents,
+    })
     const appPkgJson = {
       name: `@${npmOwner}/${npmRepo}`,
       version: '0.0.1',
@@ -3861,7 +3888,15 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       engines: { node: '>=24.0.0' },
       packageManager: 'pnpm@10.30.0',
       exports: { '.': './src/github-app.mjs' },
-      files: ['app-manifest.json', 'src', 'api', 'assets', 'MARKETPLACE.md'],
+      files: [
+        'app-manifest.json',
+        'github-apps',
+        'scripts/provision-github-apps.mjs',
+        'src',
+        'api',
+        'assets',
+        'MARKETPLACE.md',
+      ],
       repository: {
         type: 'git',
         url: `git+${repoUrl}.git`
@@ -3875,6 +3910,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       scripts: {
         dev: 'node --watch src/github-app.mjs',
         start: 'node src/github-app.mjs',
+        'github-apps:provision': 'node scripts/provision-github-apps.mjs',
         check: 'node --check src/github-app.mjs && node scripts/verify-marketplace-readiness.mjs',
         build: 'node --check src/github-app.mjs && node scripts/verify-marketplace-readiness.mjs',
         test: 'node --test test/github-app.test.mjs && node scripts/verify-marketplace-readiness.mjs'
@@ -3891,6 +3927,11 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
           permissionPreset: dist.githubMarketplace.appPermissionPreset,
           webhookEvents: dist.githubMarketplace.appWebhookEvents
         })
+      ],
+      ...fiveStageSpecs.map((spec): [string, string] => [spec.manifestPath, spec.manifestJson]),
+      [
+        'scripts/provision-github-apps.mjs',
+        buildGitHubAppProvisionScriptMjs({ defaultRepoName: repoName })
       ],
       ['src/github-app.mjs', buildGitHubAppStarterServerMjs({ repoName, owner })],
       [
@@ -7050,6 +7091,19 @@ fn main() {
       )
     }
     if (shouldIncludeGitHubAppLayer) {
+      const fiveStageSpecs = buildFiveStageGitHubAppManifests({
+        repoName,
+        description: options.description,
+        stageUrls: {
+          prod: prodOrigin,
+          hot: options.domains?.hotfix ? `https://${options.domains.hotfix}` : prodOrigin,
+          stg: options.domains?.staging ? `https://${options.domains.staging}` : prodOrigin,
+          dev: options.domains?.development ? `https://${options.domains.development}` : prodOrigin,
+          local: 'http://localhost:3000',
+        },
+        permissionPreset: dist.githubMarketplace.appPermissionPreset,
+        webhookEvents: dist.githubMarketplace.appWebhookEvents,
+      })
       allFiles.push(
         [
           'app-manifest.json',
@@ -7060,6 +7114,11 @@ fn main() {
             permissionPreset: dist.githubMarketplace.appPermissionPreset,
             webhookEvents: dist.githubMarketplace.appWebhookEvents
           })
+        ],
+        ...fiveStageSpecs.map((spec): [string, string] => [spec.manifestPath, spec.manifestJson]),
+        [
+          'scripts/provision-github-apps.mjs',
+          buildGitHubAppProvisionScriptMjs({ defaultRepoName: repoName })
         ],
         ['src/github-app.mjs', buildGitHubAppStarterServerMjs({ repoName, owner })],
         ['test/github-app.test.mjs', buildGitHubAppStarterTestMjs({ repoName })]

@@ -127,6 +127,7 @@ import {
   decodeEggyCreatePresetToken,
   DESKTOP_ONLY_CLI_WARNING_TEXT,
   encodeEggyCreatePresetToken,
+  resolveEggyCreatePresetTokenAsync,
   isValidAppleTeamId,
   isValidDockerImageNamespace,
   isValidIosAppStoreNumericId,
@@ -211,6 +212,7 @@ import {
   runStatusWorkflow,
   runSyncWorkflow
 } from './commands/ops.js'
+import { parseConventionalCommitHeader, runCommitWorkflow } from './commands/commit.js'
 import { loadRepoEggyPushConfig, runPushWorkflow } from './commands/push.js'
 import {
   runProductionWorkflow,
@@ -255,6 +257,7 @@ import {
   CLI_COMMAND_CATALOG,
   CLONE_HELP,
   collectVersionDiagnostics,
+  COMMIT_HELP,
   COOLIFY_HELP,
   CREATE_HELP,
   DAEMON_HELP,
@@ -303,12 +306,39 @@ export interface CliIo {
   openBrowserImpl?: (url: string) => boolean
 }
 
-export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<number> {
-  const stdout = io?.stdout ?? ((line: string) => console.log(line))
-  const stderr = io?.stderr ?? ((line: string) => console.error(line))
-  const env = io?.env ?? process.env
+export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise<number> {
+  const stdout = rawIo?.stdout ?? ((line: string) => console.log(line))
+  const stderr = rawIo?.stderr ?? ((line: string) => console.error(line))
+  const env = rawIo?.env ?? process.env
 
   try {
+    let argv = rawArgv
+    let io = rawIo
+    while (argv.length > 0) {
+      const head = argv[0]!
+      if (head === '-C' || head === '--cwd') {
+        const nextDir = argv[1]
+        if (!nextDir || !nextDir.trim()) {
+          throw new CliError(`Option '${head}' requires a directory path (e.g. 'eggy -C ./my-repo commit').`)
+        }
+        const resolvedDir = resolve(io?.cwd ?? process.cwd(), nextDir.trim())
+        io = { ...(io ?? {}), cwd: resolvedDir }
+        argv = argv.slice(2)
+        continue
+      }
+      if (head.startsWith('--cwd=')) {
+        const eqDir = head.slice('--cwd='.length).trim()
+        if (!eqDir) {
+          throw new CliError("Option '--cwd' requires a directory path (e.g. 'eggy --cwd=./my-repo commit').")
+        }
+        const resolvedDir = resolve(io?.cwd ?? process.cwd(), eqDir)
+        io = { ...(io ?? {}), cwd: resolvedDir }
+        argv = argv.slice(1)
+        continue
+      }
+      break
+    }
+
     if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help') {
       stdout(ROOT_HELP.trimEnd())
       return 0
@@ -710,7 +740,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
@@ -1069,7 +1103,12 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
         (values['eggy-preset'] as string | undefined) ??
         (values.preset as string | undefined)
       const decodedEggyPreset = rawEggyPresetToken?.trim()
-        ? decodeEggyCreatePresetToken(rawEggyPresetToken.trim())
+        ? await resolveEggyCreatePresetTokenAsync(rawEggyPresetToken.trim(), {
+            brokerUrl:
+              typeof values['broker-url'] === 'string'
+                ? values['broker-url']
+                : process.env.EGGY_PLATFORM_URL,
+          })
         : null
 
       const rawProjectTypeStr =
@@ -2646,6 +2685,249 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
       }
     }
 
+    if (argv[0] === 'commit') {
+      const rest = argv.slice(1)
+      if (rest.includes('-h') || rest.includes('--help')) {
+        stdout(COMMIT_HELP.trimEnd())
+        return 0
+      }
+
+      for (const arg of rest) {
+        if (arg === '--password' || arg.startsWith('--password=')) {
+          throw new CliError(
+            "Flag '--password' is strictly forbidden for security (exposes credentials in process tables)."
+          )
+        }
+        for (const forbiddenSecretFlag of [
+          '--tailscale-auth-key',
+          '--coolify-token',
+          '--coolify-api-token',
+          '--cloudflare-tunnel-token',
+          '--cloudflare-api-token',
+          '--resend-api-key',
+          '--npm-token',
+          '--expo-token',
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
+        ]) {
+          if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
+            throw new CliError(
+              `Flag '${forbiddenSecretFlag}' is strictly forbidden on the command line (exposes secrets in process tables and shell history). Pass API keys via environment variables instead.`
+            )
+          }
+        }
+      }
+
+      let parsed: ReturnType<typeof parseArgs>
+      try {
+        parsed = parseArgs({
+          args: rest,
+          allowPositionals: true,
+          strict: true,
+          options: {
+            cwd: { type: 'string', short: 'C' },
+            repo: { type: 'string' },
+            base: { type: 'string' },
+            hotfix: { type: 'boolean' },
+            'dev-branch': { type: 'string' },
+            title: { type: 'string', short: 't' },
+            message: { type: 'string', short: 'm' },
+            desc: { type: 'string', short: 'd' },
+            description: { type: 'string' },
+            scope: { type: 'string', short: 's' },
+            'no-scope': { type: 'boolean' },
+            breaking: { type: 'boolean', short: 'b' },
+            ai: { type: 'boolean' },
+            staged: { type: 'boolean' },
+            tracked: { type: 'boolean', short: 'u' },
+            file: { type: 'string', short: 'f', multiple: true },
+            check: { type: 'boolean' },
+            'skip-verify': { type: 'boolean' },
+            'no-sync': { type: 'boolean' },
+            'allow-empty': { type: 'boolean' },
+            'set-task-title': { type: 'boolean' },
+            'dry-run': { type: 'boolean' },
+            'timeout-ms': { type: 'string' },
+            yes: { type: 'boolean', short: 'y' },
+            json: { type: 'boolean' },
+            help: { type: 'boolean', short: 'h' }
+          }
+        })
+      } catch (err) {
+        throw new CliError(err instanceof Error ? err.message : String(err))
+      }
+
+      const { values, positionals } = parsed
+      if (values.title !== undefined && values.message !== undefined) {
+        throw new CliError('Specify at most one of --title (-t) or --message (-m).')
+      }
+      if (values.desc !== undefined && values.description !== undefined) {
+        throw new CliError('Specify at most one of --desc (-d) or --description.')
+      }
+      if (values.hotfix && (values.base || values['dev-branch'])) {
+        throw new CliError('Cannot combine --hotfix with --base or --dev-branch.')
+      }
+      if (values.scope !== undefined && values['no-scope']) {
+        throw new CliError('Cannot combine --scope with --no-scope.')
+      }
+      if (values.check && values['skip-verify']) {
+        throw new CliError('Cannot combine --check with --skip-verify.')
+      }
+
+      let explicitTitle =
+        (values.title as string | undefined) ?? (values.message as string | undefined)
+      const explicitDesc =
+        (values.desc as string | undefined) ?? (values.description as string | undefined)
+      const explicitFileFlags = Array.isArray(values.file) ? (values.file as string[]) : []
+      const targetPaths: string[] = [...explicitFileFlags]
+
+      const effectiveCommitCwd =
+        typeof values.cwd === 'string' && values.cwd.trim()
+          ? resolve(io?.cwd ?? process.cwd(), values.cwd.trim())
+          : io?.cwd
+
+      if (positionals.length > 0) {
+        const commitCwd = resolve(effectiveCommitCwd ?? process.cwd())
+        const singlePos = positionals.length === 1 ? positionals[0]!.trim() : ''
+        const looksLikeCommitMessage =
+          positionals.length === 1 &&
+          explicitTitle === undefined &&
+          explicitFileFlags.length === 0 &&
+          Boolean(singlePos) &&
+          !existsSync(resolve(commitCwd, singlePos)) &&
+          (parseConventionalCommitHeader(singlePos) !== null ||
+            /^[A-Za-z][A-Za-z0-9-]{0,31}(?:\([^)]+\))?!?:\s+\S/.test(singlePos) ||
+            singlePos.includes(' '))
+
+        if (looksLikeCommitMessage) {
+          explicitTitle = singlePos
+        } else {
+          targetPaths.push(...positionals)
+        }
+      }
+
+      if (
+        [
+          Boolean(values.staged),
+          Boolean(values.tracked),
+          targetPaths.length > 0,
+          Boolean(values['allow-empty'])
+        ].filter(Boolean).length > 1
+      ) {
+        throw new CliError(
+          'Specify at most one of --staged, --tracked (-u), explicit file paths (--file), or --allow-empty.'
+        )
+      }
+
+      const result = await runCommitWorkflow({
+        cwd: effectiveCommitCwd,
+        repo: values.repo as string | undefined,
+        baseBranch: values.base as string | undefined,
+        hotfix: Boolean(values.hotfix),
+        devBranch: values['dev-branch'] as string | undefined,
+        dryRun: Boolean(values['dry-run']),
+        stagedOnly: Boolean(values.staged),
+        trackedOnly: Boolean(values.tracked),
+        ...(targetPaths.length > 0 ? { targetPaths } : {}),
+        skipVerify: Boolean(values['skip-verify']),
+        runUncommittedChecks: Boolean(values.check),
+        noSync: Boolean(values['no-sync']),
+        allowEmpty: Boolean(values['allow-empty']),
+        persistBranchEggyTitle: Boolean(values['set-task-title']),
+        title: explicitTitle,
+        description: explicitDesc,
+        scope: values.scope as string | undefined,
+        noScope: Boolean(values['no-scope']),
+        breaking: Boolean(values.breaking),
+        ai: Boolean(values.ai),
+        fetchImpl: io?.fetchImpl,
+        timeoutMs: values['timeout-ms'] as string | undefined,
+        yes: Boolean(values.yes),
+        isInteractiveTty:
+          io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        env,
+        exec: io?.exec,
+        readGhCliToken: io?.readGhCliToken,
+        log: values.json ? () => {} : (msg) => stderr(`→ ${msg}`)
+      })
+
+      for (const warning of result.warnings) {
+        stderr(`Warning: ${stripControlChars(warning)}`)
+      }
+
+      if (values.json) {
+        const {
+          gitLocalEnv: _gl,
+          gitNetEnv: _gn,
+          credArgs: _ca,
+          repoCfg: _rc,
+          ...publicResult
+        } = result
+        stdout(JSON.stringify(publicResult, null, 2))
+        return 0
+      }
+
+      if (result.status === 'dry-run') {
+        stdout('')
+        stdout(
+          `🔍 Commit Dry-Run — ${stripControlChars(result.repository)} (${stripControlChars(result.featureBranch)} <- ${stripControlChars(result.baseBranch)})`
+        )
+        stdout(`  Commit Title : ${stripControlChars(result.commitTitle)}`)
+        if (result.scopeOmittedAsUnrelated && result.taskScope) {
+          stdout(
+            `  Scope Rule   : omitted task scope '(${stripControlChars(result.taskScope)})' because changed paths are outside '${stripControlChars(result.taskScope)}'`
+          )
+        }
+        stdout(`  Files Ready  : ${result.stagedFiles.length} file(s)`)
+        if (result.commitDescription) {
+          stdout('  Description  :')
+          for (const descLine of result.commitDescription.split('\n')) {
+            stdout(`    ${stripControlChars(descLine)}`)
+          }
+        }
+        return 0
+      }
+
+      stdout('')
+      if (result.commitCreated) {
+        stdout(
+          `✅ Committed on '${stripControlChars(result.featureBranch)}' (${stripControlChars(result.commitSha.slice(0, 7))}) — local only, not pushed!`
+        )
+      } else if (result.aheadOfBase > 0) {
+        stdout(
+          `✅ Workspace on '${stripControlChars(result.featureBranch)}' is clean and synced with '${stripControlChars(result.baseBranch)}' (${stripControlChars(result.commitSha.slice(0, 7))}) — ${result.aheadOfBase} local commit(s) ready (not pushed).`
+        )
+      } else {
+        stdout(
+          `✅ Synced '${stripControlChars(result.featureBranch)}' with '${stripControlChars(result.baseBranch)}' (${stripControlChars(result.commitSha.slice(0, 7))}) — no new local file changes to commit.`
+        )
+      }
+      stdout('')
+      stdout(`  Repository   : ${stripControlChars(result.repository)}`)
+      stdout(
+        `  Work Branch  : ${stripControlChars(result.featureBranch)} (base: ${stripControlChars(result.baseBranch)} [${result.baseSyncSource}])`
+      )
+      if (result.commitCreated) {
+        stdout(`  Commit Title : ${stripControlChars(result.commitTitle)}`)
+        if (result.scopeOmittedAsUnrelated && result.taskScope) {
+          stdout(
+            `  Scope Rule   : omitted task scope '(${stripControlChars(result.taskScope)})' (changes unrelated to '${stripControlChars(result.taskScope)}')`
+          )
+        }
+        if (result.commitDescription) {
+          stdout('  Description  :')
+          for (const descLine of result.commitDescription.split('\n')) {
+            stdout(`    ${stripControlChars(descLine)}`)
+          }
+        }
+      }
+      stdout('  Next Step    : Continue coding locally or run `eggy push` when ready to open/merge a Pull Request.')
+      return 0
+    }
+
     if (argv[0] === 'push') {
       const rest = argv.slice(1)
       if (rest.includes('-h') || rest.includes('--help')) {
@@ -2668,7 +2950,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
@@ -2685,12 +2971,23 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           allowPositionals: true,
           strict: true,
           options: {
+            cwd: { type: 'string', short: 'C' },
             repo: { type: 'string' },
             base: { type: 'string' },
             hotfix: { type: 'boolean' },
             'dev-branch': { type: 'string' },
             title: { type: 'string', short: 't' },
+            message: { type: 'string', short: 'm' },
+            desc: { type: 'string', short: 'd' },
+            description: { type: 'string' },
+            scope: { type: 'string', short: 's' },
+            'no-scope': { type: 'boolean' },
+            breaking: { type: 'boolean', short: 'b' },
+            ai: { type: 'boolean' },
+            check: { type: 'boolean' },
             staged: { type: 'boolean' },
+            tracked: { type: 'boolean', short: 'u' },
+            file: { type: 'string', short: 'f', multiple: true },
             'skip-verify': { type: 'boolean' },
             next: { type: 'string' },
             'draft-only': { type: 'boolean' },
@@ -2714,6 +3011,27 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
       const { values, positionals } = parsed
       if (positionals.length > 0) {
         throw new CliError(`Unexpected extra argument '${positionals[0]}'.`)
+      }
+      if (values.title !== undefined && values.message !== undefined) {
+        throw new CliError('Specify at most one of --title (-t) or --message (-m).')
+      }
+      if (values.desc !== undefined && values.description !== undefined) {
+        throw new CliError('Specify at most one of --desc (-d) or --description.')
+      }
+      if (values.scope !== undefined && values['no-scope']) {
+        throw new CliError('Cannot combine --scope with --no-scope.')
+      }
+      if (values.check && values['skip-verify']) {
+        throw new CliError('Cannot combine --check with --skip-verify.')
+      }
+      const pushFileFlags = Array.isArray(values.file) ? (values.file as string[]) : []
+      if (
+        [Boolean(values.staged), Boolean(values.tracked), pushFileFlags.length > 0].filter(Boolean)
+          .length > 1
+      ) {
+        throw new CliError(
+          'Specify at most one of --staged, --tracked (-u), or explicit --file (-f) paths.'
+        )
       }
       if (values['create-issue'] && values['no-create-issue']) {
         throw new CliError('Cannot specify both --create-issue and --no-create-issue.')
@@ -2751,8 +3069,13 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
       const isInteractiveTty =
         io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
 
+      const effectivePushCwd =
+        typeof values.cwd === 'string' && values.cwd.trim()
+          ? resolve(io?.cwd ?? process.cwd(), values.cwd.trim())
+          : io?.cwd
+
       const result = await runPushWorkflow({
-        cwd: io?.cwd,
+        cwd: effectivePushCwd,
         repo: values.repo as string | undefined,
         baseBranch: values.base as string | undefined,
         hotfix: Boolean(values.hotfix),
@@ -2761,8 +3084,18 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
         asyncMode: Boolean(values.async),
         dryRun: Boolean(values['dry-run']),
         stagedOnly: Boolean(values.staged),
+        trackedOnly: Boolean(values.tracked),
+        ...(pushFileFlags.length > 0 ? { targetPaths: pushFileFlags } : {}),
         skipVerify: Boolean(values['skip-verify']),
-        title: values.title as string | undefined,
+        runUncommittedChecks: Boolean(values.check),
+        title: (values.title as string | undefined) ?? (values.message as string | undefined),
+        description:
+          (values.desc as string | undefined) ?? (values.description as string | undefined),
+        scope: values.scope as string | undefined,
+        noScope: Boolean(values['no-scope']),
+        breaking: Boolean(values.breaking),
+        ai: Boolean(values.ai),
+        fetchImpl: io?.fetchImpl,
         nextBranch: values.next as string | undefined,
         devBranch: values['dev-branch'] as string | undefined,
         createIssue: values['no-create-issue'] ? false : true,
@@ -2808,14 +3141,30 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
       if (result.status === 'draft-checks-failed') {
         stderr('')
         stderr(
-          `✖ CI / Codecov checks failed on Pull Request #${result.pullRequest.number} (${stripControlChars(result.pullRequest.htmlUrl)}):`
+          `✖ Checks failed on Pull Request #${result.pullRequest.number} (${stripControlChars(result.pullRequest.htmlUrl)}):`
         )
         for (const check of result.failedChecks) {
+          const category = check.category ? `[${stripControlChars(check.category)}] ` : ''
           const detail = check.summary ? ` — ${stripControlChars(check.summary)}` : ''
-          const url = check.detailsUrl ? ` (${stripControlChars(check.detailsUrl)})` : ''
-          stderr(`  • ${stripControlChars(check.name)} [${stripControlChars(check.conclusion)}]${detail}${url}`)
+          stderr(
+            `  • ${category}${stripControlChars(check.name)} [${stripControlChars(check.conclusion)}]${detail}`
+          )
+          const directLink =
+            check.detailsUrl ||
+            (check.name.toLowerCase().includes('codeql')
+              ? `https://github.com/${stripControlChars(result.repository)}/security/code-scanning`
+              : `${stripControlChars(result.pullRequest.htmlUrl)}/checks`)
+          stderr(`    Link: ${stripControlChars(directLink)}`)
+          if (Array.isArray(check.annotations)) {
+            for (const ann of check.annotations) {
+              const loc = `${stripControlChars(ann.path)}${ann.line ? `:${ann.line}` : ''}`
+              const titlePart = ann.title ? `${stripControlChars(ann.title)}: ` : ''
+              stderr(`    ↳ ${loc} — ${titlePart}${stripControlChars(ann.message)}`)
+            }
+          }
         }
         stderr('')
+        stderr(`Checks & Logs: ${stripControlChars(result.pullRequest.htmlUrl)}/checks`)
         stderr('Fix the failing checks locally and run `eggy push` again.')
         return 1
       }
@@ -2832,8 +3181,12 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           stderr(
             `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
           )
+          stderr(
+            `    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`
+          )
         }
         stderr('')
+        stderr(`Pull Request Review: ${stripControlChars(result.pullRequest.htmlUrl)}`)
         stderr('Apply the requested fixes locally and run `eggy push` again.')
         return 1
       }
@@ -2960,7 +3313,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
@@ -3282,7 +3639,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
@@ -3523,7 +3884,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
@@ -4301,7 +4666,11 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
           '--resend-api-key',
           '--npm-token',
           '--expo-token',
-          '--dockerhub-token'
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(

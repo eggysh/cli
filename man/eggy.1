@@ -24,6 +24,9 @@ eggy \- zero-dependency Node 24 CLI to create, harden, protect, scaffold, and sh
 .RI [ \-\-hotfix | \-\-release " [" vX.Y.Z ]]
 .RI [ \-\-carry | \-\-pop\-stash ]
 .br
+.B eggy commit
+.RI [ options ]
+.br
 .B eggy push
 .RI [ options ]
 .br
@@ -80,8 +83,11 @@ Clone an Eggy-governed repository created via Web Dashboard (\fB/create\fR) or \
 .B task \fR[\fIcommit-convention\fR] [\fI"<task-title>"\fR] [\fB\-\-scope\fR \fI<scope-name>\fR] [\fB\-\-desc\fR \fI<description|file|@file>\fR] [\fB\-\-breaking\fR|\fB\-b\fR] [\fB\-\-hotfix\fR|\fB\-\-release\fR [\fIvX.Y.Z\fR]] [\fB\-\-carry\fR|\fB\-\-pop\-stash\fR]
 Run interactively with \fBeggy task\fR (prompting to pick \fBfeat\fR, \fBfix\fR, \fBfix \-\-hotfix\fR, \fBfix \-\-release\fR, \fBchore\fR, etc.) or non-interactively with \fBeggy task <type> "<task-title>"\fR. Checks for local conflicts, auto-stashes dirty changes, checks out \fBdev\fR (or \fBhotfix\fR / active \fBrelease/v*\fR when \fBeggy task fix\fR is invoked with \fB\-\-hotfix\fR or \fB\-\-release\fR), creates (or idempotently reuses) and self-assigns GitHub Issue \fB<type>(<scope>): <task-title>\fR (or \fB<type>(<scope>)!: <task-title>\fR with \fB\-\-breaking\fR; reading \fB\-\-desc\fR inline or from a symlink/secret-guarded external file), creates strictly linked branch \fB<type>/<scope>/<task-slug>\fR (always \fBfix/...\fR on \fB\-\-hotfix\fR and \fB\-\-release\fR), runs \fBgit fetch \-\-all \-\-prune\fR and \fBgit pull \-\-all \-\-prune\fR, prunes remote-deleted local branches, checks out the created branch, and optionally pops auto-stashed WIP changes onto it when \fB\-\-carry\fR is passed.
 .TP
+.B commit \fR[\fIoptions\fR]
+Sync \fBorigin/dev\fR (or local base branch when offline), run fast uncommitted syntax/governance verifiers (\fB\-\-check\fR), stage and scan files against secret/BiDi/symlink leaks, and commit locally with an Eggy Conventional Commit header (\fB<type>[(<scope>)]: <summary>\fR, inheriting task scope when relevant or omitting unrelated scope) plus an auto-generated code-change description without pushing.
+.TP
 .B push \fR[\fIoptions\fR]
-Sync \fBorigin/dev\fR (or \fBorigin/hotfix\fR / \fBorigin/release/v*\fR), stage and commit local work (\fBfeat/init-feat\fR \-> \fBfeat: init feat\fR), push, open/update a Draft PR linked to a matching Issue using standardized \fBBREAKING CHANGE\fR (top) + \fBissues:\fR + \fBcommits:\fR sections, wait for CI & Codecov on Draft, promote to Ready for Review, wait for CodeRabbit review, squash-merge into the target base branch, and safely prune merged remote & local branches.
+Run \fBeggy commit\fR first, push, open/update a Draft PR linked to a matching Issue using standardized \fBBREAKING CHANGE\fR (top) + \fBissues:\fR + \fBcommits:\fR sections, wait for CI & Codecov on Draft, promote to Ready for Review, wait for CodeRabbit review, squash-merge into the target base branch, and safely prune merged remote & local branches.
 .TP
 .B release \fR[\fIoptions\fR]
 Calculate the next monotonic SemVer 2.0 tag from commits ahead of \fBmain\fR (\fB\-\-breaking\fR/\fB!\fR \-> Major, \fBfeat:\fR \-> Minor, any other commit including \fBfix:\fR/\fBchore:\fR/\fBdocs:\fR \-> Patch), display a complete release preview, require re-typing \fB<owner>/<repo> v<version>\fR (or one-line \fB\-\-confirm <owner>/<repo>@v<version>\fR), create Issue \fBrelease: v<version>\fR, create temporary branch \fBrelease/v<version>\fR from \fBdev\fR (deploying Staging \fBstg\fR), open a Draft PR targeting \fBmain\fR, and gate Codecov/CI & CodeRabbit ready for \fBeggy production\fR (or merge immediately with \fB\-\-merge\fR).
@@ -194,13 +200,35 @@ Emit structured JSON summary output.
 .TP
 .B \-\-timeout\-ms \fI<ms>\fR
 HTTP timeout in milliseconds (\fB1000\fR\-\fB120000\fR, default: \fB15000\fR).
+.SH COMMIT OPTIONS
+.TP
+.B \-t, \-\-title \fI<summary>\fR, \fB\-m, \-\-message \fI<summary>\fR
+Explicit Conventional Commit header or plain summary (auto-prefixed with the active branch's commit type and scope).
+.TP
+.B \-d, \-\-desc \fI<text>\fR, \fB\-\-description \fI<text>\fR
+Explicit multi-line commit body description (defaults to an auto-generated code-change summary from the staged diff).
+.TP
+.B \-s, \-\-scope \fI<scope-name>\fR, \fB\-\-no\-scope\fR, \fB\-b, \-\-breaking\fR
+Override or omit Conventional Commit scope, or mark the commit as a breaking change (\fB!\fR + \fBBREAKING CHANGE:\fR).
+.TP
+.B \-\-staged\fR, \fB\-u, \-\-tracked\fR, \fB\-f, \-\-file \fI<path>\fR
+Control staging granularity: pre-staged index only (\fB\-\-staged\fR), modified/deleted tracked files only (\fB\-\-tracked\fR), or specific paths (\fB\-\-file\fR).
+.TP
+.B \-\-check\fR, \fB\-\-skip\-verify\fR, \fB\-\-no\-sync\fR, \fB\-\-ai\fR, \fB\-\-set\-task\-title\fR
+Run trust-gated cross-platform TypeScript/ESLint/targeted unit tests on uncommitted files (\fB\-\-check\fR), skip verifiers, skip base sync, synthesize message via configured AI provider (\fB\-\-ai\fR), or persist \fB\-\-title\fR as the canonical PR/Squash task title.
+.TP
+.B \-C, \-\-cwd \fI<dir>\fR
+Run as if started in \fI<dir>\fR (like \fBgit \-C <dir>\fR; supported both globally before the subcommand and directly on \fBeggy commit\fR / \fBeggy push\fR).
 .SH PUSH OPTIONS
 .TP
-.B \-\-repo \fI<owner/repo>\fR
-Explicit GitHub repository target (inferred from \fBorigin\fR remote URL by default).
+.B \-C, \-\-cwd \fI<dir>\fR, \fB\-\-repo \fI<owner/repo>\fR
+Run inside target repository directory \fI<dir>\fR and/or explicitly override the GitHub repository target (inferred from \fBorigin\fR remote URL by default).
 .TP
 .B \-\-base \fI<name>\fR, \fB\-\-hotfix\fR, \fB\-\-dev\-branch \fI<name>\fR
 Target base branch override (defaults to \fBbranch.<current>.eggyBase\fR if set by \fBeggy hotfix\fR, otherwise \fBdevBranch\fR in \fB.github/eggy.json\fR or \fBdev\fR).
+.TP
+.B \-t, \-\-title \fI<summary>\fR, \fB\-m, \-\-message \fI<summary>\fR, \fB\-d, \-\-desc \fI<text>\fR, \fB\-s, \-\-scope \fI<name>\fR, \fB\-\-no\-scope\fR, \fB\-b, \-\-breaking\fR, \fB\-\-staged\fR, \fB\-u, \-\-tracked\fR, \fB\-f, \-\-file \fI<path>\fR, \fB\-\-check\fR, \fB\-\-ai\fR
+Full staging, checking, and Conventional Commit flag parity with \fBeggy commit\fR (updating any linked GitHub Issue title atomically when \fB\-\-title\fR is overridden).
 .TP
 .B \-\-[no\-]create\-issue
 Automatically create a matching GitHub Issue when none exists (default: \fBtrue\fR). When \fB\-\-no\-create\-issue\fR is passed and no Issue matches, the PR omits \fBCloses #<n>\fR and includes an advisory note recommending linking an Issue with the identical title.

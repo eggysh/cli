@@ -11,6 +11,7 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
+import { buildEggyGitflowStrictMarkdown } from '../eggy-blueprint.js'
 import {
   CODERABBIT_GITHUB_APP_SLUG,
   CODECOV_GITHUB_APP_SLUG
@@ -298,15 +299,42 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     'codecov.yml',
     '.github/release.yml',
     '.github/workflows/ci.yml',
+    'eggy/GITFLOW_STRICT.md',
+    'eggy/AI_AUTOPILOT.md',
+    'AGENTS.md',
+    'CLAUDE.md',
+    'GEMINI.md',
+    '.github/copilot-instructions.md',
     '.githooks/pre-commit',
+    '.githooks/pre-push',
     '.githooks/pre-merge-commit',
     '.githooks/reference-transaction'
   ]
 
+  const aiAppendableDocs = new Set([
+    'AGENTS.md',
+    'CLAUDE.md',
+    'GEMINI.md',
+    '.github/copilot-instructions.md'
+  ])
+
   if (options.dryRun) {
-    const wouldWrite = plannedGovernanceFiles.filter(
-      (rel) => options.overwrite || !existsSync(join(repoRoot, rel))
-    )
+    const wouldWrite = plannedGovernanceFiles.filter((rel) => {
+      const abs = join(repoRoot, rel)
+      if (options.overwrite || !existsSync(abs)) return true
+      if (aiAppendableDocs.has(rel)) {
+        try {
+          const lst = lstatSync(abs)
+          if (!lst.isSymbolicLink() && lst.isFile()) {
+            const current = readFileSync(abs, 'utf8')
+            return !current.includes('eggy commit') && !current.includes('eggy/GITFLOW_STRICT.md')
+          }
+        } catch {
+          return false
+        }
+      }
+      return false
+    })
     return {
       dryRun: true,
       repository: fullRepo,
@@ -531,6 +559,112 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     renderReferenceTransactionHook(devBranch, [mainBranch, 'hotfix', 'release']),
     true
   )
+
+  const initGitflowStrictMd = buildEggyGitflowStrictMarkdown({
+    repoName: parsedRemote.repo,
+    mainBranch,
+    devBranch,
+    hotfixBranch: 'hotfix/v*'
+  })
+  const initAiAutopilotMd = [
+    `# AI Prompt-to-Production Autopilot Playbook (\`eggy/AI_AUTOPILOT.md\`) — \`${parsedRemote.repo}\``,
+    '',
+    '> **Core Mission:** Every AI coding agent working in this Eggy-governed repository MUST keep branch governance, verification checks, and per-prompt local commits (`1 completed prompt = 1 new local commit whenever files changed`) automatic and friction-free.',
+    '',
+    '## Mandatory Per-Prompt Protocol (`1 Prompt Completed = 1 Local Commit`)',
+    '',
+    `1. **Work Strictly on Governed Branches:** Never commit directly on \`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, or \`hotfix/*\`. If dirty edits exist on a protected branch, move them in one command via \`eggy task feat "<short-task-title>" --carry\` (or \`npx --yes @eggysh/cli task feat "<short-task-title>" --carry\`).`,
+    '2. **Pass 100% Verification Checks:** Run the repository test, security, typecheck, and lint suite and ensure **100% pass**.',
+    `3. **1 Completed Prompt = 1 New Local Commit (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing), run \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`) **before** ending your reply:`,
+    `   - Syncs latest \`origin/${devBranch}\` first (falling back to local \`${devBranch}\` when offline).`,
+    '   - If merge conflicts (`<<<<<<< / ======= / >>>>>>>`) occur, resolve every conflict semantically preserving both upstream and branch intent, then re-run `eggy commit --check`.',
+    '   - Runs fast uncommitted checks and creates **1 new local Conventional Commit** without pushing.',
+    '4. **Never Auto-Push, Release, or Deploy:** Never execute `eggy push`, `git push`, `eggy release`, `eggy production`, or ad-hoc deployments unless explicitly requested by the user.',
+    ''
+  ].join('\n')
+
+  writeIfAllowed('eggy/GITFLOW_STRICT.md', initGitflowStrictMd)
+  writeIfAllowed('eggy/AI_AUTOPILOT.md', initAiAutopilotMd)
+
+  const eggyAgentsRuleSection = [
+    '## Eggy GitFlow & Per-Prompt Local Auto-Commit Rule (Non-Negotiable)',
+    '',
+    `- **Strict Eggy GitFlow (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`):** Never commit directly on protected branches (\`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, \`hotfix/*\`), and never push, tag, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.`,
+    `- **Mandatory \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) and **100%** of tests/checks pass: sync \`origin/${devBranch}\` first (resolving any conflicts semantically), run fast uncommitted checks, and **before ending your reply**, auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`, without pushing).`,
+    ''
+  ].join('\n')
+
+  const defaultInitAgentsMd = [
+    '@eggy/GITFLOW_STRICT.md',
+    '@eggy/AI_AUTOPILOT.md',
+    '',
+    '# AGENTS.md',
+    '',
+    `Instructions for AI coding agents working in **${parsedRemote.repo}** (${ecosystem} repository governed by Eggy GitOps).`,
+    '',
+    eggyAgentsRuleSection
+  ].join('\n')
+
+  const defaultInitClaudeGeminiMd = ['@AGENTS.md', '@eggy/GITFLOW_STRICT.md', '@eggy/AI_AUTOPILOT.md', ''].join('\n')
+
+  const eggyCopilotRuleBullet = `- **Mandatory Per-Prompt Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`):** Obey [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md). Never commit on \`${mainBranch}\`/\`${devBranch}\`/\`release/*\`/\`hotfix/*\` and never push/release/deploy unless requested; whenever a completed prompt changes any file (\`git status --porcelain\` non-empty) and passes 100% of checks, always finish by running \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\` if \`eggy\` is not globally installed) before replying.`
+  const defaultInitCopilotMd = [
+    `# GitHub Copilot Instructions — ${parsedRemote.repo}`,
+    '',
+    'See [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md) for repository governance rules.',
+    '',
+    eggyCopilotRuleBullet,
+    ''
+  ].join('\n')
+
+  const writeOrEnsureAiDoc = (
+    relPath: string,
+    defaultContent: string,
+    appendIfMissingMarker: { marker: string; appendBlock: string }
+  ) => {
+    const abs = join(repoRoot, relPath)
+    let existingLst: ReturnType<typeof lstatSync> | null = null
+    try {
+      existingLst = lstatSync(abs)
+    } catch {
+      existingLst = null
+    }
+    if (existingLst?.isSymbolicLink()) {
+      throw new CliError(`Refusing to overwrite symbolic link '${relPath}' inside '${repoRoot}'.`)
+    }
+    if (!existingLst || options.overwrite) {
+      writeIfAllowed(relPath, defaultContent)
+      return
+    }
+    if (!existingLst.isFile() || existingLst.size > 512 * 1024) return
+    const existingText = readFileSync(abs, 'utf8')
+    if (existingText.includes(appendIfMissingMarker.marker)) {
+      return
+    }
+    assertSafeRepoWriteTarget(repoRoot, abs, relPath)
+    const mergedContent = `${existingText.trimEnd()}\n\n${appendIfMissingMarker.appendBlock.trimEnd()}\n`
+    const tmpFile = `${abs}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+    writeFileSync(tmpFile, mergedContent, { encoding: 'utf8' })
+    renameSync(tmpFile, abs)
+    writtenFiles.push(relPath)
+  }
+
+  writeOrEnsureAiDoc('AGENTS.md', defaultInitAgentsMd, {
+    marker: 'eggy commit',
+    appendBlock: eggyAgentsRuleSection
+  })
+  writeOrEnsureAiDoc('CLAUDE.md', defaultInitClaudeGeminiMd, {
+    marker: 'eggy/GITFLOW_STRICT.md',
+    appendBlock: defaultInitClaudeGeminiMd
+  })
+  writeOrEnsureAiDoc('GEMINI.md', defaultInitClaudeGeminiMd, {
+    marker: 'eggy/GITFLOW_STRICT.md',
+    appendBlock: defaultInitClaudeGeminiMd
+  })
+  writeOrEnsureAiDoc('.github/copilot-instructions.md', defaultInitCopilotMd, {
+    marker: 'eggy commit',
+    appendBlock: eggyCopilotRuleBullet
+  })
 
   if (devBranchCreated && safeOriginUrl) {
     try {

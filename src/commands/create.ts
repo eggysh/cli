@@ -133,6 +133,7 @@ import {
   decodeEggyCreatePresetToken,
   DESKTOP_ONLY_CLI_WARNING_TEXT,
   encodeEggyCreatePresetToken,
+  resolveEggyCreatePresetTokenAsync,
   getCompatibleBackendDatabaseOptions,
   isValidReverseDnsAppId,
   MAX_MARKETPLACE_ICON_BYTES,
@@ -1059,7 +1060,10 @@ export async function runFullCreateWorkflow(
   rawOptions: FullCreateOptions
 ): Promise<FullCreateResult> {
   const decodedPreset: EggyCreatePresetState | null = rawOptions.eggyPresetToken?.trim()
-    ? decodeEggyCreatePresetToken(rawOptions.eggyPresetToken.trim())
+    ? await resolveEggyCreatePresetTokenAsync(rawOptions.eggyPresetToken.trim(), {
+        brokerUrl:
+          rawOptions.env?.EGGY_PLATFORM_URL || process.env.EGGY_PLATFORM_URL,
+      })
     : null
 
   const presetAuthPatch: Partial<AuthFeatureConfiguration> | undefined = decodedPreset

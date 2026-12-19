@@ -315,8 +315,9 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       botReviewer: 'coderabbit',
       mode: 'actions'
     })
-    assert.equal(scaffoldedActions.length, 39)
+    assert.equal(scaffoldedActions.length, 40)
     assert.deepEqual(scaffoldedActions, getScaffoldingPaths('actions'))
+    assert.equal(existsSync(join(rootActions, 'eggy/GITFLOW_STRICT.md')), true)
     assert.equal(existsSync(join(rootActions, '.github/release.yml')), true)
     assert.equal(existsSync(join(rootActions, '.github/workflows/package.yml')), true)
     assert.equal(existsSync(join(rootActions, '.coderabbit.yaml')), true)
@@ -371,11 +372,11 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     )
     assert.match(
       readFileSync(join(rootActions, 'AGENTS.md'), 'utf8'),
-      /AI automated conflict resolution/
+      /Mandatory Per-Prompt Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit \(`1 Prompt Completed = 1 New Commit` via `eggy commit`\)/
     )
     assert.match(
       readFileSync(join(rootActions, '.github/copilot-instructions.md'), 'utf8'),
-      /Up-to-Date Base Sync & AI Conflict Resolution/
+      /Per-Prompt Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit \(`1 Prompt Completed = 1 New Commit` via `eggy commit`\)/
     )
     const hookStat = statSync(join(rootActions, '.githooks/pre-commit'))
     assert.ok((hookStat.mode & 0o111) !== 0, 'pre-commit hook must be executable')
@@ -396,7 +397,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       mode: 'app',
       preserveExisting: true
     })
-    assert.equal(scaffoldedApp.length, 34)
+    assert.equal(scaffoldedApp.length, 35)
     assert.equal(existsSync(join(rootApp, '.github/release.yml')), true)
     assert.equal(existsSync(join(rootApp, '.github/workflows/package.yml')), true)
     assert.equal(readFileSync(join(rootApp, 'AGENTS.md'), 'utf8'), '# Custom User Agents\n')
@@ -864,7 +865,7 @@ test('Official shadcn preset codec & web-frontend scaffolding generate executabl
       devBranch: 'dev',
       projectType: 'web-frontend'
     })
-    assert.equal(written.length, 52)
+    assert.equal(written.length, 53)
     assert.deepEqual(
       written,
       getScaffoldingPaths('actions', { projectType: 'web-frontend', monorepo: true })
@@ -1888,9 +1889,12 @@ test('CLI 4-Stage Multi-Target Distribution Parity: Docker Image projectType, cu
   assert.equal(defaultCustomProj.dockerImage, false)
   assert.equal(defaultCustomProj.customStack, false)
 
-  // 1. Default 4-char token ('e09m') + v5 Docker & Custom multi-target distribution round-trip
+  // 1. Consistent 9-char default token (+ legacy 'e09m' decode) & v6 Docker / Custom multi-target distribution round-trip
   const defState = createDefaultEggyCreatePresetState()
-  assert.equal(encodeEggyCreatePresetToken(defState), 'e09m')
+  const defTok = encodeEggyCreatePresetToken(defState)
+  assert.equal(defTok.length, 9)
+  assert.match(defTok, /^e[0-9A-Za-z]{8}$/)
+  assert.equal(decodeEggyCreatePresetToken('e09m').architecture, 'fullstack')
 
   const customState = createDefaultEggyCreatePresetState()
   customState.architecture = 'custom'
@@ -2059,4 +2063,51 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
   assert.equal(npmYaml.includes('npm config set "//npm.pkg.github.com/:_authToken"'), false)
   assert.match(npmYaml, /GH_PKG_TOKEN: \$\{\{ secrets\.GITHUB_TOKEN \}\}/)
   assert.match(npmYaml, /NPM_CONFIG_USERCONFIG="\$GHPKG_NPMRC" npm publish/)
+})
+
+test('github-app scaffolding emits 5-stage GitHub App manifests (1 Public + 4 Private) & provisioner', async () => {
+  const { existsSync, mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { writeRunnableProjectFiles } = await import('../src/scaffolds/runnable-project.js')
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'eggy-cli-ghapp-'))
+  try {
+    writeRunnableProjectFiles({
+      localPath: tempDir,
+      projectType: 'github-app',
+      owner: 'acme',
+      repoName: 'acme-bot',
+      description: '5-stage GitHub App bot',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      domains: {
+        production: 'bot.acme.dev',
+        hotfix: 'hot.bot.acme.dev',
+        staging: 'stg.bot.acme.dev',
+        development: 'dev.bot.acme.dev',
+      },
+    })
+
+    assert.equal(existsSync(join(tempDir, 'app-manifest.json')), true)
+    assert.equal(existsSync(join(tempDir, 'scripts/provision-github-apps.mjs')), true)
+    for (const [stage, expectedPublic] of [
+      ['prod', true],
+      ['hot', false],
+      ['stg', false],
+      ['dev', false],
+      ['local', false],
+    ] as const) {
+      const manifestPath = join(tempDir, `github-apps/app-manifest.${stage}.json`)
+      assert.equal(existsSync(manifestPath), true, `Missing ${stage} manifest`)
+      const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as { public: boolean }
+      assert.equal(parsed.public, expectedPublic)
+    }
+    const pkg = JSON.parse(readFileSync(join(tempDir, 'package.json'), 'utf8')) as {
+      scripts: Record<string, string>
+    }
+    assert.equal(pkg.scripts['github-apps:provision'], 'node scripts/provision-github-apps.mjs')
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
 })
