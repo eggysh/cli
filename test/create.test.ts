@@ -372,11 +372,11 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     )
     assert.match(
       readFileSync(join(rootActions, 'AGENTS.md'), 'utf8'),
-      /Mandatory Post-Task Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit/
+      /Mandatory Per-Prompt Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit \(`1 Prompt Completed = 1 New Commit` via `eggy commit`\)/
     )
     assert.match(
       readFileSync(join(rootActions, '.github/copilot-instructions.md'), 'utf8'),
-      /Post-Task Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit/
+      /Per-Prompt Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit \(`1 Prompt Completed = 1 New Commit` via `eggy commit`\)/
     )
     const hookStat = statSync(join(rootActions, '.githooks/pre-commit'))
     assert.ok((hookStat.mode & 0o111) !== 0, 'pre-commit hook must be executable')

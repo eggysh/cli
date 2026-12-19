@@ -851,3 +851,127 @@ test('TODO 9-19 security & DX hardening: SemVer status sorting (v0.10.0 > v0.9.0
     rmSync(sandbox, { recursive: true, force: true })
   }
 })
+
+test('eggy init scaffolds per-prompt eggy commit AI .md rules and non-destructively injects rule into existing brownfield AGENTS.md', async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-init-ai-md-'))
+  const brownfieldDir = join(sandbox, 'existing-rust-api')
+  mkdirSync(brownfieldDir, { recursive: true })
+
+  const ghServer = createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json')
+    const url = req.url || '/'
+    if (url === '/rate_limit' || url === '/status') {
+      res.end(JSON.stringify({}))
+      return
+    }
+    if (url === '/user') {
+      res.setHeader('x-oauth-scopes', 'repo, read:org, workflow')
+      res.end(
+        JSON.stringify({
+          id: 1,
+          login: 'mnrendra',
+          name: 'Rendra',
+          email: 'mnrendra@eggy.sh',
+          type: 'User'
+        })
+      )
+      return
+    }
+    if (url === '/repos/mnrendra/existing-rust-api') {
+      res.end(
+        JSON.stringify({
+          id: 101,
+          private: false,
+          owner: { id: 1, type: 'User' }
+        })
+      )
+      return
+    }
+    if (url === '/repos/mnrendra/existing-rust-api/git/ref/heads/main') {
+      res.end(JSON.stringify({ object: { sha: '1111111111111111111111111111111111111111' } }))
+      return
+    }
+    if (url === '/repos/mnrendra/existing-rust-api/git/ref/heads/dev') {
+      res.end(JSON.stringify({ object: { sha: '1111111111111111111111111111111111111111' } }))
+      return
+    }
+    if (url.includes('/rulesets')) {
+      res.end(JSON.stringify([]))
+      return
+    }
+    res.end(JSON.stringify({}))
+  })
+
+  await new Promise<void>((r) => ghServer.listen(0, '127.0.0.1', r))
+  const origin = `http://127.0.0.1:${(ghServer.address() as AddressInfo).port}`
+
+  try {
+    execFileSync('git', ['init', '-b', 'main', brownfieldDir], { stdio: 'ignore' })
+    execFileSync(
+      'git',
+      ['remote', 'add', 'origin', 'https://github.com/mnrendra/existing-rust-api.git'],
+      { cwd: brownfieldDir }
+    )
+    writeFileSync(join(brownfieldDir, 'Cargo.toml'), '[package]\nname = "api"\nversion = "0.1.0"\n', 'utf8')
+    // Pre-existing custom brownfield AGENTS.md that does NOT yet mention `eggy commit`
+    writeFileSync(
+      join(brownfieldDir, 'AGENTS.md'),
+      '# Custom Rust Team Guidelines\n\n- Always run `cargo clippy` on crate modules.\n',
+      'utf8'
+    )
+
+    const initOut: string[] = []
+    const initErr: string[] = []
+    const exitCode = await runCli(['init', '--eggy', 'none', '--json'], {
+      cwd: brownfieldDir,
+      env: {
+        ...process.env,
+        GITHUB_API_URL: origin,
+        GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+        GITHUB_STATUS_URL: `${origin}/status`
+      },
+      readGhCliToken: () => 'gho_mockInitToken0123456789abcdef0123',
+      stdout: (l) => initOut.push(l),
+      stderr: (l) => initErr.push(l)
+    })
+    assert.equal(exitCode, 0, initErr.join('\n'))
+
+    const mergedAgents = readFileSync(join(brownfieldDir, 'AGENTS.md'), 'utf8')
+    assert.match(mergedAgents, /Custom Rust Team Guidelines/, 'Must preserve existing brownfield AGENTS.md rules')
+    assert.match(mergedAgents, /1 Prompt Completed = 1 New Local Commit/, 'Must inject per-prompt eggy commit rule')
+    assert.match(mergedAgents, /eggy commit --check/)
+    assert.match(mergedAgents, /npx --yes @eggysh\/cli commit --check/)
+
+    assert.equal(existsSync(join(brownfieldDir, 'eggy/GITFLOW_STRICT.md')), true)
+    assert.equal(existsSync(join(brownfieldDir, 'eggy/AI_AUTOPILOT.md')), true)
+    assert.equal(existsSync(join(brownfieldDir, 'CLAUDE.md')), true)
+    assert.equal(existsSync(join(brownfieldDir, 'GEMINI.md')), true)
+    assert.equal(existsSync(join(brownfieldDir, '.github/copilot-instructions.md')), true)
+    assert.match(
+      readFileSync(join(brownfieldDir, '.github/copilot-instructions.md'), 'utf8'),
+      /eggy commit --check/
+    )
+
+    // Re-running `eggy init` without `--overwrite` is 100% idempotent (never duplicates the appended section)
+    const secondOut: string[] = []
+    assert.equal(
+      await runCli(['init', '--eggy', 'none', '--json'], {
+        cwd: brownfieldDir,
+        env: {
+          ...process.env,
+          GITHUB_API_URL: origin,
+          GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+          GITHUB_STATUS_URL: `${origin}/status`
+        },
+        readGhCliToken: () => 'gho_mockInitToken0123456789abcdef0123',
+        stdout: (l) => secondOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    assert.equal(readFileSync(join(brownfieldDir, 'AGENTS.md'), 'utf8'), mergedAgents)
+  } finally {
+    await new Promise<void>((r) => ghServer.close(() => r()))
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})

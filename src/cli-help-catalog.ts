@@ -943,9 +943,11 @@ Description:
     2. Applies repository security hardening, immutable tag rulesets, and signed
        Branch Rulesets (squash-only into dev, merge-commit-only into main).
     3. Auto-verifies Eggy, CodeRabbit, and Codecov GitHub Apps, and scaffolds
-       .github/eggy.json, .githooks/*, .coderabbit.yaml, codecov.yml, and
-       ecosystem-appropriate CI verification without overwriting existing files
-       unless --overwrite is passed.
+       .github/eggy.json, .githooks/*, .coderabbit.yaml, codecov.yml, AI agent
+       instructions (AGENTS.md, CLAUDE.md, GEMINI.md, .github/copilot-instructions.md,
+       eggy/GITFLOW_STRICT.md, eggy/AI_AUTOPILOT.md enforcing 'eggy commit' on every
+       completed prompt with file changes), and ecosystem-appropriate CI verification
+       without overwriting existing files unless --overwrite is passed.
 
 Options:
   --repo <owner/repo>              Target GitHub repository (default: detected from origin)
