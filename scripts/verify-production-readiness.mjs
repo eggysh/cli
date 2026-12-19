@@ -11,6 +11,7 @@ function fail(msg) {
 
 for (const reqFile of [
   "eggy/README.md",
+  "eggy/GITFLOW_STRICT.md",
   "eggy/AI_AUTOPILOT.md",
   "eggy/PRODUCTION_READINESS.md",
   "eggy/THIRD_PARTY_STACK.md",
@@ -35,12 +36,16 @@ for (const reqFile of [
 }
 
 for (const [docPath, marker] of [
+  ["AGENTS.md", "eggy/GITFLOW_STRICT.md"],
   ["AGENTS.md", "eggy/PRODUCTION_READINESS.md"],
   ["AGENTS.md", "eggy/AI_AUTOPILOT.md"],
+  ["CLAUDE.md", "@eggy/GITFLOW_STRICT.md"],
   ["CLAUDE.md", "@eggy/PRODUCTION_READINESS.md"],
   ["CLAUDE.md", "@eggy/AI_AUTOPILOT.md"],
+  ["GEMINI.md", "@eggy/GITFLOW_STRICT.md"],
   ["GEMINI.md", "@eggy/PRODUCTION_READINESS.md"],
   ["GEMINI.md", "@eggy/AI_AUTOPILOT.md"],
+  [".github/copilot-instructions.md", "eggy/GITFLOW_STRICT.md"],
   [".github/copilot-instructions.md", "eggy/PRODUCTION_READINESS.md"],
 ]) {
   const full = join(ROOT_DIR, docPath);

@@ -212,6 +212,7 @@ import {
   runStatusWorkflow,
   runSyncWorkflow
 } from './commands/ops.js'
+import { runCommitWorkflow } from './commands/commit.js'
 import { loadRepoEggyPushConfig, runPushWorkflow } from './commands/push.js'
 import {
   runProductionWorkflow,
@@ -256,6 +257,7 @@ import {
   CLI_COMMAND_CATALOG,
   CLONE_HELP,
   collectVersionDiagnostics,
+  COMMIT_HELP,
   COOLIFY_HELP,
   CREATE_HELP,
   DAEMON_HELP,
@@ -2652,6 +2654,205 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
       }
     }
 
+    if (argv[0] === 'commit') {
+      const rest = argv.slice(1)
+      if (rest.includes('-h') || rest.includes('--help')) {
+        stdout(COMMIT_HELP.trimEnd())
+        return 0
+      }
+
+      for (const arg of rest) {
+        if (arg === '--password' || arg.startsWith('--password=')) {
+          throw new CliError(
+            "Flag '--password' is strictly forbidden for security (exposes credentials in process tables)."
+          )
+        }
+        for (const forbiddenSecretFlag of [
+          '--tailscale-auth-key',
+          '--coolify-token',
+          '--coolify-api-token',
+          '--cloudflare-tunnel-token',
+          '--cloudflare-api-token',
+          '--resend-api-key',
+          '--npm-token',
+          '--expo-token',
+          '--dockerhub-token',
+          '--ai-api-key',
+          '--gemini-api-key',
+          '--openai-api-key',
+          '--anthropic-api-key'
+        ]) {
+          if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
+            throw new CliError(
+              `Flag '${forbiddenSecretFlag}' is strictly forbidden on the command line (exposes secrets in process tables and shell history). Pass API keys via environment variables instead.`
+            )
+          }
+        }
+      }
+
+      let parsed: ReturnType<typeof parseArgs>
+      try {
+        parsed = parseArgs({
+          args: rest,
+          allowPositionals: true,
+          strict: true,
+          options: {
+            repo: { type: 'string' },
+            base: { type: 'string' },
+            hotfix: { type: 'boolean' },
+            'dev-branch': { type: 'string' },
+            title: { type: 'string', short: 't' },
+            message: { type: 'string', short: 'm' },
+            desc: { type: 'string', short: 'd' },
+            description: { type: 'string' },
+            scope: { type: 'string', short: 's' },
+            'no-scope': { type: 'boolean' },
+            breaking: { type: 'boolean', short: 'b' },
+            ai: { type: 'boolean' },
+            staged: { type: 'boolean' },
+            check: { type: 'boolean' },
+            'skip-verify': { type: 'boolean' },
+            'no-sync': { type: 'boolean' },
+            'allow-empty': { type: 'boolean' },
+            'set-task-title': { type: 'boolean' },
+            'dry-run': { type: 'boolean' },
+            'timeout-ms': { type: 'string' },
+            yes: { type: 'boolean', short: 'y' },
+            json: { type: 'boolean' },
+            help: { type: 'boolean', short: 'h' }
+          }
+        })
+      } catch (err) {
+        throw new CliError(err instanceof Error ? err.message : String(err))
+      }
+
+      const { values, positionals } = parsed
+      if (positionals.length > 0) {
+        throw new CliError(
+          `Unexpected positional argument '${positionals[0]}' on 'eggy commit'. Use '--title "<type>: <summary>"' and '--desc "<description>"' instead.`
+        )
+      }
+      if (values.title !== undefined && values.message !== undefined) {
+        throw new CliError('Specify at most one of --title (-t) or --message (-m).')
+      }
+      if (values.desc !== undefined && values.description !== undefined) {
+        throw new CliError('Specify at most one of --desc (-d) or --description.')
+      }
+      if (values.hotfix && (values.base || values['dev-branch'])) {
+        throw new CliError('Cannot combine --hotfix with --base or --dev-branch.')
+      }
+      if (values.scope !== undefined && values['no-scope']) {
+        throw new CliError('Cannot combine --scope with --no-scope.')
+      }
+      if (values.check && values['skip-verify']) {
+        throw new CliError('Cannot combine --check with --skip-verify.')
+      }
+
+      const explicitTitle =
+        (values.title as string | undefined) ?? (values.message as string | undefined)
+      const explicitDesc =
+        (values.desc as string | undefined) ?? (values.description as string | undefined)
+
+      const result = await runCommitWorkflow({
+        cwd: io?.cwd,
+        repo: values.repo as string | undefined,
+        baseBranch: values.base as string | undefined,
+        hotfix: Boolean(values.hotfix),
+        devBranch: values['dev-branch'] as string | undefined,
+        dryRun: Boolean(values['dry-run']),
+        stagedOnly: Boolean(values.staged),
+        skipVerify: Boolean(values['skip-verify']),
+        runUncommittedChecks: Boolean(values.check),
+        noSync: Boolean(values['no-sync']),
+        allowEmpty: Boolean(values['allow-empty']),
+        persistBranchEggyTitle: Boolean(values['set-task-title']),
+        title: explicitTitle,
+        description: explicitDesc,
+        scope: values.scope as string | undefined,
+        noScope: Boolean(values['no-scope']),
+        breaking: Boolean(values.breaking),
+        ai: Boolean(values.ai),
+        fetchImpl: io?.fetchImpl,
+        timeoutMs: values['timeout-ms'] as string | undefined,
+        yes: Boolean(values.yes),
+        isInteractiveTty:
+          io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        env,
+        exec: io?.exec,
+        readGhCliToken: io?.readGhCliToken,
+        log: values.json ? () => {} : (msg) => stderr(`→ ${msg}`)
+      })
+
+      for (const warning of result.warnings) {
+        stderr(`Warning: ${stripControlChars(warning)}`)
+      }
+
+      if (values.json) {
+        const {
+          gitLocalEnv: _gl,
+          gitNetEnv: _gn,
+          credArgs: _ca,
+          repoCfg: _rc,
+          ...publicResult
+        } = result
+        stdout(JSON.stringify(publicResult, null, 2))
+        return 0
+      }
+
+      if (result.status === 'dry-run') {
+        stdout('')
+        stdout(
+          `🔍 Commit Dry-Run — ${stripControlChars(result.repository)} (${stripControlChars(result.featureBranch)} <- ${stripControlChars(result.baseBranch)})`
+        )
+        stdout(`  Commit Title : ${stripControlChars(result.commitTitle)}`)
+        if (result.scopeOmittedAsUnrelated && result.taskScope) {
+          stdout(
+            `  Scope Rule   : omitted task scope '(${stripControlChars(result.taskScope)})' because changed paths are outside '${stripControlChars(result.taskScope)}'`
+          )
+        }
+        stdout(`  Files Ready  : ${result.stagedFiles.length} file(s)`)
+        if (result.commitDescription) {
+          stdout('  Description  :')
+          for (const descLine of result.commitDescription.split('\n')) {
+            stdout(`    ${stripControlChars(descLine)}`)
+          }
+        }
+        return 0
+      }
+
+      stdout('')
+      if (result.commitCreated) {
+        stdout(
+          `✅ Committed on '${stripControlChars(result.featureBranch)}' (${stripControlChars(result.commitSha.slice(0, 7))}) — local only, not pushed!`
+        )
+      } else {
+        stdout(
+          `✅ Synced '${stripControlChars(result.featureBranch)}' with '${stripControlChars(result.baseBranch)}' (${stripControlChars(result.commitSha.slice(0, 7))}) — no new local file changes to commit.`
+        )
+      }
+      stdout('')
+      stdout(`  Repository   : ${stripControlChars(result.repository)}`)
+      stdout(
+        `  Work Branch  : ${stripControlChars(result.featureBranch)} (base: ${stripControlChars(result.baseBranch)} [${result.baseSyncSource}])`
+      )
+      if (result.commitCreated) {
+        stdout(`  Commit Title : ${stripControlChars(result.commitTitle)}`)
+        if (result.scopeOmittedAsUnrelated && result.taskScope) {
+          stdout(
+            `  Scope Rule   : omitted task scope '(${stripControlChars(result.taskScope)})' (changes unrelated to '${stripControlChars(result.taskScope)}')`
+          )
+        }
+        if (result.commitDescription) {
+          stdout('  Description  :')
+          for (const descLine of result.commitDescription.split('\n')) {
+            stdout(`    ${stripControlChars(descLine)}`)
+          }
+        }
+      }
+      stdout('  Next Step    : Continue coding locally or run `eggy push` when ready to open/merge a Pull Request.')
+      return 0
+    }
+
     if (argv[0] === 'push') {
       const rest = argv.slice(1)
       if (rest.includes('-h') || rest.includes('--help')) {
@@ -2696,6 +2897,12 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
             hotfix: { type: 'boolean' },
             'dev-branch': { type: 'string' },
             title: { type: 'string', short: 't' },
+            desc: { type: 'string', short: 'd' },
+            description: { type: 'string' },
+            scope: { type: 'string', short: 's' },
+            'no-scope': { type: 'boolean' },
+            ai: { type: 'boolean' },
+            check: { type: 'boolean' },
             staged: { type: 'boolean' },
             'skip-verify': { type: 'boolean' },
             next: { type: 'string' },
@@ -2768,7 +2975,14 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
         dryRun: Boolean(values['dry-run']),
         stagedOnly: Boolean(values.staged),
         skipVerify: Boolean(values['skip-verify']),
+        runUncommittedChecks: Boolean(values.check),
         title: values.title as string | undefined,
+        description:
+          (values.desc as string | undefined) ?? (values.description as string | undefined),
+        scope: values.scope as string | undefined,
+        noScope: Boolean(values['no-scope']),
+        ai: Boolean(values.ai),
+        fetchImpl: io?.fetchImpl,
         nextBranch: values.next as string | undefined,
         devBranch: values['dev-branch'] as string | undefined,
         createIssue: values['no-create-issue'] ? false : true,

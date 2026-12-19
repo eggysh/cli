@@ -890,8 +890,8 @@ test('eggy push executes full 13-stage workflow: conflict guard, origin/dev sync
       }).trim(),
       '0'
     )
-    // Feature commit title derived from `feat/add-metrics` -> `feat: add metrics` with empty commit body!
-    assert.equal(
+    // Feature commit title derived from `feat/add-metrics` -> `feat: add metrics` + auto-generated diff description via `eggy commit`!
+    assert.match(
       execFileSync(
         'git',
         ['log', '--reverse', '--no-merges', '--pretty=%B', 'origin/dev..HEAD'],
@@ -901,7 +901,7 @@ test('eggy push executes full 13-stage workflow: conflict guard, origin/dev sync
           encoding: 'utf8'
         }
       ).trim(),
-      'feat: add metrics'
+      /^feat: add metrics\n\nUpdate src across 1 file[\s\S]*- Added src\/metrics\.ts/
     )
     // PR was opened as Draft, assigned to `mnrendra`, with advisory note (no unrelated Issue linked)
     assert.ok(prState)

@@ -70,6 +70,7 @@ import {
 import {
   buildEggyAiAutopilotMarkdown,
   buildEggyDirectoryReadme,
+  buildEggyGitflowStrictMarkdown,
   buildFullstackAppBlueprintMarkdown,
   buildFullstackUiBlocksTsx,
   buildIntegrationsBlueprintTs,
@@ -212,6 +213,7 @@ const SCAFFOLDING_PATHS = [
   'SECURITY.md',
   'SUPPORT.md',
   'eggy/README.md',
+  'eggy/GITFLOW_STRICT.md',
   'eggy/AI_AUTOPILOT.md',
   'eggy/PRODUCTION_READINESS.md',
   'eggy/THIRD_PARTY_STACK.md',
@@ -686,6 +688,7 @@ function fail(msg) {
 
 for (const reqFile of [
   "eggy/README.md",
+  "eggy/GITFLOW_STRICT.md",
   "eggy/AI_AUTOPILOT.md",
   "eggy/PRODUCTION_READINESS.md",
   "eggy/THIRD_PARTY_STACK.md",
@@ -708,12 +711,16 @@ for (const reqFile of [
 }
 
 for (const [docPath, marker] of [
+  ["AGENTS.md", "eggy/GITFLOW_STRICT.md"],
   ["AGENTS.md", "eggy/PRODUCTION_READINESS.md"],
   ["AGENTS.md", "eggy/AI_AUTOPILOT.md"],
+  ["CLAUDE.md", "@eggy/GITFLOW_STRICT.md"],
   ["CLAUDE.md", "@eggy/PRODUCTION_READINESS.md"],
   ["CLAUDE.md", "@eggy/AI_AUTOPILOT.md"],
+  ["GEMINI.md", "@eggy/GITFLOW_STRICT.md"],
   ["GEMINI.md", "@eggy/PRODUCTION_READINESS.md"],
   ["GEMINI.md", "@eggy/AI_AUTOPILOT.md"],
+  [".github/copilot-instructions.md", "eggy/GITFLOW_STRICT.md"],
   [".github/copilot-instructions.md", "eggy/PRODUCTION_READINESS.md"],
 ]) {
   const full = join(ROOT_DIR, docPath);
@@ -1331,6 +1338,7 @@ trim_trailing_whitespace = false
     `/.github/ @${owner}`,
     `/.githooks/ @${owner}`,
     `/eggy/ @${owner}`,
+    `/eggy/GITFLOW_STRICT.md @${owner}`,
     `/.gitattributes @${owner}`,
     `/.editorconfig @${owner}`,
     `/SECURITY.md @${owner}`,
@@ -1406,6 +1414,7 @@ trim_trailing_whitespace = false
   const shadcnInitCmd = validShadcn ? buildShadcnInitCommand(validShadcn) : ''
   const nestInitCmd = validBackend ? buildNestJsInitCommand(validBackend) : ''
   const agentsImportList = [
+    '@eggy/GITFLOW_STRICT.md',
     '@eggy/AI_AUTOPILOT.md',
     ...(validShadcn ? ['@eggy/DESIGN_SYSTEM.md'] : []),
     ...(hasNextJs ? ['@eggy/NEXTJS_BEST_PRACTICES.md'] : []),
@@ -1460,8 +1469,8 @@ ${governanceLines}
 ## Non-Negotiable Rules
 
 1. **Supply-chain, GitHub, & production safety (\`eggy/PRODUCTION_READINESS.md\` & \`eggy/THIRD_PARTY_STACK.md\`).** Never commit secrets (\`.env*\`, \`*.pem\`), never log credentials, never bypass \`.githooks/pre-commit\` with \`--no-verify\`, pin third-party GitHub Actions to full 40-char commit SHAs with \`persist-credentials: false\`, keep CodeQL & Dependency Review active, reuse zero-bloat blueprints in \`eggy/scaffolding/*\`, and pass \`node scripts/verify-production-readiness.mjs\`.
-2. **Prompt-first AI Autopilot & GitOps discipline (\`eggy/AI_AUTOPILOT.md\`).** Follow \`CONTRIBUTING.md\` (\`<type>: <summary>\` for work tasks on linked branches from \`${devBranch}\`, and \`release: v<version>\` for releases into \`${mainBranch}\`). For urgent production fixes, run \`eggy hotfix <slug>\` to branch \`fix/<slug>\` from \`hotfix\` (cut from \`${mainBranch}\`), squash-merge \`fix/<slug> -> hotfix\` via \`eggy push\` (ensuring GitHub-signed commits even when local commits are unsigned), and release \`hotfix -> ${mainBranch}\` (which automatically syncs 100% of \`${mainBranch}\` commit hashes back into \`${devBranch}\`). Do not commit, tag, or push unless explicitly requested by the user.
-3. **Base-branch (\`origin/${devBranch}\`) up-to-date invariant & AI automated conflict resolution.** Before pushing, the active work branch MUST be 100% up to date with \`origin/${devBranch}\` (\`HEAD..origin/${devBranch} == 0\`). \`eggy push\` intentionally fails closed (exit code \`1\`, zero CLI auto-resolution) on Git conflicts. Whenever asked to run \`eggy push\`, sync \`${devBranch}\`, or fix conflicts — or whenever \`eggy push\` / \`git merge origin/${devBranch}\` stops on conflicts — the AI coding agent MUST automatically resolve all \`<<<<<<< / ======= / >>>>>>>\` markers by semantically preserving both upstream \`origin/${devBranch}\` changes and the branch's intent (never blindly dropping changes with \`--ours\`/\`--theirs\`), run verification, conclude the merge (\`git add <files> && git commit --no-edit\`), and re-run \`eggy push\` if pushing was requested (escalating to the user only on genuine business-logic contradictions).${agentsDesignRule}
+2. **Strict Eggy GitFlow, Zero Out-of-Band Deployments, & AI Autopilot (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`).** Direct commits and local merges on ${protectedBranches.map((b) => `\`${b}\``).join(', ')} are blocked; follow \`CONTRIBUTING.md\` (\`<type>: <summary>\` or \`<type>(<scope>): <summary>\` for work tasks on linked branches from \`${devBranch}\`, and \`release: v<version>\` for releases into \`${mainBranch}\`). For urgent production fixes, run \`eggy hotfix <slug>\` to branch \`fix/<slug>\` from \`hotfix\` (cut from \`${mainBranch}\`), squash-merge \`fix/<slug> -> hotfix\` via \`eggy push\` (ensuring GitHub-signed commits even when local commits are unsigned), and release \`hotfix -> ${mainBranch}\` (which automatically syncs 100% of \`${mainBranch}\` commit hashes back into \`${devBranch}\`). NEVER deploy uncommitted or unmerged code to \`dev\`, \`stg\`, \`hot\`, or \`prod\` via ad-hoc CLI commands (\`vercel deploy\`, \`vercel --prod\`, \`npm publish\`, \`docker push\`, etc.) before governed PR merge & SemVer release, and NEVER tag, push, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.
+3. **Mandatory Post-Task Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit (\`eggy commit\`).** Whenever a task on an active work branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`) finishes and passes **100%** of unit tests, security checks, lint, typechecks, and verifiers: (a) always sync/pull from its base branch first — prioritizing remote \`origin/${devBranch}\` (falling back to local \`${devBranch}\` only when offline); (b) if any conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) occur, immediately resolve all conflicts semantically preserving both upstream \`origin/${devBranch}\` changes and the branch's intent (never blindly drop code with \`--ours\`/\`--theirs\`); (c) re-run checks scoped strictly to **only the uncommitted / newly affected files** (\`eggy commit --check\`, incremental lint/security/typecheck, and targeted unit tests) so checking stays fast while guaranteeing **100% pass**; and (d) auto-commit locally on the task branch via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (following the task's scope when applicable or omitting scope when unscoped/unrelated, without pushing — all task-branch commits squash cleanly when merged into \`${devBranch}\`).${agentsDesignRule}
 `
 
   const contributingPresetParts = [
@@ -1553,6 +1562,7 @@ Check [README.md](./README.md) and [CONTRIBUTING.md](./CONTRIBUTING.md) first.
     : ''
   const copilotDocLinks = [
     '[AGENTS.md](../AGENTS.md)',
+    '[eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md)',
     '[eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md)',
     ...(validShadcn ? ['[eggy/DESIGN_SYSTEM.md](../eggy/DESIGN_SYSTEM.md) (**mandatory UI Design System**)'] : []),
     ...(hasNextJs
@@ -1593,8 +1603,8 @@ ${copilotDesignSee}
 
 - Never log or hardcode tokens, credentials, or private keys.
 - Pin all GitHub Actions in \`.github/workflows/*.yml\` to full 40-char commit SHAs with minimal \`permissions\` and \`persist-credentials: false\`.
-- Follow governed GitFlow branch rules: squash-merge \`<type>: <summary>\` PRs into \`${devBranch}\`, use \`eggy hotfix <slug>\` (\`fix/<slug> -> hotfix -> ${mainBranch}\`) for signed production hotfixes (auto-syncing all \`${mainBranch}\` commit hashes into \`${devBranch}\`), and merge-commit \`release: v<version>\` PRs into \`${mainBranch}\`.
-- **Up-to-Date Base Sync & AI Conflict Resolution**: Ensure every work branch is up to date with \`origin/${devBranch}\` before pushing (\`eggy push\` fails closed on conflicts); when conflicts occur, resolve them semantically preserving both \`origin/${devBranch}\` and branch intent, verify all checks/tests pass, and conclude the merge (\`git add <files> && git commit --no-edit\`).${copilotDesignBullet}${reviewerLine}
+- Follow governed GitFlow branch rules (\`eggy/GITFLOW_STRICT.md\`): squash-merge \`<type>: <summary>\` PRs into \`${devBranch}\`, use \`eggy hotfix <slug>\` (\`fix/<slug> -> hotfix -> ${mainBranch}\`) for signed production hotfixes (auto-syncing all \`${mainBranch}\` commit hashes into \`${devBranch}\`), merge-commit \`release: v<version>\` PRs into \`${mainBranch}\`, and never run ad-hoc CLI deployments or push/release without explicit user instruction.
+- **Post-Task Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit (\`eggy commit\`)**: Whenever a task on an active work branch passes 100% of unit tests, security checks, lint, and verifiers, always sync from \`origin/${devBranch}\` first (resolving any conflicts semantically while preserving both \`origin/${devBranch}\` and branch intent), re-run fast checks scoped to uncommitted changes (\`eggy commit --check\`) until 100% pass, and auto-commit locally via \`eggy commit\` (following task scope when relevant or omitting unrelated scope, without pushing unless requested).${copilotDesignBullet}${reviewerLine}
 `
 
   const issueTemplate = `---
@@ -2158,6 +2168,7 @@ ${ciPresetBlock}
 
   const claudeAndGeminiImports = [
     '@AGENTS.md',
+    '@eggy/GITFLOW_STRICT.md',
     '@eggy/AI_AUTOPILOT.md',
     ...(validShadcn ? ['@eggy/DESIGN_SYSTEM.md'] : []),
     ...(hasNextJs ? ['@eggy/NEXTJS_BEST_PRACTICES.md'] : []),
@@ -2195,6 +2206,10 @@ ${ciPresetBlock}
     ['SECURITY.md', securityMd],
     ['SUPPORT.md', supportMd],
     ['eggy/README.md', buildEggyDirectoryReadme(blueprintParams)],
+    [
+      'eggy/GITFLOW_STRICT.md',
+      buildEggyGitflowStrictMarkdown({ repoName, mainBranch, devBranch, hotfixBranch })
+    ],
     ['eggy/AI_AUTOPILOT.md', buildEggyAiAutopilotMarkdown(blueprintParams)],
     [
       'eggy/PRODUCTION_READINESS.md',

@@ -16,5 +16,5 @@
    node scripts/verify-production-readiness.mjs
    pnpm verify
    ```
-4. **Automated Semantic Conflict Resolution on `origin/dev`:**
-   - `eggy push` intentionally fails closed (exit code `1`) on merge conflicts. Resolve any `<<<<<<< / ======= / >>>>>>>` markers semantically preserving both `origin/dev` and branch intent, run `pnpm verify`, and conclude the merge cleanly.
+4. **Mandatory Post-Task Base-Branch Sync, Semantic Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit (`eggy commit`):**
+   - Every time a task on an active work branch (`<type>/<slug>` or `<type>/<scope>/<slug>`) passes 100% of unit tests, security checks, typechecks, and verifiers: (a) always sync from `origin/dev` first (falling back to local `dev` only when offline); (b) if any conflict markers (`<<<<<<< / ======= / >>>>>>>`) appear, immediately resolve every conflict semantically preserving both `origin/dev` and branch intent; (c) re-run fast checks scoped to uncommitted changes (`eggy commit --check` & targeted unit tests) until 100% pass; and (d) auto-commit locally on the task branch via `eggy commit` (following task scope when applicable or omitting unrelated scope, without pushing unless explicitly requested by the user).

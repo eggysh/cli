@@ -315,8 +315,9 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       botReviewer: 'coderabbit',
       mode: 'actions'
     })
-    assert.equal(scaffoldedActions.length, 39)
+    assert.equal(scaffoldedActions.length, 40)
     assert.deepEqual(scaffoldedActions, getScaffoldingPaths('actions'))
+    assert.equal(existsSync(join(rootActions, 'eggy/GITFLOW_STRICT.md')), true)
     assert.equal(existsSync(join(rootActions, '.github/release.yml')), true)
     assert.equal(existsSync(join(rootActions, '.github/workflows/package.yml')), true)
     assert.equal(existsSync(join(rootActions, '.coderabbit.yaml')), true)
@@ -371,11 +372,11 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     )
     assert.match(
       readFileSync(join(rootActions, 'AGENTS.md'), 'utf8'),
-      /AI automated conflict resolution/
+      /Mandatory Post-Task Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit/
     )
     assert.match(
       readFileSync(join(rootActions, '.github/copilot-instructions.md'), 'utf8'),
-      /Up-to-Date Base Sync & AI Conflict Resolution/
+      /Post-Task Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit/
     )
     const hookStat = statSync(join(rootActions, '.githooks/pre-commit'))
     assert.ok((hookStat.mode & 0o111) !== 0, 'pre-commit hook must be executable')
@@ -396,7 +397,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       mode: 'app',
       preserveExisting: true
     })
-    assert.equal(scaffoldedApp.length, 34)
+    assert.equal(scaffoldedApp.length, 35)
     assert.equal(existsSync(join(rootApp, '.github/release.yml')), true)
     assert.equal(existsSync(join(rootApp, '.github/workflows/package.yml')), true)
     assert.equal(readFileSync(join(rootApp, 'AGENTS.md'), 'utf8'), '# Custom User Agents\n')
@@ -864,7 +865,7 @@ test('Official shadcn preset codec & web-frontend scaffolding generate executabl
       devBranch: 'dev',
       projectType: 'web-frontend'
     })
-    assert.equal(written.length, 52)
+    assert.equal(written.length, 53)
     assert.deepEqual(
       written,
       getScaffoldingPaths('actions', { projectType: 'web-frontend', monorepo: true })

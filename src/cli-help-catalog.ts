@@ -37,7 +37,8 @@ Setup & Governance Adoption:
 
 Daily Governed Delivery:
   task [type] ["<title>"]    Create & assign Issue '<type>(<scope>): <title>', create '<type>/<slug>' from dev (or hotfix/release for fix), sync, & check out
-  push [options]             Sync base, commit, push, open Draft PR, gate Codecov & CodeRabbit (or --async cloud handoff), & squash-merge
+  commit [options]           Sync remote/local base branch, verify uncommitted changes, stage, & commit with Eggy convention + diff description
+  push [options]             Run 'eggy commit', push, open Draft PR, gate Codecov & CodeRabbit (or --async cloud handoff), & squash-merge
   status [options]           Show current branch, linked Issue, dev queue lock state, ahead/behind counts, & next calculated SemVer tag
   sync [options]             Fetch & prune remotes/tags, fast-forward main & dev, prune merged local branches, & carry uncommitted work
 
@@ -79,7 +80,7 @@ Task Conventions ('eggy task [commit-convention]'):
   feat, fix (default: dev | --hotfix | --release), security, perf, refactor, docs, build, ci, chore, test, style, revert
 
 Lifecycle Quick-Start:
-  eggy create my-app  ->  eggy task feat "user login"  ->  eggy push  ->  eggy release  ->  eggy production
+  eggy create my-app  ->  eggy task feat "user login"  ->  eggy commit  ->  eggy push  ->  eggy release  ->  eggy production
 
 Global Options:
   -h, --help                 Show help
@@ -293,20 +294,70 @@ Examples:
   eggy create my-cli --project-type cli --dry-run
 `
 
+export const COMMIT_HELP = `Usage:
+  eggy commit [options]
+
+Description:
+  Governed local staging, remote-first base-branch sync, fast uncommitted file
+  verification, secret/BiDi/symlink protection, and automatic Eggy Conventional
+  Commit + code-change description generation (without pushing):
+    1. Rejects detached HEAD or direct commits on protected branches (<main-branch>,
+       <dev-branch>, release/*, hotfix/*) and verifies '<type>/<slug>' branch governance.
+    2. Syncs latest base branch first — prioritizing remote 'origin/<base-branch>'
+       (falling back to local '<base-branch>' when offline) — and fails closed on
+       unresolved Git conflict markers ('<<<<<<< / ======= / >>>>>>>').
+    3. Runs fast incremental checks on uncommitted files (JSON/JS/TS syntax, optional
+       '--check' incremental ESLint + targeted unit tests) and local governance verifiers.
+    4. Stages changes ('git add -A' or '--staged'), scans staged paths/content for
+       secrets, 50 MiB limits, symlink escapes, and Trojan Source BiDi characters,
+       and commits using Eggy's commit convention ('<type>[(<scope>)]: <summary>' —
+       inheriting task scope when relevant or omitting unrelated scope; following
+       branch name when run without AI) plus an auto-generated code-change description.
+
+Options:
+  -t, --title <type: summary>  Explicit Conventional Commit header ('<type>[(<scope>)]: <summary>')
+  -m, --message <header>       Alias for --title
+  -d, --desc <text>            Explicit multi-line commit body description (default: auto-summarized from staged diff)
+      --description <text>     Alias for --desc
+  -s, --scope <scope-name>     Explicit Conventional Commit scope override
+      --no-scope               Omit Conventional Commit scope even when task branch has a scope
+  -b, --breaking               Mark commit as a Conventional Commits 1.0.0 breaking change ('!' + BREAKING CHANGE footer)
+      --ai                     Synthesize commit summary & description from scrubbed staged diff when AI API key is set (falls back to branch convention)
+      --staged                 Commit only pre-staged Git index files instead of running 'git add -A'
+      --check                  Run incremental ESLint & targeted unit tests on uncommitted files before committing
+      --skip-verify            Skip fast local governance & syntax verifier checks before committing
+      --no-sync                Skip fetching/merging latest base branch before committing
+      --allow-empty            Allow creating an empty checkpoint commit when no files changed
+      --set-task-title         Persist explicit --title as the branch's canonical PR/Squash task title
+      --base <name>            Target base branch override (auto-detected from branch.<name>.eggyBase or dev)
+      --hotfix                 Target the configured hotfix branch (requires a 'fix/<slug>' work branch)
+      --dev-branch <name>      Target integration branch override (default: from .github/eggy.json or dev)
+      --repo <owner/repo>      Explicit GitHub repository override (default: inferred from origin)
+      --dry-run                Preview resolved commit title, auto-generated description, scope decision, & files without committing
+  -y, --yes                    Non-interactive flag (accepted for CI/script parity)
+      --json                   Output structured JSON result
+  -h, --help                   Show this help message
+
+Examples:
+  eggy commit
+  eggy commit --check
+  eggy commit --staged --desc "Refactor OAuth PKCE verifier and add replay unit tests"
+  eggy commit --title "feat: implement preset token registry"
+  eggy commit --dry-run
+`
+
 export const PUSH_HELP = `Usage:
   eggy push [options]
 
 Description:
   End-to-end automated branch delivery, Draft PR verification, CodeRabbit review,
   Squash & Merge into dev, and local/remote branch cleanup:
-    1. Fails closed immediately if unresolved Git conflicts or an in-progress
-       merge/rebase exist (never auto-resolves conflicts in CLI; resolve manually
-       or ask your AI coding agent per AGENTS.md).
-    2. Stages & commits local changes with commit subject derived from branch name
-       (e.g. "feat/init-feat" -> "feat: init feat", empty commit body) and ensures
-       the branch is 100% up to date with latest origin/<dev-branch> before pushing
-       (fast-forwarding or merging origin/<dev-branch>, stopping on any conflict).
-    3. Pushes the up-to-date branch to origin, resolves or auto-creates a matching
+    1. Executes 'eggy commit' first — failing closed on unresolved conflicts,
+       syncing latest 'origin/<dev-branch>', running fast governance verifiers,
+       guarding against secrets/BiDi/symlinks, and committing local changes with
+       Eggy Conventional Commit header + code-change description (or keeping
+       existing ahead commits when working tree is already clean).
+    2. Pushes the up-to-date branch to origin, resolves or auto-creates a matching
        Issue (PR Title = First Commit Title = Issue Title), opens/updates a Draft PR
        targeting <dev-branch>, and assigns the committing user.
     4. Waits while Draft for CI & Codecov checks; stops with an actionable report
@@ -1149,10 +1200,17 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
     aliases: ['branch', 'issue']
   },
   {
+    command: 'commit',
+    category: 'delivery',
+    usage: 'eggy commit [options]',
+    summary: 'Sync base branch, verify uncommitted files, stage, & commit locally with Eggy convention + diff description',
+    aliases: ['ci-local', 'checkpoint']
+  },
+  {
     command: 'push',
     category: 'delivery',
     usage: 'eggy push [options]',
-    summary: 'Sync base, commit, push, open Draft PR, gate CI/Codecov/CodeRabbit, & squash-merge',
+    summary: "Run 'eggy commit', push, open Draft PR, gate CI/Codecov/CodeRabbit, & squash-merge",
     aliases: ['pr', 'ship']
   },
   {
@@ -1426,6 +1484,8 @@ export function renderTopicHelpByCanonicalName(canonical: string): string {
       return INIT_HELP.trimEnd()
     case 'task':
       return TASK_HELP.trimEnd()
+    case 'commit':
+      return COMMIT_HELP.trimEnd()
     case 'push':
       return PUSH_HELP.trimEnd()
     case 'release':

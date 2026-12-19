@@ -653,4 +653,29 @@ export {
   runCloudParityCommand,
   type CloudCommandIoContext
 } from './commands/cloud.js'
+export {
+  assertNoLocalConflictsOrInProgressGitOp,
+  assertSafeStagedFilesBeforeCommit,
+  buildCommitDescriptionFromStagedEntries,
+  collectStagedDiffEntries,
+  DEFAULT_COMMIT_ALLOWED_TYPES,
+  formatConventionalCommitHeader,
+  LOCAL_GOVERNANCE_VERIFIERS,
+  parseConventionalCommitHeader,
+  resolveAutoCommitTitleAndDescription,
+  runCommitWorkflow,
+  runFastUncommittedFileChecks,
+  runLocalGovernanceVerifiers,
+  sanitizeCommitDescriptionInput,
+  shouldIncludeTaskScopeForStagedFiles,
+  validateExplicitCommitTitle,
+  validateScopeToken,
+  validateWorkBranchForCommit,
+  type CommitOutcomeStatus,
+  type CommitRepoConfig,
+  type CommitWorkflowOptions,
+  type CommitWorkflowResult,
+  type ParsedConventionalHeader,
+  type StagedFileChangeEntry
+} from './commands/commit.js'
 export { readPackageVersion, runCli, type CliIo } from './cli.js'
