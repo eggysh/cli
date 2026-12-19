@@ -30,10 +30,48 @@ const CONFLICT_MARKER_RE = /^(?:<{7}(?:\s|$)|={7}\s*$|>{7}(?:\s|$))/m
 const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024 // 50 MiB hard guard before git commit
 const MAX_EGGY_CONFIG_BYTES = 65_536 // 64 KiB cap on .github/eggy.json
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
-const FORBIDDEN_SECRET_PATH_RE =
-  /(?:^|\/)(?:\.env(?:\..+)?|[^/]+\.env|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
-const ALLOWED_ENV_TEMPLATE_RE =
-  /(?:^|\/)(?:\.env|[^/]+\.env)\.(?:example|sample|template|test)$/i
+const FORBIDDEN_SECRET_BASENAME_RE =
+  /^(?:\.env(?:\..+)?|[^/]+\.env|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
+const ALLOWED_ENV_TEMPLATE_BASENAME_RE =
+  /^(?:\.env|[^/]+\.env)\.(?:example|sample|template|test)$/i
+
+function isAllowedEnvTemplatePath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, '/')
+  const slashIdx = normalized.lastIndexOf('/')
+  const base = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized
+  return ALLOWED_ENV_TEMPLATE_BASENAME_RE.test(base)
+}
+
+function isForbiddenSecretFilePath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, '/')
+  const slashIdx = normalized.lastIndexOf('/')
+  const base = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized
+  return (
+    FORBIDDEN_SECRET_BASENAME_RE.test(base) &&
+    !ALLOWED_ENV_TEMPLATE_BASENAME_RE.test(base)
+  )
+}
+
+function trimEdgeSlashes(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && value.charCodeAt(start) === 47) start += 1
+  while (end > start && value.charCodeAt(end - 1) === 47) end -= 1
+  return value.slice(start, end)
+}
+
+function trimTrailingPunctuation(value: string): string {
+  let end = value.length
+  while (end > 0) {
+    const ch = value.charCodeAt(end - 1)
+    if (ch === 46 || ch === 44 || ch === 59 || ch === 58 || ch === 33 || ch === 63) {
+      end -= 1
+    } else {
+      break
+    }
+  }
+  return value.slice(0, end)
+}
 const FORBIDDEN_NODE_MODULES_RE = /(?:^|\/)node_modules(?:\/|$)/
 const STAGED_SECRET_CONTENT_RE =
   /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"private_key"\s*:\s*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}\b|\bsbp_[a-f0-9]{40}\b|_authToken\s*=\s*\S+|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/[^/\s:@"'`]+:(?!password\b|postgres\b|root\b|secret\b|changeme\b|example\b|<[^>]+>|\$\{[^}]+\})[^/\s@"'`]{8,}@(?!localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b|::1\b|example\.com\b|db\b|redis\b|mongo\b|postgres\b|mysql\b|host\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,})/
@@ -202,7 +240,7 @@ export function formatGitExecError(err: unknown): string {
  * Conventional Commit 1.0.0 subject.
  */
 export function deriveCommitTitleFromBranch(branchName: string): string {
-  const clean = branchName.trim().replace(/^\/+|\/+$/g, '')
+  const clean = trimEdgeSlashes(branchName.trim())
   if (!clean) {
     throw new CliError('Cannot derive commit title from an empty branch name.')
   }
@@ -279,11 +317,12 @@ export function formatConventionalCommitHeader(spec: ParsedConventionalHeader): 
   const bangPart = spec.breaking ? '!' : ''
   const basePrefix = `${spec.type}${scopePart}${bangPart}: `
   const maxSummaryLen = Math.max(8, 72 - basePrefix.length)
-  let cleanSummary = spec.summary
-    .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .replace(/[.,;:!?]+$/g, '')
-    .trim()
+  let cleanSummary = trimTrailingPunctuation(
+    spec.summary
+      .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+  ).trim()
   if (!cleanSummary) cleanSummary = 'update implementation'
   if (cleanSummary.length > maxSummaryLen) {
     const sliced = cleanSummary.slice(0, maxSummaryLen).trim()
@@ -453,7 +492,7 @@ export function validateWorkBranchForPush(
   branchName: string,
   allowedTypes: readonly string[] = DEFAULT_PUSH_ALLOWED_TYPES
 ): { baseType: string; breaking: boolean } {
-  const clean = branchName.trim().replace(/^\/+|\/+$/g, '')
+  const clean = trimEdgeSlashes(branchName.trim())
   const allowedSet = new Set(allowedTypes.map((t) => t.toLowerCase()))
   const slashIdx = clean.indexOf('/')
 
@@ -1089,10 +1128,8 @@ export function assertSafeStagedFilesBeforeCommit(options: {
     }
 
     const isForbiddenSecretPath =
-      (FORBIDDEN_SECRET_PATH_RE.test(normalizedPath) &&
-        !ALLOWED_ENV_TEMPLATE_RE.test(normalizedPath)) ||
-      (FORBIDDEN_SECRET_PATH_RE.test(trimmedNormalizedPath) &&
-        !ALLOWED_ENV_TEMPLATE_RE.test(trimmedNormalizedPath))
+      isForbiddenSecretFilePath(normalizedPath) ||
+      isForbiddenSecretFilePath(trimmedNormalizedPath)
     if (isForbiddenSecretPath) {
       recordViolation(relPath, 'sensitive credential/private-key file')
       continue
@@ -1105,10 +1142,8 @@ export function assertSafeStagedFilesBeforeCommit(options: {
         const linkTarget = readlinkSync(absPath).replace(/\\/g, '/')
         const trimmedTarget = linkTarget.trim()
         if (
-          (FORBIDDEN_SECRET_PATH_RE.test(linkTarget) &&
-            !ALLOWED_ENV_TEMPLATE_RE.test(linkTarget)) ||
-          (FORBIDDEN_SECRET_PATH_RE.test(trimmedTarget) &&
-            !ALLOWED_ENV_TEMPLATE_RE.test(trimmedTarget))
+          isForbiddenSecretFilePath(linkTarget) ||
+          isForbiddenSecretFilePath(trimmedTarget)
         ) {
           recordViolation(
             relPath,
@@ -1120,10 +1155,7 @@ export function assertSafeStagedFilesBeforeCommit(options: {
           const rootReal = realpathSync(repoRoot)
           const targetReal = realpathSync(absPath)
           const normalizedReal = targetReal.replace(/\\/g, '/')
-          if (
-            FORBIDDEN_SECRET_PATH_RE.test(normalizedReal) &&
-            !ALLOWED_ENV_TEMPLATE_RE.test(normalizedReal)
-          ) {
+          if (isForbiddenSecretFilePath(normalizedReal)) {
             recordViolation(relPath, 'symlink resolving to sensitive credential/private-key file')
             continue
           }
@@ -1187,8 +1219,8 @@ export function assertSafeStagedFilesBeforeCommit(options: {
     const inspectAddedLine = (filePath: string, lineContent: string): void => {
       const normFile = filePath.replace(/\\/g, '/')
       if (
-        !ALLOWED_ENV_TEMPLATE_RE.test(normFile) &&
-        !ALLOWED_ENV_TEMPLATE_RE.test(normFile.trim()) &&
+        !isAllowedEnvTemplatePath(normFile) &&
+        !isAllowedEnvTemplatePath(normFile.trim()) &&
         !flaggedSecretInFile.has(filePath) &&
         STAGED_SECRET_CONTENT_RE.test(lineContent)
       ) {

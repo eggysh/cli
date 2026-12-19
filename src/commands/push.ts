@@ -52,13 +52,26 @@ export interface PushReviewFinding {
   path?: string
   line?: number | null
   body: string
+  htmlUrl?: string
+}
+
+export interface PushCheckAnnotation {
+  path: string
+  line?: number
+  level: string
+  title?: string
+  message: string
 }
 
 export interface PushCheckFailure {
+  id?: number
   name: string
   conclusion: string
+  appSlug?: string
+  category?: string
   detailsUrl?: string
   summary?: string
+  annotations?: PushCheckAnnotation[]
 }
 
 export interface PushWorkflowOptions {
@@ -239,12 +252,39 @@ export function buildStandardEggyPrDescription(options: {
 }
 
 interface CheckRunSummary {
+  id?: number
   name: string
   status: string
   conclusion: string | null
   appSlug: string
   detailsUrl: string
   summary: string
+}
+
+function classifyCheckFailureCategory(check: { name: string; appSlug?: string }): string {
+  const lowerName = check.name.toLowerCase()
+  const lowerSlug = (check.appSlug ?? '').toLowerCase()
+  if (
+    lowerName.includes('codeql') ||
+    lowerName.includes('analyze (') ||
+    lowerSlug === 'github-code-scanning'
+  ) {
+    return 'CodeQL Security Analysis Failure'
+  }
+  if (lowerName.includes('codecov') || lowerSlug === 'codecov') {
+    return 'Codecov Coverage Failure'
+  }
+  if (
+    lowerSlug === CODERABBIT_GITHUB_APP_SLUG ||
+    lowerSlug === 'coderabbit' ||
+    lowerName.includes('coderabbit')
+  ) {
+    return 'CodeRabbit Review Failure'
+  }
+  if (lowerSlug === 'github-actions' || lowerName === 'test' || lowerName === 'validate' || lowerName === 'dependency-review') {
+    return 'GitHub Actions CI Failure'
+  }
+  return 'Check Failure'
 }
 
 function isCodeRabbitCheck(check: CheckRunSummary): boolean {
@@ -929,6 +969,7 @@ export async function runPushWorkflow(
 
   async function fetchAllCheckRunsForSha(sha: string): Promise<
     Array<{
+      id?: unknown
       name?: unknown
       status?: unknown
       conclusion?: unknown
@@ -939,6 +980,7 @@ export async function runPushWorkflow(
     }>
   > {
     const allRuns: Array<{
+      id?: unknown
       name?: unknown
       status?: unknown
       conclusion?: unknown
@@ -953,6 +995,7 @@ export async function runPushWorkflow(
       const res = await client.request<{
         total_count?: unknown
         check_runs?: Array<{
+          id?: unknown
           name?: unknown
           status?: unknown
           conclusion?: unknown
@@ -967,6 +1010,78 @@ export async function runPushWorkflow(
       if (pageRuns.length < 100) break
     }
     return allRuns
+  }
+
+  async function inspectPullRequestLifecycle(): Promise<{
+    state: string
+    merged: boolean
+    mergedSha: string | null
+  }> {
+    try {
+      const res = await client.request<{
+        state?: unknown
+        merged?: unknown
+        merge_commit_sha?: unknown
+      }>(`${repoPath}/pulls/${prNumber}`)
+      if (!res.ok || !res.data) {
+        return { state: 'open', merged: false, mergedSha: null }
+      }
+      return {
+        state: typeof res.data.state === 'string' ? res.data.state.toLowerCase() : 'open',
+        merged: res.data.merged === true,
+        mergedSha: typeof res.data.merge_commit_sha === 'string' ? res.data.merge_commit_sha : null
+      }
+    } catch {
+      return { state: 'open', merged: false, mergedSha: null }
+    }
+  }
+
+  async function enrichCheckFailuresWithAnnotations(
+    failures: PushCheckFailure[]
+  ): Promise<PushCheckFailure[]> {
+    const targets = failures.filter((f) => typeof f.id === 'number' && f.id > 0).slice(0, 5)
+    if (targets.length === 0) return failures
+    await Promise.all(
+      targets.map(async (failure) => {
+        try {
+          const res = await client.request<
+            Array<{
+              path?: unknown
+              start_line?: unknown
+              annotation_level?: unknown
+              title?: unknown
+              message?: unknown
+            }>
+          >(`${repoPath}/check-runs/${failure.id}/annotations?per_page=10`)
+          if (!res.ok || !Array.isArray(res.data)) return
+          const parsed: PushCheckAnnotation[] = []
+          for (const item of res.data) {
+            const level = typeof item.annotation_level === 'string' ? item.annotation_level : 'failure'
+            if (level === 'notice') continue
+            const msg = typeof item.message === 'string' ? item.message.trim() : ''
+            const title = typeof item.title === 'string' ? item.title.trim() : ''
+            const path = typeof item.path === 'string' ? item.path.trim() : ''
+            if (!msg && !title) continue
+            parsed.push({
+              path: path || '(repository)',
+              ...(typeof item.start_line === 'number' && item.start_line > 0
+                ? { line: item.start_line }
+                : {}),
+              level,
+              ...(title ? { title } : {}),
+              message: msg.replace(/\s+/g, ' ').slice(0, 240)
+            })
+            if (parsed.length >= 5) break
+          }
+          if (parsed.length > 0) {
+            failure.annotations = parsed
+          }
+        } catch {
+          // Best-effort annotation enrichment
+        }
+      })
+    )
+    return failures
   }
 
   // Helper to inspect Check Runs + legacy Commit Statuses on `headSha`
@@ -996,6 +1111,7 @@ export async function runPushWorkflow(
       const name = typeof raw.name === 'string' ? raw.name.trim() : ''
       if (!name) continue
       latestByName.set(name, {
+        id: typeof raw.id === 'number' ? raw.id : undefined,
         name,
         status: typeof raw.status === 'string' ? raw.status : 'queued',
         conclusion: typeof raw.conclusion === 'string' ? raw.conclusion : null,
@@ -1034,8 +1150,11 @@ export async function runPushWorkflow(
         pending.push(check.name)
       } else if (isFailingConclusion(check.conclusion)) {
         failures.push({
+          ...(check.id !== undefined ? { id: check.id } : {}),
           name: check.name,
           conclusion: check.conclusion ?? 'failure',
+          ...(check.appSlug ? { appSlug: check.appSlug } : {}),
+          category: classifyCheckFailureCategory(check),
           detailsUrl: check.detailsUrl || undefined,
           summary: check.summary || undefined
         })
@@ -1070,6 +1189,7 @@ export async function runPushWorkflow(
         failures.push({
           name: ctx,
           conclusion: st.state,
+          category: classifyCheckFailureCategory({ name: ctx }),
           detailsUrl: st.url || undefined,
           summary: st.description || undefined
         })
@@ -1086,7 +1206,11 @@ export async function runPushWorkflow(
     }
   }
 
-  async function waitForCiChecksGate(stageLabel: string): Promise<PushCheckFailure[] | null> {
+  async function waitForCiChecksGate(stageLabel: string): Promise<
+    | { outcome: 'passed' }
+    | { outcome: 'already-merged'; mergedSha: string | null }
+    | { outcome: 'failed'; failures: PushCheckFailure[] }
+  > {
     log(
       `Waiting for CI${repoCfg.tester.provider === 'codecov' ? ' & Codecov' : ''} checks on ${stageLabel} PR #${prNumber} — watch live at ${actionsWebOrigin}/${fullRepo}/actions ...`
     )
@@ -1101,9 +1225,22 @@ export async function runPushWorkflow(
 
     while (true) {
       pollCount += 1
-      const snap = await inspectCommitChecks(false)
+      const [snap, lifecycle] = await Promise.all([
+        inspectCommitChecks(false),
+        inspectPullRequestLifecycle()
+      ])
+      if (lifecycle.merged) {
+        log(`Pull Request #${prNumber} was already merged automatically into '${targetBaseBranch}'.`)
+        return { outcome: 'already-merged', mergedSha: lifecycle.mergedSha }
+      }
+      if (lifecycle.state === 'closed') {
+        throw new CliError(
+          `Pull Request #${prNumber} was closed before checks finished (${prHtmlUrl}).`
+        )
+      }
       if (snap.failures.length > 0) {
-        return snap.failures
+        const enrichedFailures = await enrichCheckFailuresWithAnnotations(snap.failures)
+        return { outcome: 'failed', failures: enrichedFailures }
       }
 
       const missingRequired = repoCfg.expectedRequiredChecks.filter(
@@ -1119,7 +1256,7 @@ export async function runPushWorkflow(
               `Expected required check(s) [${missingRequired.join(', ')}] did not register on '${fullRepo}' within cold-start grace window; continuing.`
             )
           }
-          return null
+          return { outcome: 'passed' }
         } else {
           emptyCheckPolls += 1
         }
@@ -1161,8 +1298,8 @@ export async function runPushWorkflow(
   }
 
   // Step 7 & 8: Wait for CI & Codecov tests while PR is still Draft
-  const draftCheckFailures = await waitForCiChecksGate('Draft')
-  if (draftCheckFailures) {
+  const draftCheckGate = await waitForCiChecksGate('Draft')
+  if (draftCheckGate.outcome === 'failed') {
     return {
       status: 'draft-checks-failed',
       repository: fullRepo,
@@ -1184,7 +1321,7 @@ export async function runPushWorkflow(
         merged: false,
         mergedSha: null
       },
-      failedChecks: draftCheckFailures,
+      failedChecks: draftCheckGate.failures,
       reviewFindings: [],
       deletedLocalBranches: [],
       preservedLocalBranches: [],
@@ -1193,8 +1330,16 @@ export async function runPushWorkflow(
     }
   }
 
-  // Step 9: Mark Draft PR as "Ready for Review"
-  if (prIsDraft) {
+  // Step 9: Mark Draft PR as "Ready for Review" (unless already merged during Draft wait)
+  let mergedSha: string | null = null
+  let alreadyMerged = false
+  if (draftCheckGate.outcome === 'already-merged') {
+    alreadyMerged = true
+    mergedSha = draftCheckGate.mergedSha
+    prIsDraft = false
+  }
+
+  if (!alreadyMerged && prIsDraft) {
     log(`CI & Codecov checks passed! Marking Pull Request #${prNumber} as 'Ready for Review'...`)
     if (prNodeId && client.graphql) {
       const readyRes = await client.graphql<{
@@ -1253,6 +1398,7 @@ export async function runPushWorkflow(
       fetchPaginatedArray<{
         state?: unknown
         body?: unknown
+        html_url?: unknown
         commit_id?: unknown
         author_association?: unknown
         user?: { login?: unknown; type?: unknown } | null
@@ -1275,6 +1421,7 @@ export async function runPushWorkflow(
                         body?: string
                         path?: string
                         line?: number | null
+                        url?: string
                         author?: { login?: string } | null
                       }>
                     }
@@ -1295,6 +1442,7 @@ export async function runPushWorkflow(
                           body
                           path
                           line
+                          url
                           author { login }
                         }
                       }
@@ -1310,7 +1458,7 @@ export async function runPushWorkflow(
 
     const latestReviewStateByAuthor = new Map<
       string,
-      { state: string; body: string; isBot: boolean; authorAssociation: string }
+      { state: string; body: string; htmlUrl: string; isBot: boolean; authorAssociation: string }
     >()
     let codeRabbitReviewedHead = false
 
@@ -1318,6 +1466,7 @@ export async function runPushWorkflow(
       const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
       const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
       const body = typeof rev.body === 'string' ? rev.body.trim() : ''
+      const htmlUrl = typeof rev.html_url === 'string' ? rev.html_url.trim() : ''
       const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : ''
       const authorAssociation =
         typeof rev.author_association === 'string' ? rev.author_association.trim().toUpperCase() : ''
@@ -1331,6 +1480,7 @@ export async function runPushWorkflow(
         latestReviewStateByAuthor.set(login, {
           state,
           body,
+          htmlUrl,
           isBot: isAnyBot,
           authorAssociation
         })
@@ -1366,7 +1516,11 @@ export async function runPushWorkflow(
       if (rev.state === 'CHANGES_REQUESTED') {
         changesRequested = true
         if (rev.body) {
-          findings.push({ author, body: rev.body.slice(0, 500) })
+          findings.push({
+            author,
+            body: rev.body.slice(0, 500),
+            ...(rev.htmlUrl ? { htmlUrl: rev.htmlUrl } : {})
+          })
         }
       } else if (
         rev.state === 'APPROVED' &&
@@ -1387,7 +1541,10 @@ export async function runPushWorkflow(
         author: firstComment.author?.login || 'reviewer',
         path: firstComment.path,
         line: firstComment.line ?? null,
-        body: (firstComment.body || '').trim().slice(0, 500)
+        body: (firstComment.body || '').trim().slice(0, 500),
+        ...(typeof firstComment.url === 'string' && firstComment.url
+          ? { htmlUrl: firstComment.url }
+          : {})
       })
     }
 
@@ -1401,16 +1558,34 @@ export async function runPushWorkflow(
 
   async function runCodeRabbitReviewGate(): Promise<
     | { outcome: 'passed' }
+    | { outcome: 'already-merged'; mergedSha: string | null }
     | { outcome: 'checks-failed'; failures: PushCheckFailure[]; findings: PushReviewFinding[] }
     | { outcome: 'changes-requested'; findings: PushReviewFinding[] }
   > {
     if (repoCfg.reviewer.provider !== 'coderabbit') {
-      const snap = await inspectPullRequestReviewsAndThreads()
+      const [snap, lifecycle] = await Promise.all([
+        inspectPullRequestReviewsAndThreads(),
+        inspectPullRequestLifecycle()
+      ])
+      if (lifecycle.merged) {
+        return { outcome: 'already-merged', mergedSha: lifecycle.mergedSha }
+      }
       hasPeerHumanApproval = snap.hasHumanApproval
       if (snap.changesRequested || snap.findings.length > 0) {
         return { outcome: 'changes-requested', findings: snap.findings }
       }
       return { outcome: 'passed' }
+    }
+
+    const preReviewLifecycle = await inspectPullRequestLifecycle()
+    if (preReviewLifecycle.merged) {
+      log(`Pull Request #${prNumber} was already merged automatically into '${targetBaseBranch}'.`)
+      return { outcome: 'already-merged', mergedSha: preReviewLifecycle.mergedSha }
+    }
+    if (preReviewLifecycle.state === 'closed') {
+      throw new CliError(
+        `Pull Request #${prNumber} was closed before review completed (${prHtmlUrl}).`
+      )
     }
 
     const pushReviewMarker = `<!-- eggy-push-review:${headSha} -->`
@@ -1441,17 +1616,30 @@ export async function runPushWorkflow(
     let lastReviewHeartbeatAt = reviewWaitStart
     const maxReviewGracePolls = pollIntervalMs >= 1_000 ? 6 : 3
     let reviewPolls = 0
+    let doneWithoutCommentPolls = 0
     while (true) {
-      const [checkSnap, reviewSnap] = await Promise.all([
+      const [checkSnap, reviewSnap, lifecycle] = await Promise.all([
         inspectCommitChecks(true),
-        inspectPullRequestReviewsAndThreads()
+        inspectPullRequestReviewsAndThreads(),
+        inspectPullRequestLifecycle()
       ])
       hasPeerHumanApproval = reviewSnap.hasHumanApproval
 
+      if (lifecycle.merged) {
+        log(`Pull Request #${prNumber} was already merged automatically into '${targetBaseBranch}'.`)
+        return { outcome: 'already-merged', mergedSha: lifecycle.mergedSha }
+      }
+      if (lifecycle.state === 'closed') {
+        throw new CliError(
+          `Pull Request #${prNumber} was closed before review completed (${prHtmlUrl}).`
+        )
+      }
+
       if (checkSnap.failures.length > 0) {
+        const enrichedFailures = await enrichCheckFailuresWithAnnotations(checkSnap.failures)
         return {
           outcome: 'checks-failed',
-          failures: checkSnap.failures,
+          failures: enrichedFailures,
           findings: reviewSnap.findings
         }
       }
@@ -1466,6 +1654,23 @@ export async function runPushWorkflow(
           return { outcome: 'changes-requested', findings: reviewSnap.findings }
         }
         return { outcome: 'passed' }
+      }
+
+      if (
+        checkSnap.codeRabbitCheckSeen &&
+        checkSnap.codeRabbitCheckDone &&
+        !reviewSnap.codeRabbitResponded &&
+        checkSnap.pending.length === 0
+      ) {
+        doneWithoutCommentPolls += 1
+        if (doneWithoutCommentPolls >= 2) {
+          if (reviewSnap.changesRequested || reviewSnap.findings.length > 0) {
+            return { outcome: 'changes-requested', findings: reviewSnap.findings }
+          }
+          return { outcome: 'passed' }
+        }
+      } else {
+        doneWithoutCommentPolls = 0
       }
 
       reviewPolls += 1
@@ -1499,8 +1704,13 @@ export async function runPushWorkflow(
     }
   }
 
-  const initialReviewGate = await runCodeRabbitReviewGate()
-  if (initialReviewGate.outcome === 'checks-failed') {
+  const initialReviewGate = alreadyMerged
+    ? ({ outcome: 'already-merged', mergedSha } as const)
+    : await runCodeRabbitReviewGate()
+  if (initialReviewGate.outcome === 'already-merged') {
+    alreadyMerged = true
+    mergedSha = initialReviewGate.mergedSha
+  } else if (initialReviewGate.outcome === 'checks-failed') {
     return {
       status: 'draft-checks-failed',
       repository: fullRepo,
@@ -1562,7 +1772,7 @@ export async function runPushWorkflow(
   }
 
   // Step 12: If `--ready-only`, stop cleanly once Ready for Review + Codecov/CI + CodeRabbit checks are green (ideal for Organization human peer review)
-  if (options.readyOnly) {
+  if (!alreadyMerged && options.readyOnly) {
     return {
       status: 'ready-for-review',
       repository: fullRepo,
@@ -1594,8 +1804,7 @@ export async function runPushWorkflow(
   }
 
   // Re-verify remote `<targetBaseBranch>` lock, then Auto-Squash Merge PR into `<targetBaseBranch>` (with 1x auto-sync retry on non-conflicting base drift & graceful Org peer-review handoff!)
-  let mergedSha: string | null = null
-  for (let mergeAttempt = 0; mergeAttempt < 2; mergeAttempt += 1) {
+  for (let mergeAttempt = 0; !alreadyMerged && mergeAttempt < 2; mergeAttempt += 1) {
     await assertRemoteTargetBranchUnlocked(prNumber, 'ready-or-merge')
     log(
       `All checks and reviews passed! Squash-merging Pull Request #${prNumber} into '${targetBaseBranch}'...`
@@ -1733,8 +1942,12 @@ export async function runPushWorkflow(
         } catch {
           // Best-effort PR body refresh
         }
-        const retryCiFailures = await waitForCiChecksGate('Re-synced')
-        if (retryCiFailures) {
+        const retryCiGate = await waitForCiChecksGate('Re-synced')
+        if (retryCiGate.outcome === 'already-merged') {
+          mergedSha = retryCiGate.mergedSha
+          break
+        }
+        if (retryCiGate.outcome === 'failed') {
           return {
             status: 'draft-checks-failed',
             repository: fullRepo,
@@ -1756,7 +1969,7 @@ export async function runPushWorkflow(
               merged: false,
               mergedSha: null
             },
-            failedChecks: retryCiFailures,
+            failedChecks: retryCiGate.failures,
             reviewFindings: [],
             deletedLocalBranches: [],
             preservedLocalBranches: [],
@@ -1765,6 +1978,10 @@ export async function runPushWorkflow(
           }
         }
         const retryReviewGate = await runCodeRabbitReviewGate()
+        if (retryReviewGate.outcome === 'already-merged') {
+          mergedSha = retryReviewGate.mergedSha
+          break
+        }
         if (retryReviewGate.outcome === 'checks-failed') {
           return {
             status: 'draft-checks-failed',

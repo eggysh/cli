@@ -19,6 +19,42 @@ export type ExecRunner = (
   }
 ) => string
 
+function resolveAllowedExecBinary(file: string): string {
+  switch (file) {
+    case 'git':
+      return 'git'
+    case 'gh':
+      return 'gh'
+    case 'npm':
+      return 'npm'
+    case 'pnpm':
+      return 'pnpm'
+    case 'node':
+      return 'node'
+    case 'bash':
+      return 'bash'
+    case 'ssh':
+      return 'ssh'
+    case 'ssh-keygen':
+      return 'ssh-keygen'
+    case 'ssh-keyscan':
+      return 'ssh-keyscan'
+    case 'ps':
+      return 'ps'
+    case 'open':
+      return 'open'
+    case 'xdg-open':
+      return 'xdg-open'
+    case 'rundll32':
+      return 'rundll32'
+    default:
+      if (file === process.execPath) {
+        return process.execPath
+      }
+      throw new CliError(`Blocked execution of unrecognized binary '${file}'.`)
+  }
+}
+
 export function defaultExecRunner(
   file: string,
   args: string[],
@@ -30,9 +66,18 @@ export function defaultExecRunner(
     maxBuffer?: number
   }
 ): string {
-  return execFileSync(file, args, {
+  const safeBinary = resolveAllowedExecBinary(file)
+  const safeArgs = args.map((arg) => {
+    const str = String(arg)
+    if (str.includes('\0')) {
+      throw new CliError('Blocked command argument containing NUL byte.')
+    }
+    return str
+  })
+  return execFileSync(safeBinary, safeArgs, {
     cwd: options?.cwd,
     env: options?.env ?? process.env,
+    shell: false,
     encoding: 'utf8',
     maxBuffer: options?.maxBuffer ?? 64 * 1024 * 1024,
     ...(options?.input !== undefined

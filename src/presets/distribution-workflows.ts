@@ -31,6 +31,20 @@ import {
   type EggyCreateNpmDistributionConfig
 } from './preset-catalogs-and-state.js'
 
+function trimTrailingSlashesDist(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1
+  return value.slice(0, end)
+}
+
+function trimEdgeHyphensDist(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && value.charCodeAt(start) === 45) start += 1
+  while (end > start && value.charCodeAt(end - 1) === 45) end -= 1
+  return value.slice(start, end)
+}
+
 const PINNED_WORKFLOW_SHAS = {
   checkout: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
   pnpmSetup: 'pnpm/action-setup@f4079e8872f2957933981920e078fc99c5816564',
@@ -829,7 +843,7 @@ export function buildDesktopDownloadRouteTsContent(params: {
   stableDownloadUrl: string
   repoUrl: string
 }): string {
-  const cleanRepoUrl = params.repoUrl.replace(/\/+$/, '')
+  const cleanRepoUrl = trimTrailingSlashesDist(params.repoUrl)
   const githubReleasesLatestUrl = `${cleanRepoUrl}/releases/latest`
   return `import { NextResponse } from 'next/server'
 
@@ -1265,14 +1279,12 @@ export interface GitHubAppStageManifestSpec {
 }
 
 function normalizeGitHubAppSlug(raw: string): string {
-  return (
-    raw
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/-{2,}/g, '-')
-      .replace(/^-+|-+$/g, '') || 'github-app'
-  )
+  const collapsed = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+  return trimEdgeHyphensDist(collapsed) || 'github-app'
 }
 
 export function buildGitHubAppManifestJson(params: {
@@ -1290,7 +1302,7 @@ export function buildGitHubAppManifestJson(params: {
   exactName?: string
   permissions?: Record<string, string>
 }): string {
-  const cleanUrl = (params.appUrl || 'https://example.com').replace(/\/+$/, '')
+  const cleanUrl = trimTrailingSlashesDist(params.appUrl || 'https://example.com')
   const appName = (
     params.exactName?.trim() || toHumanTitleFromSlug(params.repoName)
   ).slice(0, 34)
@@ -1383,12 +1395,12 @@ export function buildFiveStageGitHubAppManifests(params: {
   const baseSlug = exactBase || normalizeGitHubAppSlug(params.repoName)
   const baseTitle = toHumanTitleFromSlug(params.repoName)
 
-  const prodOrigin = (params.stageUrls.prod || 'https://example.com').replace(/\/+$/, '')
-  const devOrigin = (params.stageUrls.dev || prodOrigin).replace(/\/+$/, '')
-  const localOrigin = (params.stageUrls.local || 'http://localhost:3000').replace(/\/+$/, '')
-  const localWebhookFallbackBase = (
+  const prodOrigin = trimTrailingSlashesDist(params.stageUrls.prod || 'https://example.com')
+  const devOrigin = trimTrailingSlashesDist(params.stageUrls.dev || prodOrigin)
+  const localOrigin = trimTrailingSlashesDist(params.stageUrls.local || 'http://localhost:3000')
+  const localWebhookFallbackBase = trimTrailingSlashesDist(
     params.apiStageUrls?.dev || devOrigin || params.apiStageUrls?.prod || prodOrigin
-  ).replace(/\/+$/, '')
+  )
 
   const stageMeta: Array<{
     stage: GitHubAppEnvironmentStage
@@ -1410,7 +1422,7 @@ export function buildFiveStageGitHubAppManifests(params: {
       envFile: '.env.prod',
       githubEnvironment: 'prod',
       appUrl: prodOrigin,
-      apiUrl: (params.apiStageUrls?.prod || prodOrigin).replace(/\/+$/, ''),
+      apiUrl: trimTrailingSlashesDist(params.apiStageUrls?.prod || prodOrigin),
     },
     {
       stage: 'hot',
@@ -1420,8 +1432,8 @@ export function buildFiveStageGitHubAppManifests(params: {
       webhookActive: true,
       envFile: '.env.hot',
       githubEnvironment: 'hot',
-      appUrl: (params.stageUrls.hot || prodOrigin).replace(/\/+$/, ''),
-      apiUrl: (params.apiStageUrls?.hot || params.stageUrls.hot || prodOrigin).replace(/\/+$/, ''),
+      appUrl: trimTrailingSlashesDist(params.stageUrls.hot || prodOrigin),
+      apiUrl: trimTrailingSlashesDist(params.apiStageUrls?.hot || params.stageUrls.hot || prodOrigin),
     },
     {
       stage: 'stg',
@@ -1431,8 +1443,8 @@ export function buildFiveStageGitHubAppManifests(params: {
       webhookActive: true,
       envFile: '.env.stg',
       githubEnvironment: 'stg',
-      appUrl: (params.stageUrls.stg || prodOrigin).replace(/\/+$/, ''),
-      apiUrl: (params.apiStageUrls?.stg || params.stageUrls.stg || prodOrigin).replace(/\/+$/, ''),
+      appUrl: trimTrailingSlashesDist(params.stageUrls.stg || prodOrigin),
+      apiUrl: trimTrailingSlashesDist(params.apiStageUrls?.stg || params.stageUrls.stg || prodOrigin),
     },
     {
       stage: 'dev',
@@ -1443,7 +1455,7 @@ export function buildFiveStageGitHubAppManifests(params: {
       envFile: '.env.dev',
       githubEnvironment: 'dev',
       appUrl: devOrigin,
-      apiUrl: (params.apiStageUrls?.dev || devOrigin).replace(/\/+$/, ''),
+      apiUrl: trimTrailingSlashesDist(params.apiStageUrls?.dev || devOrigin),
     },
     {
       stage: 'local',
@@ -2346,7 +2358,7 @@ This **${kindLabel}** repository was scaffolded by **Eggy** so every production 
 | **Primary Marketplace Category** | **${primaryLabel}** (\`${cfg.primaryCategory}\`) |
 | **Secondary Marketplace Category** | **${secondaryLabel}** (\`${cfg.secondaryCategory}\`) |
 | **Marketplace Icon / Logo Asset** | \`${iconPath}\` (Committed & XSS/dimension-verified) |
-${params.hasGitHubAction ? `| **Action \`action.yml\` Branding** | \`icon: "${cfg.actionBrandingIcon}"\`, \`color: "${cfg.actionBrandingColor}"\` |\n| **Floating Major/Minor Signed Tags** | \`${cfg.syncFloatingMajorMinorTags ? 'Enabled (v1 & v1.0 Verified annotated tags)' : 'Exact SemVer tags only'}\` |` : ''}${params.hasGitHubApp ? `\n| **5-Stage GitHub App Matrix** | \`github-apps/app-manifest.{prod,hot,stg,dev,local}.json\` (**1 Public \`prod\` + 4 Private \`hot/stg/dev/local\`**) |\n| **1-Click Auto-Provisioner** | \`pnpm github-apps:provision\` (\`${params.appUrl ? `${params.appUrl.replace(/\/+$/, '')}/api/github/manifest?format=html` : '/api/github/manifest?format=html'}\`) |\n| **App Permission Preset** | \`${cfg.appPermissionPreset}\` (\`events: ${cfg.appWebhookEvents}\`) |` : ''}
+${params.hasGitHubAction ? `| **Action \`action.yml\` Branding** | \`icon: "${cfg.actionBrandingIcon}"\`, \`color: "${cfg.actionBrandingColor}"\` |\n| **Floating Major/Minor Signed Tags** | \`${cfg.syncFloatingMajorMinorTags ? 'Enabled (v1 & v1.0 Verified annotated tags)' : 'Exact SemVer tags only'}\` |` : ''}${params.hasGitHubApp ? `\n| **5-Stage GitHub App Matrix** | \`github-apps/app-manifest.{prod,hot,stg,dev,local}.json\` (**1 Public \`prod\` + 4 Private \`hot/stg/dev/local\`**) |\n| **1-Click Auto-Provisioner** | \`pnpm github-apps:provision\` (\`${params.appUrl ? `${trimTrailingSlashesDist(params.appUrl)}/api/github/manifest?format=html` : '/api/github/manifest?format=html'}\`) |\n| **App Permission Preset** | \`${cfg.appPermissionPreset}\` (\`events: ${cfg.appWebhookEvents}\`) |` : ''}
 
 ## 2. Cryptographically Verified Tag, Release, & Release Package
 
@@ -2374,7 +2386,7 @@ ${params.hasGitHubAction ? `### GitHub Action Marketplace Publish (1-Click on Re
 2. Promote your release via \`eggy release\` -> \`eggy production\` (or Eggy Studio **Releases**).
 3. Open \`https://github.com/${safeOwner}/${safeRepo}/releases/latest\`, click **Edit release**, check **Publish this Action to the GitHub Marketplace**, select Primary Category **${primaryLabel}**${cfg.secondaryCategory !== 'none' ? ` and Secondary Category **${secondaryLabel}**` : ''}, and click **Update release**.
 ` : ''}${params.hasGitHubApp ? `### GitHub App 5-Stage Registration & Marketplace Listing
-1. Run \`pnpm github-apps:provision\` locally to register all **5 GitHub Apps** (\`prod\` **Public** + \`hot\`, \`stg\`, \`dev\`, \`local\` **Private**) from \`github-apps/app-manifest.*.json\` and auto-populate \`.env*\` credentials in 1 click (or open \`${params.appUrl ? `${params.appUrl.replace(/\/+$/, '')}/api/github/manifest?format=html` : 'https://<your-app-domain>/api/github/manifest?format=html'}\`).
+1. Run \`pnpm github-apps:provision\` locally to register all **5 GitHub Apps** (\`prod\` **Public** + \`hot\`, \`stg\`, \`dev\`, \`local\` **Private**) from \`github-apps/app-manifest.*.json\` and auto-populate \`.env*\` credentials in 1 click (or open \`${params.appUrl ? `${trimTrailingSlashesDist(params.appUrl)}/api/github/manifest?format=html` : 'https://<your-app-domain>/api/github/manifest?format=html'}\`).
 2. In your production GitHub App settings -> **General -> Display information**, upload \`${iconPath}\` as your Marketplace square badge logo.
 3. Open \`https://github.com/marketplace/new\`, select your production GitHub App, choose Primary Category **${primaryLabel}**${cfg.secondaryCategory !== 'none' ? ` and Secondary Category **${secondaryLabel}**` : ''}, and submit/publish your listing!
 ` : ''}`

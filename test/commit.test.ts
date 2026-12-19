@@ -643,7 +643,7 @@ test('security, best-practices, & 4-persona zero-complaint guarantees: quoted-pa
     fetchImpl: (async (url: string | URL, init?: RequestInit) => {
       const u = String(url)
       calledUrls.push(u)
-      if (u.includes('generativelanguage.googleapis.com')) {
+      if (new URL(u).hostname === 'generativelanguage.googleapis.com') {
         return new Response('rate limit', { status: 429 })
       }
       const parsedReq = JSON.parse(String(init?.body ?? '{}')) as { model?: string }

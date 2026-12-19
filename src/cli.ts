@@ -3141,14 +3141,30 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       if (result.status === 'draft-checks-failed') {
         stderr('')
         stderr(
-          `✖ CI / Codecov checks failed on Pull Request #${result.pullRequest.number} (${stripControlChars(result.pullRequest.htmlUrl)}):`
+          `✖ Checks failed on Pull Request #${result.pullRequest.number} (${stripControlChars(result.pullRequest.htmlUrl)}):`
         )
         for (const check of result.failedChecks) {
+          const category = check.category ? `[${stripControlChars(check.category)}] ` : ''
           const detail = check.summary ? ` — ${stripControlChars(check.summary)}` : ''
-          const url = check.detailsUrl ? ` (${stripControlChars(check.detailsUrl)})` : ''
-          stderr(`  • ${stripControlChars(check.name)} [${stripControlChars(check.conclusion)}]${detail}${url}`)
+          stderr(
+            `  • ${category}${stripControlChars(check.name)} [${stripControlChars(check.conclusion)}]${detail}`
+          )
+          const directLink =
+            check.detailsUrl ||
+            (check.name.toLowerCase().includes('codeql')
+              ? `https://github.com/${stripControlChars(result.repository)}/security/code-scanning`
+              : `${stripControlChars(result.pullRequest.htmlUrl)}/checks`)
+          stderr(`    Link: ${stripControlChars(directLink)}`)
+          if (Array.isArray(check.annotations)) {
+            for (const ann of check.annotations) {
+              const loc = `${stripControlChars(ann.path)}${ann.line ? `:${ann.line}` : ''}`
+              const titlePart = ann.title ? `${stripControlChars(ann.title)}: ` : ''
+              stderr(`    ↳ ${loc} — ${titlePart}${stripControlChars(ann.message)}`)
+            }
+          }
         }
         stderr('')
+        stderr(`Checks & Logs: ${stripControlChars(result.pullRequest.htmlUrl)}/checks`)
         stderr('Fix the failing checks locally and run `eggy push` again.')
         return 1
       }
@@ -3165,8 +3181,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           stderr(
             `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
           )
+          stderr(
+            `    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`
+          )
         }
         stderr('')
+        stderr(`Pull Request Review: ${stripControlChars(result.pullRequest.htmlUrl)}`)
         stderr('Apply the requested fixes locally and run `eggy push` again.')
         return 1
       }
