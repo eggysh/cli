@@ -1888,9 +1888,12 @@ test('CLI 4-Stage Multi-Target Distribution Parity: Docker Image projectType, cu
   assert.equal(defaultCustomProj.dockerImage, false)
   assert.equal(defaultCustomProj.customStack, false)
 
-  // 1. Default 4-char token ('e09m') + v5 Docker & Custom multi-target distribution round-trip
+  // 1. Consistent 9-char default token (+ legacy 'e09m' decode) & v6 Docker / Custom multi-target distribution round-trip
   const defState = createDefaultEggyCreatePresetState()
-  assert.equal(encodeEggyCreatePresetToken(defState), 'e09m')
+  const defTok = encodeEggyCreatePresetToken(defState)
+  assert.equal(defTok.length, 9)
+  assert.match(defTok, /^e[0-9A-Za-z]{8}$/)
+  assert.equal(decodeEggyCreatePresetToken('e09m').architecture, 'fullstack')
 
   const customState = createDefaultEggyCreatePresetState()
   customState.architecture = 'custom'

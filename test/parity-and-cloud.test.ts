@@ -10,6 +10,7 @@ import {
   createDefaultNotificationSelection,
   createDefaultSurfaceSelection,
   decodeEggyCreatePresetToken,
+  DEFAULT_EGGY_PRESET_TOKEN,
   encodeEggyCreatePresetToken,
   MAX_PAYMENT_GATEWAYS,
   parseAdditionalDatabaseSpec,
@@ -21,17 +22,21 @@ import {
   writeRunnableProjectFiles
 } from '../src/index.js'
 
-test('Eggy v5 Mixed-Radix Base62 Preset-Token codec is bit-identical with Web App (e09m default + <= 9 chars multi-panel + max 1 payment gateway)', () => {
+test('Eggy v6 Fixed 9-Char Base62 Preset-Token codec is bit-identical with Web App (always 9 chars like shadcn b44FiwNyC + legacy e09m backward-compat + max 1 payment gateway)', () => {
   assert.equal(MAX_PAYMENT_GATEWAYS, 1)
   const defaults = createDefaultEggyCreatePresetState()
   const defaultToken = encodeEggyCreatePresetToken(defaults)
-  assert.equal(defaultToken, 'e09m')
+  assert.equal(defaultToken, DEFAULT_EGGY_PRESET_TOKEN)
+  assert.equal(defaultToken.length, 9)
+  assert.match(defaultToken, /^e[0-9A-Za-z]{8}$/)
+  // Legacy 4-char 'e09m' remains backward-compatible on decode
+  assert.equal(decodeEggyCreatePresetToken('e09m').architecture, 'fullstack')
   const decodedDefault = decodeEggyCreatePresetToken(defaultToken)
   assert.equal(decodedDefault.architecture, 'fullstack')
   assert.equal(decodedDefault.defaultTheme, 'dark')
   assert.deepEqual(decodedDefault.paymentGateways, [])
 
-  // 6-atom multi-panel customization (Team/Org governance + Coolify/Hetzner + shadcn Heading + Font + Payment Gateway + AI SDK) stays <= 9 chars like shadcn `b44FiwNyC`
+  // 6-atom multi-panel customization (Team/Org governance + Coolify/Hetzner + shadcn Heading + Font + Payment Gateway + AI SDK) is ALWAYS 9 chars like shadcn `b44FiwNyC`
   const multiPanel6 = {
     ...defaults,
     shadcn: {
@@ -55,10 +60,11 @@ test('Eggy v5 Mixed-Radix Base62 Preset-Token codec is bit-identical with Web Ap
     }
   }
   const shortMultiToken = encodeEggyCreatePresetToken(multiPanel6)
-  assert.match(shortMultiToken, /^e[0-9A-Za-z]+$/)
-  assert.ok(
-    shortMultiToken.length <= 9,
-    `Expected multi-panel Eggy Preset-Token <= 9 chars like shadcn b44FiwNyC, got '${shortMultiToken}' (${shortMultiToken.length} chars)`
+  assert.match(shortMultiToken, /^e[0-9A-Za-z]{8}$/)
+  assert.equal(
+    shortMultiToken.length,
+    9,
+    `Expected multi-panel Eggy Preset-Token === 9 chars like shadcn b44FiwNyC, got '${shortMultiToken}' (${shortMultiToken.length} chars)`
   )
   const decodedMulti6 = decodeEggyCreatePresetToken(shortMultiToken)
   assert.equal(decodedMulti6.shadcn.heading, 'playfair-display')
@@ -69,7 +75,7 @@ test('Eggy v5 Mixed-Radix Base62 Preset-Token codec is bit-identical with Web Ap
   assert.equal(decodedMulti6.thirdParties?.aiSdk, 'gemini')
   assert.equal(decodedMulti6.governance?.accountType, 'organization')
 
-  // 7-atom Tier-2 combinadic customization (+ MongoDB/Mongoose) also round-trips identically in <= 11 chars
+  // 7-atom customization (+ MongoDB/Mongoose) is ALSO consistently 9 chars
   const multiPanel7 = {
     ...multiPanel6,
     database: {
@@ -80,7 +86,8 @@ test('Eggy v5 Mixed-Radix Base62 Preset-Token codec is bit-identical with Web Ap
     }
   }
   const tier2Token = encodeEggyCreatePresetToken(multiPanel7)
-  assert.ok(tier2Token.length <= 11)
+  assert.equal(tier2Token.length, 9)
+  assert.match(tier2Token, /^e[0-9A-Za-z]{8}$/)
   const decodedMulti7 = decodeEggyCreatePresetToken(tier2Token)
   assert.equal(decodedMulti7.database.engine, 'mongodb')
   assert.equal(decodedMulti7.database.orm, 'mongoose')
@@ -133,7 +140,8 @@ test('Eggy v5 Mixed-Radix Base62 Preset-Token codec is bit-identical with Web Ap
   }
 
   const customToken = encodeEggyCreatePresetToken(customized)
-  assert.match(customToken, /^e[0-9A-Za-z]+$/)
+  assert.equal(customToken.length, 9)
+  assert.match(customToken, /^e[0-9A-Za-z]{8}$/)
   const roundTripped = decodeEggyCreatePresetToken(customToken)
   assert.equal(roundTripped.architecture, 'custom')
   assert.equal(roundTripped.defaultTheme, 'light')
@@ -166,7 +174,8 @@ test('eggy create supports all Web App presets, emits Preset-Token, scaffolds mu
       cwd: tempRoot
     })
     assert.equal(codePrint, 0)
-    assert.equal(out.join('\n').trim(), 'e09m')
+    assert.equal(out.join('\n').trim(), DEFAULT_EGGY_PRESET_TOKEN)
+    assert.equal(out.join('\n').trim().length, 9)
 
     const dryOut: string[] = []
     const dryErr: string[] = []

@@ -127,6 +127,7 @@ import {
   decodeEggyCreatePresetToken,
   DESKTOP_ONLY_CLI_WARNING_TEXT,
   encodeEggyCreatePresetToken,
+  resolveEggyCreatePresetTokenAsync,
   isValidAppleTeamId,
   isValidDockerImageNamespace,
   isValidIosAppStoreNumericId,
@@ -1069,7 +1070,12 @@ export async function runCli(argv: string[], io?: Partial<CliIo>): Promise<numbe
         (values['eggy-preset'] as string | undefined) ??
         (values.preset as string | undefined)
       const decodedEggyPreset = rawEggyPresetToken?.trim()
-        ? decodeEggyCreatePresetToken(rawEggyPresetToken.trim())
+        ? await resolveEggyCreatePresetTokenAsync(rawEggyPresetToken.trim(), {
+            brokerUrl:
+              typeof values['broker-url'] === 'string'
+                ? values['broker-url']
+                : process.env.EGGY_PLATFORM_URL,
+          })
         : null
 
       const rawProjectTypeStr =

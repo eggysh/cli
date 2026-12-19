@@ -128,7 +128,7 @@ Options:
   --merger <builtin|mergify|none> Automated squash merger (default: builtin)
   --merger-plan <free|pro>     Mergify plan tier when --merger mergify (default: free)
   --gitops-mode <app|actions>  Scaffolding mode: app (default with --eggy) or actions (default with --eggy none)
-  --eggy-preset <eBase62>      Apply an ultra-short Base62 Eggy Preset-Token (e.g. e09m) from https://eggy.sh/create (alias: --preset)
+  --eggy-preset <eBase62>      Apply a 9-character Base62 Eggy Preset-Token (e.g. eWcaxXOyy) from https://eggy.sh/create (alias: --preset)
   --print-preset               Compute & print the ultra-short Eggy Preset-Token for the given flags and exit
   --project-type <type>        Project type: fullstack (default), frontend, backend, mobile, desktop, cli, npm-library, docker, github-app, github-action, or custom
   --custom-layers <csv>        Layers when --project-type custom: web,backend,mobile,desktop,package,docker,github-app,github-action,custom
