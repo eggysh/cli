@@ -1255,10 +1255,16 @@ export async function runPushWorkflow(
         )
         if (onlyCancelled && cancelledGracePolls < maxCancelledGracePolls) {
           cancelledGracePolls += 1
-        } else {
-          const enrichedFailures = await enrichCheckFailuresWithAnnotations(snap.failures)
-          return { outcome: 'failed', failures: enrichedFailures }
+          const nowCancelled = Date.now()
+          if (nowCancelled - waitStart >= waitTimeoutMs) {
+            const enrichedFailures = await enrichCheckFailuresWithAnnotations(snap.failures)
+            return { outcome: 'failed', failures: enrichedFailures }
+          }
+          await sleep(pollIntervalMs)
+          continue
         }
+        const enrichedFailures = await enrichCheckFailuresWithAnnotations(snap.failures)
+        return { outcome: 'failed', failures: enrichedFailures }
       } else {
         cancelledGracePolls = 0
       }

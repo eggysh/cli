@@ -3289,6 +3289,11 @@ export async function runCommitWorkflow(
       )
     }
   } else if (validatedTargetPaths.length > 0) {
+    if (activeMergeBeforeCommit === 'merge') {
+      throw new CliError(
+        `Cannot use '--file' while a Git merge is in progress on '${currentBranch}'. Run '${commandName}' without '--file' to scan and commit the entire merge index.`
+      )
+    }
     await executeStagedCommit('paths')
     if (!commitCreated && !allowZeroChangesIfAheadOfBase) {
       throw new CliError(
