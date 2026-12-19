@@ -1736,8 +1736,9 @@ async function main() {
     const addr = server.address()
     const baseUrl = \`http://127.0.0.1:\${addr.port}\`
 
-    if (req.method === 'GET' && parsed.pathname === '/callback') {
-      const stageId = (parsed.searchParams.get('stage') || '').trim().toLowerCase()
+    const cbMatch = /^\\/callback\\/([a-z]+)$/.exec(parsed.pathname)
+    if (req.method === 'GET' && cbMatch) {
+      const stageId = cbMatch[1]
       const state = parsed.searchParams.get('state') || ''
       const code = (parsed.searchParams.get('code') || '').trim()
       const expectedState = stateByStage.get(stageId)
@@ -1806,16 +1807,18 @@ async function main() {
       const cards = loadedStages
         .map((s) => {
           const done = provisioned.get(s.id)
+          const stageState = stateByStage.get(s.id)
           const manifestForBrowser = {
             ...s.manifest,
-            redirect_url: \`\${baseUrl}/callback?stage=\${encodeURIComponent(s.id)}&state=\${encodeURIComponent(stateByStage.get(s.id))}\`,
+            redirect_url: \`\${baseUrl}/callback/\${encodeURIComponent(s.id)}\`,
           }
+          const formActionWithState = \`\${actionUrl}?state=\${encodeURIComponent(stageState)}\`
           const manifestEscaped = escapeHtml(JSON.stringify(manifestForBrowser))
           const visLabel = s.manifest.public ? 'Public' : 'Private'
           return \`<div style="border:1px solid #d0d7de;border-radius:12px;padding:16px;margin-bottom:12px">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
               <div><strong>\${escapeHtml(s.label)} (\${escapeHtml(s.id)})</strong> · <code>\${escapeHtml(s.manifest.name)}</code> · <span>\${visLabel}</span></div>
-              <div>\${done ? \`<span style="color:#1a7f37;font-weight:600">Provisioned (\${escapeHtml(done.slug)} → \${escapeHtml(done.envFile)})</span>\` : \`<form action="\${escapeHtml(actionUrl)}" method="post" style="margin:0"><input type="hidden" name="manifest" value="\${manifestEscaped}"><button type="submit" style="padding:8px 14px;border-radius:8px;border:0;background:#111;color:#fff;cursor:pointer;font-weight:600">Create \${escapeHtml(s.id)} GitHub App</button></form>\`}</div>
+              <div>\${done ? \`<span style="color:#1a7f37;font-weight:600">Provisioned (\${escapeHtml(done.slug)} → \${escapeHtml(done.envFile)})</span>\` : \`<form action="\${escapeHtml(formActionWithState)}" method="post" style="margin:0"><input type="hidden" name="manifest" value="\${manifestEscaped}"><button type="submit" style="padding:8px 14px;border-radius:8px;border:0;background:#111;color:#fff;cursor:pointer;font-weight:600">Create \${escapeHtml(s.id)} GitHub App</button></form>\`}</div>
             </div>
             <div style="font-size:12px;color:#57606a;margin-top:6px">App URL: <code>\${escapeHtml(s.manifest.url)}</code> · Env File: <code>\${escapeHtml(s.envFile)}</code></div>
           </div>\`
