@@ -660,7 +660,7 @@ test('Full E2E: GitHub-signed initial commit (zero local push), Rulesets (signed
         )
 
         // Verify 5 Rulesets: 2 Tag Rulesets first (`phase: 'tags-only'`), then 3 Branch Rulesets (`main` merge-only + signed, `dev/hotfix` squash-only + signed, `release/*` squash-only + signed)
-        assert.equal(rulesetCalls.length, 5)
+        assert.equal(rulesetCalls.length, 6)
         const semverTagRules = rulesetCalls[0]?.body as {
           target: string
           rules: Array<{ type: string }>
@@ -1589,8 +1589,8 @@ test('Full Governed eggy create E2E: Issue #1 chore: init commit -> Issue #2 fea
         })
         assert.equal(parsed.init_project_pull_request.merged, true)
 
-        // Verify all 4 governed Day-0 Issues: #1 `chore: init commit` (closed), #2 `feat: init scaff` (closed), #3 `release: v0.0.1` (closed), #4 `feat: init feat` (open & assigned to user)
-        assert.equal(createdIssues.length, 4)
+        // Verify all 5 governed Day-0 Issues: #1 `chore: init commit` (closed), #2 `feat: init scaff` (closed), #3 `release: v0.0.1` (closed), #4 `feat: init feat` (open & assigned to user), #5 `chore: dependabot` (open pool issue)
+        assert.equal(createdIssues.length, 5)
         assert.equal(createdIssues[0]?.title, 'chore: init commit')
         assert.equal(createdIssues[0]?.state, 'closed')
         assert.equal(createdIssues[1]?.title, 'feat: init scaff')
@@ -1599,6 +1599,8 @@ test('Full Governed eggy create E2E: Issue #1 chore: init commit -> Issue #2 fea
         assert.equal(createdIssues[2]?.state, 'closed')
         assert.equal(createdIssues[3]?.title, 'feat: init feat')
         assert.equal(createdIssues[3]?.state, 'open')
+        assert.equal(createdIssues[4]?.title, 'chore: dependabot')
+        assert.equal(createdIssues[4]?.state, 'open')
 
         // Verify PR #1 `feat/init-scaff -> dev` was Squash-Merged AND PR #2 `release/v0.0.1 -> main` was Merge-Committed (Option B Day-0 prod + dev live)!
         assert.equal(createdPrs.length, 2)

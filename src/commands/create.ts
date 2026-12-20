@@ -2505,6 +2505,7 @@ export async function runFullCreateWorkflow(
         devBranch,
         releaseBranch,
         hotfixBranch,
+        dependabotPoolBranch: gitopsMode === 'app' ? 'chore/dependabot' : null,
         phase: 'branches-only',
         requiredStatusCheckSpecs: initialStatusCheckSpecs,
         ...(accountType === 'organization'
@@ -3644,6 +3645,37 @@ export async function runFullCreateWorkflow(
         })
         completedStages.push('linked-feature-branch')
 
+        if (gitopsMode === 'app') {
+          try {
+            const poolIssue = await client.createIssue!(
+              canonicalOwner,
+              repoName,
+              'chore: dependabot',
+              [
+                `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
+                '',
+                `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
+                `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`
+              ].join('\n')
+            )
+            await client
+              .createLinkedBranch!({
+                owner: canonicalOwner,
+                repo: repoName,
+                repositoryNodeId: repo.node_id,
+                issueNodeId: poolIssue.nodeId,
+                baseSha: initHeadSha,
+                branchName: 'chore/dependabot'
+              })
+              .catch(() =>
+                client.createRemoteBranch!(canonicalOwner, repoName, 'chore/dependabot', initHeadSha)
+              )
+            completedStages.push('dependabot-pool')
+          } catch {
+            // Best-effort Day-0 pool provisioning
+          }
+        }
+
         effectiveExec('git', [...credArgs, 'fetch', '--all', '--prune'], {
           cwd: localPath,
           env: gitNetEnv
@@ -4116,6 +4148,37 @@ export async function runFullCreateWorkflow(
         })
         completedStages.push('linked-feature-branch')
 
+        if (gitopsMode === 'app') {
+          try {
+            const poolIssue = await client.createIssue!(
+              canonicalOwner,
+              repoName,
+              'chore: dependabot',
+              [
+                `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
+                '',
+                `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
+                `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`
+              ].join('\n')
+            )
+            await client
+              .createLinkedBranch!({
+                owner: canonicalOwner,
+                repo: repoName,
+                repositoryNodeId: repo.node_id,
+                issueNodeId: poolIssue.nodeId,
+                baseSha: updatedDevSha,
+                branchName: 'chore/dependabot'
+              })
+              .catch(() =>
+                client.createRemoteBranch!(canonicalOwner, repoName, 'chore/dependabot', updatedDevSha)
+              )
+            completedStages.push('dependabot-pool')
+          } catch {
+            // Best-effort Day-0 pool provisioning
+          }
+        }
+
         // 11. In-process temporary sync (`ide.txt` lines 29–34): stash any dirty files, sync `dev`, prune merged local `feat/init-scaff`, checkout `feat/init-feat`, restore stash, bootstrap 0o600 `.env`, re-verify tests, 0 background daemon!
         currentStage = 'syncing local dev, pruning merged branches, and checking out feat/init-feat'
         const dirtyStatus = effectiveExec('git', ['status', '--porcelain'], {
@@ -4225,6 +4288,37 @@ export async function runFullCreateWorkflow(
         branchName: 'feat/init-feat'
       })
       completedStages.push('linked-feature-branch')
+
+      if (gitopsMode === 'app') {
+        try {
+          const poolIssue = await client.createIssue!(
+            canonicalOwner,
+            repoName,
+            'chore: dependabot',
+            [
+              `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
+              '',
+              `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
+              `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`
+            ].join('\n')
+          )
+          await client
+            .createLinkedBranch!({
+              owner: canonicalOwner,
+              repo: repoName,
+              repositoryNodeId: repo.node_id,
+              issueNodeId: poolIssue.nodeId,
+              baseSha: devRemoteSha,
+              branchName: 'chore/dependabot'
+            })
+            .catch(() =>
+              client.createRemoteBranch!(canonicalOwner, repoName, 'chore/dependabot', devRemoteSha)
+            )
+          completedStages.push('dependabot-pool')
+        } catch {
+          // Best-effort Day-0 pool provisioning
+        }
+      }
 
       currentStage = `initializing local Git workspace at '${localPath}'`
       log(`Initializing local Git repository in '${localPath}' and syncing branches...`)

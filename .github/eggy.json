@@ -1,4 +1,6 @@
 {
+  "dependabotMode": "branch-pool",
+  "dependabotPoolBranch": "chore/dependabot",
   "mainBranch": "main",
   "devBranch": "dev",
   "releaseBranch": "release/v*",

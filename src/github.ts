@@ -160,6 +160,7 @@ export interface BranchRulesetOptions {
   devBranch: string
   releaseBranch?: string | null
   hotfixBranch?: string | null
+  dependabotPoolBranch?: string | null
   /** Required status check contexts (default: ['validate'] from eggy-gitops pr.yml). Empty array disables the rule. */
   requiredStatusChecks?: string[]
   /** Pin required status checks to a specific GitHub App integration ID (defaults to 15368 for GitHub Actions on github.com). Set null to omit. */
@@ -813,7 +814,42 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
     rules: [{ type: 'deletion' }, { type: 'required_signatures' }]
   }
 
-  return [mainRuleset, devRuleset, releaseRuleset, semverTagRuleset, floatingTagRuleset]
+  const baseRulesets = [mainRuleset, devRuleset, releaseRuleset, semverTagRuleset, floatingTagRuleset]
+  const cleanPoolBranch = options.dependabotPoolBranch?.trim()
+  if (
+    cleanPoolBranch &&
+    cleanPoolBranch !== options.mainBranch &&
+    cleanPoolBranch !== options.devBranch
+  ) {
+    const dependabotPoolRuleset: Record<string, unknown> = {
+      name: 'Eggy dependabot Pool Protection',
+      target: 'branch',
+      enforcement: 'active',
+      bypass_actors: devBypassActors,
+      conditions: {
+        ref_name: {
+          include: [`refs/heads/${cleanPoolBranch}`],
+          exclude: []
+        }
+      },
+      rules: [
+        { type: 'deletion' },
+        { type: 'non_fast_forward' },
+        { type: 'required_signatures' },
+        {
+          type: 'pull_request',
+          parameters: {
+            ...sharedPrReviewParams,
+            required_approving_review_count: 0,
+            allowed_merge_methods: ['squash'] satisfies AllowedMergeMethod[]
+          }
+        },
+        ...statusChecksRules
+      ]
+    }
+    return [...baseRulesets, dependabotPoolRuleset]
+  }
+  return baseRulesets
 }
 
 const MAX_API_RESPONSE_BYTES = 10 * 1024 * 1024

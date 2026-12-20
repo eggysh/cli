@@ -401,13 +401,42 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   })
   warnings.push(...secRes.warnings)
 
+  const isAppMode = eggyAppSlug !== 'none'
   const rulesetRes = await client.applyRepositoryRulesets!(parsedRemote.owner, parsedRemote.repo, {
     mode: detectedAccountType,
     mainBranch,
     devBranch,
+    dependabotPoolBranch: isAppMode ? 'chore/dependabot' : null,
     statusCheckIntegrationId: eggyAppSlug === 'none' ? undefined : null
   })
   warnings.push(...rulesetRes.warnings)
+
+  if (isAppMode) {
+    try {
+      const poolRef = await client.request(`${repoPath}/git/ref/heads/${encodeRefPath('chore/dependabot')}`)
+      if (poolRef.status === 404) {
+        const devSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, devBranch)
+        await client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, 'chore/dependabot', devSha)
+      }
+      const existingIssues = await client.request<Array<{ title?: unknown; pull_request?: unknown }>>(
+        `${repoPath}/issues?state=open&per_page=100`
+      )
+      const hasPoolIssue =
+        existingIssues.ok &&
+        Array.isArray(existingIssues.data) &&
+        existingIssues.data.some((i) => !i.pull_request && i.title === 'chore: dependabot')
+      if (!hasPoolIssue && client.createIssue) {
+        await client.createIssue(
+          parsedRemote.owner,
+          parsedRemote.repo,
+          'chore: dependabot',
+          `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`
+        )
+      }
+    } catch {
+      // Best-effort pool initialization during eggy init
+    }
+  }
 
   if (
     typeof repoMeta.data.id === 'number' &&
@@ -476,6 +505,8 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
         hotfixBranch: 'hotfix/v*',
         accountType: detectedAccountType,
         gitopsMode: eggyAppSlug === 'none' ? 'actions' : 'app',
+        dependabotMode: eggyAppSlug === 'none' ? 'draft-pool' : 'branch-pool',
+        ...(eggyAppSlug === 'none' ? {} : { dependabotPoolBranch: 'chore/dependabot' }),
         devQueueLock: detectedAccountType === 'organization' ? 'ready-only' : 'all',
         autoMerge: true,
         syncFloatingTags: true,

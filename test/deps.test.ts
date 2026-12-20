@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { runCli } from '../src/cli.js'
 import { buildStandardVercelGitDeploymentEnabled } from '../src/backend-preset.js'
 import { isParkedDraftTrustedBotPr, isTrustedBotPrItem, loadRepoEggyPushConfig } from '../src/commands/commit.js'
+import { buildRulesetPayloads } from '../src/github.js'
+import { writeCommonScaffoldingFiles } from '../src/templates.js'
 
 const TOKEN = 'gho_mockDepsToken0123456789abcdef'
 
@@ -65,6 +67,66 @@ test('isTrustedBotPrItem & isParkedDraftTrustedBotPr fail closed on forks, null 
   assert.equal(vercelCfg['dependabot/*'], false)
   assert.equal(vercelCfg['renovate/*'], false)
   assert.equal(vercelCfg['stepsecurity/*'], false)
+
+  // Default CLI scaffolding & Rulesets: `app` mode auto-enables `branch-pool` (`chore/dependabot`) + 6th ruleset,
+  // while `actions` mode defaults to `draft-pool` (`dev`) + 5 rulesets.
+  const rules5 = buildRulesetPayloads({ mode: 'personal', mainBranch: 'main', devBranch: 'dev' })
+  assert.equal(rules5.length, 5)
+  const rules6 = buildRulesetPayloads({
+    mode: 'personal',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    dependabotPoolBranch: 'chore/dependabot'
+  })
+  assert.equal(rules6.length, 6)
+  assert.equal(rules6[5]?.name, 'Eggy dependabot Pool Protection')
+
+  const tmpApp = mkdtempSync(join(tmpdir(), 'eggy-scaff-app-'))
+  const tmpAct = mkdtempSync(join(tmpdir(), 'eggy-scaff-act-'))
+  try {
+    writeCommonScaffoldingFiles({
+      localPath: tmpApp,
+      owner: 'mnrendra',
+      repoName: 'demo',
+      description: 'Demo repo',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      mode: 'app'
+    })
+    const appEggy = JSON.parse(readFileSync(join(tmpApp, '.github/eggy.json'), 'utf8')) as {
+      dependabotMode?: string
+      dependabotPoolBranch?: string
+    }
+    assert.equal(appEggy.dependabotMode, 'branch-pool')
+    assert.equal(appEggy.dependabotPoolBranch, 'chore/dependabot')
+    assert.equal(
+      readFileSync(join(tmpApp, '.github/dependabot.yml'), 'utf8').includes('target-branch: "chore/dependabot"'),
+      true
+    )
+
+    writeCommonScaffoldingFiles({
+      localPath: tmpAct,
+      owner: 'mnrendra',
+      repoName: 'demo',
+      description: 'Demo repo',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      mode: 'actions'
+    })
+    const actEggy = JSON.parse(readFileSync(join(tmpAct, '.github/eggy.json'), 'utf8')) as {
+      dependabotMode?: string
+      dependabotPoolBranch?: string
+    }
+    assert.equal(actEggy.dependabotMode, 'draft-pool')
+    assert.equal(actEggy.dependabotPoolBranch, undefined)
+    assert.equal(
+      readFileSync(join(tmpAct, '.github/dependabot.yml'), 'utf8').includes('target-branch: "dev"'),
+      true
+    )
+  } finally {
+    rmSync(tmpApp, { recursive: true, force: true })
+    rmSync(tmpAct, { recursive: true, force: true })
+  }
 })
 
 test('eggy deps & eggy dependabot alias: status, security retarget, rebase, undraft, & TOCTOU squash merge', async () => {

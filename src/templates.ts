@@ -1313,8 +1313,17 @@ export function writeCommonScaffoldingFiles(options: ScaffoldingOptions): string
       .replace(/\/\*$/, '')
       .replace(/\/+$/, '') || 'release'
   const releaseBranch = `${releaseStem}/v*`
+  const effectiveDependabotMode = mode === 'app' ? 'branch-pool' : 'draft-pool'
+  const dependabotPoolBranch = effectiveDependabotMode === 'branch-pool' ? 'chore/dependabot' : null
+  const dependabotTargetBranch = dependabotPoolBranch ?? devBranch
   const protectedBranches = [
-    ...new Set([mainBranch, devBranch, ...(hotfixStem ? [hotfixStem] : []), releaseStem])
+    ...new Set([
+      mainBranch,
+      devBranch,
+      ...(hotfixStem ? [hotfixStem] : []),
+      releaseStem,
+      ...(dependabotPoolBranch ? [dependabotPoolBranch] : [])
+    ])
   ]
 
   const editorconfig = `root = true
@@ -1657,7 +1666,7 @@ MANDATORY PULL REQUEST RULES (enforced & auto-filled by eggy-gitops):
 updates:
   - package-ecosystem: github-actions
     directory: /
-    target-branch: ${JSON.stringify(devBranch)}
+    target-branch: ${JSON.stringify(dependabotTargetBranch)}
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
@@ -1678,7 +1687,7 @@ updates:
           - "patch"
   - package-ecosystem: npm
     directory: /
-    target-branch: ${JSON.stringify(devBranch)}
+    target-branch: ${JSON.stringify(dependabotTargetBranch)}
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
@@ -1699,6 +1708,8 @@ updates:
   const eggyConfigJson = `${JSON.stringify(
     {
       gitopsMode: mode,
+      dependabotMode: effectiveDependabotMode,
+      ...(dependabotPoolBranch ? { dependabotPoolBranch } : {}),
       ...(options.accountType === 'organization'
         ? { accountType: 'organization', devQueueLock: 'ready-only' }
         : {}),
@@ -1824,7 +1835,7 @@ updates:
 
 on:
   push:
-    branches-ignore: [${JSON.stringify(mainBranch)}]
+    branches-ignore: [${JSON.stringify(mainBranch)}, "chore/dependabot"]
   pull_request:
 
 permissions:
