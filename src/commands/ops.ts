@@ -427,15 +427,12 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
 
   if (isAppMode) {
     try {
-      const existingIssues = await client.request<
-        Array<{ number?: unknown; node_id?: unknown; title?: unknown; pull_request?: unknown }>
-      >(`${repoPath}/issues?state=open&per_page=100`)
-      const existingPoolIssue =
-        existingIssues.ok && Array.isArray(existingIssues.data)
-          ? existingIssues.data.find((i) => !i.pull_request && i.title === 'chore: dependabot')
-          : undefined
+      const openIssues = await listOpenRepositoryIssues(client, repoPath, 5)
+      const existingPoolIssue = openIssues.items.find((i) => i.title === 'chore: dependabot')
       let poolIssueNodeId =
-        typeof existingPoolIssue?.node_id === 'string' ? existingPoolIssue.node_id : ''
+        typeof (existingPoolIssue as { node_id?: unknown } | undefined)?.node_id === 'string'
+          ? String((existingPoolIssue as { node_id?: string }).node_id)
+          : ''
 
       if (!existingPoolIssue && client.createIssue) {
         await ensureDependabotPoolLabels(client, parsedRemote.owner, parsedRemote.repo).catch(

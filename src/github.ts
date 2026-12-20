@@ -126,7 +126,9 @@ export async function setIssuePriorityField(
     ) {
       return false
     }
-    await client.graphql(
+    const setRes = await client.graphql<{
+      setIssueFieldValue?: { issue?: { id?: unknown } | null } | null
+    }>(
       `mutation($input: SetIssueFieldValueInput!) {
         setIssueFieldValue(input: $input) {
           issue { id }
@@ -144,7 +146,7 @@ export async function setIssuePriorityField(
         }
       }
     )
-    return true
+    return Boolean(setRes?.ok && setRes?.data?.setIssueFieldValue?.issue?.id)
   } catch {
     return false
   }

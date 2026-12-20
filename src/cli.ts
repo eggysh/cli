@@ -2798,6 +2798,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           /^[A-Za-z][A-Za-z0-9-]{0,31}(?:\([^)]+\))?!?:\s+\S/.test(singlePos)
         const looksLikeFilesystemPath =
           !isConventionalMsg &&
+          !singlePos.includes(' ') &&
           (singlePos.includes('/') ||
             singlePos.includes('\\') ||
             /\.[A-Za-z0-9]{1,8}$/.test(singlePos))
@@ -4650,30 +4651,35 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
 
       let subaction: DepsSubaction = 'status'
       const prNumbers: number[] = []
+      let explicitAction = false
       for (const pos of parsed.positionals) {
         const clean = pos.trim().toLowerCase()
         if (clean === 'status' || clean === 'list') {
           subaction = 'status'
+          explicitAction = true
         } else if (clean === 'init-pool' || clean === 'init') {
           subaction = 'init-pool'
+          explicitAction = true
         } else if (clean === 'rebase') {
           subaction = 'rebase'
+          explicitAction = true
         } else if (clean === 'promote' || clean === 'merge') {
           subaction = 'promote'
+          explicitAction = true
         } else if (/^\d+$/.test(clean)) {
           const n = Number.parseInt(clean, 10)
           if (!Number.isSafeInteger(n) || n < 1) {
             throw new CliError(`Invalid PR number '${pos}'.`)
           }
           prNumbers.push(n)
-          if (subaction === 'status') subaction = 'promote'
+          if (!explicitAction && subaction === 'status') subaction = 'promote'
         } else {
           throw new CliError(
             `Unknown 'eggy ${argv[0]}' argument '${stripControlChars(pos)}'. Expected status, rebase, promote, or a PR number.`
           )
         }
       }
-      if (parsed.values.all && subaction === 'status') {
+      if (parsed.values.all && !explicitAction && subaction === 'status') {
         subaction = 'promote'
       }
 
@@ -4710,15 +4716,15 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       }
       if (result.prs.length === 0) {
         stdout('  No open trusted dependency bot PRs found.')
-        return 0
-      }
-      for (const pr of result.prs) {
-        const flags = [
-          pr.draft ? 'draft' : 'ready',
-          pr.needsRetarget ? `base:${pr.baseRef} [NEEDS RETARGET -> ${result.devBranch}]` : `base:${pr.baseRef}`,
-          `checks:${pr.checkSummary}`
-        ].join(', ')
-        stdout(`  #${pr.number} ${stripControlChars(pr.title)} (${flags})`)
+      } else {
+        for (const pr of result.prs) {
+          const flags = [
+            pr.draft ? 'draft' : 'ready',
+            pr.needsRetarget ? `base:${pr.baseRef} [NEEDS RETARGET -> ${result.devBranch}]` : `base:${pr.baseRef}`,
+            `checks:${pr.checkSummary}`
+          ].join(', ')
+          stdout(`  #${pr.number} ${stripControlChars(pr.title)} (${flags})`)
+        }
       }
       if (result.processed.length > 0) {
         stdout('')

@@ -1752,6 +1752,9 @@ export async function runPushWorkflow(
       }
     }
 
+    const threadsInspectOk = Boolean(
+      threadsGql?.ok && threadsGql?.data?.repository?.pullRequest
+    )
     const reviewDecision =
       typeof threadsGql.data?.repository?.pullRequest?.reviewDecision === 'string'
         ? threadsGql.data.repository.pullRequest.reviewDecision
@@ -1786,6 +1789,7 @@ export async function runPushWorkflow(
 
       const prev = latestReviewStateByAuthor.get(login)
       const botSupersededOnHead =
+        threadsInspectOk &&
         isAnyBot &&
         prev?.state === 'CHANGES_REQUESTED' &&
         prev.commitId !== headSha &&
@@ -1902,12 +1906,24 @@ export async function runPushWorkflow(
       if (postReadyCi.outcome === 'failed') {
         return { outcome: 'checks-failed', failures: postReadyCi.failures, findings: [] }
       }
-      const [snap, lifecycle] = await Promise.all([
+      let [snap, lifecycle] = await Promise.all([
         inspectPullRequestReviewsAndThreads(),
         inspectPullRequestLifecycle()
       ])
+      for (let retry = 0; retry < 3 && snap.apiError && !lifecycle.merged; retry += 1) {
+        await sleep(3000)
+        ;[snap, lifecycle] = await Promise.all([
+          inspectPullRequestReviewsAndThreads(),
+          inspectPullRequestLifecycle()
+        ])
+      }
       if (lifecycle.merged) {
         return { outcome: 'already-merged', mergedSha: lifecycle.mergedSha }
+      }
+      if (snap.apiError) {
+        throw new CliError(
+          `GitHub API error while checking Pull Request #${prNumber} reviews (${prHtmlUrl}). Retry 'eggy push' shortly.`
+        )
       }
       hasPeerHumanApproval = snap.hasHumanApproval
       if (snap.changesRequested || snap.findings.length > 0) {
@@ -2007,10 +2023,18 @@ export async function runPushWorkflow(
       }
 
       if (reviewSnap.codeRabbitSkippedReason) {
-        warnings.push(
-          `CodeRabbit did not complete a full review on PR #${prNumber}: ${reviewSnap.codeRabbitSkippedReason} (${prHtmlUrl})`
+        if (reviewSnap.findings.length > 0) {
+          return { outcome: 'changes-requested', findings: reviewSnap.findings }
+        }
+        const nonCrPending = checkSnap.pending.filter(
+          (name) => !name.toLowerCase().includes('coderabbit')
         )
-        return { outcome: 'passed' }
+        if (nonCrPending.length === 0) {
+          warnings.push(
+            `CodeRabbit did not complete a full review on PR #${prNumber}: ${reviewSnap.codeRabbitSkippedReason} (${prHtmlUrl})`
+          )
+          return { outcome: 'passed' }
+        }
       }
 
       const crFinished =

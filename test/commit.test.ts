@@ -1186,6 +1186,8 @@ test('commit security hardening: opt-in trust, +++ hunk diff, dangling symlink e
     mkdirSync(repoDir, { recursive: true })
     const gitEnv = {
       ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: join(sandbox, 'empty.gitconfig'),
       GIT_AUTHOR_NAME: 'Test',
       GIT_AUTHOR_EMAIL: 'test@example.com',
       GIT_COMMITTER_NAME: 'Test',

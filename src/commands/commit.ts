@@ -85,7 +85,7 @@ function trimTrailingPunctuation(value: string): string {
 }
 const FORBIDDEN_NODE_MODULES_RE = /(?:^|\/)node_modules(?:\/|$)/
 const STAGED_SECRET_CONTENT_RE =
-  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|"private_key"\s*:\s*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|re_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}\b|\bsbp_[a-f0-9]{40}\b|_authToken\s*=\s*(?!\$\{[A-Za-z0-9_]+\}|\$[A-Za-z0-9_]+|<[^>]+>)\S+|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/[^/\s:@"'`]+:(?!password\b|postgres\b|root\b|secret\b|changeme\b|example\b|<[^>]+>|\$\{[^}]+\})[^/\s@"'`]{8,}@(?!localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b|::1\b|example\.com\b|db\b|redis\b|mongo\b|postgres\b|mysql\b|host\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,})/
+  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|"private_key"\s*:\s*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|\bre_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}\b|\bsbp_[a-f0-9]{40}\b|_authToken\s*=\s*(?!\$\{[A-Za-z0-9_]+\}|\$[A-Za-z0-9_]+|<[^>]+>)\S+|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/[^/\s:@"'`]+:(?!password\b|postgres\b|root\b|secret\b|changeme\b|example\b|<[^>]+>|\$\{[^}]+\})[^/\s@"'`]{8,}@(?!localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b|::1\b|example\.com\b|db\b|redis\b|mongo\b|postgres\b|mysql\b|host\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,})/
 const AI_EXTRA_CREDENTIAL_SCRUB_RE =
   /(?:Authorization\s*:\s*Bearer\s+\S+|(?:x-api-key|x-goog-api-key)\s*:\s*\S+|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/[^/\s:@"'`]+:[^/\s@"'`]+@[^\s"'`]+)/gi
 const TROJAN_SOURCE_BIDI_RE = /[\u202A-\u202E\u2066-\u2069]/
@@ -463,7 +463,7 @@ function runCommandSyncWithDiagnosticCapture(
     child.on('close', (code, signal) => {
       clearTimeout(timeoutHandle)
       if (timer) clearInterval(timer)
-      if (code === 0) {
+      if (!timedOut && code === 0) {
         resolvePromise(stdout)
       } else {
         const reason = timedOut
@@ -1449,7 +1449,7 @@ export function assertSafeStagedFilesBeforeCommit(options: {
         }
         const lexicalTarget = resolve(dirname(absPath), linkTarget)
         const lexicalRel = relative(rootReal, lexicalTarget)
-        if (!lexicalRel || lexicalRel.startsWith('..') || isAbsolute(lexicalRel)) {
+        if (lexicalRel.startsWith('..') || isAbsolute(lexicalRel)) {
           recordViolation(relPath, 'symlink escapes repository root boundary')
           continue
         }

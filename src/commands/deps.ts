@@ -227,8 +227,12 @@ async function fetchCheckSummaryForSha(
   const statusRes = await client.request<{
     statuses?: Array<{ context?: unknown; state?: unknown }>
   }>(`${repoPath}/commits/${encodeURIComponent(headSha)}/status`)
-  const rawStatuses =
-    statusRes.ok && Array.isArray(statusRes.data?.statuses) ? statusRes.data.statuses : []
+  if (!statusRes.ok) {
+    throw new CliError(
+      `Failed to read commit statuses for ${headSha.slice(0, 7)} (${statusRes.errorMessage}).`
+    )
+  }
+  const rawStatuses = Array.isArray(statusRes.data?.statuses) ? statusRes.data.statuses : []
   const seenContexts = new Set<string>()
   for (const st of rawStatuses) {
     const context = typeof st?.context === 'string' ? st.context.trim() : ''
@@ -676,21 +680,35 @@ async function resetOrRecreatePoolBranchRemote(options: {
         body: { ref: `refs/heads/${poolBranch}`, sha: newDevSha }
       })
       if (!createRes.ok) {
-        await client
-          .request(`${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`, {
+        const patchRes = await client.request(
+          `${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`,
+          {
             method: 'PATCH',
             body: { sha: newDevSha, force: true }
-          })
-          .catch(() => undefined)
+          }
+        )
+        if (!patchRes.ok) {
+          throw new CliError(
+            `Failed to reset '${poolBranch}' after promotion (${patchRes.errorMessage}).`
+          )
+        }
       }
     }
     return
   }
 
-  await client.request(`${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`, {
-    method: 'PATCH',
-    body: { sha: newDevSha, force: true }
-  })
+  const patchPoolRes = await client.request(
+    `${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`,
+    {
+      method: 'PATCH',
+      body: { sha: newDevSha, force: true }
+    }
+  )
+  if (!patchPoolRes.ok) {
+    throw new CliError(
+      `Failed to reset '${poolBranch}' after promotion (${patchPoolRes.errorMessage}).`
+    )
+  }
   for (const item of openPrs) {
     if (
       typeof item?.number === 'number' &&
@@ -1030,6 +1048,14 @@ export async function runDepsWorkflow(
       }
     }
 
+    const existingPoolPrs = await client.request<RawDepsPull[]>(
+      `${repoPath}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&head=${encodeURIComponent(`${owner}:${poolBranch}`)}&per_page=10`
+    )
+    let poolPr: RawDepsPull | null =
+      existingPoolPrs.ok && Array.isArray(existingPoolPrs.data) && existingPoolPrs.data[0]
+        ? existingPoolPrs.data[0]
+        : null
+
     await assertNoBlockingNonSelectedDevPr({
       client,
       repoPath,
@@ -1037,7 +1063,7 @@ export async function runDepsWorkflow(
       devBranch: cfg.devBranch,
       devQueueLock: cfg.devQueueLock,
       devAllowedBots: cfg.devAllowedBots,
-      targetPrNumber: -1
+      targetPrNumber: typeof poolPr?.number === 'number' ? poolPr.number : -1
     })
 
     if (poolBranchStatus.behindDev > 0) {
@@ -1061,16 +1087,9 @@ export async function runDepsWorkflow(
       client,
       repoPath,
       poolBranch,
+      devBranch: cfg.devBranch,
       createIfMissing: true
     })
-
-    const existingPoolPrs = await client.request<RawDepsPull[]>(
-      `${repoPath}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&head=${encodeURIComponent(`${owner}:${poolBranch}`)}&per_page=10`
-    )
-    let poolPr: RawDepsPull | null =
-      existingPoolPrs.ok && Array.isArray(existingPoolPrs.data) && existingPoolPrs.data[0]
-        ? existingPoolPrs.data[0]
-        : null
 
     if (!poolPr) {
       const createdPr = await client.request<RawDepsPull>(`${repoPath}/pulls`, {
@@ -1323,8 +1342,8 @@ export async function runDepsWorkflow(
       currentPr.mergeable_state === 'dirty' ||
       i > 0
 
-    if (currentBase === cfg.mainBranch && cfg.mainBranch !== cfg.devBranch) {
-      log(`Retargeting security PR #${target.number} from '${cfg.mainBranch}' to '${cfg.devBranch}'...`)
+    if ((currentBase === cfg.mainBranch || currentBase === poolBranch) && currentBase !== cfg.devBranch) {
+      log(`Retargeting PR #${target.number} from '${currentBase}' to '${cfg.devBranch}'...`)
       const patchRes = await client.request(`${repoPath}/pulls/${target.number}`, {
         method: 'PATCH',
         body: { base: cfg.devBranch }
