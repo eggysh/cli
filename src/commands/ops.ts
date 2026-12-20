@@ -29,6 +29,9 @@ import {
   DEFAULT_EGGY_APP_SLUG,
   encodeRefPath,
   listOpenRepositoryIssues,
+  resolveEnvironmentBypassAppIds,
+  resolveEnvironmentEggyAppId,
+  resolveKnownEggyAppId,
   type AuthenticatedIdentity,
   type CreatedIssue,
   type GovernanceAccountMode
@@ -403,12 +406,18 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   warnings.push(...secRes.warnings)
 
   const isAppMode = eggyAppSlug !== 'none'
+  const resolvedEggyAppId = isAppMode
+    ? resolveEnvironmentEggyAppId(env) ?? resolveKnownEggyAppId(eggyAppSlug)
+    : null
+  const resolvedBypassAppIds = isAppMode ? resolveEnvironmentBypassAppIds(env) : []
   const rulesetRes = await client.applyRepositoryRulesets!(parsedRemote.owner, parsedRemote.repo, {
     mode: detectedAccountType,
     mainBranch,
     devBranch,
     dependabotPoolBranch: isAppMode ? 'chore/dependabot' : null,
-    statusCheckIntegrationId: eggyAppSlug === 'none' ? undefined : null
+    statusCheckIntegrationId: eggyAppSlug === 'none' ? undefined : null,
+    ...(resolvedEggyAppId ? { eggyAppId: resolvedEggyAppId } : {}),
+    ...(resolvedBypassAppIds.length > 0 ? { eggyAppIds: resolvedBypassAppIds } : {})
   })
   warnings.push(...rulesetRes.warnings)
 

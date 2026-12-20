@@ -5,6 +5,58 @@ import { CliError, formatLoginInstructions } from './auth.js'
 export const USER_AGENT = 'eggy-cli/0'
 export const GITHUB_ACTIONS_INTEGRATION_ID = 15368
 export const DEFAULT_EGGY_APP_SLUG = 'eggysh'
+
+export const KNOWN_EGGY_GITHUB_APPS = {
+  eggysh: 6149935,
+  'eggysh-hot': 6300616,
+  'eggysh-stg': 6300614,
+  'eggysh-dev': 6151206,
+  'eggysh-local': 6300610
+} as const
+
+export type KnownEggyGitHubAppSlug = keyof typeof KNOWN_EGGY_GITHUB_APPS
+
+export function resolveKnownEggyAppId(slug?: string | null): number | null {
+  const normalized = String(slug ?? '').trim().toLowerCase()
+  if (!normalized || !(normalized in KNOWN_EGGY_GITHUB_APPS)) {
+    return null
+  }
+  return KNOWN_EGGY_GITHUB_APPS[normalized as KnownEggyGitHubAppSlug]
+}
+
+export function resolveEnvironmentEggyAppId(
+  envLike: Record<string, string | undefined> | undefined = globalThis.process?.env
+): number | null {
+  for (const raw of [envLike?.GITHUB_APP_ID, envLike?.EGGY_GITHUB_APP_ID]) {
+    const parsed = Number.parseInt(String(raw ?? '').trim(), 10)
+    if (Number.isSafeInteger(parsed) && parsed >= 1) {
+      return parsed
+    }
+  }
+  return resolveKnownEggyAppId(envLike?.GITHUB_APP_SLUG || envLike?.EGGY_GITHUB_APP_SLUG)
+}
+
+export function resolveEnvironmentBypassAppIds(
+  envLike: Record<string, string | undefined> | undefined = globalThis.process?.env
+): number[] {
+  const ids: number[] = []
+  const seen = new Set<number>()
+  const primary = resolveEnvironmentEggyAppId(envLike)
+  if (primary !== null) {
+    seen.add(primary)
+    ids.push(primary)
+  }
+  for (const csv of [envLike?.EGGY_BYPASS_APP_IDS, envLike?.GITHUB_BYPASS_APP_IDS]) {
+    for (const part of String(csv ?? '').split(',')) {
+      const parsed = Number.parseInt(part.trim(), 10)
+      if (Number.isSafeInteger(parsed) && parsed >= 1 && !seen.has(parsed)) {
+        seen.add(parsed)
+        ids.push(parsed)
+      }
+    }
+  }
+  return ids
+}
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
 const WILDCARD_REBIND_DOMAINS = [
   '.sslip.io',
@@ -171,8 +223,10 @@ export interface BranchRulesetOptions {
   devRequiredApprovalsOverride?: number
   /** Optional temporary override for `main` approving review count during automated repo bootstrap (`release: v0.0.1`). */
   mainRequiredApprovalsOverride?: number
-  /** Optional installed Eggy GitHub App ID granted bypass ONLY on `dev`/`hotfix` for post-release `main -> dev` hash sync (`main` & tags remain 0-bypass). */
+  /** Optional installed Eggy GitHub App ID granted bypass ONLY on `dev`/`hotfix`/`release`/`chore/dependabot` (`main` & tags remain 0-bypass). */
   eggyAppId?: number | null
+  /** Optional additional installed Eggy GitHub App IDs (multi-env installs) granted bypass on `dev`/`hotfix`/`release`/`chore/dependabot`. */
+  eggyAppIds?: number[] | null
 }
 
 export interface CreatedIssue {
@@ -661,18 +715,19 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
   // (only `eggyAppId` Integration can fast-forward/merge `main -> dev` post-release back-sync; 0 human bypasses!)
   const devIncludeRefs = [`refs/heads/${options.devBranch}`]
 
-  const devBypassActors =
-    typeof options.eggyAppId === 'number' &&
-    Number.isSafeInteger(options.eggyAppId) &&
-    options.eggyAppId >= 1
-      ? [
-          {
-            actor_id: options.eggyAppId,
-            actor_type: 'Integration',
-            bypass_mode: 'always'
-          }
-        ]
-      : []
+  const collectedAppIds: number[] = []
+  const seenAppIds = new Set<number>()
+  for (const rawId of [options.eggyAppId, ...(options.eggyAppIds ?? [])]) {
+    if (typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId >= 1 && !seenAppIds.has(rawId)) {
+      seenAppIds.add(rawId)
+      collectedAppIds.push(rawId)
+    }
+  }
+  const devBypassActors = collectedAppIds.map((actor_id) => ({
+    actor_id,
+    actor_type: 'Integration',
+    bypass_mode: 'always'
+  }))
 
   const devApprovals =
     typeof options.devRequiredApprovalsOverride === 'number' &&
@@ -1420,6 +1475,17 @@ export function createGitHubClient(options: {
       if (
         res.status === 422 &&
         Array.isArray(ruleset.bypass_actors) &&
+        ruleset.bypass_actors.length > 1
+      ) {
+        res = await request<{ id?: unknown }>(rulesetsPath, {
+          method: 'POST',
+          body: { ...ruleset, bypass_actors: [ruleset.bypass_actors[0]] }
+        })
+      }
+
+      if (
+        res.status === 422 &&
+        Array.isArray(ruleset.bypass_actors) &&
         ruleset.bypass_actors.length > 0
       ) {
         res = await request<{ id?: unknown }>(rulesetsPath, {
@@ -1527,6 +1593,12 @@ export function createGitHubClient(options: {
     ) {
       return false
     }
+    if (
+      Array.isArray(rulesetOpts.eggyAppIds) &&
+      rulesetOpts.eggyAppIds.some((id) => !Number.isSafeInteger(id) || id < 1)
+    ) {
+      return false
+    }
     const defaultIntegrationId =
       rulesetOpts.statusCheckIntegrationId !== undefined
         ? rulesetOpts.statusCheckIntegrationId
@@ -1539,13 +1611,39 @@ export function createGitHubClient(options: {
     }).find((r) => r.name === `Eggy ${rulesetOpts.devBranch} Protection`)
     if (!devRuleset) return false
 
-    const res = await request(
+    let res = await request(
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`,
       {
         method: 'PUT',
         body: devRuleset
       }
     )
+    if (
+      res.status === 422 &&
+      Array.isArray(devRuleset.bypass_actors) &&
+      devRuleset.bypass_actors.length > 1
+    ) {
+      res = await request(
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`,
+        {
+          method: 'PUT',
+          body: { ...devRuleset, bypass_actors: [devRuleset.bypass_actors[0]] }
+        }
+      )
+    }
+    if (
+      res.status === 422 &&
+      Array.isArray(devRuleset.bypass_actors) &&
+      devRuleset.bypass_actors.length > 0
+    ) {
+      res = await request(
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`,
+        {
+          method: 'PUT',
+          body: { ...devRuleset, bypass_actors: [] }
+        }
+      )
+    }
     return res.ok
   }
 

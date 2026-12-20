@@ -3,7 +3,14 @@ import { CliError, resolveGitHubToken } from '../auth.js'
 import { stripControlChars } from '../cli-help-catalog.js'
 import { CODERABBIT_GITHUB_APP_SLUG } from '../features-preset.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
-import { createGitHubClient, encodeRefPath, parseTimeoutMs } from '../github.js'
+import {
+  buildRulesetPayloads,
+  createGitHubClient,
+  encodeRefPath,
+  parseTimeoutMs,
+  resolveEnvironmentBypassAppIds,
+  resolveEnvironmentEggyAppId
+} from '../github.js'
 import {
   isTrustedBotPrItem,
   loadRepoEggyPushConfig,
@@ -758,6 +765,58 @@ export async function runDepsWorkflow(
           )
         }
       }
+    }
+    // Best-effort: ensure the 6th `Eggy dependabot Pool Protection` ruleset is active on GitHub
+    try {
+      const [repoMetaRes, existingRulesetsRes] = await Promise.all([
+        client.request<{ owner?: { type?: unknown } }>(repoPath),
+        client.request<Array<{ id?: unknown; name?: unknown }>>(`${repoPath}/rulesets?per_page=100`)
+      ])
+      const existingNames = new Set(
+        Array.isArray(existingRulesetsRes.data)
+          ? existingRulesetsRes.data
+              .map((r) => (typeof r?.name === 'string' ? r.name.trim() : ''))
+              .filter(Boolean)
+          : []
+      )
+      if (existingRulesetsRes.ok && !existingNames.has('Eggy dependabot Pool Protection')) {
+        const accountMode =
+          String(repoMetaRes.data?.owner?.type || '').toLowerCase() === 'organization'
+            ? 'organization'
+            : 'personal'
+        const poolRuleset = buildRulesetPayloads({
+          mode: accountMode,
+          botReviewer: cfg.reviewer?.provider === 'none' ? 'none' : cfg.reviewer?.provider,
+          mainBranch: cfg.mainBranch,
+          devBranch: cfg.devBranch,
+          dependabotPoolBranch: targetPool,
+          requiredStatusChecks:
+            cfg.requiredChecks.length > 0 ? cfg.requiredChecks : ['validate', 'test'],
+          statusCheckIntegrationId: null,
+          eggyAppId: resolveEnvironmentEggyAppId(env),
+          eggyAppIds: resolveEnvironmentBypassAppIds(env)
+        }).find((r) => r.name === 'Eggy dependabot Pool Protection')
+        if (poolRuleset) {
+          let createRulesetRes = await client.request(`${repoPath}/rulesets`, {
+            method: 'POST',
+            body: poolRuleset
+          })
+          if (
+            createRulesetRes.status === 422 &&
+            Array.isArray(poolRuleset.bypass_actors) &&
+            poolRuleset.bypass_actors.length > 0
+          ) {
+            await client
+              .request(`${repoPath}/rulesets`, {
+                method: 'POST',
+                body: { ...poolRuleset, bypass_actors: [] }
+              })
+              .catch(() => undefined)
+          }
+        }
+      }
+    } catch {
+      // Best-effort ruleset sync (e.g., private Free-plan repos skip rulesets)
     }
     const poolBranchStatus = await inspectPoolBranchStatus({
       client,

@@ -7,7 +7,13 @@ import { test } from 'node:test'
 import { runCli } from '../src/cli.js'
 import { buildStandardVercelGitDeploymentEnabled } from '../src/backend-preset.js'
 import { isParkedDraftTrustedBotPr, isTrustedBotPrItem, loadRepoEggyPushConfig } from '../src/commands/commit.js'
-import { buildRulesetPayloads } from '../src/github.js'
+import {
+  buildRulesetPayloads,
+  KNOWN_EGGY_GITHUB_APPS,
+  resolveEnvironmentBypassAppIds,
+  resolveEnvironmentEggyAppId,
+  resolveKnownEggyAppId
+} from '../src/github.js'
 import { writeCommonScaffoldingFiles } from '../src/templates.js'
 
 const TOKEN = 'gho_mockDepsToken0123456789abcdef'
@@ -76,10 +82,35 @@ test('isTrustedBotPrItem & isParkedDraftTrustedBotPr fail closed on forks, null 
     mode: 'personal',
     mainBranch: 'main',
     devBranch: 'dev',
-    dependabotPoolBranch: 'chore/dependabot'
+    dependabotPoolBranch: 'chore/dependabot',
+    eggyAppId: KNOWN_EGGY_GITHUB_APPS['eggysh-dev'],
+    eggyAppIds: [
+      KNOWN_EGGY_GITHUB_APPS.eggysh,
+      KNOWN_EGGY_GITHUB_APPS['eggysh-hot'],
+      KNOWN_EGGY_GITHUB_APPS['eggysh-stg'],
+      KNOWN_EGGY_GITHUB_APPS['eggysh-local']
+    ]
   })
   assert.equal(rules6.length, 6)
   assert.equal(rules6[5]?.name, 'Eggy dependabot Pool Protection')
+  assert.deepEqual(rules6[0]?.bypass_actors, [])
+  assert.deepEqual(rules6[3]?.bypass_actors, [])
+  assert.deepEqual(rules6[4]?.bypass_actors, [])
+  assert.equal((rules6[1]?.bypass_actors as unknown[]).length, 5)
+  assert.equal((rules6[2]?.bypass_actors as unknown[]).length, 5)
+  assert.equal((rules6[5]?.bypass_actors as unknown[]).length, 5)
+
+  assert.equal(resolveKnownEggyAppId('eggysh-hot'), 6300616)
+  assert.equal(resolveKnownEggyAppId('eggysh-stg'), 6300614)
+  assert.equal(resolveKnownEggyAppId('eggysh-local'), 6300610)
+  assert.equal(resolveEnvironmentEggyAppId({ GITHUB_APP_SLUG: 'eggysh-stg' }), 6300614)
+  assert.deepEqual(
+    resolveEnvironmentBypassAppIds({
+      EGGY_GITHUB_APP_ID: '6149935',
+      EGGY_BYPASS_APP_IDS: '6151206,6300614,6149935'
+    }),
+    [6149935, 6151206, 6300614]
+  )
 
   const tmpApp = mkdtempSync(join(tmpdir(), 'eggy-scaff-app-'))
   const tmpAct = mkdtempSync(join(tmpdir(), 'eggy-scaff-act-'))

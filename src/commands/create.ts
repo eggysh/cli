@@ -25,6 +25,8 @@ import {
   createGitHubClient,
   DEFAULT_EGGY_APP_SLUG,
   GITHUB_ACTIONS_INTEGRATION_ID,
+  resolveEnvironmentBypassAppIds,
+  resolveKnownEggyAppId,
   type AuthenticatedIdentity,
   type CreatedIssue,
   type GitHubAppInstallResult,
@@ -2468,18 +2470,15 @@ export async function runFullCreateWorkflow(
     completedStages.push('dev-branch')
 
     const rawEnvEggyAppId = Number(env.EGGY_GITHUB_APP_ID)
-    const fallbackKnownEggyAppId =
-      eggyAppSlug === 'eggysh'
-        ? 6149935
-        : eggyAppSlug === 'eggysh-dev'
-          ? 6151206
-          : null
+    const fallbackKnownEggyAppId = resolveKnownEggyAppId(eggyAppSlug)
     const preConfiguredEggyAppId =
       eggyAppSlug !== 'none' &&
       Number.isSafeInteger(rawEnvEggyAppId) &&
       rawEnvEggyAppId >= 1
         ? rawEnvEggyAppId
         : fallbackKnownEggyAppId
+    const preConfiguredBypassAppIds =
+      eggyAppSlug !== 'none' ? resolveEnvironmentBypassAppIds(env) : []
     let createdDevRulesetId: number | null = null
     let createdMainRulesetId: number | null = null
 
@@ -2511,7 +2510,8 @@ export async function runFullCreateWorkflow(
         ...(accountType === 'organization'
           ? { devRequiredApprovalsOverride: 0, mainRequiredApprovalsOverride: 0 }
           : {}),
-        ...(preConfiguredEggyAppId ? { eggyAppId: preConfiguredEggyAppId } : {})
+        ...(preConfiguredEggyAppId ? { eggyAppId: preConfiguredEggyAppId } : {}),
+        ...(preConfiguredBypassAppIds.length > 0 ? { eggyAppIds: preConfiguredBypassAppIds } : {})
       })
       warnings.push(...branchRulesetRes.warnings)
       const devId = branchRulesetRes.rulesetIdsByName?.[`Eggy ${devBranch} Protection`]
@@ -2711,8 +2711,12 @@ export async function runFullCreateWorkflow(
             devBranch,
             releaseBranch,
             hotfixBranch,
+            dependabotPoolBranch: gitopsMode === 'app' ? 'chore/dependabot' : null,
             requiredStatusCheckSpecs: finalStatusCheckSpecs,
-            ...(resolvedBypassAppId ? { eggyAppId: resolvedBypassAppId } : {})
+            ...(resolvedBypassAppId ? { eggyAppId: resolvedBypassAppId } : {}),
+            ...(preConfiguredBypassAppIds.length > 0
+              ? { eggyAppIds: preConfiguredBypassAppIds }
+              : {})
           })
           .catch(() => false)
       }
