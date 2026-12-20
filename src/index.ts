@@ -686,4 +686,12 @@ export {
   type ParsedConventionalHeader,
   type StagedFileChangeEntry
 } from './commands/commit.js'
+export {
+  runDepsWorkflow,
+  type DepsActionItemResult,
+  type DepsPullRequestSummary,
+  type DepsSubaction,
+  type DepsWorkflowOptions,
+  type DepsWorkflowResult
+} from './commands/deps.js'
 export { readPackageVersion, runCli, type CliIo } from './cli.js'

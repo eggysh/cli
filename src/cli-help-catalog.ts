@@ -991,6 +991,30 @@ Examples:
   eggy status --json
 `
 
+export const DEPS_HELP = `Usage:
+  eggy deps [status|rebase|promote] [<pr-number>] [options]
+  eggy dependabot [status|rebase|promote] [<pr-number>] [options]
+
+Manage, retarget, rebase, and safely promote trusted dependency bot PRs
+(dependabot[bot], renovate[bot], step-security-bot[bot]) parked in Eggy's
+Virtual Draft Pool onto 'dev'.
+
+Subactions:
+  status                 List open dependency bot PRs on 'dev' and 'main' (default)
+  rebase [<pr>]          Retarget security PRs to 'dev' (if on 'main') and request bot rebase
+  promote [<pr>]         Retarget/rebase, mark Ready, gate CI+CodeRabbit, & squash-merge into 'dev'
+
+Options:
+  --all                  Apply rebase/promote sequentially to all open trusted bot PRs
+  --no-wait              Mark Ready & trigger checks/review without waiting to merge
+  --dry-run              Preview planned actions without mutating GitHub PRs
+  --repo <owner/name>    Target GitHub repository (defaults to origin remote)
+  --dev-branch <name>    Override target integration branch (default: 'dev')
+  --timeout-ms <ms>      GitHub API/wait timeout in milliseconds (default: 30000)
+  --json                 Emit machine-readable JSON output
+  -h, --help             Show this help message
+`
+
 export const SYNC_HELP = `Usage:
   eggy sync [options]
 
@@ -1250,6 +1274,13 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
     usage: 'eggy sync [options]',
     summary: 'Fetch & prune remotes/tags, fast-forward main & dev, prune merged branches, & carry uncommitted work',
     aliases: ['pull']
+  },
+  {
+    command: 'deps',
+    category: 'delivery',
+    usage: 'eggy deps [status|rebase|promote] [<pr>] [options]',
+    summary: 'List, retarget, rebase, & promote Virtual Draft Pool dependency bot PRs onto dev',
+    aliases: ['dependabot']
   },
   {
     command: 'release',
@@ -1520,6 +1551,9 @@ export function renderTopicHelpByCanonicalName(canonical: string): string {
       return STATUS_HELP.trimEnd()
     case 'sync':
       return SYNC_HELP.trimEnd()
+    case 'deps':
+    case 'dependabot':
+      return DEPS_HELP.trimEnd()
     case 'rollback':
       return ROLLBACK_HELP.trimEnd()
     case 'hotfix':

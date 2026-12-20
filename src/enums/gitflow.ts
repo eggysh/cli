@@ -63,6 +63,9 @@ export type CliGitopsMode = (typeof CLI_GITOPS_MODES)[number]
 export const DEV_QUEUE_LOCK_MODES = ['all', 'ready-only', 'off'] as const
 export type DevQueueLockMode = (typeof DEV_QUEUE_LOCK_MODES)[number]
 
+export const DEPENDABOT_POOL_MODES = ['draft-pool', 'auto-merge'] as const
+export type DependabotPoolMode = (typeof DEPENDABOT_POOL_MODES)[number]
+
 export const GOVERNANCE_ACCOUNT_MODES = ['personal', 'organization'] as const
 export type GovernanceAccountMode = (typeof GOVERNANCE_ACCOUNT_MODES)[number]
 

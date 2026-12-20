@@ -47,6 +47,7 @@ import {
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl
 } from './push.js'
+import { isParkedDraftTrustedBotPr } from './commit.js'
 import {
   calculateReleaseVersionPlan,
   findLatestReleaseTag,
@@ -742,6 +743,7 @@ export interface StatusWorkflowResult {
   devQueueLocked: boolean
   activeDevPrNumber: number | null
   activeDevPrTitle: string | null
+  parkedDepsPrCount: number
   nextRecommendedCommand: string
 }
 
@@ -887,6 +889,7 @@ export async function runStatusWorkflow(
   let devQueueLocked = false
   let activeDevPrNumber: number | null = null
   let activeDevPrTitle: string | null = null
+  let parkedDepsPrCount = 0
 
   if (!options.offline && repository) {
     try {
@@ -903,16 +906,25 @@ export async function runStatusWorkflow(
           number?: unknown
           title?: unknown
           draft?: unknown
+          user?: { login?: unknown; type?: unknown } | null
           head?: { ref?: unknown; label?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
         }>
       >(
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&per_page=20`
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&per_page=100`
       )
       if (prs.ok && Array.isArray(prs.data)) {
+        parkedDepsPrCount = prs.data.filter(
+          (p) =>
+            typeof p.number === 'number' &&
+            isSameRepoPullRequestHead(p.head, repository!, owner) &&
+            isParkedDraftTrustedBotPr(p, repository!, cfg.devAllowedBots)
+        ).length
+
         const lockPr = prs.data.find(
           (p) =>
             typeof p.number === 'number' &&
             isSameRepoPullRequestHead(p.head, repository!, owner) &&
+            !isParkedDraftTrustedBotPr(p, repository!, cfg.devAllowedBots) &&
             (cfg.devQueueLock === 'ready-only' ? p.draft === false : true)
         )
         if (lockPr && typeof lockPr.number === 'number') {
@@ -966,6 +978,7 @@ export async function runStatusWorkflow(
     devQueueLocked,
     activeDevPrNumber,
     activeDevPrTitle,
+    parkedDepsPrCount,
     nextRecommendedCommand
   }
 }

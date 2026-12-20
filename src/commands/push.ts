@@ -22,6 +22,7 @@ import {
   detectInProgressGitOperation,
   detectLocalConflicts,
   formatGitExecError,
+  isParkedDraftTrustedBotPr,
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl,
   runCommitWorkflow,
@@ -37,6 +38,7 @@ export {
   deriveCommitTitleFromBranch,
   detectInProgressGitOperation,
   detectLocalConflicts,
+  isParkedDraftTrustedBotPr,
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl,
   validateExplicitPushTitle,
@@ -566,7 +568,8 @@ export async function runPushWorkflow(
       title?: unknown
       html_url?: unknown
       draft?: unknown
-      head?: { ref?: unknown; repo?: { full_name?: unknown } | null } | null
+      user?: { login?: unknown; type?: unknown } | null
+      head?: { ref?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
     }>(
       `${repoPath}/pulls?state=open&base=${encodeURIComponent(targetBaseBranch)}&per_page=100`
     )
@@ -586,7 +589,8 @@ export async function runPushWorkflow(
         draft: Boolean(item.draft),
         headRef: typeof item.head?.ref === 'string' ? item.head.ref : '',
         headRepoFullName:
-          typeof item.head?.repo?.full_name === 'string' ? item.head.repo.full_name : ''
+          typeof item.head?.repo?.full_name === 'string' ? item.head.repo.full_name : '',
+        isParkedBotDraft: isParkedDraftTrustedBotPr(item, fullRepo, repoCfg.devAllowedBots)
       }))
       .sort((a, b) => a.number - b.number)
 
@@ -612,10 +616,13 @@ export async function runPushWorkflow(
       }
     }
 
+    const nonBotParkedPool = parsedPrs.filter(
+      (item) => !item.isParkedBotDraft || (ownPr && item.number === ownPr.number)
+    )
     const candidatePool =
       repoCfg.devQueueLock === 'ready-only'
-        ? parsedPrs.filter((item) => !item.draft || (ownPr && item.number === ownPr.number))
-        : parsedPrs
+        ? nonBotParkedPool.filter((item) => !item.draft || (ownPr && item.number === ownPr.number))
+        : nonBotParkedPool
 
     const blockingPr =
       prioritySyncPr ??

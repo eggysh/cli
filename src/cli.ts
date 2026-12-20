@@ -212,6 +212,7 @@ import {
   runStatusWorkflow,
   runSyncWorkflow
 } from './commands/ops.js'
+import { runDepsWorkflow, type DepsSubaction } from './commands/deps.js'
 import { parseConventionalCommitHeader, runCommitWorkflow } from './commands/commit.js'
 import { loadRepoEggyPushConfig, runPushWorkflow } from './commands/push.js'
 import {
@@ -4607,10 +4608,119 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             : 'unlocked'
         }`
       )
+      if (result.parkedDepsPrCount > 0) {
+        stdout(
+          `Deps Pool    : ${result.parkedDepsPrCount} parked Draft PR(s) — run 'eggy deps' to review & promote`
+        )
+      }
       stdout(
         `Next Release : ${stripControlChars(result.nextCalculatedTag)} (latest: ${stripControlChars(result.latestTag || 'none')}, bump: ${stripControlChars(result.bumpType)}, ${result.commitsSinceLatestTag} commit(s))`
       )
       stdout(`Next Step    : ${stripControlChars(result.nextRecommendedCommand)}`)
+      return 0
+    }
+
+    if (argv[0] === 'deps' || argv[0] === 'dependabot') {
+      const rest = argv.slice(1)
+      if (rest.includes('-h') || rest.includes('--help')) {
+        stdout(getTopicHelp('deps'))
+        return 0
+      }
+      let parsed: ReturnType<typeof parseArgs>
+      try {
+        parsed = parseArgs({
+          args: rest,
+          allowPositionals: true,
+          strict: true,
+          options: {
+            all: { type: 'boolean' },
+            'no-wait': { type: 'boolean' },
+            'dry-run': { type: 'boolean' },
+            repo: { type: 'string' },
+            'dev-branch': { type: 'string' },
+            'timeout-ms': { type: 'string' },
+            json: { type: 'boolean' },
+            help: { type: 'boolean', short: 'h' }
+          }
+        })
+      } catch (err) {
+        throw new CliError(err instanceof Error ? err.message : String(err))
+      }
+
+      let subaction: DepsSubaction = 'status'
+      const prNumbers: number[] = []
+      for (const pos of parsed.positionals) {
+        const clean = pos.trim().toLowerCase()
+        if (clean === 'status' || clean === 'list') {
+          subaction = 'status'
+        } else if (clean === 'rebase') {
+          subaction = 'rebase'
+        } else if (clean === 'promote' || clean === 'merge') {
+          subaction = 'promote'
+        } else if (/^\d+$/.test(clean)) {
+          const n = Number.parseInt(clean, 10)
+          if (!Number.isSafeInteger(n) || n < 1) {
+            throw new CliError(`Invalid PR number '${pos}'.`)
+          }
+          prNumbers.push(n)
+          if (subaction === 'status') subaction = 'promote'
+        } else {
+          throw new CliError(
+            `Unknown 'eggy ${argv[0]}' argument '${stripControlChars(pos)}'. Expected status, rebase, promote, or a PR number.`
+          )
+        }
+      }
+      if (parsed.values.all && subaction === 'status') {
+        subaction = 'promote'
+      }
+
+      const result = await runDepsWorkflow({
+        action: subaction,
+        prNumbers,
+        all: Boolean(parsed.values.all),
+        dryRun: Boolean(parsed.values['dry-run']),
+        noWait: Boolean(parsed.values['no-wait']),
+        cwd: io?.cwd,
+        repo: parsed.values.repo as string | undefined,
+        devBranch: parsed.values['dev-branch'] as string | undefined,
+        timeoutMs: parsed.values['timeout-ms'] as string | undefined,
+        env,
+        exec: io?.exec,
+        readGhCliToken: io?.readGhCliToken,
+        log: parsed.values.json ? () => {} : (line) => stderr(`→ ${line}`)
+      })
+
+      if (parsed.values.json) {
+        stdout(JSON.stringify(result, null, 2))
+        return 0
+      }
+
+      stdout(
+        `📦 Eggy Deps Pool — ${stripControlChars(result.repository)} (${stripControlChars(result.devBranch)})`
+      )
+      if (result.prs.length === 0) {
+        stdout('  No open trusted dependency bot PRs found.')
+        return 0
+      }
+      for (const pr of result.prs) {
+        const flags = [
+          pr.draft ? 'draft' : 'ready',
+          pr.needsRetarget ? `base:${pr.baseRef} [NEEDS RETARGET -> ${result.devBranch}]` : `base:${pr.baseRef}`,
+          `checks:${pr.checkSummary}`
+        ].join(', ')
+        stdout(`  #${pr.number} ${stripControlChars(pr.title)} (${flags})`)
+      }
+      if (result.processed.length > 0) {
+        stdout('')
+        for (const item of result.processed) {
+          stdout(
+            `  ✓ #${item.number} [${item.action}] ${stripControlChars(item.title)}${item.mergedSha ? ` -> ${item.mergedSha.slice(0, 7)}` : ''}`
+          )
+        }
+      } else if (subaction === 'status') {
+        stdout('')
+        stdout("  Run 'eggy deps promote <pr>' or 'eggy deps promote --all' to promote & merge.")
+      }
       return 0
     }
 

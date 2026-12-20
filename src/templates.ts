@@ -1658,17 +1658,42 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     target-branch: ${JSON.stringify(devBranch)}
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+    labels:
+      - "dependencies"
     schedule:
       interval: weekly
+      day: monday
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: npm
     directory: /
     target-branch: ${JSON.stringify(devBranch)}
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+    labels:
+      - "dependencies"
     schedule:
       interval: weekly
+      day: monday
+    groups:
+      npm-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
 `
 
   const eggyConfigJson = `${JSON.stringify(

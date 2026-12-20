@@ -154,7 +154,15 @@ export const LOCAL_GOVERNANCE_VERIFIERS = [
   'scripts/verify-marketplace-readiness.mjs'
 ] as const
 
+import { type DependabotPoolMode } from '../enums/index.js'
+
 export type DevQueueLockMode = 'all' | 'ready-only' | 'off'
+
+export const DEFAULT_TRUSTED_BOT_RULES = [
+  'dependabot[bot]:dependabot/',
+  'renovate[bot]:renovate/',
+  'step-security-bot[bot]:stepsecurity/'
+] as const
 
 export interface PushRepoConfig {
   mainBranch: string
@@ -163,6 +171,8 @@ export interface PushRepoConfig {
   hotfixBranch: string | null
   accountType: 'personal' | 'organization'
   devQueueLock: DevQueueLockMode
+  dependabotMode: DependabotPoolMode
+  devAllowedBots: string[]
   allowedTypes: string[]
   requiredChecks: string[]
   expectedRequiredChecks: string[]
@@ -170,6 +180,50 @@ export interface PushRepoConfig {
   reviewer: ReviewerFeatureConfiguration
   tester: TesterFeatureConfiguration
   merger: MergerFeatureConfiguration
+}
+
+export function isTrustedBotPrItem(
+  item: {
+    user?: { login?: unknown; type?: unknown } | null
+    head?: { ref?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
+  },
+  repository: string,
+  allowedBotSpecs: readonly string[] = DEFAULT_TRUSTED_BOT_RULES
+): boolean {
+  if (item?.user?.type !== 'Bot') return false
+  const headRepoFull = typeof item?.head?.repo?.full_name === 'string' ? item.head.repo.full_name : ''
+  if (item?.head?.repo?.fork === true) return false
+  if (!headRepoFull || headRepoFull.toLowerCase() !== repository.toLowerCase()) return false
+
+  const headRef = typeof item?.head?.ref === 'string' ? item.head.ref.trim() : ''
+  if (!headRef) return false
+  const login = typeof item?.user?.login === 'string' ? item.user.login.trim().toLowerCase() : ''
+
+  for (const rawRule of allowedBotSpecs) {
+    const entry = String(rawRule ?? '').trim()
+    if (!entry) continue
+    const colonIdx = entry.indexOf(':')
+    const actor = colonIdx > 0 ? entry.slice(0, colonIdx).trim().toLowerCase() : null
+    const prefix = colonIdx > 0 ? entry.slice(colonIdx + 1).trim() : entry
+    if (!prefix) continue
+    if (actor && actor !== login) continue
+    if (headRef.startsWith(prefix) && headRef.length > prefix.length) {
+      return true
+    }
+  }
+  return false
+}
+
+export function isParkedDraftTrustedBotPr(
+  item: {
+    draft?: unknown
+    user?: { login?: unknown; type?: unknown } | null
+    head?: { ref?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
+  },
+  repository: string,
+  allowedBotSpecs: readonly string[] = DEFAULT_TRUSTED_BOT_RULES
+): boolean {
+  return Boolean(item?.draft) && isTrustedBotPrItem(item, repository, allowedBotSpecs)
 }
 
 export type CommitRepoConfig = PushRepoConfig
@@ -1048,6 +1102,16 @@ export function loadRepoEggyPushConfig(
 
   const gitopsMode: 'app' | 'actions' =
     rawObj.gitopsMode === 'actions' ? 'actions' : 'app'
+  const dependabotMode: DependabotPoolMode =
+    rawObj.dependabotMode === 'auto-merge' ? 'auto-merge' : 'draft-pool'
+  const devAllowedBots = Array.isArray(rawObj.devAllowedBots)
+    ? rawObj.devAllowedBots.map((v) => String(v ?? '').trim()).filter(Boolean)
+    : typeof rawObj.devAllowedBots === 'string' && rawObj.devAllowedBots.trim()
+      ? rawObj.devAllowedBots
+          .split(',')
+          .map((v) => v.trim())
+          .filter(Boolean)
+      : [...DEFAULT_TRUSTED_BOT_RULES]
 
   return {
     mainBranch,
@@ -1056,6 +1120,8 @@ export function loadRepoEggyPushConfig(
     hotfixBranch,
     accountType,
     devQueueLock,
+    dependabotMode,
+    devAllowedBots: devAllowedBots.length > 0 ? devAllowedBots : [...DEFAULT_TRUSTED_BOT_RULES],
     allowedTypes,
     requiredChecks,
     expectedRequiredChecks,

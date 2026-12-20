@@ -1,0 +1,324 @@
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { test } from 'node:test'
+import { runCli } from '../src/cli.js'
+import { buildStandardVercelGitDeploymentEnabled } from '../src/backend-preset.js'
+import { isParkedDraftTrustedBotPr, isTrustedBotPrItem } from '../src/commands/commit.js'
+
+const TOKEN = 'gho_mockDepsToken0123456789abcdef'
+
+test('isTrustedBotPrItem & isParkedDraftTrustedBotPr fail closed on forks, null head.repo, and human actors', () => {
+  assert.equal(
+    isParkedDraftTrustedBotPr(
+      {
+        draft: true,
+        user: { login: 'dependabot[bot]', type: 'Bot' },
+        head: { ref: 'dependabot/npm_and_yarn/lodash-4.17.21', repo: { full_name: 'mnrendra/demo', fork: false } }
+      },
+      'mnrendra/demo'
+    ),
+    true
+  )
+
+  // Ready-for-review bot PR is trusted, but NOT parked draft
+  assert.equal(
+    isParkedDraftTrustedBotPr(
+      {
+        draft: false,
+        user: { login: 'dependabot[bot]', type: 'Bot' },
+        head: { ref: 'dependabot/npm_and_yarn/lodash-4.17.21', repo: { full_name: 'mnrendra/demo', fork: false } }
+      },
+      'mnrendra/demo'
+    ),
+    false
+  )
+
+  // Deleted fork (`head.repo === null`) must fail closed
+  assert.equal(
+    isTrustedBotPrItem(
+      {
+        user: { login: 'dependabot[bot]', type: 'Bot' },
+        head: { ref: 'dependabot/npm_and_yarn/lodash-4.17.21', repo: null }
+      },
+      'mnrendra/demo'
+    ),
+    false
+  )
+
+  // Human spoofing dependabot/* must fail closed
+  assert.equal(
+    isTrustedBotPrItem(
+      {
+        user: { login: 'attacker', type: 'User' },
+        head: { ref: 'dependabot/npm_and_yarn/evil-1.0.0', repo: { full_name: 'mnrendra/demo', fork: false } }
+      },
+      'mnrendra/demo'
+    ),
+    false
+  )
+
+  // Vercel preview suppression covers bot branches
+  const vercelCfg = buildStandardVercelGitDeploymentEnabled()
+  assert.equal(vercelCfg['dependabot/*'], false)
+  assert.equal(vercelCfg['renovate/*'], false)
+  assert.equal(vercelCfg['stepsecurity/*'], false)
+})
+
+test('eggy deps & eggy dependabot alias: status, security retarget, rebase, undraft, & TOCTOU squash merge', async () => {
+  const prs = new Map<number, Record<string, unknown>>([
+    [
+      10,
+      {
+        number: 10,
+        node_id: 'PR_kwDODeps10',
+        title: 'chore(deps): bump lodash from 4.17.20 to 4.17.21',
+        state: 'open',
+        draft: true,
+        merged: false,
+        mergeable: true,
+        mergeable_state: 'clean',
+        html_url: 'https://github.com/mnrendra/demo/pull/10',
+        user: { login: 'dependabot[bot]', type: 'Bot' },
+        base: { ref: 'dev', repo: { full_name: 'mnrendra/demo' } },
+        head: {
+          ref: 'dependabot/npm_and_yarn/lodash-4.17.21',
+          sha: '1'.repeat(40),
+          repo: { full_name: 'mnrendra/demo', fork: false }
+        },
+        labels: [{ name: 'dependencies' }]
+      }
+    ],
+    [
+      11,
+      {
+        number: 11,
+        node_id: 'PR_kwDOSec11',
+        title: 'chore(deps): bump tar from 6.1.0 to 6.2.1',
+        state: 'open',
+        draft: true,
+        merged: false,
+        mergeable: false,
+        mergeable_state: 'behind',
+        html_url: 'https://github.com/mnrendra/demo/pull/11',
+        user: { login: 'dependabot[bot]', type: 'Bot' },
+        base: { ref: 'main', repo: { full_name: 'mnrendra/demo' } },
+        head: {
+          ref: 'dependabot/npm_and_yarn/tar-6.2.1',
+          sha: '2'.repeat(40),
+          repo: { full_name: 'mnrendra/demo', fork: false }
+        },
+        labels: []
+      }
+    ],
+    [
+      12,
+      {
+        number: 12,
+        node_id: 'PR_kwDOHuman12',
+        title: 'feat: unrelated human pr',
+        state: 'open',
+        draft: true,
+        merged: false,
+        mergeable: true,
+        mergeable_state: 'clean',
+        html_url: 'https://github.com/mnrendra/demo/pull/12',
+        user: { login: 'mnrendra', type: 'User' },
+        base: { ref: 'dev', repo: { full_name: 'mnrendra/demo' } },
+        head: {
+          ref: 'feat/unrelated',
+          sha: '3'.repeat(40),
+          repo: { full_name: 'mnrendra/demo', fork: false }
+        },
+        labels: []
+      }
+    ]
+  ])
+
+  const actionsLog: string[] = []
+  const mergedShas: Array<{ pr: number; sha: string }> = []
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const path = url.pathname
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(c as Buffer)
+    const rawBody = Buffer.concat(chunks).toString('utf8')
+    const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {}
+
+    const send = (status: number, data: unknown) => {
+      res.statusCode = status
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify(data))
+    }
+
+    if (path === '/graphql' && req.method === 'POST') {
+      const query = String(body.query || '')
+      if (query.includes('markPullRequestReadyForReview')) {
+        const id = String((body.variables as { input?: { pullRequestId?: string } })?.input?.pullRequestId || '')
+        for (const pr of prs.values()) {
+          if (pr.node_id === id) {
+            pr.draft = false
+            actionsLog.push(`undraft:${pr.number}`)
+          }
+        }
+        return send(200, { data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } })
+      }
+      return send(200, {
+        data: {
+          repository: {
+            pullRequest: {
+              reviewDecision: 'APPROVED',
+              reviewThreads: { nodes: [{ isResolved: true }] }
+            }
+          }
+        }
+      })
+    }
+
+    if (path === '/repos/mnrendra/demo/pulls' && req.method === 'GET') {
+      const base = url.searchParams.get('base')
+      const items = [...prs.values()].filter(
+        (p) => p.state === 'open' && (!base || (p.base as { ref?: string }).ref === base)
+      )
+      return send(200, items)
+    }
+
+    const prMatch = path.match(/^\/repos\/mnrendra\/demo\/pulls\/(\d+)$/)
+    if (prMatch) {
+      const num = Number(prMatch[1])
+      const pr = prs.get(num)
+      if (!pr) return send(404, { message: 'Not Found' })
+      if (req.method === 'GET') return send(200, pr)
+      if (req.method === 'PATCH') {
+        if (typeof body.base === 'string') {
+          ;(pr.base as { ref: string }).ref = body.base
+          actionsLog.push(`retarget:${num}:${body.base}`)
+        }
+        return send(200, pr)
+      }
+    }
+
+    const commentMatch = path.match(/^\/repos\/mnrendra\/demo\/issues\/(\d+)\/comments$/)
+    if (commentMatch && req.method === 'POST') {
+      const num = Number(commentMatch[1])
+      const text = String(body.body || '')
+      actionsLog.push(`comment:${num}:${text}`)
+      if (text === '@dependabot rebase') {
+        const pr = prs.get(num)
+        if (pr) {
+          ;(pr.head as { sha: string }).sha = '9'.repeat(40)
+          pr.mergeable = true
+          pr.mergeable_state = 'clean'
+        }
+      }
+      return send(201, { id: 1 })
+    }
+
+    const labelMatch = path.match(/^\/repos\/mnrendra\/demo\/issues\/(\d+)\/labels$/)
+    if (labelMatch && req.method === 'POST') {
+      return send(200, [])
+    }
+
+    const mergeMatch = path.match(/^\/repos\/mnrendra\/demo\/pulls\/(\d+)\/merge$/)
+    if (mergeMatch && req.method === 'PUT') {
+      const num = Number(mergeMatch[1])
+      const pr = prs.get(num)
+      if (!pr) return send(404, { message: 'Not Found' })
+      const expectedSha = (pr.head as { sha: string }).sha
+      if (body.sha !== expectedSha) {
+        return send(409, { message: 'Head branch was modified' })
+      }
+      mergedShas.push({ pr: num, sha: String(body.sha) })
+      pr.state = 'closed'
+      pr.merged = true
+      return send(200, { merged: true, sha: 'a'.repeat(40) })
+    }
+
+    if (path.includes('/check-runs') && req.method === 'GET') {
+      return send(200, {
+        check_runs: [
+          { name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'eggysh' } },
+          { name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+          { name: 'CodeRabbit', status: 'completed', conclusion: 'success', app: { slug: 'coderabbitai' } }
+        ]
+      })
+    }
+
+    if (path.endsWith('/status') && req.method === 'GET') {
+      return send(200, { statuses: [] })
+    }
+
+    return send(404, { message: `Unhandled ${req.method} ${path}` })
+  })
+
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+  const addr = server.address()
+  const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`
+
+  try {
+    const outChunks: string[] = []
+    const errChunks: string[] = []
+    const env = {
+      ...process.env,
+      GITHUB_TOKEN: TOKEN,
+      GITHUB_API_URL: baseUrl,
+      GITHUB_GRAPHQL_URL: `${baseUrl}/graphql`
+    }
+
+    // 1. `eggy dependabot status --json` lists bot PRs (#10, #11) and ignores human PR #12
+    const statusCode = await runCli(['dependabot', 'status', '--repo', 'mnrendra/demo', '--json'], {
+      env,
+      stdout: (l) => outChunks.push(l),
+      stderr: (l) => errChunks.push(l)
+    })
+    assert.equal(statusCode, 0)
+    const statusJson = JSON.parse(outChunks.join('\n')) as {
+      prs: Array<{ number: number; needsRetarget: boolean }>
+    }
+    assert.deepEqual(
+      statusJson.prs.map((p) => p.number),
+      [10, 11]
+    )
+    assert.equal(statusJson.prs[1]?.needsRetarget, true)
+
+    // 2. Refuses to promote human PR #12
+    const humanErr: string[] = []
+    const humanCode = await runCli(['deps', 'promote', '12', '--repo', 'mnrendra/demo'], {
+      env,
+      stdout: () => {},
+      stderr: (l) => humanErr.push(l)
+    })
+    assert.equal(humanCode, 1)
+    assert.match(humanErr.join('\n'), /not an open, same-repo, trusted dependency bot PR/)
+
+    // 3. Human PR #12 on `dev` blocks promotion under `devQueueLock: 'all'`, then once #12 closes,
+    // `eggy deps promote 11` retargets main->dev, rebases, undrafts, gates checks, and squash-merges with fresh SHA
+    const lockedErr: string[] = []
+    const lockedCode = await runCli(['deps', 'promote', '11', '--repo', 'mnrendra/demo'], {
+      env,
+      stdout: () => {},
+      stderr: (l) => lockedErr.push(l)
+    })
+    assert.equal(lockedCode, 1)
+    assert.match(lockedErr.join('\n'), /locked by Pull Request #12/)
+
+    prs.get(12)!.state = 'closed'
+    const promoteOut: string[] = []
+    const promoteErr: string[] = []
+    const promoteCode = await runCli(
+      ['deps', 'promote', '11', '--repo', 'mnrendra/demo', '--json'],
+      {
+        env,
+        stdout: (l) => promoteOut.push(l),
+        stderr: (l) => promoteErr.push(l)
+      }
+    )
+    assert.equal(promoteCode, 0, promoteErr.join('\n'))
+    assert.equal(actionsLog.includes('retarget:11:dev'), true)
+    assert.equal(actionsLog.includes('comment:11:@dependabot rebase'), true)
+    assert.equal(actionsLog.includes('undraft:11'), true)
+    assert.deepEqual(mergedShas, [{ pr: 11, sha: '9'.repeat(40) }])
+  } finally {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+  }
+})
