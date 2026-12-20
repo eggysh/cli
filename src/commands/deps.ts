@@ -705,26 +705,60 @@ export async function runDepsWorkflow(
         ]
       }
     }
-    const existingPoolRef = await client.request(
-      `${repoPath}/git/ref/heads/${encodeRefPath(targetPool)}`
-    )
-    if (!existingPoolRef.ok) {
-      const createRef = await client.request(`${repoPath}/git/refs`, {
-        method: 'POST',
-        body: { ref: `refs/heads/${targetPool}`, sha: devSha }
-      })
-      if (!createRef.ok) {
-        throw new CliError(
-          `Failed to create bot-only pool branch '${targetPool}' (${createRef.errorMessage}).`
-        )
-      }
-    }
     const issueNumber = await findOrCreatePoolIssue({
       client,
       repoPath,
       poolBranch: targetPool,
       createIfMissing: true
     })
+    const existingPoolRef = await client.request(
+      `${repoPath}/git/ref/heads/${encodeRefPath(targetPool)}`
+    )
+    if (!existingPoolRef.ok) {
+      let linkedCreated = false
+      if (client.createLinkedBranch && client.graphql) {
+        try {
+          const [repoInfo, issuesRes] = await Promise.all([
+            client.request<{ node_id?: unknown }>(`${repoPath}`),
+            client.request<Array<{ number?: unknown; node_id?: unknown }>>(
+              `${repoPath}/issues?state=open&per_page=100`
+            )
+          ])
+          const repoNodeId =
+            repoInfo.ok && typeof repoInfo.data?.node_id === 'string' ? repoInfo.data.node_id : ''
+          const poolIssueNodeId =
+            issuesRes.ok && Array.isArray(issuesRes.data)
+              ? String(
+                  issuesRes.data.find((i) => i?.number === issueNumber)?.node_id ?? ''
+                )
+              : ''
+          if (repoNodeId && poolIssueNodeId) {
+            await client.createLinkedBranch({
+              owner,
+              repo,
+              repositoryNodeId: repoNodeId,
+              issueNodeId: poolIssueNodeId,
+              baseSha: devSha,
+              branchName: targetPool
+            })
+            linkedCreated = true
+          }
+        } catch {
+          linkedCreated = false
+        }
+      }
+      if (!linkedCreated) {
+        const createRef = await client.request(`${repoPath}/git/refs`, {
+          method: 'POST',
+          body: { ref: `refs/heads/${targetPool}`, sha: devSha }
+        })
+        if (!createRef.ok) {
+          throw new CliError(
+            `Failed to create bot-only pool branch '${targetPool}' (${createRef.errorMessage}).`
+          )
+        }
+      }
+    }
     const poolBranchStatus = await inspectPoolBranchStatus({
       client,
       repoPath,

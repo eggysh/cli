@@ -372,6 +372,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
 
   const repoMeta = await client.request<{
     id?: unknown
+    node_id?: unknown
     private?: unknown
     owner?: { id?: unknown; type?: unknown }
   }>(repoPath)
@@ -413,25 +414,51 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
 
   if (isAppMode) {
     try {
-      const poolRef = await client.request(`${repoPath}/git/ref/heads/${encodeRefPath('chore/dependabot')}`)
-      if (poolRef.status === 404) {
-        const devSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, devBranch)
-        await client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, 'chore/dependabot', devSha)
-      }
-      const existingIssues = await client.request<Array<{ title?: unknown; pull_request?: unknown }>>(
-        `${repoPath}/issues?state=open&per_page=100`
-      )
-      const hasPoolIssue =
-        existingIssues.ok &&
-        Array.isArray(existingIssues.data) &&
-        existingIssues.data.some((i) => !i.pull_request && i.title === 'chore: dependabot')
-      if (!hasPoolIssue && client.createIssue) {
-        await client.createIssue(
+      const existingIssues = await client.request<
+        Array<{ number?: unknown; node_id?: unknown; title?: unknown; pull_request?: unknown }>
+      >(`${repoPath}/issues?state=open&per_page=100`)
+      const existingPoolIssue =
+        existingIssues.ok && Array.isArray(existingIssues.data)
+          ? existingIssues.data.find((i) => !i.pull_request && i.title === 'chore: dependabot')
+          : undefined
+      let poolIssueNodeId =
+        typeof existingPoolIssue?.node_id === 'string' ? existingPoolIssue.node_id : ''
+
+      if (!existingPoolIssue && client.createIssue) {
+        const createdIssue = await client.createIssue(
           parsedRemote.owner,
           parsedRemote.repo,
           'chore: dependabot',
-          `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`
+          [
+            `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
+            '',
+            `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
+            `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`
+          ].join('\n')
         )
+        poolIssueNodeId = createdIssue.nodeId
+      }
+
+      const poolRef = await client.request(`${repoPath}/git/ref/heads/${encodeRefPath('chore/dependabot')}`)
+      if (poolRef.status === 404) {
+        const devSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, devBranch)
+        const repoNodeId = typeof repoMeta.data.node_id === 'string' ? repoMeta.data.node_id : ''
+        if (repoNodeId && poolIssueNodeId && client.createLinkedBranch) {
+          await client
+            .createLinkedBranch({
+              owner: parsedRemote.owner,
+              repo: parsedRemote.repo,
+              repositoryNodeId: repoNodeId,
+              issueNodeId: poolIssueNodeId,
+              baseSha: devSha,
+              branchName: 'chore/dependabot'
+            })
+            .catch(() =>
+              client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, 'chore/dependabot', devSha)
+            )
+        } else {
+          await client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, 'chore/dependabot', devSha)
+        }
       }
     } catch {
       // Best-effort pool initialization during eggy init
