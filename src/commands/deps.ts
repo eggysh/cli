@@ -487,15 +487,15 @@ async function assertChecksAndReviewsReadyForMerge(options: {
 
 const POOL_ISSUE_TITLE = 'chore: dependabot'
 
-async function findOrCreatePoolIssue(options: {
+async function findOrCreatePoolIssueRecord(options: {
   client: ReturnType<typeof createGitHubClient>
   repoPath: string
   poolBranch: string
   createIfMissing: boolean
-}): Promise<number | null> {
+}): Promise<{ number: number; nodeId: string } | null> {
   const { client, repoPath, poolBranch, createIfMissing } = options
   const issuesRes = await client.request<
-    Array<{ number?: unknown; title?: unknown; pull_request?: unknown }>
+    Array<{ number?: unknown; node_id?: unknown; title?: unknown; pull_request?: unknown }>
   >(`${repoPath}/issues?state=open&per_page=100`)
   if (issuesRes.ok && Array.isArray(issuesRes.data)) {
     const existing = issuesRes.data.find(
@@ -506,28 +506,49 @@ async function findOrCreatePoolIssue(options: {
         i.title.trim() === POOL_ISSUE_TITLE
     )
     if (existing && typeof existing.number === 'number') {
-      return existing.number
+      return {
+        number: existing.number,
+        nodeId: typeof existing.node_id === 'string' ? existing.node_id : ''
+      }
     }
   }
   if (!createIfMissing) return null
 
-  const created = await client.request<{ number?: unknown }>(`${repoPath}/issues`, {
-    method: 'POST',
-    body: {
-      title: POOL_ISSUE_TITLE,
-      body: [
-        `Automated Dependabot pool tracking issue for bot-only branch \`${poolBranch}\`.`,
-        '',
-        `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`${poolBranch}\`.`,
-        `- Promote pooled updates into \`dev\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`${POOL_ISSUE_TITLE}\` referencing this issue.`
-      ].join('\n'),
-      labels: ['dependencies']
+  const created = await client.request<{ number?: unknown; node_id?: unknown }>(
+    `${repoPath}/issues`,
+    {
+      method: 'POST',
+      body: {
+        title: POOL_ISSUE_TITLE,
+        body: [
+          `Automated Dependabot pool tracking issue for bot-only branch \`${poolBranch}\`.`,
+          '',
+          `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`${poolBranch}\`.`,
+          `- Promote pooled updates into \`dev\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`${POOL_ISSUE_TITLE}\` referencing this issue.`,
+          '',
+          `<!-- eggy-existing-branch: ${poolBranch} -->`
+        ].join('\n'),
+        labels: ['dependencies']
+      }
     }
-  })
+  )
   if (!created.ok || typeof created.data?.number !== 'number') {
     throw new CliError(`Failed to create '${POOL_ISSUE_TITLE}' Issue (${created.errorMessage}).`)
   }
-  return created.data.number
+  return {
+    number: created.data.number,
+    nodeId: typeof created.data.node_id === 'string' ? created.data.node_id : ''
+  }
+}
+
+async function findOrCreatePoolIssue(options: {
+  client: ReturnType<typeof createGitHubClient>
+  repoPath: string
+  poolBranch: string
+  createIfMissing: boolean
+}): Promise<number | null> {
+  const record = await findOrCreatePoolIssueRecord(options)
+  return record?.number ?? null
 }
 
 async function inspectPoolBranchStatus(options: {
@@ -712,12 +733,13 @@ export async function runDepsWorkflow(
         ]
       }
     }
-    const issueNumber = await findOrCreatePoolIssue({
+    const poolIssueRecord = await findOrCreatePoolIssueRecord({
       client,
       repoPath,
       poolBranch: targetPool,
       createIfMissing: true
     })
+    const issueNumber = poolIssueRecord?.number ?? null
     const existingPoolRef = await client.request(
       `${repoPath}/git/ref/heads/${encodeRefPath(targetPool)}`
     )
@@ -725,20 +747,21 @@ export async function runDepsWorkflow(
       let linkedCreated = false
       if (client.createLinkedBranch && client.graphql) {
         try {
-          const [repoInfo, issuesRes] = await Promise.all([
-            client.request<{ node_id?: unknown }>(`${repoPath}`),
-            client.request<Array<{ number?: unknown; node_id?: unknown }>>(
-              `${repoPath}/issues?state=open&per_page=100`
-            )
-          ])
+          let poolIssueNodeId = poolIssueRecord?.nodeId || ''
+          const repoInfo = await client.request<{ node_id?: unknown }>(`${repoPath}`)
           const repoNodeId =
             repoInfo.ok && typeof repoInfo.data?.node_id === 'string' ? repoInfo.data.node_id : ''
-          const poolIssueNodeId =
-            issuesRes.ok && Array.isArray(issuesRes.data)
-              ? String(
-                  issuesRes.data.find((i) => i?.number === issueNumber)?.node_id ?? ''
-                )
-              : ''
+          if (!poolIssueNodeId && issueNumber) {
+            const issuesRes = await client.request<Array<{ number?: unknown; node_id?: unknown }>>(
+              `${repoPath}/issues?state=open&per_page=100`
+            )
+            poolIssueNodeId =
+              issuesRes.ok && Array.isArray(issuesRes.data)
+                ? String(
+                    issuesRes.data.find((i) => i?.number === issueNumber)?.node_id ?? ''
+                  )
+                : ''
+          }
           if (repoNodeId && poolIssueNodeId) {
             await client.createLinkedBranch({
               owner,

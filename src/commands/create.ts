@@ -3659,7 +3659,9 @@ export async function runFullCreateWorkflow(
                 `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
                 '',
                 `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
-                `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`
+                `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`,
+                '',
+                '<!-- eggy-existing-branch: chore/dependabot -->'
               ].join('\n')
             )
             await client
@@ -4162,7 +4164,9 @@ export async function runFullCreateWorkflow(
                 `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
                 '',
                 `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
-                `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`
+                `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`,
+                '',
+                '<!-- eggy-existing-branch: chore/dependabot -->'
               ].join('\n')
             )
             await client
@@ -4303,7 +4307,9 @@ export async function runFullCreateWorkflow(
               `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
               '',
               `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
-              `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`
+              `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`,
+              '',
+              '<!-- eggy-existing-branch: chore/dependabot -->'
             ].join('\n')
           )
           await client

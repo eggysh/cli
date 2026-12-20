@@ -433,6 +433,8 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
 
   let poolExists = false
   let poolIssueNum = 0
+  let createdIssueBody = ''
+  let linkedIssueNodeId = ''
   const events: string[] = []
   const openPoolPrs: Array<Record<string, unknown>> = [
     {
@@ -455,9 +457,25 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
     }
 
     if (path === '/graphql' && req.method === 'POST') {
+      const gqlQuery = String(body.query || '')
+      if (gqlQuery.includes('repository(owner:')) {
+        return send(200, { data: { repository: { id: 'R_demo' } } })
+      }
+      if (gqlQuery.includes('createLinkedBranch')) {
+        const input = (body.variables as { input?: { issueId?: string; name?: string } } | undefined)?.input
+        linkedIssueNodeId = String(input?.issueId || '')
+        poolExists = true
+        events.push(`create-linked:${String(input?.name || '')}:${linkedIssueNodeId}`)
+        return send(200, {
+          data: { createLinkedBranch: { linkedBranch: { id: 'LB_1', ref: { name: input?.name } } } }
+        })
+      }
       return send(200, {
         data: { repository: { pullRequest: { reviewDecision: 'APPROVED', reviewThreads: { nodes: [] } } } }
       })
+    }
+    if (path === '/repos/mnrendra/demo') {
+      return send(200, { node_id: 'R_demo', owner: { type: 'User' } })
     }
     if (path === '/repos/mnrendra/demo/git/ref/heads/dev') {
       return send(200, { object: { sha: 'd'.repeat(40) } })
@@ -482,8 +500,9 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
     }
     if (path === '/repos/mnrendra/demo/issues' && req.method === 'POST') {
       poolIssueNum = 101
+      createdIssueBody = String(body.body || '')
       events.push(`create-issue:${String(body.title)}`)
-      return send(201, { number: 101, title: body.title })
+      return send(201, { number: 101, node_id: 'I_pool_101', title: body.title })
     }
     if (path.match(/^\/repos\/mnrendra\/demo\/issues\/\d+\/comments$/) && req.method === 'POST') {
       events.push(`comment:${String(body.body)}`)
@@ -542,7 +561,9 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
       stderr: () => {}
     })
     assert.equal(initCode, 0)
-    assert.equal(events.includes('create-ref:refs/heads/chore/dependabot'), true)
+    assert.equal(events.includes('create-linked:chore/dependabot:I_pool_101'), true)
+    assert.equal(linkedIssueNodeId, 'I_pool_101')
+    assert.match(createdIssueBody, /<!-- eggy-existing-branch: chore\/dependabot -->/)
     assert.equal(events.includes('create-issue:chore: dependabot'), true)
 
     const promoErr: string[] = []
