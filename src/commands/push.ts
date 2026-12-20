@@ -1121,7 +1121,31 @@ export async function runPushWorkflow(
       allRuns.push(...pageRuns)
       if (pageRuns.length < 100) break
     }
-    return { runs: allRuns, apiError: false, retryAfterMs: 0 }
+    const maxActiveIdByKey = new Map<string, number>()
+    for (const run of allRuns) {
+      const id = typeof run.id === 'number' ? run.id : -1
+      const name = typeof run.name === 'string' ? run.name.trim().toLowerCase() : ''
+      const slug = typeof run.app?.slug === 'string' ? run.app.slug.trim().toLowerCase() : ''
+      const conclusion =
+        typeof run.conclusion === 'string' ? run.conclusion.trim().toLowerCase() : ''
+      if (id >= 0 && name && conclusion !== 'cancelled') {
+        const key = `${slug}::${name}`
+        const prev = maxActiveIdByKey.get(key) ?? -1
+        if (id > prev) maxActiveIdByKey.set(key, id)
+      }
+    }
+    const filteredRuns = allRuns.filter((run) => {
+      const conclusion =
+        typeof run.conclusion === 'string' ? run.conclusion.trim().toLowerCase() : ''
+      if (conclusion !== 'cancelled') return true
+      const id = typeof run.id === 'number' ? run.id : -1
+      const name = typeof run.name === 'string' ? run.name.trim().toLowerCase() : ''
+      const slug = typeof run.app?.slug === 'string' ? run.app.slug.trim().toLowerCase() : ''
+      if (id < 0 || !name) return true
+      const activeId = maxActiveIdByKey.get(`${slug}::${name}`)
+      return activeId === undefined || activeId <= id
+    })
+    return { runs: filteredRuns, apiError: false, retryAfterMs: 0 }
   }
 
   async function inspectPullRequestLifecycle(): Promise<{
