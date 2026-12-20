@@ -2496,6 +2496,17 @@ export async function runFullCreateWorkflow(
           ]
         : [{ context: 'test', integrationId: actionsIntegrationId }]
 
+    if (gitopsMode === 'app') {
+      for (const reservedRef of [mainBranch, devBranch, hotfixBranch]) {
+        const cleanRef = typeof reservedRef === 'string' ? reservedRef.trim() : ''
+        if (cleanRef && (cleanRef === 'chore' || cleanRef.startsWith('chore/'))) {
+          throw new CliError(
+            `Cannot use '${cleanRef}' as a protected branch in Eggy App mode because it conflicts with Dependabot pool branch 'chore/dependabot' in Git refs.`
+          )
+        }
+      }
+    }
+
     if (tagRulesetRes.applied) {
       currentStage = 'applying branch protection rulesets'
       log(

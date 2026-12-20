@@ -3990,6 +3990,21 @@ export async function runCommitWorkflow(
               )
             }
           })
+        } else if (plusEntries.length === 0 && (minusEntries.length > 0 || remoteHasMinusEquivalents)) {
+          log(
+            `'origin/${currentBranch}' already contains equivalent patch(es) for local '${currentBranch}'; aligning local branch with 'origin/${currentBranch}'...`
+          )
+          withTemporarySyncStash(`aligning '${currentBranch}' with 'origin/${currentBranch}'`, () => {
+            exec('git', ['reset', '--hard', `origin/${currentBranch}`], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            })
+            baseSynced = true
+          })
+          remoteBranchSha = exec('git', ['rev-parse', 'HEAD'], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          }).trim()
         }
       }
     }
