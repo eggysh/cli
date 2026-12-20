@@ -2792,15 +2792,22 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       if (positionals.length > 0) {
         const commitCwd = resolve(effectiveCommitCwd ?? process.cwd())
         const singlePos = positionals.length === 1 ? positionals[0]!.trim() : ''
+        const isConventionalMsg =
+          parseConventionalCommitHeader(singlePos) !== null ||
+          /^[A-Za-z][A-Za-z0-9-]{0,31}(?:\([^)]+\))?!?:\s+\S/.test(singlePos)
+        const looksLikeFilesystemPath =
+          !isConventionalMsg &&
+          (singlePos.includes('/') ||
+            singlePos.includes('\\') ||
+            /\.[A-Za-z0-9]{1,8}$/.test(singlePos))
         const looksLikeCommitMessage =
           positionals.length === 1 &&
           explicitTitle === undefined &&
           explicitFileFlags.length === 0 &&
           Boolean(singlePos) &&
           !existsSync(resolve(commitCwd, singlePos)) &&
-          (parseConventionalCommitHeader(singlePos) !== null ||
-            /^[A-Za-z][A-Za-z0-9-]{0,31}(?:\([^)]+\))?!?:\s+\S/.test(singlePos) ||
-            singlePos.includes(' '))
+          !looksLikeFilesystemPath &&
+          (isConventionalMsg || singlePos.includes(' '))
 
         if (looksLikeCommitMessage) {
           explicitTitle = singlePos
@@ -2928,7 +2935,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       return 0
     }
 
-    if (argv[0] === 'push') {
+    if (argv[0] === 'push' || argv[0] === 'pr' || argv[0] === 'ship') {
       const rest = argv.slice(1)
       if (rest.includes('-h') || rest.includes('--help')) {
         stdout(PUSH_HELP.trimEnd())
@@ -3152,15 +3159,36 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           const directLink =
             check.detailsUrl ||
             (check.name.toLowerCase().includes('codeql')
-              ? `https://github.com/${stripControlChars(result.repository)}/security/code-scanning`
+              ? `https://github.com/${stripControlChars(result.repository)}/security/code-scanning?query=pr%3A${result.pullRequest.number}`
               : `${stripControlChars(result.pullRequest.htmlUrl)}/checks`)
           stderr(`    Link: ${stripControlChars(directLink)}`)
+          if (
+            check.category === 'CodeQL Security Analysis Failure' &&
+            check.detailsUrl
+          ) {
+            stderr(
+              `    Alerts: https://github.com/${stripControlChars(result.repository)}/security/code-scanning?query=pr%3A${result.pullRequest.number}`
+            )
+          }
           if (Array.isArray(check.annotations)) {
             for (const ann of check.annotations) {
               const loc = `${stripControlChars(ann.path)}${ann.line ? `:${ann.line}` : ''}`
               const titlePart = ann.title ? `${stripControlChars(ann.title)}: ` : ''
               stderr(`    ↳ ${loc} — ${titlePart}${stripControlChars(ann.message)}`)
             }
+          }
+        }
+        if (result.reviewFindings.length > 0) {
+          stderr('')
+          stderr('Also reported by CodeRabbit / PR review:')
+          for (const finding of result.reviewFindings) {
+            const loc = finding.path
+              ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
+              : 'PR Review'
+            stderr(
+              `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
+            )
+            stderr(`    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`)
           }
         }
         stderr('')
@@ -3174,16 +3202,23 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         stderr(
           `✖ CodeRabbit / PR review requested fixes on Pull Request #${result.pullRequest.number} (${stripControlChars(result.pullRequest.htmlUrl)}):`
         )
-        for (const finding of result.reviewFindings) {
-          const loc = finding.path
-            ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
-            : 'PR Review'
+        if (result.reviewFindings.length === 0) {
           stderr(
-            `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
+            `  • [PR Review] Changes requested on Pull Request #${result.pullRequest.number} (no detailed comment body).`
           )
-          stderr(
-            `    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`
-          )
+          stderr(`    Link: ${stripControlChars(result.pullRequest.htmlUrl)}`)
+        } else {
+          for (const finding of result.reviewFindings) {
+            const loc = finding.path
+              ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
+              : 'PR Review'
+            stderr(
+              `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
+            )
+            stderr(
+              `    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`
+            )
+          }
         }
         stderr('')
         stderr(`Pull Request Review: ${stripControlChars(result.pullRequest.htmlUrl)}`)

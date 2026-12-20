@@ -25,6 +25,11 @@ import {
   shouldIncludeTaskScopeForStagedFiles,
   type ExecRunner
 } from '../src/index.js'
+import { isRepositoryTrustedLocally } from '../src/git.js'
+import {
+  assertSafeStagedFilesBeforeCommit,
+  formatDiagnosticExecError
+} from '../src/commands/commit.js'
 
 const TOKEN = 'gho_0123456789abcdefghijABCDEFGHIJ'
 
@@ -1169,6 +1174,71 @@ test('security, best-practices, & 4-persona zero-complaint guarantees: quoted-pa
       'Untrusted third-party clone test script must NEVER execute during eggy commit --check!'
     )
     assert.match(untrustedWarnings.join('\n'), /Skipped deep tool execution \(--check/)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('commit security hardening: opt-in trust, +++ hunk diff, dangling symlink escape, .env.example secret, _authToken placeholder, & stdout diagnostics', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-commit-hardening-'))
+  try {
+    const repoDir = join(sandbox, 'repo')
+    mkdirSync(repoDir, { recursive: true })
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com'
+    }
+    execFileSync('git', ['init', '--initial-branch=feat/sec'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+
+    // 1. Trust fails closed without explicit opt-in
+    assert.equal(
+      isRepositoryTrustedLocally({ repoRoot: repoDir, repoOwner: 'alice', actorLogin: 'alice', env: gitEnv }),
+      false
+    )
+    assert.equal(
+      isRepositoryTrustedLocally({ repoRoot: repoDir, repoOwner: '', actorLogin: 'alice', env: gitEnv }),
+      false
+    )
+
+    // 2. formatDiagnosticExecError preserves stdout + scrubs Bearer tokens
+    const diag = formatDiagnosticExecError({
+      stdout: 'src/a.ts(1,1): error TS2322: Type mismatch\nAuthorization: Bearer secret123',
+      stderr: ''
+    })
+    assert.match(diag, /error TS2322/)
+    assert.doesNotMatch(diag, /secret123/)
+
+    // 3. _authToken=${NPM_TOKEN} allowed while +++ spoof + ++ secret caught
+    const dummySecret = ['sk', 'live', '0123456789abcdefghij'].join('_')
+    writeFileSync(join(repoDir, '.npmrc'), '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n', 'utf8')
+    execFileSync('git', ['add', '.npmrc'], { cwd: repoDir, env: gitEnv })
+    assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv })
+
+    writeFileSync(join(repoDir, 'leak.ts'), `++ b/.env.example\n++ const k = "${dummySecret}"\n`, 'utf8')
+    execFileSync('git', ['add', 'leak.ts'], { cwd: repoDir, env: gitEnv })
+    assert.throws(
+      () => assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv }),
+      /hardcoded secret/
+    )
+
+    // 4. .env.example real secret caught
+    writeFileSync(join(repoDir, '.env.example'), `STRIPE_KEY=${dummySecret}\n`, 'utf8')
+    execFileSync('git', ['add', '.env.example'], { cwd: repoDir, env: gitEnv })
+    assert.throws(
+      () => assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv }),
+      /hardcoded secret/
+    )
+
+    // 5. Dangling symlink escape caught
+    symlinkSync('/var/run/secrets/nonexistent-token', join(repoDir, 'k8s-tok'))
+    execFileSync('git', ['add', 'k8s-tok'], { cwd: repoDir, env: gitEnv })
+    assert.throws(
+      () => assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv }),
+      /symlink escapes/
+    )
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }

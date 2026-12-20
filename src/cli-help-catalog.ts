@@ -878,7 +878,7 @@ export function collectVersionDiagnostics(options: {
 }
 
 export function stripControlChars(value: string): string {
-  return value.replace(/[\x00-\x1f\x7f]/g, '')
+  return value.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '')
 }
 
 export function validateAccountTypeFlag(raw: string): GovernanceAccountMode {

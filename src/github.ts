@@ -816,6 +816,38 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
   return [mainRuleset, devRuleset, releaseRuleset, semverTagRuleset, floatingTagRuleset]
 }
 
+const MAX_API_RESPONSE_BYTES = 10 * 1024 * 1024
+
+async function readBoundedResponseText(res: Response, maxBytes = MAX_API_RESPONSE_BYTES): Promise<string> {
+  if (!res.body) {
+    const text = await res.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new CliError(`GitHub API response exceeded ${maxBytes} bytes limit.`)
+    }
+    return text
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        total += value.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new CliError(`GitHub API response exceeded ${maxBytes} bytes limit.`)
+        }
+        chunks.push(value)
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, total).toString('utf8')
+}
+
 export function createGitHubClient(options: {
   token: string
   apiUrl?: string
@@ -833,6 +865,9 @@ export function createGitHubClient(options: {
     options.graphqlUrl || `${baseApi}/graphql`,
     'GITHUB_GRAPHQL_URL'
   )
+  if (new URL(baseGraphql).hostname.toLowerCase() !== new URL(baseApi).hostname.toLowerCase()) {
+    throw new CliError('GITHUB_GRAPHQL_URL host must match GITHUB_API_URL host.')
+  }
   const timeoutMs = parseTimeoutMs(options.timeoutMs, 15_000)
 
   async function request<T = unknown>(
@@ -869,7 +904,7 @@ export function createGitHubClient(options: {
       throw new CliError(`GitHub API request failed (${method} ${path}): ${msg}`)
     }
 
-    const text = await res.text()
+    const text = await readBoundedResponseText(res)
     let data: T | null = null
     try {
       data = text ? (JSON.parse(text) as T) : null
@@ -915,11 +950,23 @@ export function createGitHubClient(options: {
       throw new CliError(`GitHub GraphQL request failed: ${msg}`)
     }
 
-    const parsed = (await res.json().catch(() => null)) as {
+    const text = await readBoundedResponseText(res)
+    let parsed: {
       data?: T
       errors?: Array<{ message?: unknown; type?: unknown }>
       message?: unknown
-    } | null
+    } | null = null
+    try {
+      parsed = text
+        ? (JSON.parse(text) as {
+            data?: T
+            errors?: Array<{ message?: unknown; type?: unknown }>
+            message?: unknown
+          })
+        : null
+    } catch {
+      parsed = null
+    }
 
     const firstError =
       Array.isArray(parsed?.errors) && parsed.errors.length > 0

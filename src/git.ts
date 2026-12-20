@@ -712,6 +712,7 @@ export function isRepositoryTrustedLocally(options: {
   repoRoot: string
   repoOwner?: string
   actorLogin?: string
+  explicitTrust?: boolean
   exec?: ExecRunner
   env?: NodeJS.ProcessEnv
 }): boolean {
@@ -721,21 +722,15 @@ export function isRepositoryTrustedLocally(options: {
   if (hooksTrustedFlag === 'false') {
     return false
   }
+  if (options.explicitTrust) {
+    return true
+  }
   const currentHooksPath = readLocalGitConfig(exec, repoRoot, 'core.hooksPath', env)
   if (
     hooksTrustedFlag === 'true' ||
     currentHooksPath === '.githooks' ||
     currentHooksPath === './.githooks'
   ) {
-    return true
-  }
-  const cleanOwner = (options.repoOwner ?? '').trim().toLowerCase()
-  const cleanActor = (options.actorLogin ?? '').trim().toLowerCase()
-  if (cleanOwner && cleanActor && cleanOwner === cleanActor) {
-    return true
-  }
-  // Purely local repository without a remote third-party GitHub owner is owned by the local workstation user
-  if (!cleanOwner) {
     return true
   }
   return false
@@ -751,6 +746,7 @@ export function reinforceLocalBranchLocksAndTrustedHooks(options: {
   repoRoot: string
   repoOwner: string
   actorLogin: string
+  explicitTrust?: boolean
   devBranch: string
   hotfixBranch?: string | null
   exec?: ExecRunner
@@ -792,6 +788,7 @@ export function reinforceLocalBranchLocksAndTrustedHooks(options: {
     repoRoot,
     repoOwner: options.repoOwner,
     actorLogin: options.actorLogin,
+    explicitTrust: options.explicitTrust,
     exec,
     env
   })
