@@ -211,16 +211,25 @@ export function buildStandardEggyPrDescription(options: {
 
   for (const c of options.commits) {
     const subj = singleLine(c.subject)
-    const bangMatch = subj.match(/^[a-z][a-z0-9-]*(?:\([^)]+\))?!:\s*(.+)$/)
-    if (bangMatch?.[1]) {
-      const clean = singleLine(bangMatch[1])
+    const bangColonIdx = subj.indexOf('!:')
+    if (bangColonIdx > 0 && /^[a-z][a-z0-9-]*(?:\([^)]+\))?$/.test(subj.slice(0, bangColonIdx))) {
+      const clean = singleLine(subj.slice(bangColonIdx + 2))
       if (clean && !breakingNotes.includes(clean)) breakingNotes.push(clean)
     }
     for (const line of String(c.body ?? '').split(/\r?\n/)) {
-      const m = line.trim().match(/^BREAKING[ -]CHANGES?\s*:\s*(.+)$/)
-      if (m?.[1]) {
-        const clean = singleLine(m[1])
-        if (clean && !breakingNotes.includes(clean)) breakingNotes.push(clean)
+      const trimmedLine = line.trim()
+      const colonIdx = trimmedLine.indexOf(':')
+      if (colonIdx > 0) {
+        const header = trimmedLine.slice(0, colonIdx).trimEnd()
+        if (
+          header === 'BREAKING CHANGE' ||
+          header === 'BREAKING CHANGES' ||
+          header === 'BREAKING-CHANGE' ||
+          header === 'BREAKING-CHANGES'
+        ) {
+          const clean = singleLine(trimmedLine.slice(colonIdx + 1))
+          if (clean && !breakingNotes.includes(clean)) breakingNotes.push(clean)
+        }
       }
     }
   }

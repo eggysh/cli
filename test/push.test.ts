@@ -25,7 +25,7 @@ import {
   validateWorkBranchForPush,
   type ExecRunner
 } from '../src/index.js'
-import { cleanGitHubMarkdownForTerminal } from '../src/commands/push.js'
+import { buildStandardEggyPrDescription, cleanGitHubMarkdownForTerminal } from '../src/commands/push.js'
 
 const TOKEN = 'gho_0123456789abcdefghijABCDEFGHIJ'
 
@@ -2572,4 +2572,32 @@ test('push UX hardening: cleanGitHubMarkdownForTerminal strips HTML/boilerplate 
   assert.equal(await runCli(['ship', '--help'], { stdout: (l) => shipOut.push(l), stderr: () => {} }), 0)
   assert.match(prOut.join('\n'), /eggy push/)
   assert.match(shipOut.join('\n'), /eggy push/)
+})
+
+test('buildStandardEggyPrDescription parses breaking changes linearly without ReDoS', () => {
+  const longSpaces = ' '.repeat(50_000)
+  const desc = buildStandardEggyPrDescription({
+    issue: { number: 42, title: 'feat(core): update api' },
+    commits: [
+      {
+        sha: '1111111111111111111111111111111111111111',
+        subject: 'feat(core)!: drop node 20',
+        body: [
+          'BREAKING CHANGE: drop old api',
+          'BREAKING-CHANGES   :    remove legacy endpoint',
+          'BREAKING CHANGES: foo',
+          'BREAKING-CHANGE: bar',
+          'BREAKING CHANGE: drop old api',
+          `BREAKING CHANGE:${longSpaces}`
+        ].join('\n')
+      }
+    ]
+  })
+  assert.match(desc, /^BREAKING CHANGE: drop node 20\n/)
+  assert.match(desc, /BREAKING CHANGE: drop old api\n/)
+  assert.match(desc, /BREAKING CHANGE: remove legacy endpoint\n/)
+  assert.match(desc, /BREAKING CHANGE: foo\n/)
+  assert.match(desc, /BREAKING CHANGE: bar\n/)
+  assert.equal(desc.split('BREAKING CHANGE: drop old api').length - 1, 1)
+  assert.equal(desc.includes('BREAKING CHANGE: \n'), false)
 })
