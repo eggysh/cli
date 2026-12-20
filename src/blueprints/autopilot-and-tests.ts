@@ -158,7 +158,7 @@ This \`eggy/\` directory centralizes **100% of the AI instructions, architecture
    - The \`eggy\` CLI itself contains **zero AI/LLM runtime dependencies** and requires **zero AI API keys**.
    - Developers coding manually without AI run deterministic commands directly:
      - \`eggy task feat "<task-title>" --scope <scope> --desc "<description>"\` — creates linked GitHub Issue + branch from \`${params.devBranch}\` and checks it out locally (or run \`eggy task\` interactively).
-     - \`eggy commit\` — syncs latest \`origin/${params.devBranch}\` (or local \`${params.devBranch}\` when offline), runs fast uncommitted checks (\`--check\`), guards staged secrets/BiDi/symlinks, and commits locally with Eggy's commit convention + diff description without pushing.
+     - \`eggy commit\` — syncs latest \`origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`; or local \`<baseBranch>\` when offline), runs fast uncommitted checks (\`--check\`), guards staged secrets/BiDi/symlinks, and commits locally with Eggy's commit convention + diff description without pushing.
      - \`eggy push\` — runs \`eggy commit\`, pushes, opens Draft PR, gates CI/Codecov & CodeRabbit, squash-merges into \`${params.devBranch}\`, and prunes merged branches.
      - \`eggy hotfix <slug>\` — cuts a GitHub-signed production hotfix via \`fix/<slug> -> ${params.hotfixBranch ?? 'hotfix'} -> ${params.mainBranch}\`.
      - \`eggy release\` — computes monotonic SemVer, cuts ephemeral \`release/v*\` from \`${params.devBranch}\` to deploy Staging (\`stg\`), and gates CI/Codecov & CodeRabbit.
@@ -177,16 +177,46 @@ ${specRows}
 `
 }
 
+/**
+ * Dependency-free hotfix pattern formatter for generated GitFlow docs.
+ * Kept local (instead of importing `gitops.ts`) because this blueprint file is
+ * synced verbatim into `@eggysh/cli`, which does not ship `gitops.ts`.
+ * Returns `null` when hotfix is disabled (`null`, empty, or `none`).
+ */
+export function formatGitflowHotfixPattern(raw: string | null | undefined): string | null {
+  if (raw === undefined) return 'hotfix/v*'
+  let stem = String(raw ?? '').trim()
+  if (!stem || stem.toLowerCase() === 'none') return null
+  let changed = true
+  while (changed && stem) {
+    changed = false
+    if (stem.endsWith('/v*')) {
+      stem = stem.slice(0, -3)
+      changed = true
+    } else if (stem.endsWith('*') || stem.endsWith('/')) {
+      stem = stem.slice(0, -1)
+      changed = true
+    }
+  }
+  return stem ? `${stem}/v*` : null
+}
+
 export function buildEggyGitflowStrictMarkdown(params: {
   repoName: string
   mainBranch: string
   devBranch: string
   hotfixBranch?: string | null
 }): string {
-  const hotfixPattern =
-    params.hotfixBranch && params.hotfixBranch !== 'none'
-      ? params.hotfixBranch
-      : 'hotfix/v*'
+  const hotfixPattern = formatGitflowHotfixPattern(params.hotfixBranch)
+  const taskBaseBranches = hotfixPattern
+    ? `\`${params.devBranch}\`, \`${hotfixPattern}\`, or \`release/v*\``
+    : `\`${params.devBranch}\` or \`release/v*\``
+  const hotfixStagingRow = hotfixPattern
+    ? `     - **Hotfix Staging (\`fix/<slug> -> ${hotfixPattern}\` -> \`hot.<domain>\`):** Cut **exclusively** from \`${params.mainBranch}\` (\`eggy hotfix\`), squash-merged from \`fix/<slug>\` into \`${hotfixPattern}\`, verified on \`hot\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.\n`
+    : ''
+  const productionSources = hotfixPattern
+    ? `\`release/v*\` or \`${hotfixPattern}\``
+    : `\`release/v*\``
   return `# Strict Eggy GitFlow & Deployment Discipline (Non-Negotiable, Zero-Exception)
 
 This specification defines the **immutable, zero-exception Eggy GitFlow, Branch Governance, Release, and Deployment rule** for **${params.repoName}**. Every AI coding agent and contributor **MUST** obey every rule below without exception. Violating any rule below — especially deploying unmerged local code before a governed PR merge & release — is strictly forbidden.
@@ -199,7 +229,7 @@ This specification defines the **immutable, zero-exception Eggy GitFlow, Branch 
    - **Strict Per-Prompt Rule:** Every single time an AI coding agent finishes executing **any** user prompt (whether an initial feature build, bugfix, UI/UX adjustment, refactor, config/docs update, or follow-up revision), check \`git status --porcelain\` **before** ending the response to the user:
      - If **zero** files changed (pure read-only Q&A, audit, or explanation), no commit is created.
      - **Whenever 1 or more files were added, modified, renamed, or deleted (\`1 completed prompt = 1 new local commit if files changed\`)**:
-       0. **Ensure an Active Governed Work Branch:** Confirm work is on a governed task branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`, branched from \`${params.devBranch}\`, \`${hotfixPattern}\`, or \`release/v*\`). Never commit directly on protected branches (\`${params.mainBranch}\`, \`${params.devBranch}\`, \`release/*\`, \`hotfix/*\`); if dirty edits exist on a protected branch, move them in one command via \`eggy task feat "<short-task-title>" --carry\` (or \`npx --yes @eggysh/cli task feat "<short-task-title>" --carry\`).
+       0. **Ensure an Active Governed Work Branch:** Confirm work is on a governed task branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`, branched from ${taskBaseBranches}). Never commit directly on protected branches (\`${params.mainBranch}\`, \`${params.devBranch}\`, \`release/*\`, \`hotfix/*\`); if dirty edits exist on a protected branch, move them in one command via \`eggy task feat "<short-task-title>" --carry\` (or \`npx --yes @eggysh/cli task feat "<short-task-title>" --carry\`).
        1. **Pass 100% Verification Gates:** Ensure **100% of unit tests, security checks, lint, typechecks, and governance verifiers have passed**.
        2. **Always Sync from Base Branch First (Remote-First Priority):** Fetch and sync/pull from the remote base branch first (\`origin/<baseBranch>\`, e.g. \`origin/${params.devBranch}\`), falling back to local \`<baseBranch>\` only when offline (handled automatically inside \`eggy commit\`).
        3. **Immediate Semantic Conflict Resolution:** If syncing from \`<baseBranch>\` encounters any conflict markers (\`<<<<<<< / ======= / >>>>>>>\`), immediately resolve every conflict semantically (preserving **both** upstream \`<baseBranch>\` changes and the task branch's intent — never blindly drop changes with \`--ours\`/\`--theirs\`).
@@ -223,8 +253,7 @@ This specification defines the **immutable, zero-exception Eggy GitFlow, Branch 
      - **Work / Topic Branches (\`<type>/<slug>\` branched from \`${params.devBranch}\`):** Linked to a GitHub Issue (\`eggy task\`). Merged into \`${params.devBranch}\` (\`<type>: <summary> (#PR)\`) via Squash Merge **only** after CI, Codecov, and CodeRabbit gates pass.
      - **Development (\`${params.devBranch}\` -> \`dev.<domain>\`):** Updated **exclusively** by governed Squash Merges from \`<type>/<slug>\` PRs or zero-diff back-sync from \`${params.mainBranch}\`.
      - **Release Staging (\`release/v*\` -> \`stg.<domain>\`):** Cut **exclusively** from \`${params.devBranch}\` (\`eggy release\`), verified on \`stg\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.
-     - **Hotfix Staging (\`fix/<slug> -> ${hotfixPattern}\` -> \`hot.<domain>\`):** Cut **exclusively** from \`${params.mainBranch}\` (\`eggy hotfix\`), squash-merged from \`fix/<slug>\` into \`${hotfixPattern}\`, verified on \`hot\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.
-     - **Production (\`${params.mainBranch}\` -> \`<domain>\`, signed \`vX.Y.Z\` tag, GitHub Release, & package/container/store publish):** Updated **exclusively** by merging a verified \`release/v*\` or \`${hotfixPattern}\` Pull Request into \`${params.mainBranch}\` (\`release: v<version> (#PR)\`) via GitHub-Verified Merge Commit, followed by signed annotated SemVer tag publication and 3-Tier Zero-Sync-Commit \`${params.mainBranch} -> ${params.devBranch}\` hash alignment.
+${hotfixStagingRow}     - **Production (\`${params.mainBranch}\` -> \`<domain>\`, signed \`vX.Y.Z\` tag, GitHub Release, & package/container/store publish):** Updated **exclusively** by merging a verified ${productionSources} Pull Request into \`${params.mainBranch}\` (\`release: v<version> (#PR)\`) via GitHub-Verified Merge Commit, followed by signed annotated SemVer tag publication and 3-Tier Zero-Sync-Commit \`${params.mainBranch} -> ${params.devBranch}\` hash alignment.
 
 ---
 
@@ -275,8 +304,8 @@ ${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
    - **Zero-Exception Per-Prompt Rule:** Every time you finish executing **any** user prompt (initial feature, bugfix, UI tweak, refactor, docs/config edit, or follow-up revision), check \`git status --porcelain\` **before** sending your final reply:
      - If **zero** files changed (read-only Q&A / analysis), skip committing.
      - **If 1 or more files changed (\`1 completed prompt = 1 new local commit\`)** and **100% pass** is achieved across unit tests, security checks, lint, typechecks, and verifiers, ALWAYS execute this sequence before finishing:
-       1. **Sync from Base Branch (Prioritize Remote \`origin/${params.devBranch}\` First):** Fetch and merge/sync latest \`origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`), falling back to local \`<baseBranch>\` only when offline.
-       2. **Immediate Semantic Conflict Resolution:** \`eggy commit\` and \`eggy push\` intentionally fail closed (exit code \`1\`) if \`git merge origin/${params.devBranch}\` encounters conflicts. Whenever conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) appear, immediately resolve every conflict semantically preserving **both** upstream \`origin/${params.devBranch}\` changes and the active branch's feature intent (never blindly drop code with \`--ours\`/\`--theirs\`).
+       1. **Sync from Base Branch (Prioritize Remote \`origin/<baseBranch>\` First):** Fetch and merge/sync latest \`origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`), falling back to local \`<baseBranch>\` only when offline.
+       2. **Immediate Semantic Conflict Resolution:** \`eggy commit\` and \`eggy push\` intentionally fail closed (exit code \`1\`) if \`git merge origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`) encounters conflicts. Whenever conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) appear, immediately resolve every conflict semantically preserving **both** upstream \`origin/<baseBranch>\` changes and the active branch's feature intent (never blindly drop code with \`--ours\`/\`--theirs\`).
        3. **Fast Re-Check of Uncommitted Changes Only (100% Pass):** Re-run checks scoped to **only the uncommitted / newly affected files** (\`eggy commit --check\` + incremental lint, security, typecheck, and targeted unit tests) so re-verification runs fast and passes **100%**.
        4. **Auto-Commit Locally via \`eggy commit\` (Never Auto-Push):** Commit locally on the task branch with \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` when \`eggy\` is not globally in \`PATH\`; inheriting the task's \`(<scope>)\` when the edited code belongs to that scope, or omitting scope when unscoped or unrelated — all per-prompt commits squash cleanly when the PR merges into \`${params.devBranch}\`). Do **not** run \`eggy push\` unless the user explicitly asks to push.
 `
