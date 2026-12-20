@@ -172,6 +172,7 @@ export interface PushRepoConfig {
   accountType: 'personal' | 'organization'
   devQueueLock: DevQueueLockMode
   dependabotMode: DependabotPoolMode
+  dependabotPoolBranch: string | null
   devAllowedBots: string[]
   allowedTypes: string[]
   requiredChecks: string[]
@@ -1103,7 +1104,17 @@ export function loadRepoEggyPushConfig(
   const gitopsMode: 'app' | 'actions' =
     rawObj.gitopsMode === 'actions' ? 'actions' : 'app'
   const dependabotMode: DependabotPoolMode =
-    rawObj.dependabotMode === 'auto-merge' ? 'auto-merge' : 'draft-pool'
+    rawObj.dependabotMode === 'auto-merge'
+      ? 'auto-merge'
+      : rawObj.dependabotMode === 'branch-pool'
+        ? 'branch-pool'
+        : 'draft-pool'
+  const dependabotPoolBranch: string | null =
+    dependabotMode === 'branch-pool'
+      ? typeof rawObj.dependabotPoolBranch === 'string' && rawObj.dependabotPoolBranch.trim()
+        ? validateBranchNameInput(rawObj.dependabotPoolBranch, 'dependabotPoolBranch')
+        : 'chore/dependabot'
+      : null
   const devAllowedBots = Array.isArray(rawObj.devAllowedBots)
     ? rawObj.devAllowedBots.map((v) => String(v ?? '').trim()).filter(Boolean)
     : typeof rawObj.devAllowedBots === 'string' && rawObj.devAllowedBots.trim()
@@ -1121,6 +1132,7 @@ export function loadRepoEggyPushConfig(
     accountType,
     devQueueLock,
     dependabotMode,
+    dependabotPoolBranch,
     devAllowedBots: devAllowedBots.length > 0 ? devAllowedBots : [...DEFAULT_TRUSTED_BOT_RULES],
     allowedTypes,
     requiredChecks,
@@ -3041,6 +3053,16 @@ export async function runCommitWorkflow(
         `Pull Requests targeting '${targetBaseBranch}' must originate from a 'fix/...' branch without breaking changes (got '${currentBranch}'). Run '${fixCmdHint}' to create a valid fix branch.`
       )
     }
+  }
+
+  if (
+    repoCfg.dependabotMode === 'branch-pool' &&
+    repoCfg.dependabotPoolBranch &&
+    currentBranch === repoCfg.dependabotPoolBranch
+  ) {
+    throw new CliError(
+      `'${currentBranch}' is a bot-only dependency pool branch; humans cannot commit directly to it. Run 'eggy deps promote' to merge it into '${repoCfg.devBranch}'.`
+    )
   }
 
   const branchSpec = currentBranch.startsWith('chore/sync-')

@@ -689,6 +689,7 @@ export {
 export {
   runDepsWorkflow,
   type DepsActionItemResult,
+  type DepsPoolBranchStatus,
   type DepsPullRequestSummary,
   type DepsSubaction,
   type DepsWorkflowOptions,

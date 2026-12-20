@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { runCli } from '../src/cli.js'
 import { buildStandardVercelGitDeploymentEnabled } from '../src/backend-preset.js'
-import { isParkedDraftTrustedBotPr, isTrustedBotPrItem } from '../src/commands/commit.js'
+import { isParkedDraftTrustedBotPr, isTrustedBotPrItem, loadRepoEggyPushConfig } from '../src/commands/commit.js'
 
 const TOKEN = 'gho_mockDepsToken0123456789abcdef'
 
@@ -319,6 +322,152 @@ test('eggy deps & eggy dependabot alias: status, security retarget, rebase, undr
     assert.equal(actionsLog.includes('undraft:11'), true)
     assert.deepEqual(mergedShas, [{ pr: 11, sha: '9'.repeat(40) }])
   } finally {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+  }
+})
+
+test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash promote, safe reset, & config parsing', async () => {
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'eggy-deps-pool-'))
+  mkdirSync(join(tmpRepo, '.github'), { recursive: true })
+  writeFileSync(
+    join(tmpRepo, '.github/eggy.json'),
+    JSON.stringify({ mainBranch: 'main', devBranch: 'dev', dependabotMode: 'branch-pool', botReviewer: 'none' }),
+    'utf8'
+  )
+  const parsedCfg = loadRepoEggyPushConfig(tmpRepo)
+  assert.equal(parsedCfg.dependabotMode, 'branch-pool')
+  assert.equal(parsedCfg.dependabotPoolBranch, 'chore/dependabot')
+
+  let poolExists = false
+  let poolIssueNum = 0
+  const events: string[] = []
+  const openPoolPrs: Array<Record<string, unknown>> = [
+    {
+      number: 55,
+      user: { login: 'dependabot[bot]', type: 'Bot' }
+    }
+  ]
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const path = url.pathname
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(c as Buffer)
+    const rawBody = Buffer.concat(chunks).toString('utf8')
+    const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {}
+    const send = (status: number, data: unknown) => {
+      res.statusCode = status
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify(data))
+    }
+
+    if (path === '/graphql' && req.method === 'POST') {
+      return send(200, {
+        data: { repository: { pullRequest: { reviewDecision: 'APPROVED', reviewThreads: { nodes: [] } } } }
+      })
+    }
+    if (path === '/repos/mnrendra/demo/git/ref/heads/dev') {
+      return send(200, { object: { sha: 'd'.repeat(40) } })
+    }
+    if (path === '/repos/mnrendra/demo/git/ref/heads/chore/dependabot') {
+      return poolExists ? send(200, { object: { sha: 'e'.repeat(40) } }) : send(404, { message: 'Not Found' })
+    }
+    if (path === '/repos/mnrendra/demo/git/refs' && req.method === 'POST') {
+      poolExists = true
+      events.push(`create-ref:${String(body.ref)}`)
+      return send(201, { ref: body.ref })
+    }
+    if (path === '/repos/mnrendra/demo/git/refs/heads/chore/dependabot' && req.method === 'PATCH') {
+      events.push(`reset-ref:${Boolean(body.force)}`)
+      return send(200, { object: { sha: body.sha } })
+    }
+    if (path.startsWith('/repos/mnrendra/demo/compare/dev...chore/dependabot')) {
+      return send(200, { ahead_by: 3, behind_by: 0 })
+    }
+    if (path.startsWith('/repos/mnrendra/demo/issues?state=open')) {
+      return send(200, poolIssueNum ? [{ number: poolIssueNum, title: 'chore: dependabot' }] : [])
+    }
+    if (path === '/repos/mnrendra/demo/issues' && req.method === 'POST') {
+      poolIssueNum = 101
+      events.push(`create-issue:${String(body.title)}`)
+      return send(201, { number: 101, title: body.title })
+    }
+    if (path.match(/^\/repos\/mnrendra\/demo\/issues\/\d+\/comments$/) && req.method === 'POST') {
+      events.push(`comment:${String(body.body)}`)
+      return send(201, { id: 1 })
+    }
+    if (path === '/repos/mnrendra/demo/pulls' && req.method === 'GET') {
+      const base = url.searchParams.get('base')
+      if (base === 'chore/dependabot') return send(200, openPoolPrs)
+      return send(200, [])
+    }
+    if (path === '/repos/mnrendra/demo/pulls' && req.method === 'POST') {
+      events.push(`open-pr:${String(body.title)}:${String(body.head)}->${String(body.base)}`)
+      return send(201, {
+        number: 88,
+        title: body.title,
+        head: { ref: body.head, sha: 'e'.repeat(40) },
+        base: { ref: body.base },
+        html_url: 'https://github.com/mnrendra/demo/pull/88'
+      })
+    }
+    if (path === '/repos/mnrendra/demo/pulls/88/merge' && req.method === 'PUT') {
+      events.push(`squash-merge:88:${String(body.merge_method)}`)
+      return send(200, { merged: true, sha: 'f'.repeat(40) })
+    }
+    if (path.includes('/check-runs')) {
+      return send(200, {
+        check_runs: [
+          { name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'eggysh' } },
+          { name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+          { name: 'CodeRabbit', status: 'completed', conclusion: 'success', app: { slug: 'coderabbitai' } }
+        ]
+      })
+    }
+    if (path.endsWith('/status')) {
+      return send(200, { statuses: [] })
+    }
+    return send(404, { message: `Unhandled ${req.method} ${path}` })
+  })
+
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+  const addr = server.address()
+  const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`
+
+  try {
+    const env = {
+      ...process.env,
+      GITHUB_TOKEN: TOKEN,
+      GITHUB_API_URL: baseUrl,
+      GITHUB_GRAPHQL_URL: `${baseUrl}/graphql`
+    }
+
+    const initOut: string[] = []
+    const initCode = await runCli(['dependabot', 'init-pool', '--repo', 'mnrendra/demo', '--json'], {
+      env,
+      stdout: (l) => initOut.push(l),
+      stderr: () => {}
+    })
+    assert.equal(initCode, 0)
+    assert.equal(events.includes('create-ref:refs/heads/chore/dependabot'), true)
+    assert.equal(events.includes('create-issue:chore: dependabot'), true)
+
+    const promoErr: string[] = []
+    const promoCode = await runCli(
+      ['deps', 'promote', '--pool', '--repo', 'mnrendra/demo', '--json'],
+      {
+        env,
+        stdout: () => {},
+        stderr: (l) => promoErr.push(l)
+      }
+    )
+    assert.equal(promoCode, 0, promoErr.join('\n'))
+    assert.equal(events.includes('open-pr:chore: dependabot:chore/dependabot->dev'), true)
+    assert.equal(events.includes('squash-merge:88:squash'), true)
+    assert.equal(events.includes('reset-ref:true'), true)
+    assert.equal(events.includes('comment:@dependabot rebase'), true)
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true })
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
   }
 })

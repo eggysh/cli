@@ -3,7 +3,7 @@ import { CliError, resolveGitHubToken } from '../auth.js'
 import { stripControlChars } from '../cli-help-catalog.js'
 import { CODERABBIT_GITHUB_APP_SLUG } from '../features-preset.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
-import { createGitHubClient, parseTimeoutMs } from '../github.js'
+import { createGitHubClient, encodeRefPath, parseTimeoutMs } from '../github.js'
 import {
   isTrustedBotPrItem,
   loadRepoEggyPushConfig,
@@ -11,12 +11,13 @@ import {
 } from './commit.js'
 import { parseRepoTarget } from './create.js'
 
-export type DepsSubaction = 'status' | 'rebase' | 'promote'
+export type DepsSubaction = 'status' | 'rebase' | 'promote' | 'init-pool'
 
 export interface DepsWorkflowOptions {
   action?: DepsSubaction
   prNumbers?: number[]
   all?: boolean
+  pool?: boolean
   dryRun?: boolean
   noWait?: boolean
   cwd?: string
@@ -49,12 +50,20 @@ export interface DepsPullRequestSummary {
 export interface DepsActionItemResult {
   number: number
   title: string
-  action: 'retargeted' | 'rebased' | 'marked-ready' | 'merged' | 'dry-run' | 'skipped'
+  action: 'retargeted' | 'rebased' | 'marked-ready' | 'merged' | 'initialized' | 'dry-run' | 'skipped'
   fromBase?: string
   toBase?: string
   mergedSha?: string | null
   headSha: string
   htmlUrl: string
+}
+
+export interface DepsPoolBranchStatus {
+  branch: string
+  exists: boolean
+  issueNumber: number | null
+  aheadOfDev: number
+  behindDev: number
 }
 
 export interface DepsWorkflowResult {
@@ -63,6 +72,8 @@ export interface DepsWorkflowResult {
   repository: string
   mainBranch: string
   devBranch: string
+  dependabotMode?: string
+  poolBranchStatus?: DepsPoolBranchStatus
   prs: DepsPullRequestSummary[]
   processed: DepsActionItemResult[]
 }
@@ -252,10 +263,11 @@ async function listTrustedBotPrs(options: {
   repository: string
   mainBranch: string
   devBranch: string
+  poolBranch?: string | null
   devAllowedBots: readonly string[]
 }): Promise<DepsPullRequestSummary[]> {
-  const { client, repoPath, repository, mainBranch, devBranch, devAllowedBots } = options
-  const bases = mainBranch === devBranch ? [devBranch] : [devBranch, mainBranch]
+  const { client, repoPath, repository, mainBranch, devBranch, poolBranch, devAllowedBots } = options
+  const bases = [...new Set([devBranch, mainBranch, ...(poolBranch ? [poolBranch] : [])])]
   const seen = new Set<number>()
   const collected: RawDepsPull[] = []
 
@@ -466,9 +478,139 @@ async function assertChecksAndReviewsReadyForMerge(options: {
   }
 }
 
+const POOL_ISSUE_TITLE = 'chore: dependabot'
+
+async function findOrCreatePoolIssue(options: {
+  client: ReturnType<typeof createGitHubClient>
+  repoPath: string
+  poolBranch: string
+  createIfMissing: boolean
+}): Promise<number | null> {
+  const { client, repoPath, poolBranch, createIfMissing } = options
+  const issuesRes = await client.request<
+    Array<{ number?: unknown; title?: unknown; pull_request?: unknown }>
+  >(`${repoPath}/issues?state=open&per_page=100`)
+  if (issuesRes.ok && Array.isArray(issuesRes.data)) {
+    const existing = issuesRes.data.find(
+      (i) =>
+        typeof i?.number === 'number' &&
+        !i.pull_request &&
+        typeof i.title === 'string' &&
+        i.title.trim() === POOL_ISSUE_TITLE
+    )
+    if (existing && typeof existing.number === 'number') {
+      return existing.number
+    }
+  }
+  if (!createIfMissing) return null
+
+  const created = await client.request<{ number?: unknown }>(`${repoPath}/issues`, {
+    method: 'POST',
+    body: {
+      title: POOL_ISSUE_TITLE,
+      body: [
+        `Automated Dependabot pool tracking issue for bot-only branch \`${poolBranch}\`.`,
+        '',
+        `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`${poolBranch}\`.`,
+        `- Promote pooled updates into \`dev\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`${POOL_ISSUE_TITLE}\` referencing this issue.`
+      ].join('\n'),
+      labels: ['dependencies']
+    }
+  })
+  if (!created.ok || typeof created.data?.number !== 'number') {
+    throw new CliError(`Failed to create '${POOL_ISSUE_TITLE}' Issue (${created.errorMessage}).`)
+  }
+  return created.data.number
+}
+
+async function inspectPoolBranchStatus(options: {
+  client: ReturnType<typeof createGitHubClient>
+  repoPath: string
+  devBranch: string
+  poolBranch: string
+}): Promise<DepsPoolBranchStatus> {
+  const { client, repoPath, devBranch, poolBranch } = options
+  const refRes = await client.request<{ object?: { sha?: unknown } }>(
+    `${repoPath}/git/ref/heads/${encodeRefPath(poolBranch)}`
+  )
+  const issueNumber = await findOrCreatePoolIssue({
+    client,
+    repoPath,
+    poolBranch,
+    createIfMissing: false
+  }).catch(() => null)
+
+  if (!refRes.ok) {
+    return { branch: poolBranch, exists: false, issueNumber, aheadOfDev: 0, behindDev: 0 }
+  }
+
+  const cmpRes = await client.request<{ ahead_by?: unknown; behind_by?: unknown }>(
+    `${repoPath}/compare/${encodeRefPath(devBranch)}...${encodeRefPath(poolBranch)}`
+  )
+  const aheadOfDev = cmpRes.ok && typeof cmpRes.data?.ahead_by === 'number' ? cmpRes.data.ahead_by : 0
+  const behindDev = cmpRes.ok && typeof cmpRes.data?.behind_by === 'number' ? cmpRes.data.behind_by : 0
+  return { branch: poolBranch, exists: true, issueNumber, aheadOfDev, behindDev }
+}
+
+async function resetOrRecreatePoolBranchRemote(options: {
+  client: ReturnType<typeof createGitHubClient>
+  repoPath: string
+  poolBranch: string
+  newDevSha: string
+}): Promise<void> {
+  const { client, repoPath, poolBranch, newDevSha } = options
+  const openRes = await client.request<
+    Array<{ number?: unknown; user?: { login?: unknown; type?: unknown } | null }>
+  >(`${repoPath}/pulls?state=open&base=${encodeURIComponent(poolBranch)}&per_page=100`)
+  const openPrs = openRes.ok && Array.isArray(openRes.data) ? openRes.data : []
+
+  if (openPrs.length === 0) {
+    await client
+      .request(`${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`, { method: 'DELETE' })
+      .catch(() => undefined)
+    const createRes = await client.request(`${repoPath}/git/refs`, {
+      method: 'POST',
+      body: { ref: `refs/heads/${poolBranch}`, sha: newDevSha }
+    })
+    if (!createRes.ok) {
+      await client
+        .request(`${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`, {
+          method: 'PATCH',
+          body: { sha: newDevSha, force: true }
+        })
+        .catch(() => undefined)
+    }
+  } else {
+    await client.request(`${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`, {
+      method: 'PATCH',
+      body: { sha: newDevSha, force: true }
+    })
+    for (const item of openPrs) {
+      if (
+        typeof item?.number === 'number' &&
+        item.user?.type === 'Bot' &&
+        String(item.user.login || '').toLowerCase() === 'dependabot[bot]'
+      ) {
+        await client
+          .request(`${repoPath}/issues/${item.number}/comments`, {
+            method: 'POST',
+            body: { body: '@dependabot rebase' }
+          })
+          .catch(() => undefined)
+      }
+    }
+  }
+  await findOrCreatePoolIssue({
+    client,
+    repoPath,
+    poolBranch,
+    createIfMissing: true
+  })
+}
+
 /**
  * `eggy deps` (alias: `eggy dependabot`) — Manage, retarget, rebase, and safely promote
- * trusted dependency bot PRs parked in Eggy's Virtual Draft Pool onto `dev`.
+ * trusted dependency bot PRs parked in Eggy's Virtual Draft Pool (or `chore/dependabot` branch pool) onto `dev`.
  */
 export async function runDepsWorkflow(
   options: DepsWorkflowOptions = {}
@@ -504,6 +646,8 @@ export async function runDepsWorkflow(
         mainBranch: 'main',
         devBranch: options.devBranch || 'dev',
         devQueueLock: 'all' as const,
+        dependabotMode: 'draft-pool' as const,
+        dependabotPoolBranch: null as string | null,
         devAllowedBots: [
           'dependabot[bot]:dependabot/',
           'renovate[bot]:renovate/',
@@ -525,14 +669,107 @@ export async function runDepsWorkflow(
     timeoutMs
   })
 
+  const poolBranch =
+    cfg.dependabotMode === 'branch-pool' && cfg.dependabotPoolBranch
+      ? cfg.dependabotPoolBranch
+      : options.pool
+        ? 'chore/dependabot'
+        : null
+
+  if (action === 'init-pool') {
+    const targetPool = poolBranch || 'chore/dependabot'
+    const devRefRes = await client.request<{ object?: { sha?: unknown } }>(
+      `${repoPath}/git/ref/heads/${encodeRefPath(cfg.devBranch)}`
+    )
+    if (!devRefRes.ok || typeof devRefRes.data?.object?.sha !== 'string') {
+      throw new CliError(`Failed to resolve '${cfg.devBranch}' SHA (${devRefRes.errorMessage}).`)
+    }
+    const devSha = devRefRes.data.object.sha
+    if (dryRun) {
+      return {
+        action,
+        dryRun,
+        repository,
+        mainBranch: cfg.mainBranch,
+        devBranch: cfg.devBranch,
+        dependabotMode: cfg.dependabotMode,
+        prs: [],
+        processed: [
+          {
+            number: 0,
+            title: POOL_ISSUE_TITLE,
+            action: 'dry-run',
+            headSha: devSha,
+            htmlUrl: ''
+          }
+        ]
+      }
+    }
+    const existingPoolRef = await client.request(
+      `${repoPath}/git/ref/heads/${encodeRefPath(targetPool)}`
+    )
+    if (!existingPoolRef.ok) {
+      const createRef = await client.request(`${repoPath}/git/refs`, {
+        method: 'POST',
+        body: { ref: `refs/heads/${targetPool}`, sha: devSha }
+      })
+      if (!createRef.ok) {
+        throw new CliError(
+          `Failed to create bot-only pool branch '${targetPool}' (${createRef.errorMessage}).`
+        )
+      }
+    }
+    const issueNumber = await findOrCreatePoolIssue({
+      client,
+      repoPath,
+      poolBranch: targetPool,
+      createIfMissing: true
+    })
+    const poolBranchStatus = await inspectPoolBranchStatus({
+      client,
+      repoPath,
+      devBranch: cfg.devBranch,
+      poolBranch: targetPool
+    })
+    return {
+      action,
+      dryRun,
+      repository,
+      mainBranch: cfg.mainBranch,
+      devBranch: cfg.devBranch,
+      dependabotMode: cfg.dependabotMode,
+      poolBranchStatus,
+      prs: [],
+      processed: [
+        {
+          number: issueNumber ?? 0,
+          title: POOL_ISSUE_TITLE,
+          action: 'initialized',
+          headSha: devSha,
+          htmlUrl: ''
+        }
+      ]
+    }
+  }
+
   const allBotPrs = await listTrustedBotPrs({
     client,
     repoPath,
     repository,
     mainBranch: cfg.mainBranch,
     devBranch: cfg.devBranch,
+    poolBranch,
     devAllowedBots: cfg.devAllowedBots
   })
+
+  const poolBranchStatus = poolBranch
+    ? await inspectPoolBranchStatus({
+        client,
+        repoPath,
+        devBranch: cfg.devBranch,
+        poolBranch
+      })
+    : undefined
 
   if (action === 'status') {
     return {
@@ -541,12 +778,219 @@ export async function runDepsWorkflow(
       repository,
       mainBranch: cfg.mainBranch,
       devBranch: cfg.devBranch,
+      dependabotMode: cfg.dependabotMode,
+      ...(poolBranchStatus ? { poolBranchStatus } : {}),
       prs: allBotPrs,
       processed: []
     }
   }
 
+  // In `branch-pool` mode, `eggy deps promote` (without explicit bot PR numbers, or with `--pool`)
+  // promotes the pooled `chore/dependabot` branch -> `dev` via `1 Issue = 1 PR` + signed squash-merge!
   const requestedNumbers = options.prNumbers ?? []
+  if (
+    action === 'promote' &&
+    poolBranch &&
+    (options.pool || (requestedNumbers.length === 0 && !options.all))
+  ) {
+    if (!poolBranchStatus?.exists || poolBranchStatus.aheadOfDev === 0) {
+      return {
+        action,
+        dryRun,
+        repository,
+        mainBranch: cfg.mainBranch,
+        devBranch: cfg.devBranch,
+        dependabotMode: cfg.dependabotMode,
+        ...(poolBranchStatus ? { poolBranchStatus } : {}),
+        prs: allBotPrs,
+        processed: []
+      }
+    }
+
+    if (dryRun) {
+      return {
+        action,
+        dryRun,
+        repository,
+        mainBranch: cfg.mainBranch,
+        devBranch: cfg.devBranch,
+        dependabotMode: cfg.dependabotMode,
+        poolBranchStatus,
+        prs: allBotPrs,
+        processed: [
+          {
+            number: poolBranchStatus.issueNumber ?? 0,
+            title: POOL_ISSUE_TITLE,
+            action: 'dry-run',
+            fromBase: poolBranch,
+            toBase: cfg.devBranch,
+            headSha: '',
+            htmlUrl: ''
+          }
+        ]
+      }
+    }
+
+    await assertNoBlockingNonSelectedDevPr({
+      client,
+      repoPath,
+      repository,
+      devBranch: cfg.devBranch,
+      devQueueLock: cfg.devQueueLock,
+      devAllowedBots: cfg.devAllowedBots,
+      targetPrNumber: -1
+    })
+
+    if (poolBranchStatus.behindDev > 0) {
+      log(`Syncing '${cfg.devBranch}' -> '${poolBranch}' before promoting...`)
+      const mergeSync = await client.request(`${repoPath}/merges`, {
+        method: 'POST',
+        body: {
+          base: poolBranch,
+          head: cfg.devBranch,
+          commit_message: `chore: sync ${cfg.devBranch} into ${poolBranch}`
+        }
+      })
+      if (!mergeSync.ok) {
+        throw new CliError(
+          `Failed to sync '${cfg.devBranch}' into '${poolBranch}' (${mergeSync.errorMessage}). Resolve lockfile conflicts before promoting.`
+        )
+      }
+    }
+
+    const issueNumber = await findOrCreatePoolIssue({
+      client,
+      repoPath,
+      poolBranch,
+      createIfMissing: true
+    })
+
+    const existingPoolPrs = await client.request<RawDepsPull[]>(
+      `${repoPath}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&head=${encodeURIComponent(`${owner}:${poolBranch}`)}&per_page=10`
+    )
+    let poolPr: RawDepsPull | null =
+      existingPoolPrs.ok && Array.isArray(existingPoolPrs.data) && existingPoolPrs.data[0]
+        ? existingPoolPrs.data[0]
+        : null
+
+    if (!poolPr) {
+      const createdPr = await client.request<RawDepsPull>(`${repoPath}/pulls`, {
+        method: 'POST',
+        body: {
+          title: POOL_ISSUE_TITLE,
+          head: poolBranch,
+          base: cfg.devBranch,
+          body: `Closes #${issueNumber}\n\nAutomated promotion of pooled Dependabot updates from \`${poolBranch}\` into \`${cfg.devBranch}\`.`,
+          draft: false
+        }
+      })
+      if (!createdPr.ok || !createdPr.data) {
+        throw new CliError(
+          `Failed to open promotion PR '${poolBranch}' -> '${cfg.devBranch}' (${createdPr.errorMessage}).`
+        )
+      }
+      poolPr = createdPr.data
+    }
+
+    const poolPrNumber = Number(poolPr.number)
+    const poolHeadSha = typeof poolPr.head?.sha === 'string' ? poolPr.head.sha : ''
+    const poolHtmlUrl = stripControlChars(
+      typeof poolPr.html_url === 'string' ? poolPr.html_url : ''
+    )
+
+    if (options.noWait) {
+      return {
+        action,
+        dryRun,
+        repository,
+        mainBranch: cfg.mainBranch,
+        devBranch: cfg.devBranch,
+        dependabotMode: cfg.dependabotMode,
+        poolBranchStatus,
+        prs: allBotPrs,
+        processed: [
+          {
+            number: poolPrNumber,
+            title: POOL_ISSUE_TITLE,
+            action: 'marked-ready',
+            headSha: poolHeadSha,
+            htmlUrl: poolHtmlUrl
+          }
+        ]
+      }
+    }
+
+    await assertChecksAndReviewsReadyForMerge({
+      client,
+      repoPath,
+      owner,
+      repo,
+      prNumber: poolPrNumber,
+      headSha: poolHeadSha,
+      requiredChecks: cfg.expectedRequiredChecks,
+      expectReviewer: cfg.reviewer.provider === 'coderabbit',
+      timeoutMs,
+      log
+    })
+
+    log(`Squash-merging '${poolBranch}' PR #${poolPrNumber} into '${cfg.devBranch}'...`)
+    const mergeRes = await client.request<{ sha?: unknown }>(
+      `${repoPath}/pulls/${poolPrNumber}/merge`,
+      {
+        method: 'PUT',
+        body: {
+          merge_method: 'squash',
+          sha: poolHeadSha,
+          commit_title: `${POOL_ISSUE_TITLE} (#${poolPrNumber})`
+        }
+      }
+    )
+    if (!mergeRes.ok) {
+      throw new CliError(
+        `Failed to squash-merge '${poolBranch}' PR #${poolPrNumber} (${mergeRes.errorMessage}).`
+      )
+    }
+
+    const mergedSha = typeof mergeRes.data?.sha === 'string' ? mergeRes.data.sha : null
+    const newDevShaRes = await client.request<{ object?: { sha?: unknown } }>(
+      `${repoPath}/git/ref/heads/${encodeRefPath(cfg.devBranch)}`
+    )
+    const nextDevSha =
+      mergedSha ||
+      (newDevShaRes.ok && typeof newDevShaRes.data?.object?.sha === 'string'
+        ? newDevShaRes.data.object.sha
+        : '')
+    if (nextDevSha) {
+      await resetOrRecreatePoolBranchRemote({
+        client,
+        repoPath,
+        poolBranch,
+        newDevSha: nextDevSha
+      })
+    }
+
+    return {
+      action,
+      dryRun,
+      repository,
+      mainBranch: cfg.mainBranch,
+      devBranch: cfg.devBranch,
+      dependabotMode: cfg.dependabotMode,
+      poolBranchStatus,
+      prs: allBotPrs,
+      processed: [
+        {
+          number: poolPrNumber,
+          title: POOL_ISSUE_TITLE,
+          action: 'merged',
+          mergedSha,
+          headSha: poolHeadSha,
+          htmlUrl: poolHtmlUrl
+        }
+      ]
+    }
+  }
+
   let selectedPrs: DepsPullRequestSummary[]
   if (options.all) {
     selectedPrs = allBotPrs

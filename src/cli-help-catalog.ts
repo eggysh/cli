@@ -992,20 +992,22 @@ Examples:
 `
 
 export const DEPS_HELP = `Usage:
-  eggy deps [status|rebase|promote] [<pr-number>] [options]
-  eggy dependabot [status|rebase|promote] [<pr-number>] [options]
+  eggy deps [status|init-pool|rebase|promote] [<pr-number>] [options]
+  eggy dependabot [status|init-pool|rebase|promote] [<pr-number>] [options]
 
 Manage, retarget, rebase, and safely promote trusted dependency bot PRs
 (dependabot[bot], renovate[bot], step-security-bot[bot]) parked in Eggy's
-Virtual Draft Pool onto 'dev'.
+Virtual Draft Pool or bot-only 'chore/dependabot' branch pool onto 'dev'.
 
 Subactions:
-  status                 List open dependency bot PRs on 'dev' and 'main' (default)
-  rebase [<pr>]          Retarget security PRs to 'dev' (if on 'main') and request bot rebase
+  status                 List open dependency bot PRs on 'dev', 'main', & pool (default)
+  init-pool              Initialize bot-only 'chore/dependabot' pool branch + 'chore: dependabot' Issue
+  rebase [<pr>]          Retarget security PRs to 'dev'/pool (if on 'main') and request bot rebase
   promote [<pr>]         Retarget/rebase, mark Ready, gate CI+CodeRabbit, & squash-merge into 'dev'
 
 Options:
   --all                  Apply rebase/promote sequentially to all open trusted bot PRs
+  --pool                 Promote the pooled 'chore/dependabot' branch into 'dev' (branch-pool mode)
   --no-wait              Mark Ready & trigger checks/review without waiting to merge
   --dry-run              Preview planned actions without mutating GitHub PRs
   --repo <owner/name>    Target GitHub repository (defaults to origin remote)

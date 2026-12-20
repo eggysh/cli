@@ -4634,6 +4634,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           strict: true,
           options: {
             all: { type: 'boolean' },
+            pool: { type: 'boolean' },
             'no-wait': { type: 'boolean' },
             'dry-run': { type: 'boolean' },
             repo: { type: 'string' },
@@ -4653,6 +4654,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         const clean = pos.trim().toLowerCase()
         if (clean === 'status' || clean === 'list') {
           subaction = 'status'
+        } else if (clean === 'init-pool' || clean === 'init') {
+          subaction = 'init-pool'
         } else if (clean === 'rebase') {
           subaction = 'rebase'
         } else if (clean === 'promote' || clean === 'merge') {
@@ -4678,6 +4681,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         action: subaction,
         prNumbers,
         all: Boolean(parsed.values.all),
+        pool: Boolean(parsed.values.pool),
         dryRun: Boolean(parsed.values['dry-run']),
         noWait: Boolean(parsed.values['no-wait']),
         cwd: io?.cwd,
@@ -4698,6 +4702,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       stdout(
         `📦 Eggy Deps Pool — ${stripControlChars(result.repository)} (${stripControlChars(result.devBranch)})`
       )
+      if (result.poolBranchStatus) {
+        const ps = result.poolBranchStatus
+        stdout(
+          `  Pool Branch  : ${stripControlChars(ps.branch)} (${ps.exists ? `+${ps.aheadOfDev} ahead / -${ps.behindDev} behind ${stripControlChars(result.devBranch)}` : 'not initialized'}${ps.issueNumber ? `, Issue #${ps.issueNumber}` : ''})`
+        )
+      }
       if (result.prs.length === 0) {
         stdout('  No open trusted dependency bot PRs found.')
         return 0
