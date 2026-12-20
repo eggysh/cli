@@ -2639,6 +2639,7 @@ export async function runPushWorkflow(
   log(
     `Fetching latest refs, switching local repository to '${targetBaseBranch}', pulling latest 'origin/${targetBaseBranch}', and pruning merged branches...`
   )
+  let activeBranchOnSyncFailure = currentBranch
   try {
     exec('git', [...credArgs, 'fetch', '--all', '--prune'], {
       cwd: repoRoot,
@@ -2665,6 +2666,7 @@ export async function runPushWorkflow(
         env: gitLocalEnv
       })
     }
+    activeBranchOnSyncFailure = targetBaseBranch
 
     // Pull `origin/<targetBaseBranch>` (--ff-only) FIRST before deleting `<currentBranch>` so zero work can be lost if pull fails!
     exec('git', [...credArgs, 'pull', '--ff-only', 'origin', targetBaseBranch], {
@@ -2701,7 +2703,7 @@ export async function runPushWorkflow(
       reviewFindings: [],
       deletedLocalBranches,
       preservedLocalBranches,
-      checkedOutBranch: currentBranch,
+      checkedOutBranch: activeBranchOnSyncFailure,
       warnings,
       actor: identity
     }

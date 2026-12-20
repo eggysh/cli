@@ -121,6 +121,7 @@ const FAIL_CHECK_CONCLUSIONS = new Set([
 function resolveRepositorySlug(options: {
   explicitRepo?: string
   repoRoot: string | null
+  expectedHostname?: string
   exec: ExecRunner
   env: NodeJS.ProcessEnv
 }): string {
@@ -138,7 +139,7 @@ function resolveRepositorySlug(options: {
         cwd: options.repoRoot,
         env: options.env
       }).trim()
-      const parsed = parseGitHubRepoFromRemoteUrl(originUrl)
+      const parsed = parseGitHubRepoFromRemoteUrl(originUrl, options.expectedHostname)
       if (parsed) {
         return `${parsed.owner}/${parsed.repo}`
       }
@@ -758,9 +759,14 @@ export async function runDepsWorkflow(
     repoRoot = null
   }
 
+  const auth = resolveGitHubToken({
+    env,
+    readGhCliToken: options.readGhCliToken
+  })
   const repository = resolveRepositorySlug({
     explicitRepo: options.repo,
     repoRoot,
+    expectedHostname: auth.hostname,
     exec,
     env
   })
@@ -784,10 +790,6 @@ export async function runDepsWorkflow(
         reviewer: { provider: 'none' as const }
       }
 
-  const auth = resolveGitHubToken({
-    env,
-    readGhCliToken: options.readGhCliToken
-  })
   const client = createGitHubClient({
     token: auth.token,
     apiUrl: env.GITHUB_API_URL,
