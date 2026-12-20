@@ -2,11 +2,17 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
-    target-branch: dev
+    target-branch: chore/dependabot
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+    labels:
+      - "dependencies"
     schedule:
       interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
     groups:
       codeql-action:
         patterns:
@@ -14,10 +20,26 @@ updates:
       github-actions:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: npm
     directory: /
-    target-branch: dev
+    target-branch: chore/dependabot
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+    labels:
+      - "dependencies"
     schedule:
       interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      npm-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

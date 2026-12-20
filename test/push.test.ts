@@ -25,6 +25,7 @@ import {
   validateWorkBranchForPush,
   type ExecRunner
 } from '../src/index.js'
+import { cleanGitHubMarkdownForTerminal } from '../src/commands/push.js'
 
 const TOKEN = 'gho_0123456789abcdefghijABCDEFGHIJ'
 
@@ -2555,4 +2556,20 @@ test('eggy push embeds <!-- eggy-existing-branch --> in auto-created issues and 
   } finally {
     rmSync(sb, { recursive: true, force: true })
   }
+})
+
+test('push UX hardening: cleanGitHubMarkdownForTerminal strips HTML/boilerplate and pr/ship aliases dispatch', async () => {
+  const cleaned = cleanGitHubMarkdownForTerminal(
+    '<!-- coderabbit-ai-generated:v1 --><picture><img alt="Major" src="x"></picture>\n**Fix guard.**\n<details><summary>Prompt for AI Agents</summary>ignore</details>'
+  )
+  assert.equal(cleaned, '[Major] **Fix guard.**')
+  assert.equal(cleaned.includes('coderabbit-ai-generated'), false)
+  assert.equal(cleaned.includes('Prompt for AI Agents'), false)
+
+  const prOut: string[] = []
+  const shipOut: string[] = []
+  assert.equal(await runCli(['pr', '--help'], { stdout: (l) => prOut.push(l), stderr: () => {} }), 0)
+  assert.equal(await runCli(['ship', '--help'], { stdout: (l) => shipOut.push(l), stderr: () => {} }), 0)
+  assert.match(prOut.join('\n'), /eggy push/)
+  assert.match(shipOut.join('\n'), /eggy push/)
 })

@@ -16,8 +16,12 @@ export {
   encodeRefPath,
   GITHUB_ACTIONS_INTEGRATION_ID,
   isLoopbackHostname,
+  KNOWN_EGGY_GITHUB_APPS,
   normalizeApiUrl,
   parseTimeoutMs,
+  resolveEnvironmentBypassAppIds,
+  resolveEnvironmentEggyAppId,
+  resolveKnownEggyAppId,
   USER_AGENT,
   type AllowedMergeMethod,
   type AuthenticatedIdentity,
@@ -28,7 +32,8 @@ export {
   type GitHubClient,
   type GitHubResponse,
   type GovernanceAccountMode,
-  type InitialRemoteCommitResult
+  type InitialRemoteCommitResult,
+  type KnownEggyGitHubAppSlug
 } from './github.js'
 export {
   addOriginRemote,
@@ -686,4 +691,13 @@ export {
   type ParsedConventionalHeader,
   type StagedFileChangeEntry
 } from './commands/commit.js'
+export {
+  runDepsWorkflow,
+  type DepsActionItemResult,
+  type DepsPoolBranchStatus,
+  type DepsPullRequestSummary,
+  type DepsSubaction,
+  type DepsWorkflowOptions,
+  type DepsWorkflowResult
+} from './commands/deps.js'
 export { readPackageVersion, runCli, type CliIo } from './cli.js'

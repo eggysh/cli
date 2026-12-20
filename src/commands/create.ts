@@ -20,11 +20,17 @@ import {
   type HashAlgorithm
 } from '../git.js'
 import {
+  buildDependabotPoolIssueBody,
   checkNpmRegistryAvailability,
   checkOnlineAndApiAvailability,
   createGitHubClient,
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
   DEFAULT_EGGY_APP_SLUG,
+  ensureDependabotPoolLabels,
   GITHUB_ACTIONS_INTEGRATION_ID,
+  resolveEnvironmentBypassAppIds,
+  resolveKnownEggyAppId,
+  setIssuePriorityField,
   type AuthenticatedIdentity,
   type CreatedIssue,
   type GitHubAppInstallResult,
@@ -2468,18 +2474,15 @@ export async function runFullCreateWorkflow(
     completedStages.push('dev-branch')
 
     const rawEnvEggyAppId = Number(env.EGGY_GITHUB_APP_ID)
-    const fallbackKnownEggyAppId =
-      eggyAppSlug === 'eggysh'
-        ? 6149935
-        : eggyAppSlug === 'eggysh-dev'
-          ? 6151206
-          : null
+    const fallbackKnownEggyAppId = resolveKnownEggyAppId(eggyAppSlug)
     const preConfiguredEggyAppId =
       eggyAppSlug !== 'none' &&
       Number.isSafeInteger(rawEnvEggyAppId) &&
       rawEnvEggyAppId >= 1
         ? rawEnvEggyAppId
         : fallbackKnownEggyAppId
+    const preConfiguredBypassAppIds =
+      eggyAppSlug !== 'none' ? resolveEnvironmentBypassAppIds(env) : []
     let createdDevRulesetId: number | null = null
     let createdMainRulesetId: number | null = null
 
@@ -2493,6 +2496,17 @@ export async function runFullCreateWorkflow(
           ]
         : [{ context: 'test', integrationId: actionsIntegrationId }]
 
+    if (gitopsMode === 'app') {
+      for (const reservedRef of [mainBranch, devBranch, hotfixBranch]) {
+        const cleanRef = typeof reservedRef === 'string' ? reservedRef.trim() : ''
+        if (cleanRef && (cleanRef === 'chore' || cleanRef.startsWith('chore/'))) {
+          throw new CliError(
+            `Cannot use '${cleanRef}' as a protected branch in Eggy App mode because it conflicts with Dependabot pool branch 'chore/dependabot' in Git refs.`
+          )
+        }
+      }
+    }
+
     if (tagRulesetRes.applied) {
       currentStage = 'applying branch protection rulesets'
       log(
@@ -2505,12 +2519,14 @@ export async function runFullCreateWorkflow(
         devBranch,
         releaseBranch,
         hotfixBranch,
+        dependabotPoolBranch: gitopsMode === 'app' ? 'chore/dependabot' : null,
         phase: 'branches-only',
         requiredStatusCheckSpecs: initialStatusCheckSpecs,
         ...(accountType === 'organization'
           ? { devRequiredApprovalsOverride: 0, mainRequiredApprovalsOverride: 0 }
           : {}),
-        ...(preConfiguredEggyAppId ? { eggyAppId: preConfiguredEggyAppId } : {})
+        ...(preConfiguredEggyAppId ? { eggyAppId: preConfiguredEggyAppId } : {}),
+        ...(preConfiguredBypassAppIds.length > 0 ? { eggyAppIds: preConfiguredBypassAppIds } : {})
       })
       warnings.push(...branchRulesetRes.warnings)
       const devId = branchRulesetRes.rulesetIdsByName?.[`Eggy ${devBranch} Protection`]
@@ -2710,8 +2726,12 @@ export async function runFullCreateWorkflow(
             devBranch,
             releaseBranch,
             hotfixBranch,
+            dependabotPoolBranch: gitopsMode === 'app' ? 'chore/dependabot' : null,
             requiredStatusCheckSpecs: finalStatusCheckSpecs,
-            ...(resolvedBypassAppId ? { eggyAppId: resolvedBypassAppId } : {})
+            ...(resolvedBypassAppId ? { eggyAppId: resolvedBypassAppId } : {}),
+            ...(preConfiguredBypassAppIds.length > 0
+              ? { eggyAppIds: preConfiguredBypassAppIds }
+              : {})
           })
           .catch(() => false)
       }
@@ -3644,6 +3664,46 @@ export async function runFullCreateWorkflow(
         })
         completedStages.push('linked-feature-branch')
 
+        if (gitopsMode === 'app') {
+          try {
+            await ensureDependabotPoolLabels(client, canonicalOwner, repoName).catch(() => undefined)
+            const poolIssue = await client.createIssue!(
+              canonicalOwner,
+              repoName,
+              'chore: dependabot',
+              buildDependabotPoolIssueBody({
+                owner: canonicalOwner,
+                repo: repoName,
+                devBranch,
+                poolBranch: 'chore/dependabot'
+              }),
+              {
+                labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+                ...(identity?.login ? { assignees: [identity.login] } : {})
+              }
+            )
+            await setIssuePriorityField(client, {
+              owner: canonicalOwner,
+              issueNodeId: poolIssue.nodeId
+            }).catch(() => false)
+            await client
+              .createLinkedBranch!({
+                owner: canonicalOwner,
+                repo: repoName,
+                repositoryNodeId: repo.node_id,
+                issueNodeId: poolIssue.nodeId,
+                baseSha: initHeadSha,
+                branchName: 'chore/dependabot'
+              })
+              .catch(() =>
+                client.createRemoteBranch!(canonicalOwner, repoName, 'chore/dependabot', initHeadSha)
+              )
+            completedStages.push('dependabot-pool')
+          } catch {
+            // Best-effort Day-0 pool provisioning
+          }
+        }
+
         effectiveExec('git', [...credArgs, 'fetch', '--all', '--prune'], {
           cwd: localPath,
           env: gitNetEnv
@@ -4116,6 +4176,46 @@ export async function runFullCreateWorkflow(
         })
         completedStages.push('linked-feature-branch')
 
+        if (gitopsMode === 'app') {
+          try {
+            await ensureDependabotPoolLabels(client, canonicalOwner, repoName).catch(() => undefined)
+            const poolIssue = await client.createIssue!(
+              canonicalOwner,
+              repoName,
+              'chore: dependabot',
+              buildDependabotPoolIssueBody({
+                owner: canonicalOwner,
+                repo: repoName,
+                devBranch,
+                poolBranch: 'chore/dependabot'
+              }),
+              {
+                labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+                ...(identity?.login ? { assignees: [identity.login] } : {})
+              }
+            )
+            await setIssuePriorityField(client, {
+              owner: canonicalOwner,
+              issueNodeId: poolIssue.nodeId
+            }).catch(() => false)
+            await client
+              .createLinkedBranch!({
+                owner: canonicalOwner,
+                repo: repoName,
+                repositoryNodeId: repo.node_id,
+                issueNodeId: poolIssue.nodeId,
+                baseSha: updatedDevSha,
+                branchName: 'chore/dependabot'
+              })
+              .catch(() =>
+                client.createRemoteBranch!(canonicalOwner, repoName, 'chore/dependabot', updatedDevSha)
+              )
+            completedStages.push('dependabot-pool')
+          } catch {
+            // Best-effort Day-0 pool provisioning
+          }
+        }
+
         // 11. In-process temporary sync (`ide.txt` lines 29–34): stash any dirty files, sync `dev`, prune merged local `feat/init-scaff`, checkout `feat/init-feat`, restore stash, bootstrap 0o600 `.env`, re-verify tests, 0 background daemon!
         currentStage = 'syncing local dev, pruning merged branches, and checking out feat/init-feat'
         const dirtyStatus = effectiveExec('git', ['status', '--porcelain'], {
@@ -4225,6 +4325,46 @@ export async function runFullCreateWorkflow(
         branchName: 'feat/init-feat'
       })
       completedStages.push('linked-feature-branch')
+
+      if (gitopsMode === 'app') {
+        try {
+          await ensureDependabotPoolLabels(client, canonicalOwner, repoName).catch(() => undefined)
+          const poolIssue = await client.createIssue!(
+            canonicalOwner,
+            repoName,
+            'chore: dependabot',
+            buildDependabotPoolIssueBody({
+              owner: canonicalOwner,
+              repo: repoName,
+              devBranch,
+              poolBranch: 'chore/dependabot'
+            }),
+            {
+              labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+              ...(identity?.login ? { assignees: [identity.login] } : {})
+            }
+          )
+          await setIssuePriorityField(client, {
+            owner: canonicalOwner,
+            issueNodeId: poolIssue.nodeId
+          }).catch(() => false)
+          await client
+            .createLinkedBranch!({
+              owner: canonicalOwner,
+              repo: repoName,
+              repositoryNodeId: repo.node_id,
+              issueNodeId: poolIssue.nodeId,
+              baseSha: devRemoteSha,
+              branchName: 'chore/dependabot'
+            })
+            .catch(() =>
+              client.createRemoteBranch!(canonicalOwner, repoName, 'chore/dependabot', devRemoteSha)
+            )
+          completedStages.push('dependabot-pool')
+        } catch {
+          // Best-effort Day-0 pool provisioning
+        }
+      }
 
       currentStage = `initializing local Git workspace at '${localPath}'`
       log(`Initializing local Git repository in '${localPath}' and syncing branches...`)

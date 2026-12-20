@@ -24,11 +24,18 @@ import {
   type ExecRunner
 } from '../git.js'
 import {
+  buildDependabotPoolIssueBody,
   checkOnlineAndApiAvailability,
   createGitHubClient,
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
   DEFAULT_EGGY_APP_SLUG,
   encodeRefPath,
+  ensureDependabotPoolLabels,
   listOpenRepositoryIssues,
+  resolveEnvironmentBypassAppIds,
+  resolveEnvironmentEggyAppId,
+  resolveKnownEggyAppId,
+  setIssuePriorityField,
   type AuthenticatedIdentity,
   type CreatedIssue,
   type GovernanceAccountMode
@@ -47,6 +54,7 @@ import {
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl
 } from './push.js'
+import { isParkedDraftTrustedBotPr } from './commit.js'
 import {
   calculateReleaseVersionPlan,
   findLatestReleaseTag,
@@ -371,6 +379,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
 
   const repoMeta = await client.request<{
     id?: unknown
+    node_id?: unknown
     private?: unknown
     owner?: { id?: unknown; type?: unknown }
   }>(repoPath)
@@ -400,13 +409,82 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   })
   warnings.push(...secRes.warnings)
 
+  const isAppMode = eggyAppSlug !== 'none'
+  const resolvedEggyAppId = isAppMode
+    ? resolveEnvironmentEggyAppId(env) ?? resolveKnownEggyAppId(eggyAppSlug)
+    : null
+  const resolvedBypassAppIds = isAppMode ? resolveEnvironmentBypassAppIds(env) : []
   const rulesetRes = await client.applyRepositoryRulesets!(parsedRemote.owner, parsedRemote.repo, {
     mode: detectedAccountType,
     mainBranch,
     devBranch,
-    statusCheckIntegrationId: eggyAppSlug === 'none' ? undefined : null
+    dependabotPoolBranch: isAppMode ? 'chore/dependabot' : null,
+    statusCheckIntegrationId: eggyAppSlug === 'none' ? undefined : null,
+    ...(resolvedEggyAppId ? { eggyAppId: resolvedEggyAppId } : {}),
+    ...(resolvedBypassAppIds.length > 0 ? { eggyAppIds: resolvedBypassAppIds } : {})
   })
   warnings.push(...rulesetRes.warnings)
+
+  if (isAppMode) {
+    try {
+      const openIssues = await listOpenRepositoryIssues(client, repoPath, 5)
+      const existingPoolIssue = openIssues.items.find((i) => i.title === 'chore: dependabot')
+      let poolIssueNodeId =
+        typeof (existingPoolIssue as { node_id?: unknown } | undefined)?.node_id === 'string'
+          ? String((existingPoolIssue as { node_id?: string }).node_id)
+          : ''
+
+      if (!existingPoolIssue && client.createIssue) {
+        await ensureDependabotPoolLabels(client, parsedRemote.owner, parsedRemote.repo).catch(
+          () => undefined
+        )
+        const createdIssue = await client.createIssue(
+          parsedRemote.owner,
+          parsedRemote.repo,
+          'chore: dependabot',
+          buildDependabotPoolIssueBody({
+            owner: parsedRemote.owner,
+            repo: parsedRemote.repo,
+            devBranch,
+            poolBranch: 'chore/dependabot'
+          }),
+          {
+            labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+            ...(identity?.login ? { assignees: [identity.login] } : {})
+          }
+        )
+        poolIssueNodeId = createdIssue.nodeId
+        await setIssuePriorityField(client, {
+          owner: parsedRemote.owner,
+          issueNodeId: poolIssueNodeId
+        }).catch(() => false)
+      }
+
+      const poolRef = await client.request(`${repoPath}/git/ref/heads/${encodeRefPath('chore/dependabot')}`)
+      if (poolRef.status === 404) {
+        const devSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, devBranch)
+        const repoNodeId = typeof repoMeta.data.node_id === 'string' ? repoMeta.data.node_id : ''
+        if (repoNodeId && poolIssueNodeId && client.createLinkedBranch) {
+          await client
+            .createLinkedBranch({
+              owner: parsedRemote.owner,
+              repo: parsedRemote.repo,
+              repositoryNodeId: repoNodeId,
+              issueNodeId: poolIssueNodeId,
+              baseSha: devSha,
+              branchName: 'chore/dependabot'
+            })
+            .catch(() =>
+              client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, 'chore/dependabot', devSha)
+            )
+        } else {
+          await client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, 'chore/dependabot', devSha)
+        }
+      }
+    } catch {
+      // Best-effort pool initialization during eggy init
+    }
+  }
 
   if (
     typeof repoMeta.data.id === 'number' &&
@@ -475,6 +553,8 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
         hotfixBranch: 'hotfix/v*',
         accountType: detectedAccountType,
         gitopsMode: eggyAppSlug === 'none' ? 'actions' : 'app',
+        dependabotMode: eggyAppSlug === 'none' ? 'draft-pool' : 'branch-pool',
+        ...(eggyAppSlug === 'none' ? {} : { dependabotPoolBranch: 'chore/dependabot' }),
         devQueueLock: detectedAccountType === 'organization' ? 'ready-only' : 'all',
         autoMerge: true,
         syncFloatingTags: true,
@@ -742,6 +822,7 @@ export interface StatusWorkflowResult {
   devQueueLocked: boolean
   activeDevPrNumber: number | null
   activeDevPrTitle: string | null
+  parkedDepsPrCount: number
   nextRecommendedCommand: string
 }
 
@@ -887,6 +968,7 @@ export async function runStatusWorkflow(
   let devQueueLocked = false
   let activeDevPrNumber: number | null = null
   let activeDevPrTitle: string | null = null
+  let parkedDepsPrCount = 0
 
   if (!options.offline && repository) {
     try {
@@ -903,16 +985,25 @@ export async function runStatusWorkflow(
           number?: unknown
           title?: unknown
           draft?: unknown
+          user?: { login?: unknown; type?: unknown } | null
           head?: { ref?: unknown; label?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
         }>
       >(
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&per_page=20`
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&per_page=100`
       )
       if (prs.ok && Array.isArray(prs.data)) {
+        parkedDepsPrCount = prs.data.filter(
+          (p) =>
+            typeof p.number === 'number' &&
+            isSameRepoPullRequestHead(p.head, repository!, owner) &&
+            isParkedDraftTrustedBotPr(p, repository!, cfg.devAllowedBots)
+        ).length
+
         const lockPr = prs.data.find(
           (p) =>
             typeof p.number === 'number' &&
             isSameRepoPullRequestHead(p.head, repository!, owner) &&
+            !isParkedDraftTrustedBotPr(p, repository!, cfg.devAllowedBots) &&
             (cfg.devQueueLock === 'ready-only' ? p.draft === false : true)
         )
         if (lockPr && typeof lockPr.number === 'number') {
@@ -966,6 +1057,7 @@ export async function runStatusWorkflow(
     devQueueLocked,
     activeDevPrNumber,
     activeDevPrTitle,
+    parkedDepsPrCount,
     nextRecommendedCommand
   }
 }

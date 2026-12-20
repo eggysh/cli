@@ -15,6 +15,7 @@ reviews:
     base_branches:
       - "^main$"
       - "^dev$"
-      - "^hotfix$"
+      - "^hotfix(/.*)?$"
+      - "^release(/.*)?$"
 chat:
   auto_reply: true

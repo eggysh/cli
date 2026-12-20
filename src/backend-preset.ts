@@ -528,7 +528,10 @@ export function buildStandardVercelGitDeploymentEnabled(
     'style/*': false,
     'build/*': false,
     'security/*': false,
-    'revert/*': false
+    'revert/*': false,
+    'dependabot/*': false,
+    'renovate/*': false,
+    'stepsecurity/*': false
   }
 }
 

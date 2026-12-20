@@ -1,8 +1,19 @@
-import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  readSync,
+  realpathSync,
+  statSync
+} from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
+import { readStoredEggyCloudCredentials } from './login.js'
 import {
   validateMergerFeatureConfiguration,
   validateReviewerFeatureConfiguration,
@@ -31,9 +42,9 @@ const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024 // 50 MiB hard guard before git c
 const MAX_EGGY_CONFIG_BYTES = 65_536 // 64 KiB cap on .github/eggy.json
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const FORBIDDEN_SECRET_BASENAME_RE =
-  /^(?:\.env(?:\..+)?|[^/]+\.env|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
+  /^(?:\.env(?:\..+)?|[^/]+\.env|\.dev\.vars|master\.key|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
 const ALLOWED_ENV_TEMPLATE_BASENAME_RE =
-  /^(?:\.env|[^/]+\.env)\.(?:example|sample|template|test)$/i
+  /^(?:\.env|[^/]+\.env)\.(?:example|sample|template)$/i
 
 function isAllowedEnvTemplatePath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, '/')
@@ -74,10 +85,49 @@ function trimTrailingPunctuation(value: string): string {
 }
 const FORBIDDEN_NODE_MODULES_RE = /(?:^|\/)node_modules(?:\/|$)/
 const STAGED_SECRET_CONTENT_RE =
-  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"private_key"\s*:\s*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}\b|\bsbp_[a-f0-9]{40}\b|_authToken\s*=\s*\S+|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/[^/\s:@"'`]+:(?!password\b|postgres\b|root\b|secret\b|changeme\b|example\b|<[^>]+>|\$\{[^}]+\})[^/\s@"'`]{8,}@(?!localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b|::1\b|example\.com\b|db\b|redis\b|mongo\b|postgres\b|mysql\b|host\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,})/
+  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|"private_key"\s*:\s*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|\bre_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}\b|\bsbp_[a-f0-9]{40}\b|_authToken\s*=\s*(?!\$\{[A-Za-z0-9_]+\}|\$[A-Za-z0-9_]+|<[^>]+>)\S+|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/[^/\s:@"'`]+:(?!password\b|postgres\b|root\b|secret\b|changeme\b|example\b|<[^>]+>|\$\{[^}]+\})[^/\s@"'`]{8,}@(?!localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b|::1\b|example\.com\b|db\b|redis\b|mongo\b|postgres\b|mysql\b|host\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,})/
 const AI_EXTRA_CREDENTIAL_SCRUB_RE =
   /(?:Authorization\s*:\s*Bearer\s+\S+|(?:x-api-key|x-goog-api-key)\s*:\s*\S+|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/[^/\s:@"'`]+:[^/\s@"'`]+@[^\s"'`]+)/gi
 const TROJAN_SOURCE_BIDI_RE = /[\u202A-\u202E\u2066-\u2069]/
+
+const SCRUBBED_VERIFIER_ENV_VARS = [
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'EGGY_TOKEN',
+  'NPM_TOKEN',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'COOLIFY_API_TOKEN',
+  'COOLIFY_TOKEN',
+  'CLOUDFLARE_API_TOKEN',
+  'CLOUDFLARE_API_KEY',
+  'TAILSCALE_AUTH_KEY',
+  'TAILSCALE_API_KEY',
+  'VERCEL_TOKEN',
+  'RESEND_API_KEY',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+  'DATABASE_URL',
+  'DIRECT_URL'
+] as const
+
+function buildSafeLocalSubprocessEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env, GIT_TERMINAL_PROMPT: '0' }
+  for (const key of SCRUBBED_VERIFIER_ENV_VARS) {
+    delete out[key]
+  }
+  return out
+}
+
+function chunkArray<T>(items: readonly T[], size = 500): T[][] {
+  const out: T[][] = []
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size))
+  }
+  return out
+}
 
 export const DEFAULT_PUSH_ALLOWED_TYPES = [
   'feat',
@@ -104,7 +154,15 @@ export const LOCAL_GOVERNANCE_VERIFIERS = [
   'scripts/verify-marketplace-readiness.mjs'
 ] as const
 
+import { type DependabotPoolMode } from '../enums/index.js'
+
 export type DevQueueLockMode = 'all' | 'ready-only' | 'off'
+
+export const DEFAULT_TRUSTED_BOT_RULES = [
+  'dependabot[bot]:dependabot/',
+  'renovate[bot]:renovate/',
+  'step-security-bot[bot]:stepsecurity/'
+] as const
 
 export interface PushRepoConfig {
   mainBranch: string
@@ -113,6 +171,9 @@ export interface PushRepoConfig {
   hotfixBranch: string | null
   accountType: 'personal' | 'organization'
   devQueueLock: DevQueueLockMode
+  dependabotMode: DependabotPoolMode
+  dependabotPoolBranch: string | null
+  devAllowedBots: string[]
   allowedTypes: string[]
   requiredChecks: string[]
   expectedRequiredChecks: string[]
@@ -120,6 +181,50 @@ export interface PushRepoConfig {
   reviewer: ReviewerFeatureConfiguration
   tester: TesterFeatureConfiguration
   merger: MergerFeatureConfiguration
+}
+
+export function isTrustedBotPrItem(
+  item: {
+    user?: { login?: unknown; type?: unknown } | null
+    head?: { ref?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
+  },
+  repository: string,
+  allowedBotSpecs: readonly string[] = DEFAULT_TRUSTED_BOT_RULES
+): boolean {
+  if (item?.user?.type !== 'Bot') return false
+  const headRepoFull = typeof item?.head?.repo?.full_name === 'string' ? item.head.repo.full_name : ''
+  if (item?.head?.repo?.fork === true) return false
+  if (!headRepoFull || headRepoFull.toLowerCase() !== repository.toLowerCase()) return false
+
+  const headRef = typeof item?.head?.ref === 'string' ? item.head.ref.trim() : ''
+  if (!headRef) return false
+  const login = typeof item?.user?.login === 'string' ? item.user.login.trim().toLowerCase() : ''
+
+  for (const rawRule of allowedBotSpecs) {
+    const entry = String(rawRule ?? '').trim()
+    if (!entry) continue
+    const colonIdx = entry.indexOf(':')
+    const actor = colonIdx > 0 ? entry.slice(0, colonIdx).trim().toLowerCase() : null
+    const prefix = colonIdx > 0 ? entry.slice(colonIdx + 1).trim() : entry
+    if (!prefix) continue
+    if (actor && actor !== login) continue
+    if (headRef.startsWith(prefix) && headRef.length > prefix.length) {
+      return true
+    }
+  }
+  return false
+}
+
+export function isParkedDraftTrustedBotPr(
+  item: {
+    draft?: unknown
+    user?: { login?: unknown; type?: unknown } | null
+    head?: { ref?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
+  },
+  repository: string,
+  allowedBotSpecs: readonly string[] = DEFAULT_TRUSTED_BOT_RULES
+): boolean {
+  return Boolean(item?.draft) && isTrustedBotPrItem(item, repository, allowedBotSpecs)
 }
 
 export type CommitRepoConfig = PushRepoConfig
@@ -216,11 +321,58 @@ export interface CommitWorkflowResult {
   warnings: string[]
 }
 
-export function gitCredentialArgs(remoteUrl: string): string[] {
-  if (/^https?:\/\//i.test(remoteUrl)) {
-    return ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential']
+function isCommandAvailableOnPath(cmd: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const pathVal = env.PATH || env.Path || ''
+  if (!pathVal) return false
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : ['']
+  for (const dir of pathVal.split(process.platform === 'win32' ? ';' : ':')) {
+    if (!dir) continue
+    for (const ext of exts) {
+      try {
+        if (existsSync(join(dir, `${cmd}${ext}`))) return true
+      } catch {
+        // Ignore invalid PATH entry
+      }
+    }
   }
-  return []
+  return false
+}
+
+export function parseRemoteHostname(remoteUrl: string): string | null {
+  const clean = remoteUrl.trim()
+  const httpsOrSshMatch = clean.match(/^(?:https?|ssh):\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?\//i)
+  if (httpsOrSshMatch?.[1]) {
+    return httpsOrSshMatch[1].toLowerCase()
+  }
+  const scpMatch = clean.match(/^(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9.-]+):[^/\s]+\/[^/\s]+/)
+  if (scpMatch?.[1]) {
+    return scpMatch[1].toLowerCase()
+  }
+  return null
+}
+
+export function gitCredentialArgs(
+  remoteUrl: string,
+  expectedHostname?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  if (!/^https?:\/\//i.test(remoteUrl)) {
+    return []
+  }
+  if (expectedHostname) {
+    try {
+      const host = new URL(remoteUrl).hostname.toLowerCase()
+      if (host !== expectedHostname.toLowerCase()) {
+        return []
+      }
+    } catch {
+      return []
+    }
+  }
+  if (!isCommandAvailableOnPath('gh', env)) {
+    return []
+  }
+  return ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential']
 }
 
 export function formatGitExecError(err: unknown): string {
@@ -230,7 +382,105 @@ export function formatGitExecError(err: unknown): string {
       return stderr.replace(/[\r\n]+/g, ' ').slice(0, 320)
     }
   }
+  if (err && typeof err === 'object' && 'stdout' in err) {
+    const stdout = String((err as { stdout?: unknown }).stdout ?? '').trim()
+    if (stdout) {
+      return stdout.replace(/[\r\n]+/g, ' ').slice(0, 320)
+    }
+  }
   return err instanceof Error ? err.message : String(err)
+}
+
+export function formatDiagnosticExecError(err: unknown, maxChars = 4000): string {
+  const parts: string[] = []
+  if (err && typeof err === 'object') {
+    const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim()
+    const stdout = String((err as { stdout?: unknown }).stdout ?? '').trim()
+    if (stderr) parts.push(stderr)
+    if (stdout && stdout !== stderr) parts.push(stdout)
+  }
+  const combined =
+    parts.length > 0
+      ? parts.join('\n')
+      : err instanceof Error
+        ? err.message
+        : String(err)
+  return combined
+    .replace(AI_EXTRA_CREDENTIAL_SCRUB_RE, '[redacted]')
+    .slice(0, maxChars)
+    .trim()
+}
+
+function runCommandSyncWithDiagnosticCapture(
+  file: string,
+  args: string[],
+  options: {
+    cwd: string
+    env?: NodeJS.ProcessEnv
+    timeoutMs: number
+    maxBuffer?: number
+    label?: string
+    log?: (line: string) => void
+  }
+): Promise<string> {
+  const startMs = Date.now()
+  let timer: ReturnType<typeof setInterval> | null = null
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(file, args, {
+      cwd: options.cwd,
+      env: options.env,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    const maxBuf = options.maxBuffer ?? 16 * 1024 * 1024
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true
+      child.kill('SIGTERM')
+    }, options.timeoutMs)
+    if (options.log && options.label) {
+      timer = setInterval(() => {
+        const secs = Math.floor((Date.now() - startMs) / 1000)
+        options.log!(`Still running ${options.label} (${secs}s elapsed)...`)
+      }, 5000)
+    }
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < maxBuf) stdout += chunk.toString('utf8')
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < maxBuf) stderr += chunk.toString('utf8')
+    })
+    child.on('error', (err) => {
+      clearTimeout(timeoutHandle)
+      if (timer) clearInterval(timer)
+      const enriched = err as Error & { stdout?: string; stderr?: string }
+      enriched.stdout = stdout
+      enriched.stderr = stderr
+      rejectPromise(enriched)
+    })
+    child.on('close', (code, signal) => {
+      clearTimeout(timeoutHandle)
+      if (timer) clearInterval(timer)
+      if (!timedOut && code === 0) {
+        resolvePromise(stdout)
+      } else {
+        const reason = timedOut
+          ? `ETIMEDOUT after ${options.timeoutMs}ms`
+          : signal
+            ? `killed by ${signal}`
+            : `exit code ${code}`
+        const err = new Error(`Command failed (${reason}): ${file} ${args.join(' ')}`) as Error & {
+          stdout?: string
+          stderr?: string
+        }
+        err.stdout = stdout
+        err.stderr = stderr
+        rejectPromise(err)
+      }
+    })
+  })
 }
 
 /**
@@ -707,11 +957,20 @@ export function sanitizeCommitDescriptionInput(rawDescription: string): string {
 /**
  * Parse a GitHub `owner/repo` slug from an HTTPS or SSH Git remote URL.
  */
-export function parseGitHubRepoFromRemoteUrl(remoteUrl: string): {
+export function parseGitHubRepoFromRemoteUrl(
+  remoteUrl: string,
+  expectedHostname?: string
+): {
   owner: string
   repo: string
 } | null {
   const clean = remoteUrl.trim()
+  if (expectedHostname) {
+    const remoteHost = parseRemoteHostname(clean)
+    if (!remoteHost || remoteHost !== expectedHostname.toLowerCase()) {
+      return null
+    }
+  }
   const httpsOrSshMatch = clean.match(
     /^(?:https?|ssh):\/\/(?:[^@/]+@)?[^/:]+(?::\d+)?\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i
   )
@@ -844,6 +1103,26 @@ export function loadRepoEggyPushConfig(
 
   const gitopsMode: 'app' | 'actions' =
     rawObj.gitopsMode === 'actions' ? 'actions' : 'app'
+  const dependabotMode: DependabotPoolMode =
+    rawObj.dependabotMode === 'auto-merge'
+      ? 'auto-merge'
+      : rawObj.dependabotMode === 'branch-pool'
+        ? 'branch-pool'
+        : 'draft-pool'
+  const dependabotPoolBranch: string | null =
+    dependabotMode === 'branch-pool'
+      ? typeof rawObj.dependabotPoolBranch === 'string' && rawObj.dependabotPoolBranch.trim()
+        ? validateBranchNameInput(rawObj.dependabotPoolBranch, 'dependabotPoolBranch')
+        : 'chore/dependabot'
+      : null
+  const devAllowedBots = Array.isArray(rawObj.devAllowedBots)
+    ? rawObj.devAllowedBots.map((v) => String(v ?? '').trim()).filter(Boolean)
+    : typeof rawObj.devAllowedBots === 'string' && rawObj.devAllowedBots.trim()
+      ? rawObj.devAllowedBots
+          .split(',')
+          .map((v) => v.trim())
+          .filter(Boolean)
+      : [...DEFAULT_TRUSTED_BOT_RULES]
 
   return {
     mainBranch,
@@ -852,6 +1131,9 @@ export function loadRepoEggyPushConfig(
     hotfixBranch,
     accountType,
     devQueueLock,
+    dependabotMode,
+    dependabotPoolBranch,
+    devAllowedBots: devAllowedBots.length > 0 ? devAllowedBots : [...DEFAULT_TRUSTED_BOT_RULES],
     allowedTypes,
     requiredChecks,
     expectedRequiredChecks,
@@ -893,20 +1175,11 @@ function readStoredEggyUserHint(
   env: NodeJS.ProcessEnv = process.env
 ): { login: string; name: string; email: string } | null {
   try {
-    const configBase = (env.XDG_CONFIG_HOME || '').trim() || join(homedir(), '.config')
-    const credPath = join(configBase, 'eggy', 'credentials.json')
-    if (!existsSync(credPath)) return null
-    const lst = lstatSync(credPath)
-    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 65_536) return null
-    const parsed = JSON.parse(readFileSync(credPath, 'utf8')) as Record<string, unknown>
-    const userObj =
-      parsed.user && typeof parsed.user === 'object' && !Array.isArray(parsed.user)
-        ? (parsed.user as Record<string, unknown>)
-        : parsed
-    const login = String(
-      userObj.githubLogin ?? userObj.login ?? userObj.username ?? ''
-    ).trim()
-    const name = String(userObj.name ?? userObj.displayName ?? login).trim()
+    const stored = readStoredEggyCloudCredentials(env)
+    if (!stored?.user) return null
+    const userObj = stored.user
+    const login = String(userObj.githubLogin ?? userObj.username ?? '').trim()
+    const name = String(userObj.name ?? login).trim()
     const email = String(userObj.email ?? '').trim()
     if (!login && !name && !email) return null
     return { login, name, email }
@@ -958,6 +1231,20 @@ export function detectLocalConflicts(options: {
           const lst = lstatSync(absFile)
           if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 10 * 1024 * 1024) {
             continue
+          }
+          // Fast 8 KiB probe to skip binary files without allocating 10 MiB UTF-8 strings
+          const probeLen = Math.min(lst.size, 8192)
+          if (probeLen > 0) {
+            const probeBuf = Buffer.allocUnsafe(probeLen)
+            const fd = openSync(absFile, 'r')
+            try {
+              const bytesRead = readSync(fd, probeBuf, 0, probeLen, 0)
+              if (probeBuf.subarray(0, bytesRead).includes(0)) {
+                continue
+              }
+            } finally {
+              closeSync(fd)
+            }
           }
           const content = readFileSync(absFile, 'utf8')
           if (!content.includes('\0') && CONFLICT_MARKER_RE.test(content)) {
@@ -1049,11 +1336,15 @@ export function assertNoLocalConflictsOrInProgressGitOp(options: {
   }
 
   if (activeOp && !allowCleanMerge) {
+    const resumeTip =
+      activeOp === 'merge'
+        ? `Conclude it first (e.g. 'eggy commit' or 'git add -A && git commit --no-edit'), then run '${commandName}' again.`
+        : `Conclude it first (e.g. 'git add <resolved-files> && git ${activeOp} --continue', or abort via 'git ${activeOp} --abort'), then run '${commandName}' again.`
     throw new CliError(
       [
         `In-progress Git ${activeOp} operation detected (${options.stageLabel}).`,
         ...safeCommitNote,
-        `Conclude it first (e.g. 'eggy commit' or 'git add -A && git commit --no-edit' or 'git ${activeOp} --continue', or abort via 'git ${activeOp} --abort'), then run '${commandName}' again.`
+        resumeTip
       ].join('\n')
     )
   }
@@ -1094,7 +1385,7 @@ export function assertSafeStagedFilesBeforeCommit(options: {
     '--cached',
     '-z',
     '--name-only',
-    '--diff-filter=ACMR',
+    '--diff-filter=ACMRT',
     ...(scopedPaths && scopedPaths.length > 0 ? ['--', ...scopedPaths] : [])
   ]
   const stagedRaw = exec('git', diffNameArgs, {
@@ -1151,8 +1442,18 @@ export function assertSafeStagedFilesBeforeCommit(options: {
           )
           continue
         }
+        const rootReal = realpathSync(repoRoot)
+        if (isAbsolute(linkTarget) || trimmedTarget.startsWith('/')) {
+          recordViolation(relPath, 'symlink escapes repository root boundary via absolute target')
+          continue
+        }
+        const lexicalTarget = resolve(dirname(absPath), linkTarget)
+        const lexicalRel = relative(rootReal, lexicalTarget)
+        if (lexicalRel.startsWith('..') || isAbsolute(lexicalRel)) {
+          recordViolation(relPath, 'symlink escapes repository root boundary')
+          continue
+        }
         if (existsSync(absPath)) {
-          const rootReal = realpathSync(repoRoot)
           const targetReal = realpathSync(absPath)
           const normalizedReal = targetReal.replace(/\\/g, '/')
           if (isForbiddenSecretFilePath(normalizedReal)) {
@@ -1160,7 +1461,7 @@ export function assertSafeStagedFilesBeforeCommit(options: {
             continue
           }
           const relToRoot = relative(rootReal, targetReal)
-          if (relToRoot.startsWith('..') || relToRoot.startsWith(sep)) {
+          if (relToRoot.startsWith('..') || isAbsolute(relToRoot)) {
             recordViolation(relPath, 'symlink escapes repository root boundary')
             continue
           }
@@ -1217,13 +1518,7 @@ export function assertSafeStagedFilesBeforeCommit(options: {
     const flaggedBidiInFile = new Set<string>()
 
     const inspectAddedLine = (filePath: string, lineContent: string): void => {
-      const normFile = filePath.replace(/\\/g, '/')
-      if (
-        !isAllowedEnvTemplatePath(normFile) &&
-        !isAllowedEnvTemplatePath(normFile.trim()) &&
-        !flaggedSecretInFile.has(filePath) &&
-        STAGED_SECRET_CONTENT_RE.test(lineContent)
-      ) {
+      if (!flaggedSecretInFile.has(filePath) && STAGED_SECRET_CONTENT_RE.test(lineContent)) {
         flaggedSecretInFile.add(filePath)
         recordViolation(
           filePath,
@@ -1241,12 +1536,24 @@ export function assertSafeStagedFilesBeforeCommit(options: {
 
     const scanUnifiedDiffOutput = (diffRaw: string, defaultFile: string): void => {
       let currentDiffFile = defaultFile
+      let inHunk = false
       for (const line of diffRaw.split(/\r?\n/)) {
-        if (line.startsWith('+++ b/')) {
-          currentDiffFile = line.slice('+++ b/'.length) || defaultFile
+        if (line.startsWith('diff --git ')) {
+          inHunk = false
           continue
         }
-        if (!line.startsWith('+') || line.startsWith('+++')) continue
+        if (!inHunk) {
+          if (line.startsWith('+++ b/')) {
+            currentDiffFile = line.slice('+++ b/'.length) || defaultFile
+            continue
+          }
+          if (line.startsWith('@@ ')) {
+            inHunk = true
+          }
+          continue
+        }
+        if (line.startsWith('\\')) continue
+        if (!line.startsWith('+')) continue
         inspectAddedLine(currentDiffFile, line.slice(1))
       }
     }
@@ -1262,7 +1569,7 @@ export function assertSafeStagedFilesBeforeCommit(options: {
           '--no-ext-diff',
           '--no-color',
           '-U0',
-          '--diff-filter=ACMR',
+          '--diff-filter=ACMRT',
           ...(scopedPaths && scopedPaths.length > 0 ? ['--', ...scopedPaths] : [])
         ],
         {
@@ -1315,13 +1622,24 @@ export function assertSafeStagedFilesBeforeCommit(options: {
   }
 
   if (violations.length > 0) {
+    let hasHeadCommit = true
     try {
-      if (preStagedFiles && preStagedFiles.size > 0) {
-        const pathsToUnstage = stagedPaths.filter(
-          (p) => !preStagedFiles.has(p) || violatingRelPathSet.has(p)
-        )
-        if (pathsToUnstage.length > 0) {
-          exec('git', ['reset', '--', ...pathsToUnstage], { cwd: repoRoot, env })
+      exec('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: repoRoot, env })
+    } catch {
+      hasHeadCommit = false
+    }
+    try {
+      const pathsToUnstage =
+        preStagedFiles && preStagedFiles.size > 0
+          ? stagedPaths.filter((p) => !preStagedFiles.has(p) || violatingRelPathSet.has(p))
+          : stagedPaths
+      if (!hasHeadCommit) {
+        for (const batch of chunkArray(pathsToUnstage, 500)) {
+          exec('git', ['rm', '--cached', '-r', '--', ...batch], { cwd: repoRoot, env })
+        }
+      } else if (preStagedFiles && preStagedFiles.size > 0) {
+        for (const batch of chunkArray(pathsToUnstage, 500)) {
+          exec('git', ['reset', '--', ...batch], { cwd: repoRoot, env })
         }
       } else {
         exec('git', ['reset'], { cwd: repoRoot, env })
@@ -2045,7 +2363,7 @@ function hasEslintFlatConfigInDir(dirAbs: string): boolean {
  * Fast incremental verification scoped strictly to uncommitted / modified files so post-sync
  * and pre-commit re-checks run in milliseconds while catching syntax, JSON, lint, and targeted test regressions.
  */
-export function runFastUncommittedFileChecks(options: {
+export async function runFastUncommittedFileChecks(options: {
   repoRoot: string
   candidateRelPaths: readonly string[]
   runDeepChecks?: boolean
@@ -2053,7 +2371,7 @@ export function runFastUncommittedFileChecks(options: {
   warnings?: string[]
   env?: NodeJS.ProcessEnv
   log?: (line: string) => void
-}): void {
+}): Promise<void> {
   const {
     repoRoot,
     candidateRelPaths,
@@ -2082,7 +2400,7 @@ export function runFastUncommittedFileChecks(options: {
       if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 10 * 1024 * 1024) continue
       const realAbs = realpathSync(absPath)
       const relToRoot = relative(rootReal, realAbs)
-      if (!relToRoot || relToRoot.startsWith('..') || relToRoot.startsWith(sep)) continue
+      if (!relToRoot || relToRoot.startsWith('..') || isAbsolute(relToRoot)) continue
       safeExistingFiles.push(relPath)
     } catch {
       continue
@@ -2091,9 +2409,18 @@ export function runFastUncommittedFileChecks(options: {
 
   if (safeExistingFiles.length === 0) return
 
+  const safeSubprocessEnv = buildSafeLocalSubprocessEnv(env ?? process.env)
   const lintTargets: string[] = []
   const directTestFiles = new Set<string>()
   let hasUncommittedTypeScript = false
+
+  const jsSyntaxTargets = safeExistingFiles.filter((relPath) => {
+    const ext = extname(relPath.toLowerCase())
+    return ext === '.js' || ext === '.mjs' || ext === '.cjs'
+  })
+  if (jsSyntaxTargets.length > 5) {
+    log(`Checking syntax on ${jsSyntaxTargets.length} JavaScript file(s)...`)
+  }
 
   for (const relPath of safeExistingFiles) {
     const absPath = join(repoRoot, relPath)
@@ -2120,14 +2447,14 @@ export function runFastUncommittedFileChecks(options: {
       try {
         execFileSync(process.execPath, ['--check', absPath], {
           cwd: repoRoot,
-          env,
+          env: safeSubprocessEnv,
           timeout: 15_000,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe']
         })
       } catch (err) {
-        const errText = formatGitExecError(err)
-        throw new CliError(`Uncommitted syntax check failed in '${relPath}': ${errText}`)
+        const errText = formatDiagnosticExecError(err)
+        throw new CliError(`Uncommitted syntax check failed in '${relPath}':\n${errText}`)
       }
     }
 
@@ -2139,7 +2466,13 @@ export function runFastUncommittedFileChecks(options: {
         directTestFiles.add(relPath)
       } else if (ext === '.mjs' || ext === '.js') {
         const stem = basename(relPath, ext)
-        for (const candidateTest of [`test/${stem}.test.mjs`, `test/${stem}.test.js`]) {
+        const dirRel = dirname(relPath).replace(/\\/g, '/')
+        const candidates = [
+          `test/${stem}.test.mjs`,
+          `test/${stem}.test.js`,
+          ...(dirRel && dirRel !== '.' ? [`${dirRel}/${stem}.test.mjs`, `${dirRel}/${stem}.test.js`] : [])
+        ]
+        for (const candidateTest of candidates) {
           if (isPathContainedInRepoRoot(rootReal, join(repoRoot, candidateTest))) {
             directTestFiles.add(candidateTest)
           }
@@ -2160,20 +2493,26 @@ export function runFastUncommittedFileChecks(options: {
     const tsconfigDirsToCheck = new Set<string>()
 
     if (hasUncommittedTypeScript) {
-      if (isMonorepoWorkspace) {
-        for (const relPath of safeExistingFiles) {
-          const ext = extname(relPath.toLowerCase())
-          if (ext !== '.ts' && ext !== '.tsx') continue
-          const segs = relPath.replace(/\\/g, '/').split('/').filter(Boolean)
-          if (segs.length >= 2 && (segs[0] === 'apps' || segs[0] === 'packages')) {
-            const pkgDir = `${segs[0]}/${segs[1]}`
-            if (existsSync(join(repoRoot, pkgDir, 'tsconfig.json'))) {
-              tsconfigDirsToCheck.add(pkgDir)
-            }
+      for (const relPath of safeExistingFiles) {
+        const ext = extname(relPath.toLowerCase())
+        if (ext !== '.ts' && ext !== '.tsx') continue
+        let walkRel = dirname(relPath).replace(/\\/g, '/')
+        let foundNearest = false
+        while (true) {
+          const checkDir = walkRel === '.' || walkRel === '' ? '.' : walkRel
+          const candidateTs = checkDir === '.' ? join(repoRoot, 'tsconfig.json') : join(repoRoot, checkDir, 'tsconfig.json')
+          if (existsSync(candidateTs)) {
+            tsconfigDirsToCheck.add(checkDir)
+            foundNearest = true
+            break
           }
+          if (checkDir === '.') break
+          const parent = dirname(checkDir).replace(/\\/g, '/')
+          walkRel = parent === checkDir ? '.' : parent
         }
-      } else if (existsSync(join(repoRoot, 'tsconfig.json'))) {
-        tsconfigDirsToCheck.add('.')
+        if (!foundNearest && !isMonorepoWorkspace && existsSync(join(repoRoot, 'tsconfig.json'))) {
+          tsconfigDirsToCheck.add('.')
+        }
       }
     }
 
@@ -2185,25 +2524,28 @@ export function runFastUncommittedFileChecks(options: {
         ['typescript', 'bin', 'tsc'],
         'tsc'
       )
-      if (!tscTool) continue
+      if (!tscTool) {
+        warnings?.push(`Skipped TypeScript typecheck for '${tsDirRel}': 'tsc' not found in local node_modules.`)
+        continue
+      }
       const label = tsDirRel === '.' ? 'tsconfig.json' : `${tsDirRel}/tsconfig.json`
       log(`Running TypeScript typecheck (tsc --noEmit) on '${label}' for uncommitted changes...`)
       try {
-        execFileSync(
+        await runCommandSyncWithDiagnosticCapture(
           tscTool.bin,
           [...tscTool.prefixArgs, '-p', join(tsDirAbs, 'tsconfig.json'), '--noEmit'],
           {
             cwd: tsDirAbs,
-            env,
-            timeout: 120_000,
+            env: safeSubprocessEnv,
+            timeoutMs: 120_000,
             maxBuffer: 16 * 1024 * 1024,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'pipe']
+            label: `tsc (${label})`,
+            log
           }
         )
       } catch (err) {
         throw new CliError(
-          `TypeScript typecheck failed in '${label}' for uncommitted changes: ${formatGitExecError(err)}`
+          `TypeScript typecheck failed in '${label}' for uncommitted changes:\n${formatDiagnosticExecError(err)}`
         )
       }
     }
@@ -2212,22 +2554,22 @@ export function runFastUncommittedFileChecks(options: {
       const lintGroups = new Map<string, string[]>()
       const hasRootEslint = hasEslintFlatConfigInDir(repoRoot)
       for (const relPath of lintTargets) {
-        const norm = relPath.replace(/\\/g, '/')
-        const segs = norm.split('/').filter(Boolean)
-        if (
-          isMonorepoWorkspace &&
-          segs.length >= 3 &&
-          (segs[0] === 'apps' || segs[0] === 'packages')
-        ) {
-          const wsRel = `${segs[0]}/${segs[1]}`
-          const wsAbs = join(repoRoot, wsRel)
-          if (hasEslintFlatConfigInDir(wsAbs)) {
-            const subRel = segs.slice(2).join('/')
-            const list = lintGroups.get(wsRel) ?? []
-            list.push(subRel)
-            lintGroups.set(wsRel, list)
-            continue
+        let walkRel = dirname(relPath).replace(/\\/g, '/')
+        let matchedWs: string | null = null
+        while (walkRel && walkRel !== '.') {
+          if (hasEslintFlatConfigInDir(join(repoRoot, walkRel))) {
+            matchedWs = walkRel
+            break
           }
+          const parent = dirname(walkRel).replace(/\\/g, '/')
+          walkRel = parent === walkRel ? '.' : parent
+        }
+        if (matchedWs) {
+          const subRel = relative(matchedWs, relPath).replace(/\\/g, '/')
+          const list = lintGroups.get(matchedWs) ?? []
+          list.push(subRel)
+          lintGroups.set(matchedWs, list)
+          continue
         }
         if (hasRootEslint) {
           const list = lintGroups.get('.') ?? []
@@ -2244,27 +2586,33 @@ export function runFastUncommittedFileChecks(options: {
           ['eslint', 'bin', 'eslint.js'],
           'eslint'
         )
-        if (!eslintTool) continue
+        if (!eslintTool) {
+          warnings?.push(`Skipped ESLint check (${wsRel === '.' ? 'repository' : wsRel}): 'eslint' not found in local node_modules.`)
+          continue
+        }
         const scopeLabel = wsRel === '.' ? 'repository' : wsRel
         log(
           `Running incremental ESLint check (${scopeLabel}) on ${wsFiles.length} uncommitted file(s)...`
         )
+        const safeWsFiles = wsFiles.map((f) => (f.startsWith('-') ? `./${f}` : f))
         try {
-          execFileSync(
-            eslintTool.bin,
-            [...eslintTool.prefixArgs, '--no-warn-ignored', '--max-warnings=0', ...wsFiles],
-            {
-              cwd: wsAbs,
-              env,
-              timeout: 60_000,
-              maxBuffer: 16 * 1024 * 1024,
-              encoding: 'utf8',
-              stdio: ['ignore', 'pipe', 'pipe']
-            }
-          )
+          for (const batch of chunkArray(safeWsFiles, 500)) {
+            await runCommandSyncWithDiagnosticCapture(
+              eslintTool.bin,
+              [...eslintTool.prefixArgs, '--no-warn-ignored', '--max-warnings=0', '--', ...batch],
+              {
+                cwd: wsAbs,
+                env: safeSubprocessEnv,
+                timeoutMs: 60_000,
+                maxBuffer: 16 * 1024 * 1024,
+                label: `eslint (${scopeLabel})`,
+                log
+              }
+            )
+          }
         } catch (err) {
           throw new CliError(
-            `Incremental ESLint check failed on uncommitted files (${scopeLabel}): ${formatGitExecError(err)}`
+            `Incremental ESLint check failed on uncommitted files (${scopeLabel}):\n${formatDiagnosticExecError(err)}`
           )
         }
       }
@@ -2275,30 +2623,31 @@ export function runFastUncommittedFileChecks(options: {
       if (!isPathContainedInRepoRoot(rootReal, absTest)) continue
       log(`Running targeted unit test '${testRel}' for uncommitted changes...`)
       try {
-        execFileSync(process.execPath, ['--test', absTest], {
+        await runCommandSyncWithDiagnosticCapture(process.execPath, ['--test', absTest], {
           cwd: repoRoot,
-          env,
-          timeout: 120_000,
+          env: safeSubprocessEnv,
+          timeoutMs: 120_000,
           maxBuffer: 16 * 1024 * 1024,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe']
+          label: `unit test '${testRel}'`,
+          log
         })
       } catch (err) {
         throw new CliError(
-          `Targeted unit test '${testRel}' failed for uncommitted changes: ${formatGitExecError(err)}`
+          `Targeted unit test '${testRel}' failed for uncommitted changes:\n${formatDiagnosticExecError(err)}`
         )
       }
     }
   }
 }
 
-export function runLocalGovernanceVerifiers(options: {
+export async function runLocalGovernanceVerifiers(options: {
   repoRoot: string
   env?: NodeJS.ProcessEnv
   commandName: 'eggy commit' | 'eggy push'
   log?: (line: string) => void
-}): void {
+}): Promise<void> {
   const { repoRoot, env, commandName, log = () => {} } = options
+  const safeSubprocessEnv = buildSafeLocalSubprocessEnv(env ?? process.env)
   let rootReal = repoRoot
   try {
     rootReal = realpathSync(repoRoot)
@@ -2313,23 +2662,23 @@ export function runLocalGovernanceVerifiers(options: {
       if (lst.isSymbolicLink() || !lst.isFile()) continue
       const scriptReal = realpathSync(fullScript)
       const relToRoot = relative(rootReal, scriptReal)
-      if (!relToRoot || relToRoot.startsWith('..') || relToRoot.startsWith(sep)) continue
+      if (!relToRoot || relToRoot.startsWith('..') || isAbsolute(relToRoot)) continue
     } catch {
       continue
     }
     log(`Running fast local verifier '${relScript}'...`)
     try {
-      execFileSync(process.execPath, [fullScript], {
+      await runCommandSyncWithDiagnosticCapture(process.execPath, [fullScript], {
         cwd: repoRoot,
-        env,
-        timeout: 60_000,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe']
+        env: safeSubprocessEnv,
+        timeoutMs: 60_000,
+        label: `verifier '${relScript}'`,
+        log
       })
     } catch (err) {
       const stageWord = commandName === 'eggy push' ? 'pre-push' : 'pre-commit'
       throw new CliError(
-        `Local ${stageWord} governance check '${relScript}' failed: ${formatGitExecError(err)}\nFix the reported violation locally (or pass '--skip-verify') and run '${commandName}' again.`
+        `Local ${stageWord} governance check '${relScript}' failed:\n${formatDiagnosticExecError(err)}\nFix the reported violation locally (or pass '--skip-verify') and run '${commandName}' again.`
       )
     }
   }
@@ -2340,9 +2689,33 @@ function listUncommittedCandidatePaths(options: {
   exec: ExecRunner
   env?: NodeJS.ProcessEnv
   scopedPaths?: readonly string[]
+  stagedOnly?: boolean
+  trackedOnly?: boolean
 }): string[] {
-  const { repoRoot, exec, env, scopedPaths } = options
+  const { repoRoot, exec, env, scopedPaths, stagedOnly, trackedOnly } = options
   const paths = new Set<string>()
+  if (stagedOnly) {
+    try {
+      const stagedRaw = exec(
+        'git',
+        [
+          'diff',
+          '--cached',
+          '-z',
+          '--name-only',
+          '--diff-filter=d',
+          ...(scopedPaths && scopedPaths.length > 0 ? ['--', ...scopedPaths] : [])
+        ],
+        { cwd: repoRoot, env }
+      )
+      for (const p of stagedRaw.split('\0')) {
+        if (p) paths.add(p)
+      }
+    } catch {
+      // Ignore
+    }
+    return [...paths].sort()
+  }
   try {
     const statusRaw = exec(
       'git',
@@ -2350,7 +2723,7 @@ function listUncommittedCandidatePaths(options: {
         'status',
         '--porcelain',
         '-z',
-        '--untracked-files=all',
+        trackedOnly ? '--untracked-files=no' : '--untracked-files=all',
         ...(scopedPaths && scopedPaths.length > 0 ? ['--', ...scopedPaths] : [])
       ],
       {
@@ -2511,10 +2884,13 @@ export async function runCommitWorkflow(
       persistBranchEggyTitle
   )
   const parsedCustomTimeout = Number(options.timeoutMs ?? 0)
-  const gitNetworkTimeoutMs = Math.max(
-    120_000,
-    Number.isFinite(parsedCustomTimeout) && parsedCustomTimeout > 0 ? parsedCustomTimeout : 0
-  )
+  const hasExplicitTimeout = Number.isFinite(parsedCustomTimeout) && parsedCustomTimeout > 0
+  const gitNetworkTimeoutMs = hasExplicitTimeout
+    ? parsedCustomTimeout
+    : requireRemoteBaseSync
+      ? 120_000
+      : 15_000
+  const gitCommitTimeoutMs = Math.max(120_000, gitNetworkTimeoutMs)
   const warnings: string[] = []
 
   if (options.scope !== undefined && options.noScope) {
@@ -2565,8 +2941,9 @@ export async function runCommitWorkflow(
   }
 
   const repoCfg = loadRepoEggyPushConfig(repoRoot, options.devBranch)
+  const releaseStem = repoCfg.releaseBranch || 'release'
   const protectedBranches = new Set(
-    [repoCfg.mainBranch, repoCfg.devBranch, repoCfg.hotfixBranch ?? '', 'release'].filter(Boolean)
+    [repoCfg.mainBranch, repoCfg.devBranch, repoCfg.hotfixBranch ?? '', releaseStem].filter(Boolean)
   )
   if (protectedBranches.has(currentBranch)) {
     let hasDirtyEditsOnProtected = false
@@ -2583,7 +2960,7 @@ export async function runCommitWorkflow(
       `Refusing to run '${commandName}' directly on protected branch '${currentBranch}'. Switch to a feature/fix branch ('<type>/<slug>') first.${rescueHint}`
     )
   }
-  if (currentBranch.startsWith('release/')) {
+  if (currentBranch.startsWith(`${releaseStem}/`)) {
     throw new CliError(
       `Refusing to run '${commandName}' directly on release branch '${currentBranch}'. Run 'eggy release' to ship '${currentBranch}' into '${repoCfg.mainBranch}', or run 'eggy task fix "<title>" --release' to create a 'fix/...' branch targeting '${currentBranch}'.`
     )
@@ -2627,7 +3004,7 @@ export async function runCommitWorkflow(
           'git',
           [
             'for-each-ref',
-            '--sort=-refname',
+            '--sort=-version:refname',
             '--format=%(refname:short)',
             `refs/remotes/origin/${repoCfg.hotfixBranch}/v*`
           ],
@@ -2678,6 +3055,16 @@ export async function runCommitWorkflow(
     }
   }
 
+  if (
+    repoCfg.dependabotMode === 'branch-pool' &&
+    repoCfg.dependabotPoolBranch &&
+    currentBranch === repoCfg.dependabotPoolBranch
+  ) {
+    throw new CliError(
+      `'${currentBranch}' is a bot-only dependency pool branch; humans cannot commit directly to it. Run 'eggy deps promote' to merge it into '${repoCfg.devBranch}'.`
+    )
+  }
+
   const branchSpec = currentBranch.startsWith('chore/sync-')
     ? { baseType: 'chore', breaking: false }
     : validateWorkBranchForPush(currentBranch, repoCfg.allowedTypes)
@@ -2718,14 +3105,10 @@ export async function runCommitWorkflow(
   const repo = parsedRemoteRepo?.repo ?? (basename(repoRoot) || 'local-repo')
   const fullRepo = owner ? `${owner}/${repo}` : repo
 
-  const gitLocalEnv: NodeJS.ProcessEnv = {
-    ...env,
-    GIT_TERMINAL_PROMPT: '0'
+  const gitLocalEnv: NodeJS.ProcessEnv = buildSafeLocalSubprocessEnv(env)
+  if (!process.stdin.isTTY && !gitLocalEnv.GIT_SSH_COMMAND) {
+    gitLocalEnv.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes'
   }
-  delete gitLocalEnv.GH_TOKEN
-  delete gitLocalEnv.GITHUB_TOKEN
-  delete gitLocalEnv.EGGY_TOKEN
-  delete gitLocalEnv.NPM_TOKEN
 
   const validatedTargetPaths =
     options.targetPaths && options.targetPaths.length > 0
@@ -2784,7 +3167,7 @@ export async function runCommitWorkflow(
   }
 
   let resolvedAuth = options.preResolvedAuth ?? null
-  if (!resolvedAuth && !options.dryRun && hasOriginRemote) {
+  if (!resolvedAuth && !options.dryRun && !options.noSync && hasOriginRemote) {
     try {
       resolvedAuth = resolveGitHubToken({ env, readGhCliToken: options.readGhCliToken })
     } catch {
@@ -2792,15 +3175,19 @@ export async function runCommitWorkflow(
     }
   }
 
-  const gitNetEnv: NodeJS.ProcessEnv = resolvedAuth
-    ? {
-        ...gitLocalEnv,
-        GH_TOKEN: resolvedAuth.token,
-        GH_HOST: resolvedAuth.hostname || 'github.com',
-        GIT_TERMINAL_PROMPT: '0'
-      }
-    : gitLocalEnv
-  const credArgs = safeOriginUrl && resolvedAuth ? gitCredentialArgs(safeOriginUrl) : []
+  const credArgs =
+    safeOriginUrl && resolvedAuth
+      ? gitCredentialArgs(safeOriginUrl, resolvedAuth.hostname, env)
+      : []
+  const gitNetEnv: NodeJS.ProcessEnv =
+    resolvedAuth && credArgs.length > 0
+      ? {
+          ...gitLocalEnv,
+          GH_TOKEN: resolvedAuth.token,
+          GH_HOST: resolvedAuth.hostname || 'github.com',
+          GIT_TERMINAL_PROMPT: '0'
+        }
+      : gitLocalEnv
 
   if (options.dryRun) {
     assertNoLocalConflictsOrInProgressGitOp({
@@ -2816,6 +3203,8 @@ export async function runCommitWorkflow(
       repoRoot,
       exec,
       env: gitLocalEnv,
+      stagedOnly: Boolean(options.stagedOnly),
+      trackedOnly: Boolean(options.trackedOnly),
       ...(validatedTargetPaths.length > 0 ? { scopedPaths: validatedTargetPaths } : {})
     })
     const previewEntries: StagedFileChangeEntry[] = candidatePaths.map((p) => ({
@@ -2824,6 +3213,9 @@ export async function runCommitWorkflow(
       additions: 0,
       deletions: 0
     }))
+    if (options.ai) {
+      log('Generating Conventional Commit title & description via AI...')
+    }
     const msgPlan = await resolveAutoCommitTitleAndDescription({
       currentBranch,
       branchBaseType: branchSpec.baseType,
@@ -2890,8 +3282,9 @@ export async function runCommitWorkflow(
   const effectiveActorLogin = options.preResolvedIdentity?.login || storedUserHint?.login || ''
 
   // Reinforce local dev/hotfix branch merge locks & activate `.githooks` ONLY on trusted repositories
+  const hasEggyConfigFile = existsSync(join(repoRoot, '.github/eggy.json'))
   let hooksActivated = false
-  if (effectiveActorLogin && owner) {
+  if (hasEggyConfigFile && effectiveActorLogin && owner) {
     const hooksSetup = reinforceLocalBranchLocksAndTrustedHooks({
       repoRoot,
       repoOwner: owner,
@@ -2965,7 +3358,7 @@ export async function runCommitWorkflow(
         exec('git', [...credArgs, 'fetch', '--prune', 'origin'], {
           cwd: repoRoot,
           env: gitNetEnv,
-          timeoutMs: requireRemoteBaseSync ? gitNetworkTimeoutMs : 12_000
+          timeoutMs: gitNetworkTimeoutMs
         })
         fetchedRemoteOk = true
       } catch (err) {
@@ -3028,7 +3421,7 @@ export async function runCommitWorkflow(
   // Step 3a: Fast-forward onto `<baseSyncRef>` before committing when possible (preserves linear history)
   if (!options.noSync && baseSyncRef && countCommitsBehindBase() > 0) {
     try {
-      exec('git', ['merge', '--ff-only', baseSyncRef], {
+      exec('git', [...(!repoTrusted ? ['-c', 'core.hooksPath=/dev/null'] : []), 'merge', '--ff-only', baseSyncRef], {
         cwd: repoRoot,
         env: gitLocalEnv
       })
@@ -3044,11 +3437,13 @@ export async function runCommitWorkflow(
     repoRoot,
     exec,
     env: gitLocalEnv,
+    stagedOnly: Boolean(options.stagedOnly),
+    trackedOnly: Boolean(options.trackedOnly),
     ...(validatedTargetPaths.length > 0 ? { scopedPaths: validatedTargetPaths } : {})
   })
   let localVerifiersAlreadyRan = false
   if (!options.skipVerify) {
-    runFastUncommittedFileChecks({
+    await runFastUncommittedFileChecks({
       repoRoot,
       candidateRelPaths: preCommitCandidateFiles,
       runDeepChecks: Boolean(options.runUncommittedChecks),
@@ -3058,7 +3453,7 @@ export async function runCommitWorkflow(
       log
     })
     if (hooksActivated && repoTrusted) {
-      runLocalGovernanceVerifiers({
+      await runLocalGovernanceVerifiers({
         repoRoot,
         env: gitLocalEnv,
         commandName,
@@ -3192,6 +3587,9 @@ export async function runCommitWorkflow(
       }
     }
 
+    if (options.ai) {
+      log('Generating Conventional Commit title & description via AI...')
+    }
     const msgPlan = await resolveAutoCommitTitleAndDescription({
       currentBranch,
       branchBaseType: branchSpec.baseType,
@@ -3239,7 +3637,10 @@ export async function runCommitWorkflow(
       log(`Staging and committing local changes as '${resolvedCommitTitle}'...`)
     }
 
-    const commitArgs = ['commit']
+    const commitArgs = [
+      ...(!repoTrusted ? ['-c', 'core.hooksPath=/dev/null'] : []),
+      'commit'
+    ]
     if (modeLabel === 'empty') commitArgs.push('--allow-empty')
     commitArgs.push('-m', resolvedCommitTitle)
     if (resolvedCommitDescription) {
@@ -3260,14 +3661,20 @@ export async function runCommitWorkflow(
         : gitLocalEnv
 
     try {
-      exec('git', commitArgs, { cwd: repoRoot, env: commitSubprocessEnv })
+      exec('git', commitArgs, {
+        cwd: repoRoot,
+        env: commitSubprocessEnv,
+        timeoutMs: gitCommitTimeoutMs
+      })
       commitCreated = true
     } catch (err) {
-      const errDetail = formatGitExecError(err)
-      const signingHint = /gpg failed|signing failed|agent refused/i.test(errDetail)
+      const errDetail = formatDiagnosticExecError(err)
+      const signingHint = /gpg failed|signing failed|agent refused|etimedout|timed out/i.test(
+        errDetail
+      )
         ? ` (Tip: unlock your SSH/GPG signing agent, or disable 'commit.gpgsign' locally — work commits on '${currentBranch}' are automatically signed by GitHub upon Squash & Merge into '${targetBaseBranch}')`
         : ''
-      throw new CliError(`Failed to create local Git commit: ${errDetail}${signingHint}`)
+      throw new CliError(`Failed to create local Git commit:\n${errDetail}${signingHint}`)
     }
   }
 
@@ -3390,33 +3797,65 @@ export async function runCommitWorkflow(
     }
     if (!hasRemainingDirty) return fn()
 
+    const readStashTopSha = (): string => {
+      try {
+        return exec('git', ['rev-parse', '--verify', '--quiet', 'refs/stash'], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        }).trim()
+      } catch {
+        return ''
+      }
+    }
+    const stashBefore = readStashTopSha()
     exec('git', ['stash', 'push', '--include-untracked', '-m', 'eggy-commit-post-sync'], {
       cwd: repoRoot,
       env: gitLocalEnv
     })
+    const stashAfter = readStashTopSha()
+    const createdStash = Boolean(stashAfter && stashAfter !== stashBefore)
     let syncSucceeded = false
+    let deferredSigint = false
+    const onSigint = (): void => {
+      deferredSigint = true
+    }
+    process.on('SIGINT', onSigint)
     try {
       const res = fn()
       syncSucceeded = true
       return res
     } finally {
-      if (syncSucceeded || !detectInProgressGitOperation({ repoRoot, exec, env: gitLocalEnv })) {
-        try {
-          exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
-        } catch (popErr) {
-          assertNoLocalConflictsOrInProgressGitOp({
-            repoRoot,
-            exec,
-            env: gitLocalEnv,
-            devBranch: targetBaseBranch,
-            stageLabel: `restoring unstaged changes after ${stageDesc}`,
-            commandName,
-            localChangesAlreadyCommitted: commitCreated
-          })
-          throw new CliError(
-            `Failed to restore unstaged changes after ${stageDesc}: ${formatGitExecError(popErr)}`
+      process.off('SIGINT', onSigint)
+      if (createdStash) {
+        if (syncSucceeded || !detectInProgressGitOperation({ repoRoot, exec, env: gitLocalEnv })) {
+          try {
+            try {
+              exec('git', ['stash', 'pop', '--index'], { cwd: repoRoot, env: gitLocalEnv })
+            } catch {
+              exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
+            }
+          } catch (popErr) {
+            assertNoLocalConflictsOrInProgressGitOp({
+              repoRoot,
+              exec,
+              env: gitLocalEnv,
+              devBranch: targetBaseBranch,
+              stageLabel: `restoring unstaged changes after ${stageDesc}`,
+              commandName,
+              localChangesAlreadyCommitted: commitCreated
+            })
+            throw new CliError(
+              `Failed to restore unstaged changes after ${stageDesc} (your work is safe in 'stash@{0}'; run 'git stash pop'): ${formatGitExecError(popErr)}`
+            )
+          }
+        } else {
+          warnings.push(
+            `Remaining unstaged/untracked changes were safely stashed in 'stash@{0}' (eggy-commit-post-sync) due to conflict during ${stageDesc}. Run 'git stash pop' after resolving.`
           )
         }
+      }
+      if (deferredSigint) {
+        process.kill(process.pid, 'SIGINT')
       }
     }
   }
@@ -3478,7 +3917,22 @@ export async function runCommitWorkflow(
         const plusEntries = cherryEntries.filter((e) => e.sign === '+')
         const minusEntries = cherryEntries.filter((e) => e.sign === '-')
 
-        if (plusEntries.length === 0) {
+        let canSafeResetHard = plusEntries.length === 0 && !commitCreated
+        if (canSafeResetHard) {
+          try {
+            const localMerges = exec(
+              'git',
+              ['rev-list', '--merges', `origin/${currentBranch}..HEAD`],
+              { cwd: repoRoot, env: gitLocalEnv }
+            ).trim()
+            if (localMerges) {
+              canSafeResetHard = false
+            }
+          } catch {
+            canSafeResetHard = false
+          }
+        }
+        if (canSafeResetHard) {
           log(
             `'origin/${currentBranch}' was already cascade-replayed onto 'origin/${targetBaseBranch}' on GitHub with zero unpushed local commits; fast-resetting local '${currentBranch}' to preserve server-verified commits...`
           )
@@ -3493,7 +3947,7 @@ export async function runCommitWorkflow(
             cwd: repoRoot,
             env: gitLocalEnv
           }).trim()
-        } else if (minusEntries.length > 0 || remoteHasMinusEquivalents) {
+        } else if (plusEntries.length > 0 && (minusEntries.length > 0 || remoteHasMinusEquivalents)) {
           log(
             `'origin/${currentBranch}' was cascade-replayed onto 'origin/${targetBaseBranch}'; rebasing ${plusEntries.length} unique local commit(s) onto 'origin/${currentBranch}'...`
           )
@@ -3505,9 +3959,10 @@ export async function runCommitWorkflow(
             }
           }
           const lastMinusSha = lastMinusIdx >= 0 ? cherryEntries[lastMinusIdx]!.sha : ''
+          const untrustedHookArgs = !repoTrusted ? ['-c', 'core.hooksPath=/dev/null'] : []
           const rebaseArgs = lastMinusSha
-            ? ['rebase', '--onto', `origin/${currentBranch}`, lastMinusSha]
-            : ['rebase', `origin/${currentBranch}`]
+            ? [...untrustedHookArgs, 'rebase', '--onto', `origin/${currentBranch}`, lastMinusSha]
+            : [...untrustedHookArgs, 'rebase', `origin/${currentBranch}`]
           withTemporarySyncStash(`rebasing onto 'origin/${currentBranch}'`, () => {
             try {
               exec('git', rebaseArgs, {
@@ -3535,6 +3990,21 @@ export async function runCommitWorkflow(
               )
             }
           })
+        } else if (plusEntries.length === 0 && (minusEntries.length > 0 || remoteHasMinusEquivalents)) {
+          log(
+            `'origin/${currentBranch}' already contains equivalent patch(es) for local '${currentBranch}'; aligning local branch with 'origin/${currentBranch}'...`
+          )
+          withTemporarySyncStash(`aligning '${currentBranch}' with 'origin/${currentBranch}'`, () => {
+            exec('git', ['reset', '--hard', `origin/${currentBranch}`], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            })
+            baseSynced = true
+          })
+          remoteBranchSha = exec('git', ['rev-parse', 'HEAD'], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          }).trim()
         }
       }
     }
@@ -3561,7 +4031,7 @@ export async function runCommitWorkflow(
       )
       withTemporarySyncStash(`rebasing onto '${baseSyncRef}'`, () => {
         try {
-          exec('git', ['rebase', baseSyncRef], {
+          exec('git', [...(!repoTrusted ? ['-c', 'core.hooksPath=/dev/null'] : []), 'rebase', baseSyncRef], {
             cwd: repoRoot,
             env: gitLocalEnv
           })
@@ -3593,7 +4063,7 @@ export async function runCommitWorkflow(
       )
       withTemporarySyncStash(`merging '${baseSyncRef}' into '${currentBranch}'`, () => {
         try {
-          exec('git', ['merge', '--no-edit', baseSyncRef], {
+          exec('git', [...(!repoTrusted ? ['-c', 'core.hooksPath=/dev/null'] : []), 'merge', '--no-edit', baseSyncRef], {
             cwd: repoRoot,
             env: gitLocalEnv
           })
@@ -3656,7 +4126,7 @@ export async function runCommitWorkflow(
     } catch {
       integratedPaths = []
     }
-    runFastUncommittedFileChecks({
+    await runFastUncommittedFileChecks({
       repoRoot,
       candidateRelPaths: integratedPaths,
       runDeepChecks: Boolean(options.runUncommittedChecks),
@@ -3666,7 +4136,7 @@ export async function runCommitWorkflow(
       log
     })
     if (hooksActivated && repoTrusted) {
-      runLocalGovernanceVerifiers({
+      await runLocalGovernanceVerifiers({
         repoRoot,
         env: gitLocalEnv,
         commandName,
@@ -3703,6 +4173,17 @@ export async function runCommitWorkflow(
   if (!commitCreated && !baseSynced && !allowZeroChangesIfAheadOfBase && aheadOfBase === 0) {
     throw new CliError(
       `No uncommitted local file changes found on '${currentBranch}' to commit.`
+    )
+  }
+
+  if (
+    !commitCreated &&
+    !options.allowEmpty &&
+    commandName === 'eggy commit' &&
+    (options.title !== undefined || options.description !== undefined)
+  ) {
+    throw new CliError(
+      `No uncommitted local file changes found on '${currentBranch}' to commit with your explicit message. Save modified files or pass '--allow-empty' if an empty commit was intended.`
     )
   }
 

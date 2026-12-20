@@ -426,9 +426,9 @@ case "$branch" in
     ;;
 esac
 
-added_lines=$(git -c core.quotePath=false diff --cached --no-ext-diff --no-color -U0 --diff-filter=ACMR | grep -E '^\\+' | grep -Ev '^\\+\\+\\+' || true)
+added_lines=$(git -c core.quotePath=false diff --cached --no-ext-diff --no-color -U0 --diff-filter=ACMRT | awk '/^@@ /{h=1;next} /^diff --git /{h=0} h && /^\\+/{print substr($0,2)}' || true)
 
-secret_pattern='(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"private_key"[[:space:]]*:[[:space:]]*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https://hooks\\.slack\\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{16,}|(sk|rk)_live_[A-Za-z0-9]{20,}|sk-(proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}|sbp_[a-f0-9]{40}|_authToken[[:space:]]*=[[:space:]]*[^[:space:]]+)'
+secret_pattern='(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|"private_key"[[:space:]]*:[[:space:]]*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https://hooks\\.slack\\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{16,}|(sk|rk)_live_[A-Za-z0-9]{20,}|(^|[^[:alnum:]_])re_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}|sbp_[a-f0-9]{40}|_authToken[[:space:]]*=[[:space:]]*[^$<{[:space:]][^[:space:]]*)'
 if [ -n "$added_lines" ] && printf '%s\\n' "$added_lines" | grep -Eq "$secret_pattern"; then
   echo "eggy: potential secret or credential detected in staged changes. Remove it before committing." >&2
   exit 1
@@ -441,7 +441,7 @@ if [ -n "$added_lines" ] && command -v node >/dev/null 2>&1; then
   fi
 fi
 
-sensitive_files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR | grep -Ei '(^|/)(\\.env(\\..+)?|[^/]+\\.env|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$' | grep -Eiv '(^|/)(\\.env|[^/]+\\.env)\\.(example|sample|template|test)$' || true)
+sensitive_files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT | grep -Ei '(^|/)(\\.env(\\..+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$' | grep -Eiv '(^|/)(\\.env|[^/]+\\.env)\\.(example|sample|template)$' || true)
 if [ -n "$sensitive_files" ]; then
   echo "eggy: refusing to commit sensitive files:" >&2
   echo "$sensitive_files" >&2
@@ -639,7 +639,9 @@ export function buildProductionReadinessMarkdown(options: {
   repoName: string
   mainBranch: string
   devBranch: string
+  dependabotTargetBranch?: string
 }): string {
+  const dependabotTarget = options.dependabotTargetBranch?.trim() || options.devBranch
   return `# GitHub & Production Readiness Specification (Non-Negotiable)
 
 This document defines the **immutable, zero-exception GitHub Supply-Chain, Repository Governance, Security, Observability, and Production Readiness specification** for **${options.repoName}**. Every AI coding agent and human contributor **MUST** obey every rule in this specification and pass \`node scripts/verify-production-readiness.mjs\`.
@@ -655,7 +657,7 @@ This document defines the **immutable, zero-exception GitHub Supply-Chain, Repos
 3. **Zero Workflow Script Injection:**
    - Never interpolate untrusted GitHub event expressions (\`github.event.issue.title\`, \`github.event.issue.body\`, \`github.event.pull_request.title\`, \`github.event.pull_request.body\`, \`github.event.comment.body\`, \`github.head_ref\`) directly inside \`run:\` shell scripts. Pass values exclusively through \`env:\` variables or verified Node 24 actions.
 4. **Automated SAST (\`CodeQL\`), Dependency Review, & Dependabot:**
-   - Keep \`.github/workflows/codeql.yml\` (CodeQL static analysis), PR \`dependency-review\` in \`.github/workflows/ci.yml\`, and weekly \`.github/dependabot.yml\` updates targeting \`${options.devBranch}\` active.
+   - Keep \`.github/workflows/codeql.yml\` (CodeQL static analysis), PR \`dependency-review\` in \`.github/workflows/ci.yml\`, and weekly \`.github/dependabot.yml\` updates with a 7-day supply-chain cooldown targeting \`${dependabotTarget}\` active.
 5. **Repository Governance & Signed GitOps Discipline:**
    - Protect critical paths via \`.github/CODEOWNERS\`, maintain private vulnerability reporting instructions in \`SECURITY.md\`, enforce signed commits + branch/tag rulesets across \`${options.devBranch}\` and \`${options.mainBranch}\`, and run \`.githooks/pre-commit\` locally (\`git config core.hooksPath .githooks\`).
 
@@ -1156,15 +1158,17 @@ ${validateStepBlock}
           github-token: \${{ github.token }}${branchInputsWithHeader}
 
   close-linked-issue:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    if: github.event_name == 'pull_request_target' && github.event.action == 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
       group: pr-close-\${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
+      checks: write
+      contents: write
       issues: write
-      pull-requests: read
+      pull-requests: write
     steps:
 ${validateStepBlock}
 `
@@ -1311,8 +1315,17 @@ export function writeCommonScaffoldingFiles(options: ScaffoldingOptions): string
       .replace(/\/\*$/, '')
       .replace(/\/+$/, '') || 'release'
   const releaseBranch = `${releaseStem}/v*`
+  const effectiveDependabotMode = mode === 'app' ? 'branch-pool' : 'draft-pool'
+  const dependabotPoolBranch = effectiveDependabotMode === 'branch-pool' ? 'chore/dependabot' : null
+  const dependabotTargetBranch = dependabotPoolBranch ?? devBranch
   const protectedBranches = [
-    ...new Set([mainBranch, devBranch, ...(hotfixStem ? [hotfixStem] : []), releaseStem])
+    ...new Set([
+      mainBranch,
+      devBranch,
+      ...(hotfixStem ? [hotfixStem] : []),
+      releaseStem,
+      ...(dependabotPoolBranch ? [dependabotPoolBranch] : [])
+    ])
   ]
 
   const editorconfig = `root = true
@@ -1655,23 +1668,63 @@ MANDATORY PULL REQUEST RULES (enforced & auto-filled by eggy-gitops):
 updates:
   - package-ecosystem: github-actions
     directory: /
-    target-branch: ${JSON.stringify(devBranch)}
+    target-branch: ${JSON.stringify(dependabotTargetBranch)}
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+    labels:
+      - "dependencies"
     schedule:
       interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: npm
     directory: /
-    target-branch: ${JSON.stringify(devBranch)}
+    target-branch: ${JSON.stringify(dependabotTargetBranch)}
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+    labels:
+      - "dependencies"
     schedule:
       interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      npm-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
 `
 
   const eggyConfigJson = `${JSON.stringify(
     {
       gitopsMode: mode,
+      dependabotMode: effectiveDependabotMode,
+      ...(dependabotPoolBranch ? { dependabotPoolBranch } : {}),
+      ...(effectiveDependabotMode === 'branch-pool'
+        ? {
+            dependabotPromote: {
+              mode: 'rolling-pr',
+              schedule: 'weekly',
+              day: 'wednesday'
+            }
+          }
+        : {}),
       ...(options.accountType === 'organization'
         ? { accountType: 'organization', devQueueLock: 'ready-only' }
         : {}),
@@ -1797,7 +1850,7 @@ updates:
 
 on:
   push:
-    branches-ignore: [${JSON.stringify(mainBranch)}]
+    branches-ignore: [${JSON.stringify(mainBranch)}, "chore/dependabot"]
   pull_request:
 
 permissions:
@@ -2118,15 +2171,17 @@ ${validateStepBlock}
           github-token: \${{ steps.token.outputs.token }}${branchInputsWithHeader}
 
   close-linked-issue:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    if: github.event_name == 'pull_request_target' && github.event.action == 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
       group: pr-close-\${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
+      checks: write
+      contents: write
       issues: write
-      pull-requests: read
+      pull-requests: write
     steps:
 ${validateStepBlock}
 `
@@ -2222,7 +2277,7 @@ ${ciPresetBlock}
     ['eggy/AI_AUTOPILOT.md', buildEggyAiAutopilotMarkdown(blueprintParams)],
     [
       'eggy/PRODUCTION_READINESS.md',
-      buildProductionReadinessMarkdown({ repoName, mainBranch, devBranch })
+      buildProductionReadinessMarkdown({ repoName, mainBranch, devBranch, dependabotTargetBranch })
     ],
     ['eggy/THIRD_PARTY_STACK.md', buildThirdPartyStackMarkdown(blueprintParams)],
     [
@@ -2244,11 +2299,21 @@ ${ciPresetBlock}
     [PRE_PUSH_HOOK_PATH, renderPrePushHook(protectedBranches)],
     [
       PRE_MERGE_COMMIT_HOOK_PATH,
-      renderPreMergeCommitHook(devBranch, [mainBranch, hotfixBranch, releaseBranch])
+      renderPreMergeCommitHook(devBranch, [
+        mainBranch,
+        hotfixBranch,
+        releaseBranch,
+        ...(dependabotPoolBranch ? [dependabotPoolBranch] : [])
+      ])
     ],
     [
       REFERENCE_TRANSACTION_HOOK_PATH,
-      renderReferenceTransactionHook(devBranch, [mainBranch, hotfixBranch, releaseBranch])
+      renderReferenceTransactionHook(devBranch, [
+        mainBranch,
+        hotfixBranch,
+        releaseBranch,
+        ...(dependabotPoolBranch ? [dependabotPoolBranch] : [])
+      ])
     ],
     ['.github/CODEOWNERS', codeowners],
     ['.github/ISSUE_TEMPLATE.md', issueTemplate],

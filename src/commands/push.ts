@@ -22,6 +22,7 @@ import {
   detectInProgressGitOperation,
   detectLocalConflicts,
   formatGitExecError,
+  isParkedDraftTrustedBotPr,
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl,
   runCommitWorkflow,
@@ -37,6 +38,7 @@ export {
   deriveCommitTitleFromBranch,
   detectInProgressGitOperation,
   detectLocalConflicts,
+  isParkedDraftTrustedBotPr,
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl,
   validateExplicitPushTitle,
@@ -299,9 +301,56 @@ function isCodeRabbitCheck(check: CheckRunSummary): boolean {
 
 function isFailingConclusion(conclusion: string | null): boolean {
   if (!conclusion) return false
-  return ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(
+  return ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale'].includes(
     conclusion.toLowerCase()
   )
+}
+
+export function cleanGitHubMarkdownForTerminal(raw: unknown, maxLen = 500): string {
+  const input = String(raw ?? '')
+  if (!input.trim()) return ''
+  let text = input
+    // Strip HTML comments (e.g. <!-- coderabbit-ai-generated:v1 -->)
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    // Strip CodeRabbit AI-agent prompt and tools collapsible blocks
+    .replace(/<details>\s*<summary>[\s\S]*?(?:Prompt for AI Agents|Tools|fingerprint)[\s\S]*?<\/details>/gi, ' ')
+    // Replace informative <img alt="..."> with [alt] before stripping HTML tags
+    .replace(/<img[^>]*alt=["']([^"']+)["'][^>]*>/gi, ' [$1] ')
+    // Strip remaining HTML tags
+    .replace(/<\/?(?:picture|source|img|details|summary|blockquote|sub|sup|br|p|div|span|table|thead|tbody|tr|td|th|a|hr|dl|dd|dt|strong|em|b|i|code|pre)\b[^>]*>/gi, ' ')
+    // Decode common HTML entities in a single pass (prevents double-unescaping)
+    .replace(/&(nbsp|amp|lt|gt|quot|#39);/gi, (match, entity: string) => {
+      switch (entity.toLowerCase()) {
+        case 'nbsp': return ' '
+        case 'amp': return '&'
+        case 'lt': return '<'
+        case 'gt': return '>'
+        case 'quot': return '"'
+        case '#39': return "'"
+        default: return match
+      }
+    })
+    // Normalize newlines/tabs/control chars cleanly without gluing words
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (text.length > maxLen) {
+    text = `${text.slice(0, Math.max(0, maxLen - 3)).trimEnd()}...`
+  }
+  return text
+}
+
+function compareHotfixBranchSemver(a: string, b: string, hotfixPrefix: string): number {
+  const verA = a.startsWith(hotfixPrefix) ? a.slice(hotfixPrefix.length).replace(/^v/i, '') : a
+  const verB = b.startsWith(hotfixPrefix) ? b.slice(hotfixPrefix.length).replace(/^v/i, '') : b
+  const partsA = verA.split('.').map((n) => Number.parseInt(n, 10) || 0)
+  const partsB = verB.split('.').map((n) => Number.parseInt(n, 10) || 0)
+  for (let i = 0; i < Math.max(partsA.length, partsB.length); i += 1) {
+    const diff = (partsA[i] ?? 0) - (partsB[i] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return a.localeCompare(b)
 }
 
 export async function runPushWorkflow(
@@ -316,11 +365,10 @@ export async function runPushWorkflow(
   const waitTimeoutMs = Math.max(2_000, options.waitTimeoutMs ?? 900_000)
   const pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 5_000)
   const parsedTimeoutOpt = Number(options.timeoutMs ?? 0)
-  const gitNetworkTimeoutMs = Math.max(
-    120_000,
-    Number.isFinite(parsedTimeoutOpt) && parsedTimeoutOpt > 0 ? parsedTimeoutOpt : 0
-  )
+  const gitNetworkTimeoutMs =
+    Number.isFinite(parsedTimeoutOpt) && parsedTimeoutOpt > 0 ? parsedTimeoutOpt : 120_000
   const warnings: string[] = []
+  const workflowDeadlineAt = Date.now() + waitTimeoutMs
 
   if (
     [options.draftOnly, options.readyOnly, options.asyncMode, options.dryRun].filter(Boolean)
@@ -365,14 +413,15 @@ export async function runPushWorkflow(
 
   const { repoRoot, repoCfg, owner, repo, featureBranch: currentBranch } = preflight
   const fullRepo = `${owner}/${repo}`
+  const releaseStem = repoCfg.releaseBranch || 'release'
   const protectedBranches = new Set(
-    [repoCfg.mainBranch, repoCfg.devBranch, repoCfg.hotfixBranch ?? '', 'release'].filter(Boolean)
+    [repoCfg.mainBranch, repoCfg.devBranch, repoCfg.hotfixBranch ?? '', releaseStem].filter(Boolean)
   )
 
   let validatedNextBranch: string | null = null
   if (options.nextBranch !== undefined && options.nextBranch.trim()) {
     const candidateNext = validateBranchNameInput(options.nextBranch.trim(), 'next branch')
-    if (protectedBranches.has(candidateNext) || candidateNext.startsWith('release/')) {
+    if (protectedBranches.has(candidateNext) || candidateNext.startsWith(`${releaseStem}/`)) {
       throw new CliError(
         `--next branch '${candidateNext}' cannot be a protected or release branch.`
       )
@@ -382,6 +431,24 @@ export async function runPushWorkflow(
   }
 
   if (options.dryRun) {
+    if (preflight.stagedFiles.length === 0 && preflight.aheadOfBase === 0) {
+      let hasAheadCommits = false
+      try {
+        const aheadRaw = exec(
+          'git',
+          ['rev-list', '--count', `origin/${preflight.baseBranch}..HEAD`],
+          { cwd: repoRoot, env: preflight.gitLocalEnv }
+        ).trim()
+        hasAheadCommits = (Number.parseInt(aheadRaw, 10) || 0) > 0
+      } catch {
+        hasAheadCommits = false
+      }
+      if (!hasAheadCommits) {
+        warnings.push(
+          `Branch '${currentBranch}' currently has no local changes or unpushed commits compared to 'origin/${preflight.baseBranch}'.`
+        )
+      }
+    }
     warnings.push(...preflight.warnings)
     return {
       status: 'dry-run',
@@ -422,6 +489,7 @@ export async function runPushWorkflow(
     }
   }
 
+  log(`Verifying GitHub connectivity, authentication, and '${preflight.baseBranch}' queue lock...`)
   await checkOnlineAndApiAvailability({
     apiUrl: env.GITHUB_API_URL,
     graphqlUrl: env.GITHUB_GRAPHQL_URL,
@@ -467,7 +535,7 @@ export async function runPushWorkflow(
               : ''
           )
           .filter((s) => s.startsWith(`${repoCfg.hotfixBranch}/v`))
-          .sort()
+          .sort((a, b) => compareHotfixBranchSemver(a, b, `${repoCfg.hotfixBranch}/`))
         if (matchedShort.length > 0) {
           targetBaseBranch = matchedShort[matchedShort.length - 1]!
         }
@@ -505,7 +573,8 @@ export async function runPushWorkflow(
       title?: unknown
       html_url?: unknown
       draft?: unknown
-      head?: { ref?: unknown; repo?: { full_name?: unknown } | null } | null
+      user?: { login?: unknown; type?: unknown } | null
+      head?: { ref?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
     }>(
       `${repoPath}/pulls?state=open&base=${encodeURIComponent(targetBaseBranch)}&per_page=100`
     )
@@ -525,7 +594,8 @@ export async function runPushWorkflow(
         draft: Boolean(item.draft),
         headRef: typeof item.head?.ref === 'string' ? item.head.ref : '',
         headRepoFullName:
-          typeof item.head?.repo?.full_name === 'string' ? item.head.repo.full_name : ''
+          typeof item.head?.repo?.full_name === 'string' ? item.head.repo.full_name : '',
+        isParkedBotDraft: isParkedDraftTrustedBotPr(item, fullRepo, repoCfg.devAllowedBots)
       }))
       .sort((a, b) => a.number - b.number)
 
@@ -533,8 +603,8 @@ export async function runPushWorkflow(
       (item) =>
         (knownOwnPrNumber !== undefined && item.number === knownOwnPrNumber) ||
         (item.headRef === currentBranch &&
-          (!item.headRepoFullName ||
-            item.headRepoFullName.toLowerCase() === fullRepo.toLowerCase()))
+          Boolean(item.headRepoFullName) &&
+          item.headRepoFullName.toLowerCase() === fullRepo.toLowerCase())
     )
 
     const prioritySyncPr = parsedPrs.find(
@@ -551,10 +621,13 @@ export async function runPushWorkflow(
       }
     }
 
+    const nonBotParkedPool = parsedPrs.filter(
+      (item) => !item.isParkedBotDraft || (ownPr && item.number === ownPr.number)
+    )
     const candidatePool =
       repoCfg.devQueueLock === 'ready-only'
-        ? parsedPrs.filter((item) => !item.draft || (ownPr && item.number === ownPr.number))
-        : parsedPrs
+        ? nonBotParkedPool.filter((item) => !item.draft || (ownPr && item.number === ownPr.number))
+        : nonBotParkedPool
 
     const blockingPr =
       prioritySyncPr ??
@@ -655,7 +728,16 @@ export async function runPushWorkflow(
   log(`Pushing '${currentBranch}' (${headSha.slice(0, 7)}) to 'origin'...`)
   try {
     const pushArgs = needsForceWithLease
-      ? [...credArgs, 'push', '--force-with-lease', '--set-upstream', 'origin', currentBranch]
+      ? [
+          ...credArgs,
+          'push',
+          ...(committed.remoteBranchSha
+            ? [`--force-with-lease=refs/heads/${currentBranch}:${committed.remoteBranchSha}`]
+            : ['--force-with-lease']),
+          '--set-upstream',
+          'origin',
+          currentBranch
+        ]
       : [...credArgs, 'push', '--set-upstream', 'origin', currentBranch]
     exec('git', pushArgs, {
       cwd: repoRoot,
@@ -793,6 +875,9 @@ export async function runPushWorkflow(
       ].join('\n')
     )
     issueAutoCreated = true
+    if (matchedIssue?.htmlUrl) {
+      log(`Linked GitHub Issue #${matchedIssue.number}: ${matchedIssue.htmlUrl}`)
+    }
   } else if (!matchedIssue && !createIssue) {
     warnings.push(
       `No open GitHub Issue matched '${firstCommitTitle}' (--no-create-issue); Eggy '1 Issue = 1 PR' governance requires linking an open Issue before merging.`
@@ -908,6 +993,9 @@ export async function runPushWorkflow(
     prNodeId = typeof createPrRes.data.node_id === 'string' ? createPrRes.data.node_id : ''
     prHtmlUrl = typeof createPrRes.data.html_url === 'string' ? createPrRes.data.html_url : ''
     prIsDraft = Boolean(createPrRes.data.draft ?? true)
+    if (prHtmlUrl) {
+      log(`Opened Draft Pull Request #${prNumber}: ${prHtmlUrl}`)
+    }
   }
 
   // Assign Pull Request to the user who committed
@@ -969,18 +1057,21 @@ export async function runPushWorkflow(
     return `https://${auth.hostname || 'github.com'}`
   })()
 
-  async function fetchAllCheckRunsForSha(sha: string): Promise<
-    Array<{
+  async function fetchAllCheckRunsForSha(sha: string): Promise<{
+    runs: Array<{
       id?: unknown
       name?: unknown
       status?: unknown
       conclusion?: unknown
       html_url?: unknown
       details_url?: unknown
+      check_suite?: { id?: unknown } | null
       app?: { slug?: unknown } | null
       output?: { title?: unknown; summary?: unknown } | null
     }>
-  > {
+    apiError: boolean
+    retryAfterMs: number
+  }> {
     const allRuns: Array<{
       id?: unknown
       name?: unknown
@@ -988,6 +1079,7 @@ export async function runPushWorkflow(
       conclusion?: unknown
       html_url?: unknown
       details_url?: unknown
+      check_suite?: { id?: unknown } | null
       app?: { slug?: unknown } | null
       output?: { title?: unknown; summary?: unknown } | null
     }> = []
@@ -1003,38 +1095,93 @@ export async function runPushWorkflow(
           conclusion?: unknown
           html_url?: unknown
           details_url?: unknown
+          check_suite?: { id?: unknown } | null
           app?: { slug?: unknown } | null
           output?: { title?: unknown; summary?: unknown } | null
         }>
       }>(pagePath)
+      if (!res.ok) {
+        const isRateLimit =
+          res.status === 429 ||
+          (res.status === 403 &&
+            (res.headers?.['x-ratelimit-remaining'] === '0' ||
+              Boolean(res.headers?.['retry-after']) ||
+              /rate limit|secondary rate limit/i.test(res.errorMessage)))
+        if (res.status === 401 || (res.status === 403 && !isRateLimit)) {
+          throw new CliError(
+            `GitHub API access failed while reading check runs for PR #${prNumber} (HTTP ${res.status}: ${res.errorMessage}). Re-authenticate via 'gh auth login' or inspect ${prHtmlUrl}/checks.`
+          )
+        }
+        const retrySec = Number.parseInt(res.headers?.['retry-after'] || '', 10)
+        const retryAfterMs =
+          Number.isFinite(retrySec) && retrySec > 0 ? Math.min(retrySec * 1000, 60_000) : 10_000
+        return { runs: allRuns, apiError: res.status !== 404, retryAfterMs }
+      }
       const pageRuns = Array.isArray(res.data?.check_runs) ? res.data.check_runs : []
       allRuns.push(...pageRuns)
       if (pageRuns.length < 100) break
     }
-    return allRuns
+    const maxActiveIdByKey = new Map<string, number>()
+    for (const run of allRuns) {
+      const id = typeof run.id === 'number' ? run.id : -1
+      const name = typeof run.name === 'string' ? run.name.trim().toLowerCase() : ''
+      const slug = typeof run.app?.slug === 'string' ? run.app.slug.trim().toLowerCase() : ''
+      const conclusion =
+        typeof run.conclusion === 'string' ? run.conclusion.trim().toLowerCase() : ''
+      if (id >= 0 && name && conclusion !== 'cancelled') {
+        const key = `${slug}::${name}`
+        const prev = maxActiveIdByKey.get(key) ?? -1
+        if (id > prev) maxActiveIdByKey.set(key, id)
+      }
+    }
+    const filteredRuns = allRuns.filter((run) => {
+      const conclusion =
+        typeof run.conclusion === 'string' ? run.conclusion.trim().toLowerCase() : ''
+      if (conclusion !== 'cancelled') return true
+      const id = typeof run.id === 'number' ? run.id : -1
+      const name = typeof run.name === 'string' ? run.name.trim().toLowerCase() : ''
+      const slug = typeof run.app?.slug === 'string' ? run.app.slug.trim().toLowerCase() : ''
+      if (id < 0 || !name) return true
+      const activeId = maxActiveIdByKey.get(`${slug}::${name}`)
+      return activeId === undefined || activeId <= id
+    })
+    return { runs: filteredRuns, apiError: false, retryAfterMs: 0 }
   }
 
   async function inspectPullRequestLifecycle(): Promise<{
     state: string
     merged: boolean
     mergedSha: string | null
+    mergeable: boolean | null
+    mergeableState: string
   }> {
     try {
       const res = await client.request<{
         state?: unknown
         merged?: unknown
         merge_commit_sha?: unknown
+        mergeable?: unknown
+        mergeable_state?: unknown
       }>(`${repoPath}/pulls/${prNumber}`)
       if (!res.ok || !res.data) {
-        return { state: 'open', merged: false, mergedSha: null }
+        if (res.status === 401) {
+          throw new CliError(
+            `GitHub API access failed while inspecting Pull Request #${prNumber} (HTTP ${res.status}: ${res.errorMessage}). Inspect ${prHtmlUrl}.`
+          )
+        }
+        return { state: 'open', merged: false, mergedSha: null, mergeable: null, mergeableState: 'unknown' }
       }
       return {
         state: typeof res.data.state === 'string' ? res.data.state.toLowerCase() : 'open',
         merged: res.data.merged === true,
-        mergedSha: typeof res.data.merge_commit_sha === 'string' ? res.data.merge_commit_sha : null
+        mergedSha: typeof res.data.merge_commit_sha === 'string' ? res.data.merge_commit_sha : null,
+        mergeable: typeof res.data.mergeable === 'boolean' ? res.data.mergeable : null,
+        mergeableState:
+          typeof res.data.mergeable_state === 'string' ? res.data.mergeable_state.toLowerCase() : 'unknown'
       }
-    } catch {
-      return { state: 'open', merged: false, mergedSha: null }
+    } catch (err) {
+      if (err instanceof CliError) throw err
+      return { state: 'open', merged: false, mergedSha: null, mergeable: null, mergeableState: 'unknown' }
     }
   }
 
@@ -1046,22 +1193,44 @@ export async function runPushWorkflow(
     await Promise.all(
       targets.map(async (failure) => {
         try {
-          const res = await client.request<
-            Array<{
-              path?: unknown
-              start_line?: unknown
-              annotation_level?: unknown
-              title?: unknown
-              message?: unknown
-            }>
-          >(`${repoPath}/check-runs/${failure.id}/annotations?per_page=10`)
-          if (!res.ok || !Array.isArray(res.data)) return
+          const [annRes, jobRes] = await Promise.all([
+            client.request<
+              Array<{
+                path?: unknown
+                start_line?: unknown
+                annotation_level?: unknown
+                title?: unknown
+                message?: unknown
+              }>
+            >(`${repoPath}/check-runs/${failure.id}/annotations?per_page=10`),
+            failure.appSlug === 'github-actions'
+              ? client.request<{
+                  steps?: Array<{ name?: unknown; conclusion?: unknown; number?: unknown }>
+                }>(`${repoPath}/actions/jobs/${failure.id}`)
+              : Promise.resolve({ ok: false, status: 404, data: null, errorMessage: '', headers: {} })
+          ])
+          if (jobRes.ok && Array.isArray(jobRes.data?.steps)) {
+            const failedStep = jobRes.data.steps.find(
+              (s) =>
+                typeof s.conclusion === 'string' &&
+                ['failure', 'timed_out', 'cancelled'].includes(s.conclusion.toLowerCase()) &&
+                typeof s.name === 'string' &&
+                s.name.trim()
+            )
+            if (failedStep && typeof failedStep.name === 'string') {
+              const stepPrefix = `Failing step: '${failedStep.name.trim()}'`
+              failure.summary = failure.summary
+                ? `${stepPrefix} — ${failure.summary}`
+                : stepPrefix
+            }
+          }
+          if (!annRes.ok || !Array.isArray(annRes.data)) return
           const parsed: PushCheckAnnotation[] = []
-          for (const item of res.data) {
+          for (const item of annRes.data) {
             const level = typeof item.annotation_level === 'string' ? item.annotation_level : 'failure'
             if (level === 'notice') continue
-            const msg = typeof item.message === 'string' ? item.message.trim() : ''
-            const title = typeof item.title === 'string' ? item.title.trim() : ''
+            const msg = cleanGitHubMarkdownForTerminal(item.message, 240)
+            const title = cleanGitHubMarkdownForTerminal(item.title, 120)
             const path = typeof item.path === 'string' ? item.path.trim() : ''
             if (!msg && !title) continue
             parsed.push({
@@ -1071,7 +1240,7 @@ export async function runPushWorkflow(
                 : {}),
               level,
               ...(title ? { title } : {}),
-              message: msg.replace(/\s+/g, ' ').slice(0, 240)
+              message: msg
             })
             if (parsed.length >= 5) break
           }
@@ -1089,13 +1258,16 @@ export async function runPushWorkflow(
   // Helper to inspect Check Runs + legacy Commit Statuses on `headSha`
   async function inspectCommitChecks(includeCodeRabbit: boolean): Promise<{
     pending: string[]
+    waitingChecks: Array<{ name: string; detailsUrl: string }>
     failures: PushCheckFailure[]
     totalSeen: number
     seenLowerNames: Set<string>
     codeRabbitCheckDone: boolean
     codeRabbitCheckSeen: boolean
+    apiError: boolean
+    retryAfterMs: number
   }> {
-    const [allCheckRuns, statusRes] = await Promise.all([
+    const [checkRunsFetch, statusRes] = await Promise.all([
       fetchAllCheckRunsForSha(headSha),
       client.request<{
         state?: unknown
@@ -1107,13 +1279,43 @@ export async function runPushWorkflow(
         }>
       }>(`${repoPath}/commits/${encodeURIComponent(headSha)}/status`)
     ])
+    const statusRateLimited =
+      !statusRes.ok &&
+      (statusRes.status === 429 ||
+        (statusRes.status === 403 &&
+          (statusRes.headers?.['x-ratelimit-remaining'] === '0' ||
+            Boolean(statusRes.headers?.['retry-after']) ||
+            /rate limit|secondary rate limit/i.test(statusRes.errorMessage))))
+    if (
+      !statusRes.ok &&
+      (statusRes.status === 401 || (statusRes.status === 403 && !statusRateLimited))
+    ) {
+      throw new CliError(
+        `GitHub API access failed while reading commit statuses for PR #${prNumber} (HTTP ${statusRes.status}: ${statusRes.errorMessage}). Inspect ${prHtmlUrl}/checks.`
+      )
+    }
+
+    const statusTransientErr =
+      !statusRes.ok &&
+      (statusRes.status === 429 || statusRateLimited || statusRes.status >= 500 || statusRes.status === 0)
+    const apiError = checkRunsFetch.apiError || statusTransientErr
+    const retryAfterMs = Math.max(
+      checkRunsFetch.retryAfterMs,
+      statusTransientErr ? 10_000 : 0
+    )
 
     const latestByName = new Map<string, CheckRunSummary>()
-    for (const raw of allCheckRuns) {
+    for (const raw of checkRunsFetch.runs) {
       const name = typeof raw.name === 'string' ? raw.name.trim() : ''
       if (!name) continue
+      const appSlug = typeof raw.app?.slug === 'string' ? raw.app.slug : ''
+      const suiteId =
+        typeof raw.check_suite?.id === 'number' || typeof raw.check_suite?.id === 'string'
+          ? String(raw.check_suite.id)
+          : ''
+      const compositeKey = `${appSlug}::${suiteId}::${name}`
       const candidateId = typeof raw.id === 'number' ? raw.id : undefined
-      const existing = latestByName.get(name)
+      const existing = latestByName.get(compositeKey)
       if (
         existing?.id !== undefined &&
         candidateId !== undefined &&
@@ -1121,25 +1323,25 @@ export async function runPushWorkflow(
       ) {
         continue
       }
-      latestByName.set(name, {
+      const rawTitle = cleanGitHubMarkdownForTerminal(raw.output?.title, 180)
+      const rawSummary = cleanGitHubMarkdownForTerminal(raw.output?.summary, 240)
+      latestByName.set(compositeKey, {
         id: candidateId,
         name,
         status: typeof raw.status === 'string' ? raw.status : 'queued',
         conclusion: typeof raw.conclusion === 'string' ? raw.conclusion : null,
-        appSlug: typeof raw.app?.slug === 'string' ? raw.app.slug : '',
+        appSlug,
         detailsUrl:
           (typeof raw.details_url === 'string' && raw.details_url) ||
           (typeof raw.html_url === 'string' && raw.html_url) ||
           '',
-        summary:
-          (typeof raw.output?.title === 'string' && raw.output.title) ||
-          (typeof raw.output?.summary === 'string' && raw.output.summary.slice(0, 240)) ||
-          ''
+        summary: rawTitle && rawSummary && rawTitle !== rawSummary ? `${rawTitle}: ${rawSummary}` : rawTitle || rawSummary
       })
     }
 
     const seenLowerNames = new Set<string>()
     const pending: string[] = []
+    const waitingChecks: Array<{ name: string; detailsUrl: string }> = []
     const failures: PushCheckFailure[] = []
     let codeRabbitCheckSeen = false
     let codeRabbitCheckDone = true
@@ -1158,6 +1360,10 @@ export async function runPushWorkflow(
       }
 
       if (check.status !== 'completed') {
+        const lowerStatus = check.status.toLowerCase()
+        if (lowerStatus === 'waiting' || lowerStatus === 'requested') {
+          waitingChecks.push({ name: check.name, detailsUrl: check.detailsUrl || `${prHtmlUrl}/checks` })
+        }
         pending.push(check.name)
       } else if (isFailingConclusion(check.conclusion)) {
         failures.push({
@@ -1182,7 +1388,7 @@ export async function runPushWorkflow(
       latestStatusByCtx.set(ctx, {
         state: typeof st.state === 'string' ? st.state : 'pending',
         url: typeof st.target_url === 'string' ? st.target_url : '',
-        description: typeof st.description === 'string' ? st.description : ''
+        description: cleanGitHubMarkdownForTerminal(st.description, 240)
       })
     }
 
@@ -1209,11 +1415,14 @@ export async function runPushWorkflow(
 
     return {
       pending,
+      waitingChecks,
       failures,
       totalSeen: latestByName.size + latestStatusByCtx.size,
       seenLowerNames,
       codeRabbitCheckDone,
-      codeRabbitCheckSeen
+      codeRabbitCheckSeen,
+      apiError,
+      retryAfterMs
     }
   }
 
@@ -1222,8 +1431,9 @@ export async function runPushWorkflow(
     | { outcome: 'already-merged'; mergedSha: string | null }
     | { outcome: 'failed'; failures: PushCheckFailure[] }
   > {
+    const checksUrl = prHtmlUrl ? `${prHtmlUrl}/checks` : `${actionsWebOrigin}/${fullRepo}/actions`
     log(
-      `Waiting for CI${repoCfg.tester.provider === 'codecov' ? ' & Codecov' : ''} checks on ${stageLabel} PR #${prNumber} — watch live at ${actionsWebOrigin}/${fullRepo}/actions ...`
+      `Waiting for CI${repoCfg.tester.provider === 'codecov' ? ' & Codecov' : ''} checks on ${stageLabel} PR #${prNumber} — watch live at ${checksUrl} ...`
     )
     const waitStart = Date.now()
     let lastHeartbeatAt = waitStart
@@ -1232,6 +1442,7 @@ export async function runPushWorkflow(
     let emptyCheckPolls = 0
     let missingRequiredPolls = 0
     let cancelledGracePolls = 0
+    let warnedWaitingEnv = false
     const maxEmptyCheckPolls = pollIntervalMs >= 1_000 ? 8 : 2
     const maxMissingRequiredPolls = pollIntervalMs >= 1_000 ? 12 : 2
     const maxCancelledGracePolls = pollIntervalMs >= 1_000 ? 6 : 2
@@ -1251,14 +1462,35 @@ export async function runPushWorkflow(
           `Pull Request #${prNumber} was closed before checks finished (${prHtmlUrl}).`
         )
       }
+      if (snap.apiError) {
+        const waitMs = Math.max(pollIntervalMs, snap.retryAfterMs)
+        const sec = Math.max(1, Math.round(waitMs / 1000))
+        log(`GitHub API rate-limited or transient error while polling checks on PR #${prNumber}; backing off ${sec}s...`)
+        if (Date.now() >= workflowDeadlineAt) {
+          throw new CliError(
+            `Timed out waiting for GitHub checks API on PR #${prNumber} (${checksUrl}). Re-run 'eggy push' shortly.`
+          )
+        }
+        await sleep(Math.min(waitMs, Math.max(25, workflowDeadlineAt - Date.now())))
+        continue
+      }
+
+      if (snap.waitingChecks.length > 0 && !warnedWaitingEnv) {
+        warnedWaitingEnv = true
+        for (const wc of snap.waitingChecks) {
+          warnings.push(
+            `Check '${wc.name}' is in 'waiting' status (manual deployment/environment approval may be required): ${wc.detailsUrl}`
+          )
+        }
+      }
+
       if (snap.failures.length > 0) {
         const onlyCancelled = snap.failures.every(
           (f) => f.conclusion.toLowerCase() === 'cancelled'
         )
         if (onlyCancelled && cancelledGracePolls < maxCancelledGracePolls) {
           cancelledGracePolls += 1
-          const nowCancelled = Date.now()
-          if (nowCancelled - waitStart >= waitTimeoutMs) {
+          if (Date.now() >= workflowDeadlineAt) {
             const enrichedFailures = await enrichCheckFailuresWithAnnotations(snap.failures)
             return { outcome: 'failed', failures: enrichedFailures }
           }
@@ -1279,7 +1511,12 @@ export async function runPushWorkflow(
         if (missingRequired.length > 0 && missingRequiredPolls < maxMissingRequiredPolls) {
           missingRequiredPolls += 1
         } else if (snap.totalSeen > 0 || emptyCheckPolls >= maxEmptyCheckPolls) {
-          if (missingRequired.length > 0 && snap.totalSeen > 0) {
+          if (missingRequired.length > 0) {
+            if (repoCfg.expectedRequiredChecks.length > 0 && snap.totalSeen === 0) {
+              throw new CliError(
+                `Required check(s) [${missingRequired.join(', ')}] never registered on PR #${prNumber} (${checksUrl}). Verify GitHub Actions / required apps are enabled.`
+              )
+            }
             warnings.push(
               `Expected required check(s) [${missingRequired.join(', ')}] did not register on '${fullRepo}' within cold-start grace window; continuing.`
             )
@@ -1299,7 +1536,7 @@ export async function runPushWorkflow(
             : ['CI checks']
       const pendingSig = [...pendingItems].sort().join(', ')
       if (
-        (pollIntervalMs >= 1_000 && pollCount > 1 && pendingSig !== lastPendingSig) ||
+        (pollIntervalMs >= 1_000 && pendingSig !== lastPendingSig) ||
         now - lastHeartbeatAt >= 30_000
       ) {
         const elapsedSec = Math.max(1, Math.round((now - waitStart) / 1000))
@@ -1310,7 +1547,7 @@ export async function runPushWorkflow(
       }
       lastPendingSig = pendingSig
 
-      if (now - waitStart >= waitTimeoutMs) {
+      if (now >= workflowDeadlineAt) {
         const waitingFor =
           snap.pending.length > 0
             ? snap.pending.join(', ')
@@ -1318,15 +1555,15 @@ export async function runPushWorkflow(
               ? missingRequired.join(', ')
               : 'checks'
         throw new CliError(
-          `Timed out waiting for CI/Codecov checks on PR #${prNumber} (still pending: ${waitingFor}). Re-run 'eggy push' once checks finish.`
+          `Timed out waiting for CI${repoCfg.tester.provider === 'codecov' ? '/Codecov' : ''} checks on PR #${prNumber} (still pending: ${waitingFor}) — ${checksUrl}. Re-run 'eggy push' once checks finish.`
         )
       }
       await sleep(pollIntervalMs)
     }
   }
 
-  // Step 7 & 8: Wait for CI & Codecov tests while PR is still Draft
-  const draftCheckGate = await waitForCiChecksGate('Draft')
+  // Step 7 & 8: Wait for CI checks while PR is still Draft (or Open if re-pushed)
+  const draftCheckGate = await waitForCiChecksGate(prIsDraft ? 'Draft' : 'Open')
   if (draftCheckGate.outcome === 'failed') {
     return {
       status: 'draft-checks-failed',
@@ -1368,7 +1605,15 @@ export async function runPushWorkflow(
   }
 
   if (!alreadyMerged && prIsDraft) {
-    log(`CI & Codecov checks passed! Marking Pull Request #${prNumber} as 'Ready for Review'...`)
+    log(
+      `CI${repoCfg.tester.provider === 'codecov' ? ' & Codecov' : ''} checks passed! Marking Pull Request #${prNumber} as 'Ready for Review'...`
+    )
+    if (!prNodeId) {
+      const prInfoRes = await client.request<{ node_id?: unknown }>(`${repoPath}/pulls/${prNumber}`)
+      if (prInfoRes.ok && typeof prInfoRes.data?.node_id === 'string') {
+        prNodeId = prInfoRes.data.node_id
+      }
+    }
     if (prNodeId && client.graphql) {
       const readyRes = await client.graphql<{
         markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } }
@@ -1418,8 +1663,12 @@ export async function runPushWorkflow(
 
   async function inspectPullRequestReviewsAndThreads(): Promise<{
     codeRabbitResponded: boolean
+    codeRabbitSkippedReason: string | null
     changesRequested: boolean
     hasHumanApproval: boolean
+    hasMoreThreads: boolean
+    reviewDecision: string | null
+    apiError: boolean
     findings: PushReviewFinding[]
   }> {
     const [reviewsRes, commentsRes, threadsGql] = await Promise.all([
@@ -1440,7 +1689,9 @@ export async function runPushWorkflow(
         ? client.graphql<{
             repository?: {
               pullRequest?: {
+                reviewDecision?: string | null
                 reviewThreads?: {
+                  pageInfo?: { hasNextPage?: boolean }
                   nodes?: Array<{
                     isResolved?: boolean
                     isOutdated?: boolean
@@ -1461,7 +1712,9 @@ export async function runPushWorkflow(
             `query($owner: String!, $name: String!, $pr: Int!) {
               repository(owner: $owner, name: $name) {
                 pullRequest(number: $pr) {
+                  reviewDecision
                   reviewThreads(first: 100) {
+                    pageInfo { hasNextPage }
                     nodes {
                       isResolved
                       isOutdated
@@ -1484,16 +1737,45 @@ export async function runPushWorkflow(
         : Promise.resolve({ status: 200, ok: true, data: null, errorMessage: '' })
     ])
 
+    const isTransientFetchError = (res: { ok: boolean; status: number }): boolean =>
+      !res.ok && (res.status === 429 || res.status === 403 || res.status >= 500 || res.status === 0)
+    if (isTransientFetchError(reviewsRes) || isTransientFetchError(commentsRes)) {
+      return {
+        codeRabbitResponded: false,
+        codeRabbitSkippedReason: null,
+        changesRequested: false,
+        hasHumanApproval: false,
+        hasMoreThreads: false,
+        reviewDecision: null,
+        apiError: true,
+        findings: []
+      }
+    }
+
+    const threadsInspectOk = Boolean(
+      threadsGql?.ok && threadsGql?.data?.repository?.pullRequest
+    )
+    const reviewDecision =
+      typeof threadsGql.data?.repository?.pullRequest?.reviewDecision === 'string'
+        ? threadsGql.data.repository.pullRequest.reviewDecision
+        : null
+    const threadNodes = threadsGql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []
+    const hasMoreThreads = Boolean(
+      threadsGql.data?.repository?.pullRequest?.reviewThreads?.pageInfo?.hasNextPage
+    )
+    const hasUnresolvedThreads =
+      hasMoreThreads || threadNodes.some((t) => !t.isResolved && !t.isOutdated)
+
     const latestReviewStateByAuthor = new Map<
       string,
-      { state: string; body: string; htmlUrl: string; isBot: boolean; authorAssociation: string }
+      { state: string; body: string; htmlUrl: string; isBot: boolean; authorAssociation: string; commitId: string }
     >()
     let codeRabbitReviewedHead = false
 
     for (const rev of reviewsRes.items) {
       const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
       const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
-      const body = typeof rev.body === 'string' ? rev.body.trim() : ''
+      const body = cleanGitHubMarkdownForTerminal(rev.body, 500)
       const htmlUrl = typeof rev.html_url === 'string' ? rev.html_url.trim() : ''
       const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : ''
       const authorAssociation =
@@ -1504,13 +1786,26 @@ export async function runPushWorkflow(
         login.toLowerCase().endsWith('[bot]') ||
         (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
       if (!login || !state || state === 'PENDING') continue
-      if (state !== 'COMMENTED' || !latestReviewStateByAuthor.has(login)) {
+
+      const prev = latestReviewStateByAuthor.get(login)
+      const botSupersededOnHead =
+        threadsInspectOk &&
+        isAnyBot &&
+        prev?.state === 'CHANGES_REQUESTED' &&
+        prev.commitId !== headSha &&
+        commitId === headSha &&
+        state === 'COMMENTED' &&
+        !hasUnresolvedThreads &&
+        reviewDecision !== 'CHANGES_REQUESTED'
+
+      if (state !== 'COMMENTED' || !prev || botSupersededOnHead) {
         latestReviewStateByAuthor.set(login, {
           state,
           body,
           htmlUrl,
           isBot: isAnyBot,
-          authorAssociation
+          authorAssociation,
+          commitId
         })
       }
       if (isCrBot && (!commitId || commitId === headSha)) {
@@ -1531,13 +1826,23 @@ export async function runPushWorkflow(
       }
     }
 
-    const codeRabbitCommented = allComments.some((c, idx) => {
+    const codeRabbitCommentsAfterTrigger = allComments.filter((c, idx) => {
       if (triggerIdx >= 0 && idx <= triggerIdx) return false
       return isVerifiedCodeRabbitBotUser(c.user)
     })
+    const codeRabbitCommented =
+      triggerIdx >= 0 ? codeRabbitCommentsAfterTrigger.length > 0 : false
+    let codeRabbitSkippedReason: string | null = null
+    for (const c of codeRabbitCommentsAfterTrigger) {
+      const cleanedBody = cleanGitHubMarkdownForTerminal(c.body, 300)
+      if (/rate limit|review skipped|reviews are paused|configuration error|base branch/i.test(cleanedBody)) {
+        codeRabbitSkippedReason = cleanedBody
+        break
+      }
+    }
 
     const findings: PushReviewFinding[] = []
-    let changesRequested = false
+    let changesRequested = reviewDecision === 'CHANGES_REQUESTED'
     let humanApproved = false
 
     for (const [author, rev] of latestReviewStateByAuthor.entries()) {
@@ -1546,7 +1851,7 @@ export async function runPushWorkflow(
         if (rev.body) {
           findings.push({
             author,
-            body: rev.body.slice(0, 500),
+            body: rev.body,
             ...(rev.htmlUrl ? { htmlUrl: rev.htmlUrl } : {})
           })
         }
@@ -1560,7 +1865,6 @@ export async function runPushWorkflow(
       }
     }
 
-    const threadNodes = threadsGql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []
     for (const thread of threadNodes) {
       if (thread.isResolved || thread.isOutdated) continue
       const firstComment = thread.comments?.nodes?.[0]
@@ -1569,7 +1873,7 @@ export async function runPushWorkflow(
         author: firstComment.author?.login || 'reviewer',
         path: firstComment.path,
         line: firstComment.line ?? null,
-        body: (firstComment.body || '').trim().slice(0, 500),
+        body: cleanGitHubMarkdownForTerminal(firstComment.body, 500),
         ...(typeof firstComment.url === 'string' && firstComment.url
           ? { htmlUrl: firstComment.url }
           : {})
@@ -1578,8 +1882,12 @@ export async function runPushWorkflow(
 
     return {
       codeRabbitResponded: codeRabbitReviewedHead || codeRabbitCommented,
+      codeRabbitSkippedReason,
       changesRequested,
       hasHumanApproval: humanApproved,
+      hasMoreThreads,
+      reviewDecision,
+      apiError: false,
       findings
     }
   }
@@ -1591,12 +1899,31 @@ export async function runPushWorkflow(
     | { outcome: 'changes-requested'; findings: PushReviewFinding[] }
   > {
     if (repoCfg.reviewer.provider !== 'coderabbit') {
-      const [snap, lifecycle] = await Promise.all([
+      const postReadyCi = await waitForCiChecksGate('Open')
+      if (postReadyCi.outcome === 'already-merged') {
+        return { outcome: 'already-merged', mergedSha: postReadyCi.mergedSha }
+      }
+      if (postReadyCi.outcome === 'failed') {
+        return { outcome: 'checks-failed', failures: postReadyCi.failures, findings: [] }
+      }
+      let [snap, lifecycle] = await Promise.all([
         inspectPullRequestReviewsAndThreads(),
         inspectPullRequestLifecycle()
       ])
+      for (let retry = 0; retry < 3 && snap.apiError && !lifecycle.merged; retry += 1) {
+        await sleep(3000)
+        ;[snap, lifecycle] = await Promise.all([
+          inspectPullRequestReviewsAndThreads(),
+          inspectPullRequestLifecycle()
+        ])
+      }
       if (lifecycle.merged) {
         return { outcome: 'already-merged', mergedSha: lifecycle.mergedSha }
+      }
+      if (snap.apiError) {
+        throw new CliError(
+          `GitHub API error while checking Pull Request #${prNumber} reviews (${prHtmlUrl}). Retry 'eggy push' shortly.`
+        )
       }
       hasPeerHumanApproval = snap.hasHumanApproval
       if (snap.changesRequested || snap.findings.length > 0) {
@@ -1632,17 +1959,24 @@ export async function runPushWorkflow(
       )
     if (!alreadyRequestedForSha) {
       log(`Requesting CodeRabbit review on Pull Request #${prNumber}...`)
-      await client.request(`${repoPath}/issues/${prNumber}/comments`, {
+      const postTriggerRes = await client.request(`${repoPath}/issues/${prNumber}/comments`, {
         method: 'POST',
         body: {
           body: `@coderabbitai review\n${pushReviewMarker}`
         }
       })
+      if (!postTriggerRes.ok) {
+        warnings.push(
+          `Could not post CodeRabbit review trigger comment on PR #${prNumber} (HTTP ${postTriggerRes.status}: ${postTriggerRes.errorMessage}).`
+        )
+      }
+    } else {
+      log(`Waiting for existing CodeRabbit review on Pull Request #${prNumber}...`)
     }
 
     const reviewWaitStart = Date.now()
     let lastReviewHeartbeatAt = reviewWaitStart
-    const maxReviewGracePolls = pollIntervalMs >= 1_000 ? 6 : 3
+    const maxReviewGracePolls = pollIntervalMs >= 1_000 ? 10 : 3
     let reviewPolls = 0
     let doneWithoutCommentPolls = 0
     while (true) {
@@ -1662,6 +1996,18 @@ export async function runPushWorkflow(
           `Pull Request #${prNumber} was closed before review completed (${prHtmlUrl}).`
         )
       }
+      if (checkSnap.apiError || reviewSnap.apiError) {
+        const waitMs = Math.max(pollIntervalMs, checkSnap.retryAfterMs || 10_000)
+        const sec = Math.max(1, Math.round(waitMs / 1000))
+        log(`GitHub API rate-limited or transient error while polling PR #${prNumber} reviews; backing off ${sec}s...`)
+        if (Date.now() >= workflowDeadlineAt) {
+          throw new CliError(
+            `Timed out waiting for CodeRabbit review on Pull Request #${prNumber} (${prHtmlUrl}). Re-run 'eggy push' shortly.`
+          )
+        }
+        await sleep(Math.min(waitMs, Math.max(25, workflowDeadlineAt - Date.now())))
+        continue
+      }
 
       if (checkSnap.failures.length > 0) {
         const enrichedFailures = await enrichCheckFailuresWithAnnotations(checkSnap.failures)
@@ -1669,6 +2015,25 @@ export async function runPushWorkflow(
           outcome: 'checks-failed',
           failures: enrichedFailures,
           findings: reviewSnap.findings
+        }
+      }
+
+      if (reviewSnap.changesRequested) {
+        return { outcome: 'changes-requested', findings: reviewSnap.findings }
+      }
+
+      if (reviewSnap.codeRabbitSkippedReason) {
+        if (reviewSnap.findings.length > 0) {
+          return { outcome: 'changes-requested', findings: reviewSnap.findings }
+        }
+        const nonCrPending = checkSnap.pending.filter(
+          (name) => !name.toLowerCase().includes('coderabbit')
+        )
+        if (nonCrPending.length === 0) {
+          warnings.push(
+            `CodeRabbit did not complete a full review on PR #${prNumber}: ${reviewSnap.codeRabbitSkippedReason} (${prHtmlUrl})`
+          )
+          return { outcome: 'passed' }
         }
       }
 
@@ -1701,7 +2066,9 @@ export async function runPushWorkflow(
         doneWithoutCommentPolls = 0
       }
 
-      reviewPolls += 1
+      if (checkSnap.pending.length === 0) {
+        reviewPolls += 1
+      }
       if (
         !checkSnap.codeRabbitCheckSeen &&
         !reviewSnap.codeRabbitResponded &&
@@ -1717,13 +2084,15 @@ export async function runPushWorkflow(
       const now = Date.now()
       if (now - lastReviewHeartbeatAt >= 30_000) {
         const elapsedSec = Math.max(1, Math.round((now - reviewWaitStart) / 1000))
+        const pendingSuffix =
+          checkSnap.pending.length > 0 ? ` [pending checks: ${checkSnap.pending.join(', ')}]` : ''
         log(
-          `Still waiting for CodeRabbit review on Pull Request #${prNumber} (${elapsedSec}s elapsed)...`
+          `Still waiting for CodeRabbit review on Pull Request #${prNumber}${pendingSuffix} (${elapsedSec}s elapsed)...`
         )
         lastReviewHeartbeatAt = now
       }
 
-      if (now - reviewWaitStart >= waitTimeoutMs) {
+      if (now >= workflowDeadlineAt) {
         throw new CliError(
           `Timed out waiting for CodeRabbit review on Pull Request #${prNumber}. Check ${prHtmlUrl} and re-run 'eggy push'.`
         )
@@ -1857,10 +2226,13 @@ export async function runPushWorkflow(
       break
     }
 
-    // Concurrent auto-merge recovery: if Eggy GitHub App webhook squash-merged PR #prNumber milliseconds ago
-    const prStateRes = await client.request<{ merged?: unknown; merge_commit_sha?: unknown }>(
-      `${repoPath}/pulls/${prNumber}`
-    )
+    // Concurrent auto-merge recovery or async mergeable calculation
+    const prStateRes = await client.request<{
+      merged?: unknown
+      merge_commit_sha?: unknown
+      mergeable?: unknown
+      mergeable_state?: unknown
+    }>(`${repoPath}/pulls/${prNumber}`)
     if (prStateRes.ok && prStateRes.data?.merged === true) {
       mergedSha =
         typeof prStateRes.data.merge_commit_sha === 'string'
@@ -1869,14 +2241,54 @@ export async function runPushWorkflow(
       break
     }
 
-    // Organization peer-review handoff: when ruleset requires >= 1 human review approval and none exists yet, exit 0 cleanly as `ready-for-review`!
+    let mergeableState =
+      typeof prStateRes.data?.mergeable_state === 'string'
+        ? prStateRes.data.mergeable_state.toLowerCase()
+        : 'unknown'
+    let mergeableFlag =
+      typeof prStateRes.data?.mergeable === 'boolean' ? prStateRes.data.mergeable : null
+
+    if (mergeAttempt === 0 && mergeRes.status === 405 && (mergeableFlag === null || mergeableState === 'unknown')) {
+      log(`Waiting for GitHub to finish computing mergeability on Pull Request #${prNumber}...`)
+      const maxMergeablePolls = pollIntervalMs >= 1_000 ? 4 : 2
+      for (let mp = 0; mp < maxMergeablePolls; mp += 1) {
+        await sleep(Math.min(pollIntervalMs, 3_000))
+        const recheck = await client.request<{
+          merged?: unknown
+          merge_commit_sha?: unknown
+          mergeable?: unknown
+          mergeable_state?: unknown
+        }>(`${repoPath}/pulls/${prNumber}`)
+        if (recheck.ok && recheck.data?.merged === true) {
+          mergedSha =
+            typeof recheck.data.merge_commit_sha === 'string' ? recheck.data.merge_commit_sha : null
+          break
+        }
+        if (typeof recheck.data?.mergeable === 'boolean') {
+          mergeableFlag = recheck.data.mergeable
+          mergeableState =
+            typeof recheck.data.mergeable_state === 'string'
+              ? recheck.data.mergeable_state.toLowerCase()
+              : 'unknown'
+          break
+        }
+      }
+      if (mergedSha !== null) break
+      if (mergeableFlag === true && mergeableState === 'clean') {
+        continue
+      }
+    }
+
+    // Organization peer-review handoff: ONLY when PR is NOT dirty/conflicted and requires human review approval!
     const requiresPeerApproval =
-      /approving review|review is required|at least \d+ approving|required review/i.test(
+      mergeableState !== 'dirty' &&
+      (/approving review|review is required|at least \d+ approving|required review/i.test(
         mergeRes.errorMessage
       ) ||
-      (repoCfg.accountType === 'organization' &&
-        (mergeRes.status === 405 || mergeRes.status === 422) &&
-        (!hasPeerHumanApproval || /review/i.test(mergeRes.errorMessage)))
+        (repoCfg.accountType === 'organization' &&
+          (mergeRes.status === 405 || mergeRes.status === 422) &&
+          !hasPeerHumanApproval &&
+          mergeableState !== 'dirty'))
 
     // Before concluding peer-approval handoff or failure on 405/409, check if `origin/<targetBaseBranch>` advanced cleanly while CI/CodeRabbit ran!
     if (mergeAttempt === 0 && (mergeRes.status === 405 || mergeRes.status === 409)) {
@@ -2112,12 +2524,16 @@ export async function runPushWorkflow(
     const sigHint = /signature|verified/i.test(mergeRes.errorMessage)
       ? ' Ensure your primary email is verified in GitHub Settings -> Emails so GitHub signs the squash commit as Verified.'
       : ''
+    const dirtyHint =
+      mergeableState === 'dirty'
+        ? ` Pull Request has merge conflicts against '${targetBaseBranch}' — resolve them locally and run 'eggy push' again.`
+        : ''
     const driftHint =
-      !sigHint && (mergeRes.status === 405 || mergeRes.status === 409)
-        ? ` Base branch '${targetBaseBranch}' may have advanced or conflicted on GitHub — run 'eggy push' again to sync latest 'origin/${targetBaseBranch}' locally.`
+      !sigHint && !dirtyHint && (mergeRes.status === 405 || mergeRes.status === 409)
+        ? ` Base branch '${targetBaseBranch}' may have advanced or branch ruleset checks/approvals may be blocking — inspect ${prHtmlUrl}.`
         : ''
     throw new CliError(
-      `Failed to squash-merge Pull Request #${prNumber} into '${targetBaseBranch}' (${mergeRes.errorMessage}).${sigHint}${driftHint}`
+      `Failed to squash-merge Pull Request #${prNumber} into '${targetBaseBranch}' (${mergeRes.errorMessage}) — ${prHtmlUrl}.${sigHint}${dirtyHint}${driftHint}`
     )
   }
 
@@ -2142,14 +2558,17 @@ export async function runPushWorkflow(
       `Remote branch '${currentBranch}' could not be deleted via API (${delRemoteRes.errorMessage}).`
     )
   }
-  // Ensure bare/local test remotes also reflect the remote branch deletion if API mock didn't mutate bare repo directly
-  try {
-    exec('git', [...credArgs, 'push', 'origin', '--delete', currentBranch], {
-      cwd: repoRoot,
-      env: gitNetEnv
-    })
-  } catch {
-    // Expected 99% of the time on GitHub where REST DELETE above already removed the ref
+  const isRemoteNetworkUrl = /^https?:\/\/|^ssh:\/\/|@/i.test(committed.safeOriginUrl)
+  if (!isRemoteNetworkUrl || (!delRemoteRes.ok && delRemoteRes.status !== 404)) {
+    try {
+      exec('git', [...credArgs, 'push', 'origin', '--delete', '--', currentBranch], {
+        cwd: repoRoot,
+        env: gitNetEnv,
+        timeoutMs: gitNetworkTimeoutMs
+      })
+    } catch {
+      // Expected on GitHub where REST DELETE above already removed the ref
+    }
   }
 
   // Clean up any empty orphan `<branch>-<issueNumber>` branch created by older remote issue hooks
@@ -2220,38 +2639,75 @@ export async function runPushWorkflow(
   log(
     `Fetching latest refs, switching local repository to '${targetBaseBranch}', pulling latest 'origin/${targetBaseBranch}', and pruning merged branches...`
   )
-  exec('git', [...credArgs, 'fetch', '--all', '--prune'], {
-    cwd: repoRoot,
-    env: gitNetEnv,
-    timeoutMs: gitNetworkTimeoutMs
-  })
-
-  let hasLocalBaseBranch = false
+  let activeBranchOnSyncFailure = currentBranch
   try {
-    exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${targetBaseBranch}`], {
+    exec('git', [...credArgs, 'fetch', '--all', '--prune'], {
       cwd: repoRoot,
-      env: gitLocalEnv
+      env: gitNetEnv,
+      timeoutMs: gitNetworkTimeoutMs
     })
-    hasLocalBaseBranch = true
-  } catch {
-    hasLocalBaseBranch = false
-  }
 
-  if (hasLocalBaseBranch) {
-    exec('git', ['checkout', targetBaseBranch], { cwd: repoRoot, env: gitLocalEnv })
-  } else {
-    exec('git', ['checkout', '-b', targetBaseBranch, '--track', `origin/${targetBaseBranch}`], {
+    let hasLocalBaseBranch = false
+    try {
+      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${targetBaseBranch}`], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+      hasLocalBaseBranch = true
+    } catch {
+      hasLocalBaseBranch = false
+    }
+
+    if (hasLocalBaseBranch) {
+      exec('git', ['checkout', targetBaseBranch, '--'], { cwd: repoRoot, env: gitLocalEnv })
+    } else {
+      exec('git', ['checkout', '-b', targetBaseBranch, '--track', `origin/${targetBaseBranch}`], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+    }
+    activeBranchOnSyncFailure = targetBaseBranch
+
+    // Pull `origin/<targetBaseBranch>` (--ff-only) FIRST before deleting `<currentBranch>` so zero work can be lost if pull fails!
+    exec('git', [...credArgs, 'pull', '--ff-only', 'origin', targetBaseBranch], {
       cwd: repoRoot,
-      env: gitLocalEnv
+      env: gitNetEnv,
+      timeoutMs: gitNetworkTimeoutMs
     })
+  } catch (syncErr) {
+    warnings.push(
+      `PR #${prNumber} was squash-merged into '${targetBaseBranch}', but local post-merge checkout/pull could not complete (${formatGitExecError(syncErr)}). Run 'git fetch --prune origin' to sync manually.`
+    )
+    return {
+      status: 'merged',
+      repository: fullRepo,
+      featureBranch: currentBranch,
+      devBranch: targetBaseBranch,
+      commitCreated,
+      commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
+      firstCommitTitle,
+      headSha,
+      issue: matchedIssue,
+      issueAutoCreated,
+      pullRequest: {
+        number: prNumber,
+        nodeId: prNodeId,
+        title: prTitle,
+        htmlUrl: prHtmlUrl,
+        draft: false,
+        merged: true,
+        mergedSha
+      },
+      failedChecks: [],
+      reviewFindings: [],
+      deletedLocalBranches,
+      preservedLocalBranches,
+      checkedOutBranch: activeBranchOnSyncFailure,
+      warnings,
+      actor: identity
+    }
   }
-
-  // Pull `origin/<targetBaseBranch>` (--ff-only) FIRST before deleting `<currentBranch>` so zero work can be lost if pull fails!
-  exec('git', [...credArgs, 'pull', '--ff-only', 'origin', targetBaseBranch], {
-    cwd: repoRoot,
-    env: gitNetEnv,
-    timeoutMs: gitNetworkTimeoutMs
-  })
 
   const localRefsRaw = exec(
     'git',
@@ -2283,7 +2739,7 @@ export async function runPushWorkflow(
     if (branchName === currentBranch) {
       if (branchSha === headSha) {
         try {
-          exec('git', ['branch', '-D', branchName], { cwd: repoRoot, env: gitLocalEnv })
+          exec('git', ['branch', '-D', '--', branchName], { cwd: repoRoot, env: gitLocalEnv })
           deletedLocalBranches.push(branchName)
         } catch (err) {
           const reason = formatGitExecError(err)
@@ -2314,7 +2770,7 @@ export async function runPushWorkflow(
 
       if (ancestorOfRemoteBase) {
         try {
-          exec('git', ['branch', '-D', branchName], { cwd: repoRoot, env: gitLocalEnv })
+          exec('git', ['branch', '-D', '--', branchName], { cwd: repoRoot, env: gitLocalEnv })
           deletedLocalBranches.push(branchName)
           continue
         } catch (err) {

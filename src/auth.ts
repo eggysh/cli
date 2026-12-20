@@ -127,6 +127,20 @@ export function resolveGitHubToken(options?: {
 }): ResolvedAuth {
   const env = options?.env ?? process.env
   const hostname = resolveGhHostname(env.GITHUB_API_URL, env.GH_HOST)
+  const graphqlUrl = env.GITHUB_GRAPHQL_URL?.trim()
+  if (graphqlUrl) {
+    let gqlHost = ''
+    try {
+      gqlHost = new URL(graphqlUrl).hostname.toLowerCase()
+    } catch {
+      throw new CliError('GITHUB_GRAPHQL_URL is not a valid URL.')
+    }
+    const apiUrl = env.GITHUB_API_URL?.trim()
+    const expectedHost = apiUrl ? new URL(apiUrl).hostname.toLowerCase() : hostname === 'github.com' ? 'api.github.com' : hostname
+    if (gqlHost !== expectedHost && gqlHost !== hostname.toLowerCase()) {
+      throw new CliError(`GITHUB_GRAPHQL_URL host '${gqlHost}' must match GitHub host '${expectedHost}'.`)
+    }
+  }
   const readGhCliToken =
     options?.readGhCliToken ?? ((host: string) => defaultReadGhCliToken(host, env))
 

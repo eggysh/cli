@@ -212,6 +212,7 @@ import {
   runStatusWorkflow,
   runSyncWorkflow
 } from './commands/ops.js'
+import { runDepsWorkflow, type DepsSubaction } from './commands/deps.js'
 import { parseConventionalCommitHeader, runCommitWorkflow } from './commands/commit.js'
 import { loadRepoEggyPushConfig, runPushWorkflow } from './commands/push.js'
 import {
@@ -2792,15 +2793,23 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       if (positionals.length > 0) {
         const commitCwd = resolve(effectiveCommitCwd ?? process.cwd())
         const singlePos = positionals.length === 1 ? positionals[0]!.trim() : ''
+        const isConventionalMsg =
+          parseConventionalCommitHeader(singlePos) !== null ||
+          /^[A-Za-z][A-Za-z0-9-]{0,31}(?:\([^)]+\))?!?:\s+\S/.test(singlePos)
+        const looksLikeFilesystemPath =
+          !isConventionalMsg &&
+          !singlePos.includes(' ') &&
+          (singlePos.includes('/') ||
+            singlePos.includes('\\') ||
+            /\.[A-Za-z0-9]{1,8}$/.test(singlePos))
         const looksLikeCommitMessage =
           positionals.length === 1 &&
           explicitTitle === undefined &&
           explicitFileFlags.length === 0 &&
           Boolean(singlePos) &&
           !existsSync(resolve(commitCwd, singlePos)) &&
-          (parseConventionalCommitHeader(singlePos) !== null ||
-            /^[A-Za-z][A-Za-z0-9-]{0,31}(?:\([^)]+\))?!?:\s+\S/.test(singlePos) ||
-            singlePos.includes(' '))
+          !looksLikeFilesystemPath &&
+          (isConventionalMsg || singlePos.includes(' '))
 
         if (looksLikeCommitMessage) {
           explicitTitle = singlePos
@@ -2928,7 +2937,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       return 0
     }
 
-    if (argv[0] === 'push') {
+    if (argv[0] === 'push' || argv[0] === 'pr' || argv[0] === 'ship') {
       const rest = argv.slice(1)
       if (rest.includes('-h') || rest.includes('--help')) {
         stdout(PUSH_HELP.trimEnd())
@@ -3152,15 +3161,36 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           const directLink =
             check.detailsUrl ||
             (check.name.toLowerCase().includes('codeql')
-              ? `https://github.com/${stripControlChars(result.repository)}/security/code-scanning`
+              ? `https://github.com/${stripControlChars(result.repository)}/security/code-scanning?query=pr%3A${result.pullRequest.number}`
               : `${stripControlChars(result.pullRequest.htmlUrl)}/checks`)
           stderr(`    Link: ${stripControlChars(directLink)}`)
+          if (
+            check.category === 'CodeQL Security Analysis Failure' &&
+            check.detailsUrl
+          ) {
+            stderr(
+              `    Alerts: https://github.com/${stripControlChars(result.repository)}/security/code-scanning?query=pr%3A${result.pullRequest.number}`
+            )
+          }
           if (Array.isArray(check.annotations)) {
             for (const ann of check.annotations) {
               const loc = `${stripControlChars(ann.path)}${ann.line ? `:${ann.line}` : ''}`
               const titlePart = ann.title ? `${stripControlChars(ann.title)}: ` : ''
               stderr(`    ↳ ${loc} — ${titlePart}${stripControlChars(ann.message)}`)
             }
+          }
+        }
+        if (result.reviewFindings.length > 0) {
+          stderr('')
+          stderr('Also reported by CodeRabbit / PR review:')
+          for (const finding of result.reviewFindings) {
+            const loc = finding.path
+              ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
+              : 'PR Review'
+            stderr(
+              `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
+            )
+            stderr(`    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`)
           }
         }
         stderr('')
@@ -3174,16 +3204,23 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         stderr(
           `✖ CodeRabbit / PR review requested fixes on Pull Request #${result.pullRequest.number} (${stripControlChars(result.pullRequest.htmlUrl)}):`
         )
-        for (const finding of result.reviewFindings) {
-          const loc = finding.path
-            ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
-            : 'PR Review'
+        if (result.reviewFindings.length === 0) {
           stderr(
-            `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
+            `  • [PR Review] Changes requested on Pull Request #${result.pullRequest.number} (no detailed comment body).`
           )
-          stderr(
-            `    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`
-          )
+          stderr(`    Link: ${stripControlChars(result.pullRequest.htmlUrl)}`)
+        } else {
+          for (const finding of result.reviewFindings) {
+            const loc = finding.path
+              ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
+              : 'PR Review'
+            stderr(
+              `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
+            )
+            stderr(
+              `    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`
+            )
+          }
         }
         stderr('')
         stderr(`Pull Request Review: ${stripControlChars(result.pullRequest.htmlUrl)}`)
@@ -4572,10 +4609,134 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             : 'unlocked'
         }`
       )
+      if (result.parkedDepsPrCount > 0) {
+        stdout(
+          `Deps Pool    : ${result.parkedDepsPrCount} parked Draft PR(s) — run 'eggy deps' to review & promote`
+        )
+      }
       stdout(
         `Next Release : ${stripControlChars(result.nextCalculatedTag)} (latest: ${stripControlChars(result.latestTag || 'none')}, bump: ${stripControlChars(result.bumpType)}, ${result.commitsSinceLatestTag} commit(s))`
       )
       stdout(`Next Step    : ${stripControlChars(result.nextRecommendedCommand)}`)
+      return 0
+    }
+
+    if (argv[0] === 'deps' || argv[0] === 'dependabot') {
+      const rest = argv.slice(1)
+      if (rest.includes('-h') || rest.includes('--help')) {
+        stdout(getTopicHelp('deps'))
+        return 0
+      }
+      let parsed: ReturnType<typeof parseArgs>
+      try {
+        parsed = parseArgs({
+          args: rest,
+          allowPositionals: true,
+          strict: true,
+          options: {
+            all: { type: 'boolean' },
+            pool: { type: 'boolean' },
+            'no-wait': { type: 'boolean' },
+            'dry-run': { type: 'boolean' },
+            repo: { type: 'string' },
+            'dev-branch': { type: 'string' },
+            'timeout-ms': { type: 'string' },
+            json: { type: 'boolean' },
+            help: { type: 'boolean', short: 'h' }
+          }
+        })
+      } catch (err) {
+        throw new CliError(err instanceof Error ? err.message : String(err))
+      }
+
+      let subaction: DepsSubaction = 'status'
+      const prNumbers: number[] = []
+      let explicitAction = false
+      for (const pos of parsed.positionals) {
+        const clean = pos.trim().toLowerCase()
+        if (clean === 'status' || clean === 'list') {
+          subaction = 'status'
+          explicitAction = true
+        } else if (clean === 'init-pool' || clean === 'init') {
+          subaction = 'init-pool'
+          explicitAction = true
+        } else if (clean === 'rebase') {
+          subaction = 'rebase'
+          explicitAction = true
+        } else if (clean === 'promote' || clean === 'merge') {
+          subaction = 'promote'
+          explicitAction = true
+        } else if (/^\d+$/.test(clean)) {
+          const n = Number.parseInt(clean, 10)
+          if (!Number.isSafeInteger(n) || n < 1) {
+            throw new CliError(`Invalid PR number '${pos}'.`)
+          }
+          prNumbers.push(n)
+          if (!explicitAction && subaction === 'status') subaction = 'promote'
+        } else {
+          throw new CliError(
+            `Unknown 'eggy ${argv[0]}' argument '${stripControlChars(pos)}'. Expected status, rebase, promote, or a PR number.`
+          )
+        }
+      }
+      if (parsed.values.all && !explicitAction && subaction === 'status') {
+        subaction = 'promote'
+      }
+
+      const result = await runDepsWorkflow({
+        action: subaction,
+        prNumbers,
+        all: Boolean(parsed.values.all),
+        pool: Boolean(parsed.values.pool),
+        dryRun: Boolean(parsed.values['dry-run']),
+        noWait: Boolean(parsed.values['no-wait']),
+        cwd: io?.cwd,
+        repo: parsed.values.repo as string | undefined,
+        devBranch: parsed.values['dev-branch'] as string | undefined,
+        timeoutMs: parsed.values['timeout-ms'] as string | undefined,
+        env,
+        exec: io?.exec,
+        readGhCliToken: io?.readGhCliToken,
+        log: parsed.values.json ? () => {} : (line) => stderr(`→ ${line}`)
+      })
+
+      if (parsed.values.json) {
+        stdout(JSON.stringify(result, null, 2))
+        return 0
+      }
+
+      stdout(
+        `📦 Eggy Deps Pool — ${stripControlChars(result.repository)} (${stripControlChars(result.devBranch)})`
+      )
+      if (result.poolBranchStatus) {
+        const ps = result.poolBranchStatus
+        stdout(
+          `  Pool Branch  : ${stripControlChars(ps.branch)} (${ps.exists ? `+${ps.aheadOfDev} ahead / -${ps.behindDev} behind ${stripControlChars(result.devBranch)}` : 'not initialized'}${ps.issueNumber ? `, Issue #${ps.issueNumber}` : ''})`
+        )
+      }
+      if (result.prs.length === 0) {
+        stdout('  No open trusted dependency bot PRs found.')
+      } else {
+        for (const pr of result.prs) {
+          const flags = [
+            pr.draft ? 'draft' : 'ready',
+            pr.needsRetarget ? `base:${pr.baseRef} [NEEDS RETARGET -> ${result.devBranch}]` : `base:${pr.baseRef}`,
+            `checks:${pr.checkSummary}`
+          ].join(', ')
+          stdout(`  #${pr.number} ${stripControlChars(pr.title)} (${flags})`)
+        }
+      }
+      if (result.processed.length > 0) {
+        stdout('')
+        for (const item of result.processed) {
+          stdout(
+            `  ✓ #${item.number} [${item.action}] ${stripControlChars(item.title)}${item.mergedSha ? ` -> ${item.mergedSha.slice(0, 7)}` : ''}`
+          )
+        }
+      } else if (subaction === 'status') {
+        stdout('')
+        stdout("  Run 'eggy deps promote <pr>' or 'eggy deps promote --all' to promote & merge.")
+      }
       return 0
     }
 

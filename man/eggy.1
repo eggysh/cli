@@ -275,6 +275,9 @@ Display current branch, linked Issue, ahead/behind counts vs \fBdev\fR, remote \
 .B eggy sync \fR[\fB\-\-no\-carry\fR] [\fB\-\-json\fR]
 Fetch and prune remotes/tags, fast-forward local \fBmain\fR and \fBdev\fR, prune merged local branches, and preserve uncommitted work.
 .TP
+.B eggy deps \fR[\fIstatus|init-pool|rebase|promote\fR] [\fI<pr-number>\fR] [\fB\-\-all\fR] [\fB\-\-pool\fR] [\fB\-\-dry\-run\fR] [\fB\-\-json\fR]
+List, initialize (\fBchore/dependabot\fR), retarget (\fBmain\fR \(-> \fBdev\fR), rebase, and promote trusted dependency bot PRs (\fBdependabot[bot]\fR) onto \fBdev\fR (alias: \fBeggy dependabot\fR).
+.TP
 .B eggy rollback \fR[\fIvX.Y.Z\fR]
 Prepare an immutable, signed monotonic patch revert branch (\fBfix/rollback\-<tag>\fR) and linked Issue without force-pushing or deleting tags.
 .TP
