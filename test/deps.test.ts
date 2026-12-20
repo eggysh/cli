@@ -433,11 +433,14 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
 
   let poolExists = false
   let poolIssueNum = 0
+  let nextPoolIssueNum = 101
   let createdIssueBody = ''
   let createdIssueLabels: unknown[] = []
   let createdIssueAssignees: unknown[] = []
   let linkedIssueNodeId = ''
   const createdRepoLabels: string[] = []
+  const priorityFieldUpdates: Array<Record<string, unknown>> = []
+  const closedIssues: Array<{ number: number; state?: unknown; state_reason?: unknown }> = []
   const events: string[] = []
   const openPoolPrs: Array<Record<string, unknown>> = [
     {
@@ -461,6 +464,31 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
 
     if (path === '/graphql' && req.method === 'POST') {
       const gqlQuery = String(body.query || '')
+      if (gqlQuery.includes('issueFields')) {
+        return send(200, {
+          data: {
+            organization: {
+              issueFields: {
+                nodes: [
+                  {
+                    id: 'IFSS_priority',
+                    name: 'Priority',
+                    options: [
+                      { id: 'IFSSO_high', name: 'High' },
+                      { id: 'IFSSO_low', name: 'Low' }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        })
+      }
+      if (gqlQuery.includes('setIssueFieldValue')) {
+        const input = (body.variables as { input?: Record<string, unknown> } | undefined)?.input
+        if (input) priorityFieldUpdates.push(input)
+        return send(200, { data: { setIssueFieldValue: { issue: { id: 'I_pool_101' } } } })
+      }
       if (gqlQuery.includes('repository(owner:')) {
         return send(200, { data: { repository: { id: 'R_demo' } } })
       }
@@ -505,16 +533,32 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
     if (path.startsWith('/repos/mnrendra/demo/compare/dev...chore/dependabot')) {
       return send(200, { ahead_by: 3, behind_by: 0 })
     }
-    if (path.startsWith('/repos/mnrendra/demo/issues?state=open')) {
-      return send(200, poolIssueNum ? [{ number: poolIssueNum, title: 'chore: dependabot' }] : [])
+    if (path === '/repos/mnrendra/demo/issues' && req.method === 'GET') {
+      return send(
+        200,
+        poolIssueNum ? [{ number: poolIssueNum, node_id: `I_pool_${poolIssueNum}`, title: 'chore: dependabot' }] : []
+      )
     }
     if (path === '/repos/mnrendra/demo/issues' && req.method === 'POST') {
-      poolIssueNum = 101
+      poolIssueNum = nextPoolIssueNum
+      nextPoolIssueNum += 1
       createdIssueBody = String(body.body || '')
       createdIssueLabels = Array.isArray(body.labels) ? body.labels : []
       createdIssueAssignees = Array.isArray(body.assignees) ? body.assignees : []
-      events.push(`create-issue:${String(body.title)}`)
-      return send(201, { number: 101, node_id: 'I_pool_101', title: body.title })
+      events.push(`create-issue:${poolIssueNum}:${String(body.title)}`)
+      return send(201, { number: poolIssueNum, node_id: `I_pool_${poolIssueNum}`, title: body.title })
+    }
+    if (path.match(/^\/repos\/mnrendra\/demo\/issues\/\d+$/) && req.method === 'PATCH') {
+      const num = Number(path.split('/').pop())
+      closedIssues.push({
+        number: num,
+        state: body.state,
+        state_reason: body.state_reason
+      })
+      if (body.state === 'closed' && num === poolIssueNum) {
+        poolIssueNum = 0
+      }
+      return send(200, { number: num, state: body.state })
     }
     if (path.match(/^\/repos\/mnrendra\/demo\/issues\/\d+\/comments$/) && req.method === 'POST') {
       events.push(`comment:${String(body.body)}`)
@@ -575,9 +619,14 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
     assert.equal(initCode, 0)
     assert.equal(events.includes('create-linked:chore/dependabot:I_pool_101'), true)
     assert.equal(linkedIssueNodeId, 'I_pool_101')
-    assert.deepEqual(createdRepoLabels, ['dependencies', 'do-not-close', 'priority: low'])
-    assert.deepEqual(createdIssueLabels, ['dependencies', 'do-not-close', 'priority: low'])
+    assert.deepEqual(createdRepoLabels, ['dependencies', 'do-not-close'])
+    assert.deepEqual(createdIssueLabels, ['dependencies', 'do-not-close'])
     assert.deepEqual(createdIssueAssignees, ['mnrendra'])
+    assert.equal(priorityFieldUpdates.length >= 1, true)
+    assert.deepEqual(priorityFieldUpdates[0], {
+      issueId: 'I_pool_101',
+      issueFields: [{ fieldId: 'IFSS_priority', singleSelectOptionId: 'IFSSO_low' }]
+    })
     assert.match(
       createdIssueBody,
       /\[`chore\/dependabot`\]\(https:\/\/github\.com\/mnrendra\/demo\/tree\/chore\/dependabot\)/
@@ -597,8 +646,10 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
       /\[`chore: dependabot`\]\(https:\/\/github\.com\/mnrendra\/demo\/compare\/dev\.\.\.chore\/dependabot\)/
     )
     assert.match(createdIssueBody, /> \[!IMPORTANT\]/)
+    assert.match(createdIssueBody, /automatically closed/)
+    assert.doesNotMatch(createdIssueBody, /permanently/i)
     assert.match(createdIssueBody, /<!-- eggy-existing-branch: chore\/dependabot -->/)
-    assert.equal(events.includes('create-issue:chore: dependabot'), true)
+    assert.equal(events.includes('create-issue:101:chore: dependabot'), true)
 
     const promoErr: string[] = []
     const promoCode = await runCli(
@@ -612,6 +663,8 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
     assert.equal(promoCode, 0, promoErr.join('\n'))
     assert.equal(events.includes('open-pr:chore: dependabot:chore/dependabot->dev'), true)
     assert.equal(events.includes('squash-merge:88:squash'), true)
+    assert.deepEqual(closedIssues, [{ number: 101, state: 'closed', state_reason: 'completed' }])
+    assert.equal(events.includes('create-issue:102:chore: dependabot'), true)
     assert.equal(events.includes('reset-ref:true'), true)
     assert.equal(events.includes('comment:@dependabot rebase'), true)
   } finally {

@@ -30,6 +30,7 @@ import {
   GITHUB_ACTIONS_INTEGRATION_ID,
   resolveEnvironmentBypassAppIds,
   resolveKnownEggyAppId,
+  setIssuePriorityField,
   type AuthenticatedIdentity,
   type CreatedIssue,
   type GitHubAppInstallResult,
@@ -3670,6 +3671,10 @@ export async function runFullCreateWorkflow(
                 ...(identity?.login ? { assignees: [identity.login] } : {})
               }
             )
+            await setIssuePriorityField(client, {
+              owner: canonicalOwner,
+              issueNodeId: poolIssue.nodeId
+            }).catch(() => false)
             await client
               .createLinkedBranch!({
                 owner: canonicalOwner,
@@ -4178,6 +4183,10 @@ export async function runFullCreateWorkflow(
                 ...(identity?.login ? { assignees: [identity.login] } : {})
               }
             )
+            await setIssuePriorityField(client, {
+              owner: canonicalOwner,
+              issueNodeId: poolIssue.nodeId
+            }).catch(() => false)
             await client
               .createLinkedBranch!({
                 owner: canonicalOwner,
@@ -4324,6 +4333,10 @@ export async function runFullCreateWorkflow(
               ...(identity?.login ? { assignees: [identity.login] } : {})
             }
           )
+          await setIssuePriorityField(client, {
+            owner: canonicalOwner,
+            issueNodeId: poolIssue.nodeId
+          }).catch(() => false)
           await client
             .createLinkedBranch!({
               owner: canonicalOwner,

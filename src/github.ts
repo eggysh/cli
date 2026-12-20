@@ -17,6 +17,8 @@ export interface DependabotPoolLabelSpec {
   description: string
 }
 
+export const DEFAULT_DEPENDABOT_POOL_PRIORITY = 'Low' as const
+
 export const DEFAULT_DEPENDABOT_POOL_LABEL_SPECS: readonly DependabotPoolLabelSpec[] = [
   {
     name: 'dependencies',
@@ -26,12 +28,7 @@ export const DEFAULT_DEPENDABOT_POOL_LABEL_SPECS: readonly DependabotPoolLabelSp
   {
     name: 'do-not-close',
     color: 'b60205',
-    description: 'Permanent tracking issue — do not close'
-  },
-  {
-    name: 'priority: low',
-    color: '0e8a16',
-    description: 'Low priority — routine background maintenance'
+    description: 'Managed automatically by Eggy lifecycle — do not close manually'
   }
 ] as const
 
@@ -69,10 +66,88 @@ export function buildDependabotPoolIssueBody(options: {
     `- Promote pooled updates into [\`${devBranch}\`](${devTreeUrl}) via [\`eggy deps promote\`](${depsPromoteDocsUrl}) (or [\`eggy dependabot promote\`](${dependabotPromoteDocsUrl})) or a manual PR titled [\`${issueTitle}\`](${compareUrl}) referencing this issue.`,
     '',
     '> [!IMPORTANT]',
-    `> **Do not close this issue.** Eggy keeps this tracking issue open permanently to anchor the 1:1 linked bot-only [\`${poolBranch}\`](${poolTreeUrl}) pool branch.`,
+    `> **Do not close this issue manually.** This issue is automatically closed and [\`${poolBranch}\`](${poolTreeUrl}) is automatically deleted once pooled updates are squash-merged into [\`${devBranch}\`](${devTreeUrl}) — then Eggy automatically creates a fresh \`${issueTitle}\` issue and linked [\`${poolBranch}\`](${poolTreeUrl}) branch from [\`${devBranch}\`](${devTreeUrl}) for the next cycle.`,
     '',
     `<!-- eggy-existing-branch: ${poolBranch} -->`
   ].join('\n')
+}
+
+export async function setIssuePriorityField(
+  client: Pick<GitHubClient, 'graphql'>,
+  options: {
+    owner: string
+    issueNodeId?: string | null
+    priorityName?: string
+  }
+): Promise<boolean> {
+  if (!client.graphql || !options.owner || !options.issueNodeId) {
+    return false
+  }
+  const targetPriority = (options.priorityName || DEFAULT_DEPENDABOT_POOL_PRIORITY)
+    .trim()
+    .toLowerCase()
+  try {
+    const fieldRes = await client.graphql<{
+      organization?: {
+        issueFields?: {
+          nodes?: Array<{
+            id?: unknown
+            name?: unknown
+            options?: Array<{ id?: unknown; name?: unknown }>
+          }>
+        }
+      }
+    }>(
+      `query($org: String!) {
+        organization(login: $org) {
+          issueFields(first: 20) {
+            nodes {
+              ... on IssueFieldSingleSelect {
+                id
+                name
+                options { id name }
+              }
+            }
+          }
+        }
+      }`,
+      { org: options.owner }
+    )
+    const nodes = fieldRes?.data?.organization?.issueFields?.nodes ?? []
+    const priorityField = nodes.find(
+      (n) => typeof n?.name === 'string' && n.name.trim().toLowerCase() === 'priority'
+    )
+    const priorityOption = priorityField?.options?.find(
+      (o) => typeof o?.name === 'string' && o.name.trim().toLowerCase() === targetPriority
+    )
+    if (
+      typeof priorityField?.id !== 'string' ||
+      typeof priorityOption?.id !== 'string'
+    ) {
+      return false
+    }
+    await client.graphql(
+      `mutation($input: SetIssueFieldValueInput!) {
+        setIssueFieldValue(input: $input) {
+          issue { id }
+        }
+      }`,
+      {
+        input: {
+          issueId: options.issueNodeId,
+          issueFields: [
+            {
+              fieldId: priorityField.id,
+              singleSelectOptionId: priorityOption.id
+            }
+          ]
+        }
+      }
+    )
+    return true
+  } catch {
+    return false
+  }
 }
 
 export async function ensureDependabotPoolLabels(

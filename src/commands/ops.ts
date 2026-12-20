@@ -35,6 +35,7 @@ import {
   resolveEnvironmentBypassAppIds,
   resolveEnvironmentEggyAppId,
   resolveKnownEggyAppId,
+  setIssuePriorityField,
   type AuthenticatedIdentity,
   type CreatedIssue,
   type GovernanceAccountMode
@@ -456,6 +457,10 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
           }
         )
         poolIssueNodeId = createdIssue.nodeId
+        await setIssuePriorityField(client, {
+          owner: parsedRemote.owner,
+          issueNodeId: poolIssueNodeId
+        }).catch(() => false)
       }
 
       const poolRef = await client.request(`${repoPath}/git/ref/heads/${encodeRefPath('chore/dependabot')}`)

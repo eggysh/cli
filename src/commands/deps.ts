@@ -12,7 +12,8 @@ import {
   ensureDependabotPoolLabels,
   parseTimeoutMs,
   resolveEnvironmentBypassAppIds,
-  resolveEnvironmentEggyAppId
+  resolveEnvironmentEggyAppId,
+  setIssuePriorityField
 } from '../github.js'
 import {
   isTrustedBotPrItem,
@@ -565,9 +566,16 @@ async function findOrCreatePoolIssueRecord(options: {
   if (!created.ok || typeof created.data?.number !== 'number') {
     throw new CliError(`Failed to create '${POOL_ISSUE_TITLE}' Issue (${created.errorMessage}).`)
   }
+  const nodeId = typeof created.data.node_id === 'string' ? created.data.node_id : ''
+  if (owner && nodeId) {
+    await setIssuePriorityField(client, {
+      owner,
+      issueNodeId: nodeId
+    }).catch(() => false)
+  }
   return {
     number: created.data.number,
-    nodeId: typeof created.data.node_id === 'string' ? created.data.node_id : ''
+    nodeId
   }
 }
 
@@ -616,10 +624,13 @@ async function inspectPoolBranchStatus(options: {
 async function resetOrRecreatePoolBranchRemote(options: {
   client: ReturnType<typeof createGitHubClient>
   repoPath: string
+  owner: string
+  repo: string
+  devBranch: string
   poolBranch: string
   newDevSha: string
 }): Promise<void> {
-  const { client, repoPath, poolBranch, newDevSha } = options
+  const { client, repoPath, owner, repo, devBranch, poolBranch, newDevSha } = options
   const openRes = await client.request<
     Array<{ number?: unknown; user?: { login?: unknown; type?: unknown } | null }>
   >(`${repoPath}/pulls?state=open&base=${encodeURIComponent(poolBranch)}&per_page=100`)
@@ -629,41 +640,77 @@ async function resetOrRecreatePoolBranchRemote(options: {
     await client
       .request(`${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`, { method: 'DELETE' })
       .catch(() => undefined)
-    const createRes = await client.request(`${repoPath}/git/refs`, {
-      method: 'POST',
-      body: { ref: `refs/heads/${poolBranch}`, sha: newDevSha }
+    const freshIssue = await findOrCreatePoolIssueRecord({
+      client,
+      repoPath,
+      owner,
+      repo,
+      devBranch,
+      poolBranch,
+      createIfMissing: true
     })
-    if (!createRes.ok) {
-      await client
-        .request(`${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`, {
-          method: 'PATCH',
-          body: { sha: newDevSha, force: true }
-        })
-        .catch(() => undefined)
+    let linkedCreated = false
+    if (freshIssue?.nodeId && client.createLinkedBranch && client.graphql) {
+      try {
+        const repoInfo = await client.request<{ node_id?: unknown }>(repoPath)
+        const repoNodeId =
+          repoInfo.ok && typeof repoInfo.data?.node_id === 'string' ? repoInfo.data.node_id : ''
+        if (repoNodeId) {
+          await client.createLinkedBranch({
+            owner,
+            repo,
+            repositoryNodeId: repoNodeId,
+            issueNodeId: freshIssue.nodeId,
+            baseSha: newDevSha,
+            branchName: poolBranch
+          })
+          linkedCreated = true
+        }
+      } catch {
+        linkedCreated = false
+      }
     }
-  } else {
-    await client.request(`${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`, {
-      method: 'PATCH',
-      body: { sha: newDevSha, force: true }
-    })
-    for (const item of openPrs) {
-      if (
-        typeof item?.number === 'number' &&
-        item.user?.type === 'Bot' &&
-        String(item.user.login || '').toLowerCase() === 'dependabot[bot]'
-      ) {
+    if (!linkedCreated) {
+      const createRes = await client.request(`${repoPath}/git/refs`, {
+        method: 'POST',
+        body: { ref: `refs/heads/${poolBranch}`, sha: newDevSha }
+      })
+      if (!createRes.ok) {
         await client
-          .request(`${repoPath}/issues/${item.number}/comments`, {
-            method: 'POST',
-            body: { body: '@dependabot rebase' }
+          .request(`${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`, {
+            method: 'PATCH',
+            body: { sha: newDevSha, force: true }
           })
           .catch(() => undefined)
       }
     }
+    return
   }
-  await findOrCreatePoolIssue({
+
+  await client.request(`${repoPath}/git/refs/heads/${encodeRefPath(poolBranch)}`, {
+    method: 'PATCH',
+    body: { sha: newDevSha, force: true }
+  })
+  for (const item of openPrs) {
+    if (
+      typeof item?.number === 'number' &&
+      item.user?.type === 'Bot' &&
+      String(item.user.login || '').toLowerCase() === 'dependabot[bot]'
+    ) {
+      await client
+        .request(`${repoPath}/issues/${item.number}/comments`, {
+          method: 'POST',
+          body: { body: '@dependabot rebase' }
+        })
+        .catch(() => undefined)
+    }
+  }
+  await findOrCreatePoolIssueRecord({
     client,
     repoPath,
+    owner,
+    repo,
+    devBranch,
     poolBranch,
     createIfMissing: true
   })
@@ -1104,6 +1151,14 @@ export async function runDepsWorkflow(
     }
 
     const mergedSha = typeof mergeRes.data?.sha === 'string' ? mergeRes.data.sha : null
+    if (issueNumber) {
+      await client
+        .request(`${repoPath}/issues/${issueNumber}`, {
+          method: 'PATCH',
+          body: { state: 'closed', state_reason: 'completed' }
+        })
+        .catch(() => undefined)
+    }
     const newDevShaRes = await client.request<{ object?: { sha?: unknown } }>(
       `${repoPath}/git/ref/heads/${encodeRefPath(cfg.devBranch)}`
     )
@@ -1116,6 +1171,9 @@ export async function runDepsWorkflow(
       await resetOrRecreatePoolBranchRemote({
         client,
         repoPath,
+        owner,
+        repo,
+        devBranch: cfg.devBranch,
         poolBranch,
         newDevSha: nextDevSha
       })

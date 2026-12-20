@@ -69,7 +69,6 @@ export type DependabotPoolMode = (typeof DEPENDABOT_POOL_MODES)[number]
 export const DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS = [
   'dependencies',
   'do-not-close',
-  'priority: low',
 ] as const
 export type DependabotPoolIssueLabel =
   (typeof DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS)[number]
