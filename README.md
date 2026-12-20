@@ -33,14 +33,21 @@ Running `eggy create` executes the complete security-first setup automatically:
 5. **Branch Topology & GitHub Branch Rulesets:** Creates `dev` (or a custom integration branch such as `development`) on GitHub from the main branch (`main` / `master`) and applies active **GitHub Branch Rulesets**:
    - **Mandatory Signed Commits (`required_signatures`)** on `main` (or `master`), `dev`, `hotfix`, and `release`.
    - **`main` (or custom main branch):** Accepts **Merge Commits only** (`allowed_merge_methods: ["merge"]` — Squash & Rebase disabled).
-   - **`dev`, `hotfix`, & `release`:** Accept **Squash & Merge only** (`allowed_merge_methods: ["squash"]` — Merge Commit & Rebase disabled for feature/fix PRs, while allowing Eggy post-release fast-forward / signed merge sync so `dev` preserves 100% of `main` commit hashes).
+   - **`dev`, `hotfix`, `release`, & `chore/dependabot`:** Accept **Squash & Merge only** (`allowed_merge_methods: ["squash"]` — Merge Commit & Rebase disabled for feature/fix PRs, while allowing Eggy post-release fast-forward / signed merge sync so `dev` preserves 100% of `main` commit hashes, and isolating verified dependency bot bumps in the 6th Ruleset `Eggy dependabot Pool Protection`).
    - **Personal vs Organization Review Preset:** `0` required human approvals on `personal` (with `required_review_thread_resolution: true` when CodeRabbit is enabled so unresolved review threads block merging without self-approval deadlock), or strict 2-member review (`1` author + `1` distinct reviewer with `require_last_push_approval` + `CODEOWNERS`) on `organization`.
 6. **Automatic GitHub Apps Installation:** Immediately after repository and branch security are active, inspects `/user/installations` and automatically attaches:
    - [**Eggy**](https://github.com/apps/eggysh) (`--eggy eggysh`, default)
    - [**CodeRabbit**](https://github.com/apps/coderabbitai) (`--reviewer coderabbit --reviewer-plan free`, default Free plan)
    - [**Codecov**](https://github.com/apps/codecov) (`--tester codecov --tester-plan free`, default Free plan with tokenless OIDC)
    - Optional [**Mergify**](https://github.com/apps/mergify) (`--merger mergify --merger-plan free`)
-7. **Initial Feature & Complete Ecosystem Scaffolding:** Creates Issue **`feat: init feat`**, creates & links branch **`feat/init-feat`** from `dev`, runs `git init` + `git fetch --all --prune`, checks out `<main-branch>` → `dev` → `feat/init-feat`, enables `.githooks/pre-commit`, and populates all Eggy scaffolding files (`.gitignore`, `.editorconfig`, `.gitattributes`, `LICENSE`, `.coderabbit.yaml`, `codecov.yml`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `SUPPORT.md`, `.github/CODEOWNERS`, `.github/ISSUE_TEMPLATE.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/copilot-instructions.md`, `.github/dependabot.yml`, `.github/eggy.json`, `.github/eggy-token-policy.json`, and `.github/workflows/{ci,issue,pr,release}.yml`).
+7. **Initial Feature, Dependabot Pool, & Complete Ecosystem Scaffolding:** Creates Issue **`feat: init feat`**, creates & links branch **`feat/init-feat`** from `dev`, automatically provisions Day-0 Issue **`chore: dependabot`** + linked bot-only branch **`chore/dependabot`** (in Eggy App mode) + 6th Ruleset **`Eggy dependabot Pool Protection`**, runs `git init` + `git fetch --all --prune`, checks out `<main-branch>` → `dev` → `feat/init-feat`, enables `.githooks/pre-commit`, and populates all Eggy scaffolding files (`.gitignore`, `.editorconfig`, `.gitattributes`, `LICENSE`, `.coderabbit.yaml`, `codecov.yml`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `SUPPORT.md`, `.github/CODEOWNERS`, `.github/ISSUE_TEMPLATE.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/copilot-instructions.md`, `.github/dependabot.yml`, `.github/eggy.json`, `.github/eggy-token-policy.json`, and `.github/workflows/{ci,issue,pr,release}.yml`).
+
+### Dependabot Pool Management (`eggy deps` / `eggy dependabot`)
+
+- `eggy deps status` — Inspect open Dependabot/Renovate/StepSecurity PRs and `chore/dependabot` alignment with `dev`.
+- `eggy deps init-pool` — Idempotently create/sync Issue `chore: dependabot`, linked branch `chore/dependabot`, and `Eggy dependabot Pool Protection`.
+- `eggy deps rebase` — Rebase open dependency bot PRs cleanly against the latest pool base.
+- `eggy deps promote [--pool | --all | <pr-number...>]` — Promote pooled updates from `chore/dependabot` (or Virtual Draft Pool) into `dev` via GitHub-signed Squash Merge and automatically reset/re-sync `chore/dependabot`.
 
 ### Governed Task Provisioning (`eggy task [commit-convention] "<task-title>"`)
 
