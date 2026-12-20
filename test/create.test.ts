@@ -362,7 +362,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     )
     assert.match(
       readFileSync(join(rootActions, 'eggy/PRODUCTION_READINESS.md'), 'utf8'),
-      /updates targeting `development` active\./
+      /updates with a 7-day supply-chain cooldown targeting `development` active\./
     )
     const parsedEggyJson = JSON.parse(
       readFileSync(join(rootActions, '.github/eggy.json'), 'utf8')
@@ -415,9 +415,21 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       /target-branch: "chore\/dependabot"/
     )
     assert.match(
-      readFileSync(join(rootApp, 'eggy/PRODUCTION_READINESS.md'), 'utf8'),
-      /updates targeting `chore\/dependabot` active\./
+      readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
+      /cooldown:\n\s+default-days: 7/
     )
+    assert.match(
+      readFileSync(join(rootApp, 'eggy/PRODUCTION_READINESS.md'), 'utf8'),
+      /updates with a 7-day supply-chain cooldown targeting `chore\/dependabot` active\./
+    )
+    const appEggyJson = JSON.parse(
+      readFileSync(join(rootApp, '.github/eggy.json'), 'utf8')
+    ) as { dependabotPromote?: { mode?: string; schedule?: string; day?: string } }
+    assert.deepEqual(appEggyJson.dependabotPromote, {
+      mode: 'rolling-pr',
+      schedule: 'weekly',
+      day: 'wednesday'
+    })
   } finally {
     rmSync(rootActions, { recursive: true, force: true })
     rmSync(rootApp, { recursive: true, force: true })

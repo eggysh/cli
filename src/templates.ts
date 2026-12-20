@@ -657,7 +657,7 @@ This document defines the **immutable, zero-exception GitHub Supply-Chain, Repos
 3. **Zero Workflow Script Injection:**
    - Never interpolate untrusted GitHub event expressions (\`github.event.issue.title\`, \`github.event.issue.body\`, \`github.event.pull_request.title\`, \`github.event.pull_request.body\`, \`github.event.comment.body\`, \`github.head_ref\`) directly inside \`run:\` shell scripts. Pass values exclusively through \`env:\` variables or verified Node 24 actions.
 4. **Automated SAST (\`CodeQL\`), Dependency Review, & Dependabot:**
-   - Keep \`.github/workflows/codeql.yml\` (CodeQL static analysis), PR \`dependency-review\` in \`.github/workflows/ci.yml\`, and weekly \`.github/dependabot.yml\` updates targeting \`${dependabotTarget}\` active.
+   - Keep \`.github/workflows/codeql.yml\` (CodeQL static analysis), PR \`dependency-review\` in \`.github/workflows/ci.yml\`, and weekly \`.github/dependabot.yml\` updates with a 7-day supply-chain cooldown targeting \`${dependabotTarget}\` active.
 5. **Repository Governance & Signed GitOps Discipline:**
    - Protect critical paths via \`.github/CODEOWNERS\`, maintain private vulnerability reporting instructions in \`SECURITY.md\`, enforce signed commits + branch/tag rulesets across \`${options.devBranch}\` and \`${options.mainBranch}\`, and run \`.githooks/pre-commit\` locally (\`git config core.hooksPath .githooks\`).
 
@@ -1677,6 +1677,8 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    cooldown:
+      default-days: 7
     groups:
       codeql-action:
         patterns:
@@ -1698,6 +1700,8 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    cooldown:
+      default-days: 7
     groups:
       npm-minor-and-patch:
         patterns:
@@ -1712,6 +1716,15 @@ updates:
       gitopsMode: mode,
       dependabotMode: effectiveDependabotMode,
       ...(dependabotPoolBranch ? { dependabotPoolBranch } : {}),
+      ...(effectiveDependabotMode === 'branch-pool'
+        ? {
+            dependabotPromote: {
+              mode: 'rolling-pr',
+              schedule: 'weekly',
+              day: 'wednesday'
+            }
+          }
+        : {}),
       ...(options.accountType === 'organization'
         ? { accountType: 'organization', devQueueLock: 'ready-only' }
         : {}),
