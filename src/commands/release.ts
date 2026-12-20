@@ -1936,13 +1936,62 @@ function detectRepoPackagePublishSetting(repoRoot: string): {
   }
 }
 
-interface CheckRunSummary {
+export interface RawReleaseCheckRun {
+  id?: unknown
+  name?: unknown
+  status?: unknown
+  conclusion?: unknown
+  html_url?: unknown
+  details_url?: unknown
+  app?: { slug?: unknown } | null
+  output?: { title?: unknown; summary?: unknown } | null
+}
+
+export interface CheckRunSummary {
+  id?: number
   name: string
   status: string
   conclusion: string | null
   appSlug: string
   detailsUrl: string
   summary: string
+}
+
+export function selectLatestReleaseCheckRuns(
+  allCheckRuns: readonly RawReleaseCheckRun[]
+): CheckRunSummary[] {
+  const latestByKey = new Map<string, CheckRunSummary>()
+  for (const raw of allCheckRuns) {
+    const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+    if (!name) continue
+    const appSlug = typeof raw.app?.slug === 'string' ? raw.app.slug : ''
+    const key = `${appSlug.toLowerCase()}::${name.toLowerCase()}`
+    const candidateId = typeof raw.id === 'number' ? raw.id : undefined
+    const existing = latestByKey.get(key)
+    if (existing) {
+      if (existing.id !== undefined && candidateId !== undefined) {
+        if (candidateId <= existing.id) continue
+      } else {
+        continue
+      }
+    }
+    latestByKey.set(key, {
+      id: candidateId,
+      name,
+      status: typeof raw.status === 'string' ? raw.status : 'queued',
+      conclusion: typeof raw.conclusion === 'string' ? raw.conclusion : null,
+      appSlug,
+      detailsUrl:
+        (typeof raw.details_url === 'string' && raw.details_url) ||
+        (typeof raw.html_url === 'string' && raw.html_url) ||
+        '',
+      summary:
+        (typeof raw.output?.title === 'string' && raw.output.title) ||
+        (typeof raw.output?.summary === 'string' && raw.output.summary.slice(0, 240)) ||
+        ''
+    })
+  }
+  return [...latestByKey.values()]
 }
 
 function isCodeRabbitCheck(check: { name: string; appSlug: string }): boolean {
@@ -2166,21 +2215,12 @@ export async function runReleaseWorkflow(
     codeRabbitCheckSeen: boolean
     codeRabbitCheckDone: boolean
   }> {
-    type RawCheckRun = {
-      name?: unknown
-      status?: unknown
-      conclusion?: unknown
-      html_url?: unknown
-      details_url?: unknown
-      app?: { slug?: unknown } | null
-      output?: { title?: unknown; summary?: unknown } | null
-    }
-    const fetchAllCheckRuns = async (): Promise<RawCheckRun[]> => {
-      const allRuns: RawCheckRun[] = []
-      const basePath = `${repoPath}/commits/${encodeURIComponent(targetSha)}/check-runs?per_page=100`
+    const fetchAllCheckRuns = async (): Promise<RawReleaseCheckRun[]> => {
+      const allRuns: RawReleaseCheckRun[] = []
+      const basePath = `${repoPath}/commits/${encodeURIComponent(targetSha)}/check-runs?per_page=100&filter=latest`
       for (let page = 1; page <= 10; page += 1) {
         const pagePath = page === 1 ? basePath : `${basePath}&page=${page}`
-        const res = await client.request<{ check_runs?: RawCheckRun[] }>(pagePath)
+        const res = await client.request<{ check_runs?: RawReleaseCheckRun[] }>(pagePath)
         if (!res.ok || !Array.isArray(res.data?.check_runs)) break
         allRuns.push(...res.data.check_runs)
         if (res.data.check_runs.length < 100) break
@@ -2200,25 +2240,7 @@ export async function runReleaseWorkflow(
       }>(`${repoPath}/commits/${encodeURIComponent(targetSha)}/status`)
     ])
 
-    const latestByName = new Map<string, CheckRunSummary>()
-    for (const raw of allCheckRuns) {
-      const name = typeof raw.name === 'string' ? raw.name.trim() : ''
-      if (!name) continue
-      latestByName.set(name, {
-        name,
-        status: typeof raw.status === 'string' ? raw.status : 'queued',
-        conclusion: typeof raw.conclusion === 'string' ? raw.conclusion : null,
-        appSlug: typeof raw.app?.slug === 'string' ? raw.app.slug : '',
-        detailsUrl:
-          (typeof raw.details_url === 'string' && raw.details_url) ||
-          (typeof raw.html_url === 'string' && raw.html_url) ||
-          '',
-        summary:
-          (typeof raw.output?.title === 'string' && raw.output.title) ||
-          (typeof raw.output?.summary === 'string' && raw.output.summary.slice(0, 240)) ||
-          ''
-      })
-    }
+    const latestCheckRuns = selectLatestReleaseCheckRuns(allCheckRuns)
 
     const seenLowerNames = new Set<string>()
     const pending: string[] = []
@@ -2226,7 +2248,7 @@ export async function runReleaseWorkflow(
     let codeRabbitCheckSeen = false
     let codeRabbitCheckDone = true
 
-    for (const check of latestByName.values()) {
+    for (const check of latestCheckRuns) {
       seenLowerNames.add(check.name.toLowerCase())
       const isCr = isCodeRabbitCheck(check)
       if (isCr) {
@@ -2280,7 +2302,7 @@ export async function runReleaseWorkflow(
     return {
       pending,
       failures,
-      totalSeen: latestByName.size + latestStatusByCtx.size,
+      totalSeen: latestCheckRuns.length + latestStatusByCtx.size,
       seenLowerNames,
       codeRabbitCheckSeen,
       codeRabbitCheckDone

@@ -3413,3 +3413,31 @@ test('Ultra-Deep CLI Regression: cloud token origin lock, hex-IPv6/CGNAT SSRF bl
   assert.match(ghAppServer, /export const handleGitHubAppNodeRequest/)
   assert.match(ghAppServer, /export default /)
 })
+
+test('selectLatestReleaseCheckRuns keeps highest id per app+name and handles legacy entries', async () => {
+  const { selectLatestReleaseCheckRuns } = await import('../src/commands/release.js')
+
+  const newestFirst = selectLatestReleaseCheckRuns([
+    { id: 200, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+    { id: 100, name: 'validate', status: 'completed', conclusion: 'cancelled', app: { slug: 'github-actions' } },
+    { id: 150, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'eggysh' } }
+  ])
+  assert.equal(newestFirst.length, 2)
+  assert.equal(newestFirst.find((c) => c.appSlug === 'github-actions')?.conclusion, 'success')
+  assert.equal(newestFirst.find((c) => c.appSlug === 'eggysh')?.conclusion, 'success')
+
+  const oldestFirst = selectLatestReleaseCheckRuns([
+    { id: 100, name: 'validate', status: 'completed', conclusion: 'cancelled', app: { slug: 'github-actions' } },
+    { id: 200, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }
+  ])
+  assert.equal(oldestFirst.length, 1)
+  assert.equal(oldestFirst[0]?.conclusion, 'success')
+
+  const legacy = selectLatestReleaseCheckRuns([
+    { name: '   ' },
+    { name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+    { name: 'test', status: 'completed', conclusion: 'failure', app: { slug: 'github-actions' } }
+  ])
+  assert.equal(legacy.length, 1)
+  assert.equal(legacy[0]?.conclusion, 'success')
+})
