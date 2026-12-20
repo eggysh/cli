@@ -318,13 +318,18 @@ export function cleanGitHubMarkdownForTerminal(raw: unknown, maxLen = 500): stri
     .replace(/<img[^>]*alt=["']([^"']+)["'][^>]*>/gi, ' [$1] ')
     // Strip remaining HTML tags
     .replace(/<\/?(?:picture|source|img|details|summary|blockquote|sub|sup|br|p|div|span|table|thead|tbody|tr|td|th|a|hr|dl|dd|dt|strong|em|b|i|code|pre)\b[^>]*>/gi, ' ')
-    // Decode common HTML entities
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/g, "'")
+    // Decode common HTML entities in a single pass (prevents double-unescaping)
+    .replace(/&(nbsp|amp|lt|gt|quot|#39);/gi, (match, entity: string) => {
+      switch (entity.toLowerCase()) {
+        case 'nbsp': return ' '
+        case 'amp': return '&'
+        case 'lt': return '<'
+        case 'gt': return '>'
+        case 'quot': return '"'
+        case '#39': return "'"
+        default: return match
+      }
+    })
     // Normalize newlines/tabs/control chars cleanly without gluing words
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/[\x00-\x1f\x7f]/g, ' ')
