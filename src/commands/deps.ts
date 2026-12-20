@@ -4,9 +4,12 @@ import { stripControlChars } from '../cli-help-catalog.js'
 import { CODERABBIT_GITHUB_APP_SLUG } from '../features-preset.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
 import {
+  buildDependabotPoolIssueBody,
   buildRulesetPayloads,
   createGitHubClient,
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
   encodeRefPath,
+  ensureDependabotPoolLabels,
   parseTimeoutMs,
   resolveEnvironmentBypassAppIds,
   resolveEnvironmentEggyAppId
@@ -490,6 +493,9 @@ const POOL_ISSUE_TITLE = 'chore: dependabot'
 async function findOrCreatePoolIssueRecord(options: {
   client: ReturnType<typeof createGitHubClient>
   repoPath: string
+  owner?: string
+  repo?: string
+  devBranch?: string
   poolBranch: string
   createIfMissing: boolean
 }): Promise<{ number: number; nodeId: string } | null> {
@@ -514,21 +520,45 @@ async function findOrCreatePoolIssueRecord(options: {
   }
   if (!createIfMissing) return null
 
+  const parts = repoPath.replace(/^\/repos\//, '').split('/')
+  const owner = options.owner || decodeURIComponent(parts[0] || '')
+  const repo = options.repo || decodeURIComponent(parts[1] || '')
+  const devBranch = options.devBranch || 'dev'
+
+  if (owner && repo) {
+    await ensureDependabotPoolLabels(client, owner, repo).catch(() => undefined)
+  }
+
+  let assigneeLogin = ''
+  try {
+    const userRes = await client.request<{ login?: unknown }>('/user')
+    if (
+      userRes.ok &&
+      typeof userRes.data?.login === 'string' &&
+      userRes.data.login.trim() &&
+      !userRes.data.login.trim().toLowerCase().endsWith('[bot]')
+    ) {
+      assigneeLogin = userRes.data.login.trim()
+    }
+  } catch {
+    assigneeLogin = ''
+  }
+
   const created = await client.request<{ number?: unknown; node_id?: unknown }>(
     `${repoPath}/issues`,
     {
       method: 'POST',
       body: {
         title: POOL_ISSUE_TITLE,
-        body: [
-          `Automated Dependabot pool tracking issue for bot-only branch \`${poolBranch}\`.`,
-          '',
-          `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`${poolBranch}\`.`,
-          `- Promote pooled updates into \`dev\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`${POOL_ISSUE_TITLE}\` referencing this issue.`,
-          '',
-          `<!-- eggy-existing-branch: ${poolBranch} -->`
-        ].join('\n'),
-        labels: ['dependencies']
+        body: buildDependabotPoolIssueBody({
+          owner,
+          repo,
+          devBranch,
+          poolBranch,
+          issueTitle: POOL_ISSUE_TITLE
+        }),
+        labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+        ...(assigneeLogin ? { assignees: [assigneeLogin] } : {})
       }
     }
   )
@@ -544,6 +574,9 @@ async function findOrCreatePoolIssueRecord(options: {
 async function findOrCreatePoolIssue(options: {
   client: ReturnType<typeof createGitHubClient>
   repoPath: string
+  owner?: string
+  repo?: string
+  devBranch?: string
   poolBranch: string
   createIfMissing: boolean
 }): Promise<number | null> {
@@ -736,6 +769,9 @@ export async function runDepsWorkflow(
     const poolIssueRecord = await findOrCreatePoolIssueRecord({
       client,
       repoPath,
+      owner,
+      repo,
+      devBranch: cfg.devBranch,
       poolBranch: targetPool,
       createIfMissing: true
     })

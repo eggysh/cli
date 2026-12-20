@@ -20,10 +20,13 @@ import {
   type HashAlgorithm
 } from '../git.js'
 import {
+  buildDependabotPoolIssueBody,
   checkNpmRegistryAvailability,
   checkOnlineAndApiAvailability,
   createGitHubClient,
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
   DEFAULT_EGGY_APP_SLUG,
+  ensureDependabotPoolLabels,
   GITHUB_ACTIONS_INTEGRATION_ID,
   resolveEnvironmentBypassAppIds,
   resolveKnownEggyAppId,
@@ -3651,18 +3654,21 @@ export async function runFullCreateWorkflow(
 
         if (gitopsMode === 'app') {
           try {
+            await ensureDependabotPoolLabels(client, canonicalOwner, repoName).catch(() => undefined)
             const poolIssue = await client.createIssue!(
               canonicalOwner,
               repoName,
               'chore: dependabot',
-              [
-                `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
-                '',
-                `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
-                `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`,
-                '',
-                '<!-- eggy-existing-branch: chore/dependabot -->'
-              ].join('\n')
+              buildDependabotPoolIssueBody({
+                owner: canonicalOwner,
+                repo: repoName,
+                devBranch,
+                poolBranch: 'chore/dependabot'
+              }),
+              {
+                labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+                ...(identity?.login ? { assignees: [identity.login] } : {})
+              }
             )
             await client
               .createLinkedBranch!({
@@ -4156,18 +4162,21 @@ export async function runFullCreateWorkflow(
 
         if (gitopsMode === 'app') {
           try {
+            await ensureDependabotPoolLabels(client, canonicalOwner, repoName).catch(() => undefined)
             const poolIssue = await client.createIssue!(
               canonicalOwner,
               repoName,
               'chore: dependabot',
-              [
-                `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
-                '',
-                `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
-                `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`,
-                '',
-                '<!-- eggy-existing-branch: chore/dependabot -->'
-              ].join('\n')
+              buildDependabotPoolIssueBody({
+                owner: canonicalOwner,
+                repo: repoName,
+                devBranch,
+                poolBranch: 'chore/dependabot'
+              }),
+              {
+                labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+                ...(identity?.login ? { assignees: [identity.login] } : {})
+              }
             )
             await client
               .createLinkedBranch!({
@@ -4299,18 +4308,21 @@ export async function runFullCreateWorkflow(
 
       if (gitopsMode === 'app') {
         try {
+          await ensureDependabotPoolLabels(client, canonicalOwner, repoName).catch(() => undefined)
           const poolIssue = await client.createIssue!(
             canonicalOwner,
             repoName,
             'chore: dependabot',
-            [
-              `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
-              '',
-              `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
-              `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`,
-              '',
-              '<!-- eggy-existing-branch: chore/dependabot -->'
-            ].join('\n')
+            buildDependabotPoolIssueBody({
+              owner: canonicalOwner,
+              repo: repoName,
+              devBranch,
+              poolBranch: 'chore/dependabot'
+            }),
+            {
+              labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+              ...(identity?.login ? { assignees: [identity.login] } : {})
+            }
           )
           await client
             .createLinkedBranch!({

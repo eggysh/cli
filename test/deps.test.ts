@@ -434,7 +434,10 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
   let poolExists = false
   let poolIssueNum = 0
   let createdIssueBody = ''
+  let createdIssueLabels: unknown[] = []
+  let createdIssueAssignees: unknown[] = []
   let linkedIssueNodeId = ''
+  const createdRepoLabels: string[] = []
   const events: string[] = []
   const openPoolPrs: Array<Record<string, unknown>> = [
     {
@@ -474,6 +477,13 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
         data: { repository: { pullRequest: { reviewDecision: 'APPROVED', reviewThreads: { nodes: [] } } } }
       })
     }
+    if (path === '/user' && req.method === 'GET') {
+      return send(200, { login: 'mnrendra' })
+    }
+    if (path === '/repos/mnrendra/demo/labels' && req.method === 'POST') {
+      createdRepoLabels.push(String(body.name || ''))
+      return send(201, { name: body.name })
+    }
     if (path === '/repos/mnrendra/demo') {
       return send(200, { node_id: 'R_demo', owner: { type: 'User' } })
     }
@@ -501,6 +511,8 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
     if (path === '/repos/mnrendra/demo/issues' && req.method === 'POST') {
       poolIssueNum = 101
       createdIssueBody = String(body.body || '')
+      createdIssueLabels = Array.isArray(body.labels) ? body.labels : []
+      createdIssueAssignees = Array.isArray(body.assignees) ? body.assignees : []
       events.push(`create-issue:${String(body.title)}`)
       return send(201, { number: 101, node_id: 'I_pool_101', title: body.title })
     }
@@ -563,6 +575,28 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
     assert.equal(initCode, 0)
     assert.equal(events.includes('create-linked:chore/dependabot:I_pool_101'), true)
     assert.equal(linkedIssueNodeId, 'I_pool_101')
+    assert.deepEqual(createdRepoLabels, ['dependencies', 'do-not-close', 'priority: low'])
+    assert.deepEqual(createdIssueLabels, ['dependencies', 'do-not-close', 'priority: low'])
+    assert.deepEqual(createdIssueAssignees, ['mnrendra'])
+    assert.match(
+      createdIssueBody,
+      /\[`chore\/dependabot`\]\(https:\/\/github\.com\/mnrendra\/demo\/tree\/chore\/dependabot\)/
+    )
+    assert.match(createdIssueBody, /\[`dependabot\[bot\]`\]\(https:\/\/github\.com\/dependabot\)/)
+    assert.match(createdIssueBody, /\[`dev`\]\(https:\/\/github\.com\/mnrendra\/demo\/tree\/dev\)/)
+    assert.match(
+      createdIssueBody,
+      /\[`eggy deps promote`\]\(https:\/\/docs\.eggy\.sh\/cli\/deps#promote\)/
+    )
+    assert.match(
+      createdIssueBody,
+      /\[`eggy dependabot promote`\]\(https:\/\/docs\.eggy\.sh\/cli\/dependabot#promote\)/
+    )
+    assert.match(
+      createdIssueBody,
+      /\[`chore: dependabot`\]\(https:\/\/github\.com\/mnrendra\/demo\/compare\/dev\.\.\.chore\/dependabot\)/
+    )
+    assert.match(createdIssueBody, /> \[!IMPORTANT\]/)
     assert.match(createdIssueBody, /<!-- eggy-existing-branch: chore\/dependabot -->/)
     assert.equal(events.includes('create-issue:chore: dependabot'), true)
 

@@ -24,10 +24,13 @@ import {
   type ExecRunner
 } from '../git.js'
 import {
+  buildDependabotPoolIssueBody,
   checkOnlineAndApiAvailability,
   createGitHubClient,
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
   DEFAULT_EGGY_APP_SLUG,
   encodeRefPath,
+  ensureDependabotPoolLabels,
   listOpenRepositoryIssues,
   resolveEnvironmentBypassAppIds,
   resolveEnvironmentEggyAppId,
@@ -434,18 +437,23 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
         typeof existingPoolIssue?.node_id === 'string' ? existingPoolIssue.node_id : ''
 
       if (!existingPoolIssue && client.createIssue) {
+        await ensureDependabotPoolLabels(client, parsedRemote.owner, parsedRemote.repo).catch(
+          () => undefined
+        )
         const createdIssue = await client.createIssue(
           parsedRemote.owner,
           parsedRemote.repo,
           'chore: dependabot',
-          [
-            `Automated Dependabot pool tracking issue for bot-only branch \`chore/dependabot\`.`,
-            '',
-            `- Only verified GitHub dependency bots (\`dependabot[bot]\`) may merge into \`chore/dependabot\`.`,
-            `- Promote pooled updates into \`${devBranch}\` via \`eggy deps promote\` (or \`eggy dependabot promote\`) or a manual PR titled \`chore: dependabot\` referencing this issue.`,
-            '',
-            '<!-- eggy-existing-branch: chore/dependabot -->'
-          ].join('\n')
+          buildDependabotPoolIssueBody({
+            owner: parsedRemote.owner,
+            repo: parsedRemote.repo,
+            devBranch,
+            poolBranch: 'chore/dependabot'
+          }),
+          {
+            labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+            ...(identity?.login ? { assignees: [identity.login] } : {})
+          }
         )
         poolIssueNodeId = createdIssue.nodeId
       }

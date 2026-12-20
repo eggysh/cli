@@ -1,6 +1,99 @@
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { CliError, formatLoginInstructions } from './auth.js'
+import {
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
+  type DependabotPoolIssueLabel
+} from './enums/gitflow.js'
+
+export {
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
+  type DependabotPoolIssueLabel
+}
+
+export interface DependabotPoolLabelSpec {
+  name: DependabotPoolIssueLabel
+  color: string
+  description: string
+}
+
+export const DEFAULT_DEPENDABOT_POOL_LABEL_SPECS: readonly DependabotPoolLabelSpec[] = [
+  {
+    name: 'dependencies',
+    color: '0366d6',
+    description: 'Pull requests and tracking issues that update a dependency file'
+  },
+  {
+    name: 'do-not-close',
+    color: 'b60205',
+    description: 'Permanent tracking issue — do not close'
+  },
+  {
+    name: 'priority: low',
+    color: '0e8a16',
+    description: 'Low priority — routine background maintenance'
+  }
+] as const
+
+function encodeUrlRefPath(ref: string): string {
+  return ref
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/')
+}
+
+export function buildDependabotPoolIssueBody(options: {
+  owner: string
+  repo: string
+  devBranch?: string
+  poolBranch?: string
+  issueTitle?: string
+  githubBaseUrl?: string
+}): string {
+  const githubBase = (options.githubBaseUrl || 'https://github.com').replace(/\/+$/, '')
+  const devBranch = options.devBranch?.trim() || 'dev'
+  const poolBranch = options.poolBranch?.trim() || 'chore/dependabot'
+  const issueTitle = options.issueTitle?.trim() || 'chore: dependabot'
+  const repoUrl = `${githubBase}/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.repo)}`
+  const poolTreeUrl = `${repoUrl}/tree/${encodeUrlRefPath(poolBranch)}`
+  const devTreeUrl = `${repoUrl}/tree/${encodeUrlRefPath(devBranch)}`
+  const compareUrl = `${repoUrl}/compare/${encodeUrlRefPath(devBranch)}...${encodeUrlRefPath(poolBranch)}`
+  const dependabotBotUrl = `${githubBase}/dependabot`
+  const depsPromoteDocsUrl = 'https://docs.eggy.sh/cli/deps#promote'
+  const dependabotPromoteDocsUrl = 'https://docs.eggy.sh/cli/dependabot#promote'
+
+  return [
+    `Automated Dependabot pool tracking issue for bot-only branch [\`${poolBranch}\`](${poolTreeUrl}).`,
+    '',
+    `- Only verified GitHub dependency bots ([\`dependabot[bot]\`](${dependabotBotUrl})) may merge into [\`${poolBranch}\`](${poolTreeUrl}).`,
+    `- Promote pooled updates into [\`${devBranch}\`](${devTreeUrl}) via [\`eggy deps promote\`](${depsPromoteDocsUrl}) (or [\`eggy dependabot promote\`](${dependabotPromoteDocsUrl})) or a manual PR titled [\`${issueTitle}\`](${compareUrl}) referencing this issue.`,
+    '',
+    '> [!IMPORTANT]',
+    `> **Do not close this issue.** Eggy keeps this tracking issue open permanently to anchor the 1:1 linked bot-only [\`${poolBranch}\`](${poolTreeUrl}) pool branch.`,
+    '',
+    `<!-- eggy-existing-branch: ${poolBranch} -->`
+  ].join('\n')
+}
+
+export async function ensureDependabotPoolLabels(
+  client: Pick<GitHubClient, 'request'>,
+  owner: string,
+  repo: string
+): Promise<void> {
+  const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+  for (const spec of DEFAULT_DEPENDABOT_POOL_LABEL_SPECS) {
+    await client
+      .request(`${repoPath}/labels`, {
+        method: 'POST',
+        body: {
+          name: spec.name,
+          color: spec.color,
+          description: spec.description
+        }
+      })
+      .catch(() => undefined)
+  }
+}
 
 export const USER_AGENT = 'eggy-cli/0'
 export const GITHUB_ACTIONS_INTEGRATION_ID = 15368
@@ -328,7 +421,8 @@ export interface GitHubClient {
     owner: string,
     repo: string,
     title: string,
-    body: string
+    body: string,
+    options?: { labels?: readonly string[]; assignees?: readonly string[] }
   ) => Promise<CreatedIssue>
   createLinkedBranch?: (options: {
     owner: string
@@ -1682,7 +1776,8 @@ export function createGitHubClient(options: {
     owner: string,
     repo: string,
     title: string,
-    body: string
+    body: string,
+    options?: { labels?: readonly string[]; assignees?: readonly string[] }
   ): Promise<CreatedIssue> {
     const res = await request<{
       number?: unknown
@@ -1691,7 +1786,12 @@ export function createGitHubClient(options: {
       html_url?: unknown
     }>(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`, {
       method: 'POST',
-      body: { title, body }
+      body: {
+        title,
+        body,
+        ...(options?.labels?.length ? { labels: [...options.labels] } : {}),
+        ...(options?.assignees?.length ? { assignees: [...options.assignees] } : {})
+      }
     })
 
     if (!res.ok || typeof res.data?.number !== 'number') {
