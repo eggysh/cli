@@ -65,9 +65,9 @@
     "test": "rm -rf .test-build && tsc -p tsconfig.json --noEmit false --outDir .test-build && node --test \".test-build/test/**/*.test.js\" && rm -rf .test-build",
     "verify": "pnpm check:production && pnpm typecheck && pnpm build && pnpm test"
   },
-  "packageManager": "pnpm@12.26.0",
+  "packageManager": "pnpm@12.30.1",
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
