@@ -1456,7 +1456,8 @@ test('All 7 Primary Project Types generate 100% runnable apps passing all verifi
 
       if (projectPublishesNpmPackage(pt)) {
         const pkgYml = readFileSync(join(projDir, '.github/workflows/package.yml'), 'utf8')
-        assert.match(pkgYml, /https:\/\/registry\.npmjs\.org/)
+        assert.doesNotMatch(pkgYml, /registry-url:\s*["']?https:\/\/registry\.npmjs\.org/)
+        assert.match(pkgYml, /\/\/registry\.npmjs\.org\/:_/)
         assert.match(pkgYml, /npm publish "\$TARBALL_PATH" --provenance --access public/)
         const libTestOut = execFileSync(
           process.execPath,

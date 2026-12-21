@@ -4274,29 +4274,12 @@ export async function runFullCreateWorkflow(
               for (const tagToCreate of syncFloatingTags
                 ? ['v0.0.1', 'v0.0', 'v0']
                 : ['v0.0.1']) {
-                const tagObjRes = await client
-                  .request<{ sha?: unknown }>(`${repoPath}/git/tags`, {
-                    method: 'POST',
-                    body: {
-                      tag: tagToCreate,
-                      message: `Release ${tagToCreate} (initial verified baseline)`,
-                      object: mainRelSha,
-                      type: 'commit'
-                    }
-                  })
-                  .catch(() => null)
-                const refTargetSha =
-                  tagObjRes?.ok &&
-                  typeof tagObjRes.data?.sha === 'string' &&
-                  tagObjRes.data.sha.trim()
-                    ? tagObjRes.data.sha.trim()
-                    : mainRelSha
                 await client
                   .request(`${repoPath}/git/refs`, {
                     method: 'POST',
                     body: {
                       ref: `refs/tags/${tagToCreate}`,
-                      sha: refTargetSha
+                      sha: mainRelSha
                     }
                   })
                   .catch(() => undefined)

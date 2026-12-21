@@ -2025,7 +2025,6 @@ jobs:
         if: steps.detect.outputs.should_publish == 'true'
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
       - id: pack
         name: Stamp release SemVer, build, and pack artifact
         if: steps.detect.outputs.should_publish == 'true'
@@ -2065,30 +2064,32 @@ jobs:
             *-*)       NPM_DIST_TAG="next" ;;
           esac
           HAS_NPM_TOKEN="false"
+          TMP_NPMRC=""
+          cleanup_npmjs() { rm -f "$TMP_NPMRC" 2>/dev/null || true; }
+          trap cleanup_npmjs EXIT
           if [ -n "\${NODE_AUTH_TOKEN:-}" ]; then
             HAS_NPM_TOKEN="true"
+            TMP_NPMRC="$(mktemp "\${RUNNER_TEMP:-/tmp}/npmrc.npmjs.XXXXXX")"
+            chmod 600 "$TMP_NPMRC"
+            printf '//registry.npmjs.org/:_%s=\${NODE_AUTH_TOKEN}\\n' "authToken" > "$TMP_NPMRC"
+            export NPM_CONFIG_USERCONFIG="$TMP_NPMRC"
           else
             unset NODE_AUTH_TOKEN
-            if [ -n "\${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "$NPM_CONFIG_USERCONFIG" ]; then
-              grep -v '_authToken' "$NPM_CONFIG_USERCONFIG" > "\${NPM_CONFIG_USERCONFIG}.tmp" || true
-              mv "\${NPM_CONFIG_USERCONFIG}.tmp" "$NPM_CONFIG_USERCONFIG"
-            fi
+            unset NPM_CONFIG_USERCONFIG
           fi
           if [ "$IS_PRIVATE_REPO" = "false" ]; then
             if [ "$HAS_NPM_TOKEN" = "true" ]; then
               npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG"
             else
+              node -e 'const [maj,min,pat]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&(min>5||(min===5&&pat>=1)))?0:1)' "$(npm --version)" || npm install -g npm@latest
               set +e
               NPM_PUB_OUT="$(npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG" 2>&1)"
               NPM_PUB_STATUS=$?
               set -e
               printf '%s\\n' "$NPM_PUB_OUT"
               if [ "$NPM_PUB_STATUS" -ne 0 ]; then
-                if printf '%s\\n' "$NPM_PUB_OUT" | grep -Ei '^npm (ERR!|error)' | grep -Eiq 'code E(NEEDAUTH|401)|Unable to authenticate|need auth|requires authentication|Access token expired|trusted publisher|404 Not Found - PUT https://registry\\.npmjs\\.org/'; then
-                  echo "::warning::npmjs.com OIDC Trusted Publishing is not linked yet for this workflow (and NPM_TOKEN is unset). Link Trusted Publisher in npmjs.com Package Settings or configure NPM_TOKEN."
-                else
-                  exit "$NPM_PUB_STATUS"
-                fi
+                echo "::error::npmjs.com publish failed. Link Trusted Publisher for this workflow or configure NPM_TOKEN."
+                exit "$NPM_PUB_STATUS"
               fi
             fi
           elif [ "$HAS_NPM_TOKEN" = "true" ]; then
