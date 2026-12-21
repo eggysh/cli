@@ -62,7 +62,7 @@ export function buildDependabotPoolIssueBody(options: {
   return [
     `Automated Dependabot pool tracking issue for bot-only branch [\`${poolBranch}\`](${poolTreeUrl}).`,
     '',
-    `- Only verified GitHub dependency bots ([\`dependabot[bot]\`](${dependabotBotUrl})) may merge into [\`${poolBranch}\`](${poolTreeUrl}).`,
+    `- Only verified GitHub dependency bots ([\`dependabot[bot]\`](${dependabotBotUrl})) may merge into [\`${poolBranch}\`](${poolTreeUrl}): the pool ruleset blocks every update by non-bypass actors, so only the installed Eggy GitHub App merges verified dependency-bot PRs and maintains the branch.`,
     `- Promote pooled updates into [\`${devBranch}\`](${devTreeUrl}) via [\`eggy deps promote\`](${depsPromoteDocsUrl}) (or [\`eggy dependabot promote\`](${dependabotPromoteDocsUrl})) or a manual PR titled [\`${issueTitle}\`](${compareUrl}) referencing this issue.`,
     '',
     '> [!IMPORTANT]',
@@ -174,6 +174,8 @@ export async function ensureDependabotPoolLabels(
 
 export const USER_AGENT = 'eggy-cli/0'
 export const GITHUB_ACTIONS_INTEGRATION_ID = 15368
+export const DEPENDABOT_POOL_BRANCH = 'chore/dependabot'
+export const DEPENDABOT_POOL_RULESET_NAME = 'Eggy dependabot Pool Protection'
 export const DEFAULT_EGGY_APP_SLUG = 'eggysh'
 
 export const KNOWN_EGGY_GITHUB_APPS = {
@@ -483,6 +485,12 @@ export interface GitHubClient {
     rulesetIdsByName?: Record<string, number>
   }>
   updateDevRulesetAppBypass?: (
+    owner: string,
+    repo: string,
+    rulesetId: number,
+    options: BranchRulesetOptions
+  ) => Promise<boolean>
+  updatePoolRulesetAppBypass?: (
     owner: string,
     repo: string,
     rulesetId: number,
@@ -1047,8 +1055,12 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
     cleanPoolBranch !== options.mainBranch &&
     cleanPoolBranch !== options.devBranch
   ) {
+    // Bot-only pool: the `update` rule blocks every ref update (including PR merges) by
+    // non-bypass actors, so only the installed Eggy App (which verifies dependency-bot authors)
+    // can merge into, reset, or sync the pool. Signatures or passing checks never establish
+    // bot identity, so they are not relied upon for this restriction.
     const dependabotPoolRuleset: Record<string, unknown> = {
-      name: 'Eggy dependabot Pool Protection',
+      name: DEPENDABOT_POOL_RULESET_NAME,
       target: 'branch',
       enforcement: 'active',
       bypass_actors: devBypassActors,
@@ -1061,6 +1073,7 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
       rules: [
         { type: 'deletion' },
         { type: 'non_fast_forward' },
+        { type: 'update', parameters: { update_allows_fetch_and_merge: false } },
         { type: 'required_signatures' },
         {
           type: 'pull_request',
@@ -1748,11 +1761,13 @@ export function createGitHubClient(options: {
     return { applied: true, warnings, rulesetIdsByName }
   }
 
-  async function updateDevRulesetAppBypass(
+  async function putRulesetWithAppBypass(
     owner: string,
     repo: string,
     rulesetId: number,
-    rulesetOpts: BranchRulesetOptions
+    rulesetOpts: BranchRulesetOptions,
+    rulesetName: string,
+    allowEmptyBypassFallback: boolean
   ): Promise<boolean> {
     if (!Number.isSafeInteger(rulesetId) || rulesetId < 1) {
       return false
@@ -1776,46 +1791,74 @@ export function createGitHubClient(options: {
         : baseApi === 'https://api.github.com'
           ? GITHUB_ACTIONS_INTEGRATION_ID
           : null
-    const devRuleset = buildRulesetPayloads({
+    const ruleset = buildRulesetPayloads({
       ...rulesetOpts,
       statusCheckIntegrationId: defaultIntegrationId
-    }).find((r) => r.name === `Eggy ${rulesetOpts.devBranch} Protection`)
-    if (!devRuleset) return false
+    }).find((r) => r.name === rulesetName)
+    if (!ruleset) return false
 
-    let res = await request(
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`,
-      {
-        method: 'PUT',
-        body: devRuleset
-      }
-    )
+    const rulesetPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`
+    let res = await request(rulesetPath, { method: 'PUT', body: ruleset })
     if (
       res.status === 422 &&
-      Array.isArray(devRuleset.bypass_actors) &&
-      devRuleset.bypass_actors.length > 1
+      Array.isArray(ruleset.bypass_actors) &&
+      ruleset.bypass_actors.length > 1
     ) {
-      res = await request(
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`,
-        {
-          method: 'PUT',
-          body: { ...devRuleset, bypass_actors: [devRuleset.bypass_actors[0]] }
-        }
-      )
+      res = await request(rulesetPath, {
+        method: 'PUT',
+        body: { ...ruleset, bypass_actors: [ruleset.bypass_actors[0]] }
+      })
     }
     if (
+      allowEmptyBypassFallback &&
       res.status === 422 &&
-      Array.isArray(devRuleset.bypass_actors) &&
-      devRuleset.bypass_actors.length > 0
+      Array.isArray(ruleset.bypass_actors) &&
+      ruleset.bypass_actors.length > 0
     ) {
-      res = await request(
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`,
-        {
-          method: 'PUT',
-          body: { ...devRuleset, bypass_actors: [] }
-        }
-      )
+      res = await request(rulesetPath, {
+        method: 'PUT',
+        body: { ...ruleset, bypass_actors: [] }
+      })
     }
     return res.ok
+  }
+
+  async function updateDevRulesetAppBypass(
+    owner: string,
+    repo: string,
+    rulesetId: number,
+    rulesetOpts: BranchRulesetOptions
+  ): Promise<boolean> {
+    return putRulesetWithAppBypass(
+      owner,
+      repo,
+      rulesetId,
+      rulesetOpts,
+      `Eggy ${rulesetOpts.devBranch} Protection`,
+      true
+    )
+  }
+
+  /**
+   * Re-applies the `Eggy dependabot Pool Protection` ruleset with the installed Eggy App bypass.
+   * Never falls back to an empty bypass list: the pool only accepts updates from bypass actors, so
+   * an empty list would freeze it. On failure the existing ruleset is left untouched.
+   */
+  async function updatePoolRulesetAppBypass(
+    owner: string,
+    repo: string,
+    rulesetId: number,
+    rulesetOpts: BranchRulesetOptions
+  ): Promise<boolean> {
+    if (!rulesetOpts.dependabotPoolBranch?.trim()) return false
+    return putRulesetWithAppBypass(
+      owner,
+      repo,
+      rulesetId,
+      rulesetOpts,
+      DEPENDABOT_POOL_RULESET_NAME,
+      false
+    )
   }
 
   async function updateMainRulesetGovernance(
@@ -2207,6 +2250,7 @@ export function createGitHubClient(options: {
     updateRemoteBranch,
     applyRepositoryRulesets,
     updateDevRulesetAppBypass,
+    updatePoolRulesetAppBypass,
     updateMainRulesetGovernance,
     createIssue,
     createLinkedBranch,

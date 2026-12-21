@@ -319,23 +319,31 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     '.githooks/reference-transaction'
   ]
 
-  const aiAppendableDocs = new Set([
-    'AGENTS.md',
-    'CLAUDE.md',
-    'GEMINI.md',
-    '.github/copilot-instructions.md'
-  ])
+  // Marker each AI guidance writer checks before appending Eggy guidance to an
+  // existing file. Shared by dry-run and the real writer so previews match init.
+  const aiDocAppendMarkers: Readonly<Record<string, string>> = {
+    'AGENTS.md': 'eggy commit',
+    'CLAUDE.md': 'eggy/GITFLOW_STRICT.md',
+    'GEMINI.md': 'eggy/GITFLOW_STRICT.md',
+    '.github/copilot-instructions.md': 'eggy commit'
+  }
+  const AI_DOC_APPEND_MAX_BYTES = 512 * 1024
 
   if (options.dryRun) {
     const wouldWrite = plannedGovernanceFiles.filter((rel) => {
       const abs = join(repoRoot, rel)
       if (options.overwrite || !existsSync(abs)) return true
-      if (aiAppendableDocs.has(rel)) {
+      const marker = aiDocAppendMarkers[rel]
+      if (marker) {
         try {
           const lst = lstatSync(abs)
-          if (!lst.isSymbolicLink() && lst.isFile()) {
+          if (
+            !lst.isSymbolicLink() &&
+            lst.isFile() &&
+            lst.size <= AI_DOC_APPEND_MAX_BYTES
+          ) {
             const current = readFileSync(abs, 'utf8')
-            return !current.includes('eggy commit') && !current.includes('eggy/GITFLOW_STRICT.md')
+            return !current.includes(marker)
           }
         } catch {
           return false
@@ -426,6 +434,8 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   warnings.push(...rulesetRes.warnings)
 
   if (isAppMode) {
+    let poolStep = "looking up the 'chore: dependabot' pool issue"
+    const poolCompletedSteps: string[] = []
     try {
       const openIssues = await listOpenRepositoryIssues(client, repoPath, 5)
       const existingPoolIssue = openIssues.items.find((i) => i.title === 'chore: dependabot')
@@ -434,7 +444,11 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
           ? String((existingPoolIssue as { node_id?: string }).node_id)
           : ''
 
+      if (existingPoolIssue) {
+        poolCompletedSteps.push(`found pool issue #${existingPoolIssue.number}`)
+      }
       if (!existingPoolIssue && client.createIssue) {
+        poolStep = "creating the 'chore: dependabot' pool issue"
         await ensureDependabotPoolLabels(client, parsedRemote.owner, parsedRemote.repo).catch(
           () => undefined
         )
@@ -454,14 +468,20 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
           }
         )
         poolIssueNodeId = createdIssue.nodeId
+        poolCompletedSteps.push(`created pool issue #${createdIssue.number}`)
         await setIssuePriorityField(client, {
           owner: parsedRemote.owner,
           issueNodeId: poolIssueNodeId
         }).catch(() => false)
       }
 
+      poolStep = "checking the 'chore/dependabot' pool branch"
       const poolRef = await client.request(`${repoPath}/git/ref/heads/${encodeRefPath('chore/dependabot')}`)
+      if (!poolRef.ok && poolRef.status !== 404) {
+        throw new CliError(poolRef.errorMessage || `HTTP ${poolRef.status}`)
+      }
       if (poolRef.status === 404) {
+        poolStep = "creating the 'chore/dependabot' pool branch"
         const devSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, devBranch)
         const repoNodeId = typeof repoMeta.data.node_id === 'string' ? repoMeta.data.node_id : ''
         if (repoNodeId && poolIssueNodeId && client.createLinkedBranch) {
@@ -481,8 +501,14 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
           await client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, 'chore/dependabot', devSha)
         }
       }
-    } catch {
-      // Best-effort pool initialization during eggy init
+    } catch (err) {
+      // Pool initialization stays nonfatal during eggy init, but a partial setup is always reported.
+      const detail = err instanceof Error ? err.message : String(err)
+      const completedNote =
+        poolCompletedSteps.length > 0 ? ` Completed: ${poolCompletedSteps.join(', ')}.` : ''
+      warnings.push(
+        `Dependabot pool setup failed while ${poolStep}: ${detail}.${completedNote} '.github/eggy.json' still selects the 'chore/dependabot' branch pool; fix the error, then re-run 'eggy init' or run 'eggy deps init-pool'.`
+      )
     }
   }
 
@@ -716,7 +742,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       writeIfAllowed(relPath, defaultContent)
       return
     }
-    if (!existingLst.isFile() || existingLst.size > 512 * 1024) return
+    if (!existingLst.isFile() || existingLst.size > AI_DOC_APPEND_MAX_BYTES) return
     const existingText = readFileSync(abs, 'utf8')
     if (existingText.includes(appendIfMissingMarker.marker)) {
       return
@@ -730,19 +756,19 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   }
 
   writeOrEnsureAiDoc('AGENTS.md', defaultInitAgentsMd, {
-    marker: 'eggy commit',
+    marker: aiDocAppendMarkers['AGENTS.md']!,
     appendBlock: eggyAgentsRuleSection
   })
   writeOrEnsureAiDoc('CLAUDE.md', defaultInitClaudeGeminiMd, {
-    marker: 'eggy/GITFLOW_STRICT.md',
+    marker: aiDocAppendMarkers['CLAUDE.md']!,
     appendBlock: defaultInitClaudeGeminiMd
   })
   writeOrEnsureAiDoc('GEMINI.md', defaultInitClaudeGeminiMd, {
-    marker: 'eggy/GITFLOW_STRICT.md',
+    marker: aiDocAppendMarkers['GEMINI.md']!,
     appendBlock: defaultInitClaudeGeminiMd
   })
   writeOrEnsureAiDoc('.github/copilot-instructions.md', defaultInitCopilotMd, {
-    marker: 'eggy commit',
+    marker: aiDocAppendMarkers['.github/copilot-instructions.md']!,
     appendBlock: eggyCopilotRuleBullet
   })
 

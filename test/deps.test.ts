@@ -489,7 +489,7 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
         if (input) priorityFieldUpdates.push(input)
         return send(200, { data: { setIssueFieldValue: { issue: { id: 'I_pool_101' } } } })
       }
-      if (gqlQuery.includes('repository(owner:')) {
+      if (gqlQuery.includes('repository(owner:') && !gqlQuery.includes('pullRequest')) {
         return send(200, { data: { repository: { id: 'R_demo' } } })
       }
       if (gqlQuery.includes('createLinkedBranch')) {

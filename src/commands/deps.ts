@@ -477,15 +477,24 @@ async function assertChecksAndReviewsReadyForMerge(options: {
       }`,
       { owner: options.owner, repo: options.repo, prNumber: options.prNumber }
     )
-    const gqlPr = gqlRes.data?.repository?.pullRequest
-    if (gqlPr?.reviewDecision === 'CHANGES_REQUESTED') {
+    const gqlPr = gqlRes.ok ? gqlRes.data?.repository?.pullRequest : null
+    if (!gqlPr || typeof gqlPr !== 'object') {
+      throw new CliError(
+        `Could not inspect reviews for Pull Request #${options.prNumber}${gqlRes.ok ? ' (missing pull request review data)' : ` (${gqlRes.errorMessage || `HTTP ${gqlRes.status}`})`}; refusing to merge without a verified review gate.`
+      )
+    }
+    if (gqlPr.reviewDecision === 'CHANGES_REQUESTED') {
       throw new CliError(
         `Pull Request #${options.prNumber} has CHANGES_REQUESTED review decision.`
       )
     }
-    const unresolvedCount = Array.isArray(gqlPr?.reviewThreads?.nodes)
-      ? gqlPr.reviewThreads.nodes.filter((t) => t?.isResolved === false).length
-      : 0
+    const threadNodes = gqlPr.reviewThreads?.nodes
+    if (!Array.isArray(threadNodes)) {
+      throw new CliError(
+        `Could not inspect review threads for Pull Request #${options.prNumber}; refusing to merge without a verified review gate.`
+      )
+    }
+    const unresolvedCount = threadNodes.filter((t) => t?.isResolved === false).length
     if (unresolvedCount > 0) {
       throw new CliError(
         `Pull Request #${options.prNumber} has ${unresolvedCount} unresolved review thread(s).`
@@ -615,15 +624,112 @@ async function inspectPoolBranchStatus(options: {
   }).catch(() => null)
 
   if (!refRes.ok) {
-    return { branch: poolBranch, exists: false, issueNumber, aheadOfDev: 0, behindDev: 0 }
+    if (refRes.status === 404) {
+      return { branch: poolBranch, exists: false, issueNumber, aheadOfDev: 0, behindDev: 0 }
+    }
+    throw new CliError(
+      `Failed to inspect pool branch '${poolBranch}' (${refRes.errorMessage || `HTTP ${refRes.status}`}).`
+    )
   }
 
   const cmpRes = await client.request<{ ahead_by?: unknown; behind_by?: unknown }>(
     `${repoPath}/compare/${encodeRefPath(devBranch)}...${encodeRefPath(poolBranch)}`
   )
-  const aheadOfDev = cmpRes.ok && typeof cmpRes.data?.ahead_by === 'number' ? cmpRes.data.ahead_by : 0
-  const behindDev = cmpRes.ok && typeof cmpRes.data?.behind_by === 'number' ? cmpRes.data.behind_by : 0
-  return { branch: poolBranch, exists: true, issueNumber, aheadOfDev, behindDev }
+  if (
+    !cmpRes.ok ||
+    typeof cmpRes.data?.ahead_by !== 'number' ||
+    typeof cmpRes.data?.behind_by !== 'number'
+  ) {
+    throw new CliError(
+      `Failed to compare '${devBranch}'...'${poolBranch}' (${cmpRes.ok ? 'missing ahead/behind counts' : cmpRes.errorMessage || `HTTP ${cmpRes.status}`}).`
+    )
+  }
+  return {
+    branch: poolBranch,
+    exists: true,
+    issueNumber,
+    aheadOfDev: cmpRes.data.ahead_by,
+    behindDev: cmpRes.data.behind_by
+  }
+}
+
+const POOL_MUTATION_RULE_TYPES = new Set(['deletion', 'non_fast_forward', 'update', 'pull_request'])
+const RULESET_BYPASS_GRANTED = new Set(['always', 'exempt'])
+
+/**
+ * Preflight for protected pool mutations (sync merge, post-promotion reset, delete/recreate).
+ * The generated pool ruleset only lets bypass actors (the installed Eggy GitHub App) perform them,
+ * so verify that the current credential can bypass every ruleset restricting those operations
+ * BEFORE promotion starts, instead of failing after the promotion PR has already merged.
+ */
+async function assertPoolMutationAuthorized(options: {
+  client: ReturnType<typeof createGitHubClient>
+  repoPath: string
+  poolBranch: string
+}): Promise<void> {
+  const { client, repoPath, poolBranch } = options
+  const rulesRes = await client.request<
+    Array<{
+      type?: unknown
+      ruleset_id?: unknown
+      ruleset_source_type?: unknown
+      ruleset_source?: unknown
+    }>
+  >(`${repoPath}/rules/branches/${encodeRefPath(poolBranch)}?per_page=100`)
+  if (
+    rulesRes.status === 404 ||
+    (rulesRes.status === 403 &&
+      /upgrade to github pro|make this repository public/i.test(rulesRes.errorMessage))
+  ) {
+    // No rulesets apply (or the plan does not support rulesets): the caller's token is sufficient.
+    return
+  }
+  if (!rulesRes.ok || !Array.isArray(rulesRes.data)) {
+    throw new CliError(
+      `Could not inspect rules protecting '${poolBranch}' (${rulesRes.errorMessage || `HTTP ${rulesRes.status}`}); promotion was not started.`
+    )
+  }
+  const rulesetPaths = new Map<number, string>()
+  for (const rule of rulesRes.data) {
+    const id = rule?.ruleset_id
+    if (
+      typeof rule?.type !== 'string' ||
+      !POOL_MUTATION_RULE_TYPES.has(rule.type) ||
+      typeof id !== 'number' ||
+      !Number.isSafeInteger(id) ||
+      id < 1 ||
+      rulesetPaths.has(id)
+    ) {
+      continue
+    }
+    const orgSource =
+      rule.ruleset_source_type === 'Organization' && typeof rule.ruleset_source === 'string'
+        ? rule.ruleset_source.trim()
+        : ''
+    rulesetPaths.set(
+      id,
+      orgSource ? `/orgs/${encodeURIComponent(orgSource)}/rulesets/${id}` : `${repoPath}/rulesets/${id}`
+    )
+  }
+  const blocking: string[] = []
+  for (const [id, path] of rulesetPaths) {
+    const rulesetRes = await client.request<{ name?: unknown; current_user_can_bypass?: unknown }>(path)
+    if (!rulesetRes.ok) {
+      throw new CliError(
+        `Could not inspect ruleset #${id} protecting '${poolBranch}' (${rulesetRes.errorMessage || `HTTP ${rulesetRes.status}`}); promotion was not started.`
+      )
+    }
+    const canBypass = rulesetRes.data?.current_user_can_bypass
+    if (typeof canBypass !== 'string' || !RULESET_BYPASS_GRANTED.has(canBypass)) {
+      const name = typeof rulesetRes.data?.name === 'string' ? rulesetRes.data.name.trim() : ''
+      blocking.push(name ? `'${stripControlChars(name)}'` : `#${id}`)
+    }
+  }
+  if (blocking.length > 0) {
+    throw new CliError(
+      `'${poolBranch}' is protected by ruleset ${blocking.join(', ')}, which only its bypass actors (the installed Eggy GitHub App) may use to sync, reset, or recreate the pool. The current GitHub credential cannot bypass it, so promotion was not started. Re-run 'eggy deps promote' with the Eggy GitHub App installation token in GH_TOKEN, or add that App as a bypass actor; do not weaken the pool protection.`
+    )
+  }
 }
 
 async function resetOrRecreatePoolBranchRemote(options: {
@@ -1050,6 +1156,10 @@ export async function runDepsWorkflow(
       }
     }
 
+    if (!options.noWait || poolBranchStatus.behindDev > 0) {
+      await assertPoolMutationAuthorized({ client, repoPath, poolBranch })
+    }
+
     const existingPoolPrs = await client.request<RawDepsPull[]>(
       `${repoPath}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&head=${encodeURIComponent(`${owner}:${poolBranch}`)}&per_page=10`
     )
@@ -1082,6 +1192,17 @@ export async function runDepsWorkflow(
         throw new CliError(
           `Failed to sync '${cfg.devBranch}' into '${poolBranch}' (${mergeSync.errorMessage}). Resolve lockfile conflicts before promoting.`
         )
+      }
+      if (poolPr && typeof poolPr.number === 'number') {
+        // The sync moved the pool head, so reload the promotion PR before selecting the SHA to
+        // check and merge (the previously fetched head SHA is stale).
+        const reloadedPr = await client.request<RawDepsPull>(`${repoPath}/pulls/${poolPr.number}`)
+        if (!reloadedPr.ok || !reloadedPr.data) {
+          throw new CliError(
+            `Failed to reload promotion PR #${poolPr.number} after syncing '${poolBranch}' (${reloadedPr.errorMessage}).`
+          )
+        }
+        poolPr = reloadedPr.data
       }
     }
 

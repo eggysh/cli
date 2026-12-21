@@ -4025,7 +4025,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       appFiles.push(
         [
           'Dockerfile',
-          `# syntax=docker/dockerfile:1.7\nFROM node:24-alpine AS runtime\nWORKDIR /app\nENV NODE_ENV=production \\\n    PORT=3000\nCOPY package.json app-manifest.json MARKETPLACE.md ./\nCOPY src ./src\nCOPY assets ./assets\nUSER 65532:65532\nEXPOSE 3000\nHEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \\\n  CMD wget -qO- http://127.0.0.1:3000/api/health >/dev/null || exit 1\nCMD ["node", "src/github-app.mjs"]\n`
+          `# syntax=docker/dockerfile:1.7\nFROM node:24-alpine AS runtime\nWORKDIR /app\nENV NODE_ENV=production \\\n    PORT=3000\nCOPY package.json app-manifest.json MARKETPLACE.md ./\nCOPY github-apps ./github-apps\nCOPY src ./src\nCOPY assets ./assets\nUSER 65532:65532\nEXPOSE 3000\nHEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \\\n  CMD wget -qO- http://127.0.0.1:3000/api/health >/dev/null || exit 1\nCMD ["node", "src/github-app.mjs"]\n`
         ],
         [
           '.dockerignore',
@@ -4408,6 +4408,9 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
               : {}),
             build: 'pnpm --filter web build',
             start: 'pnpm --filter web start',
+            ...(projectPublishesGitHubApp(projectType) || Boolean(options.includeGitHubApp)
+              ? { 'github-apps:provision': 'node scripts/provision-github-apps.mjs' }
+              : {}),
             test: hasApi
               ? 'node --test packages/core/test/core.test.mjs apps/web/test/ui-surface.test.mjs apps/api/test/api.test.mjs'
               : 'node --test packages/core/test/core.test.mjs apps/web/test/ui-surface.test.mjs'

@@ -2421,7 +2421,7 @@ test('eggy push enriches CodeQL failure annotations & category and prints clicka
   }
 })
 
-test('eggy push embeds <!-- eggy-existing-branch --> in auto-created issues and prunes empty orphan <branch>-<issue> remote refs', async () => {
+async function runOrphanCleanupScenario(staleLease: boolean): Promise<void> {
   const sb = mkdtempSync(join(tmpdir(), 'eggy-push-orphan-'))
   const localGitEnv = {
     ...process.env,
@@ -2439,6 +2439,12 @@ test('eggy push embeds <!-- eggy-existing-branch --> in auto-created issues and 
     execFileSync('git', ['add', 'README.md'], { cwd: seed, env: localGitEnv })
     execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: seed, env: localGitEnv })
     execFileSync('git', ['push', bare, 'dev:refs/heads/dev'], { cwd: seed, env: localGitEnv })
+    // Empty orphan `<branch>-<issue>` ref left behind by an older remote issue hook.
+    execFileSync('git', ['push', bare, 'dev:refs/heads/chore/orphan-check-19'], { cwd: seed, env: localGitEnv })
+    const seedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: seed, env: localGitEnv, encoding: 'utf8' }).trim()
+    // With a stale lease, the API reports a SHA the remote ref no longer points at (another writer
+    // advanced it after inspection), so the guarded deletion must leave the branch intact.
+    const inspectedOrphanSha = staleLease ? 'a'.repeat(seedSha.length) : seedSha
 
     const work = join(sb, 'work')
     execFileSync('git', ['clone', '--branch', 'dev', bare, work], { env: localGitEnv })
@@ -2447,6 +2453,7 @@ test('eggy push embeds <!-- eggy-existing-branch --> in auto-created issues and 
 
     let createdIssueBody = ''
     const deletedPaths: string[] = []
+    const comparedPaths: string[] = []
     const server = createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       const path = url.pathname
@@ -2516,9 +2523,10 @@ test('eggy push embeds <!-- eggy-existing-branch --> in auto-created issues and 
           return sendJson(res, 200, { merged: true, sha: 'feedface1234567' })
         }
         if (path.startsWith('/repos/mnrendra/orphan-repo/git/ref/heads/') && req.method === 'GET') {
-          return sendJson(res, 200, { ref: 'refs/heads/chore/orphan-check-19', object: { sha: 'dead0001' } })
+          return sendJson(res, 200, { ref: 'refs/heads/chore/orphan-check-19', object: { sha: inspectedOrphanSha } })
         }
         if (path.startsWith('/repos/mnrendra/orphan-repo/compare/')) {
+          comparedPaths.push(path)
           return sendJson(res, 200, { ahead_by: 0 })
         }
         if (path.startsWith('/repos/mnrendra/orphan-repo/git/refs/heads/') && req.method === 'DELETE') {
@@ -2546,16 +2554,39 @@ test('eggy push embeds <!-- eggy-existing-branch --> in auto-created issues and 
       })
       assert.equal(result.status, 'merged')
       assert.match(createdIssueBody, /<!-- eggy-existing-branch: chore\/orphan-check -->/)
+      // The orphan ref is never removed by an unconditional name-only REST DELETE.
       assert.equal(
         deletedPaths.some((p) => p.endsWith('/chore/orphan-check-19')),
+        false
+      )
+      // Emptiness is checked against the exact inspected SHA, not the moving branch name.
+      assert.equal(
+        comparedPaths.some((p) => p.endsWith(`...${inspectedOrphanSha}`)),
         true
       )
+      const remaining = execFileSync('git', ['ls-remote', bare, 'refs/heads/chore/orphan-check-19'], {
+        env: localGitEnv,
+        encoding: 'utf8'
+      }).trim()
+      if (staleLease) {
+        assert.match(remaining, new RegExp(`^${seedSha}\\s`))
+      } else {
+        assert.equal(remaining, '')
+      }
     } finally {
       await new Promise<void>((r) => server.close(() => r()))
     }
   } finally {
     rmSync(sb, { recursive: true, force: true })
   }
+}
+
+test('eggy push embeds <!-- eggy-existing-branch --> in auto-created issues and prunes empty orphan <branch>-<issue> remote refs', async () => {
+  await runOrphanCleanupScenario(false)
+})
+
+test('eggy push leaves an orphan <branch>-<issue> ref intact when its lease-guarded deletion fails', async () => {
+  await runOrphanCleanupScenario(true)
 })
 
 test('push UX hardening: cleanGitHubMarkdownForTerminal strips HTML/boilerplate and pr/ship aliases dispatch', async () => {
@@ -2600,4 +2631,39 @@ test('buildStandardEggyPrDescription parses breaking changes linearly without Re
   assert.match(desc, /BREAKING CHANGE: bar\n/)
   assert.equal(desc.split('BREAKING CHANGE: drop old api').length - 1, 1)
   assert.equal(desc.includes('BREAKING CHANGE: \n'), false)
+})
+
+test('cleanGitHubMarkdownForTerminal strips only noise <details> blocks scoped to their own summary', () => {
+  const kept = cleanGitHubMarkdownForTerminal(
+    '<details><summary>Failure details</summary>Fix the authorization guard.</details><details><summary>Tools</summary>tool output</details>'
+  )
+  assert.match(kept, /Fix the authorization guard\./)
+  assert.equal(kept.includes('tool output'), false)
+
+  const nested = cleanGitHubMarkdownForTerminal(
+    'Keep me.<details>\n<summary>🤖 Prompt for AI Agents</summary><details><summary>inner</summary>x</details>still noise</details> After.'
+  )
+  assert.equal(nested.includes('still noise'), false)
+  assert.equal(nested.includes('inner'), false)
+  assert.match(nested, /Keep me\./)
+  assert.match(nested, /After\./)
+
+  const unterminated = cleanGitHubMarkdownForTerminal('Body <details><summary>Tools</summary>never closed')
+  assert.match(unterminated, /Body/)
+
+  // Large adversarial input stays fast (linear scan, no backtracking regex).
+  const adversarial = '<details><summary>'.repeat(20_000)
+  const started = Date.now()
+  cleanGitHubMarkdownForTerminal(adversarial, 50)
+  assert.ok(Date.now() - started < 2_000)
+})
+
+test('eggy checkpoint and eggy ci-local dispatch to the commit command', async () => {
+  for (const alias of ['checkpoint', 'ci-local']) {
+    const out: string[] = []
+    const errs: string[] = []
+    const code = await runCli([alias, '--help'], { stdout: (l) => out.push(l), stderr: (l) => errs.push(l) })
+    assert.equal(code, 0, `${alias}: ${errs.join('\n')}`)
+    assert.match(out.join('\n'), /eggy commit/)
+  }
 })
