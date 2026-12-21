@@ -215,9 +215,9 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
     assert.equal(res.domains.customDomainConfigured, true)
     assert.equal(attachedDomain, 'cloud.eggy.sh')
     assert.deepEqual(attachedDomains, [
-      'stg.cloud.eggy.sh',
-      'hot.cloud.eggy.sh',
-      'dev.cloud.eggy.sh',
+      'cloud-stg.eggy.sh',
+      'cloud-hot.eggy.sh',
+      'cloud-dev.eggy.sh',
       'cloud.eggy.sh'
     ])
     assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_STG_DOMAIN'))

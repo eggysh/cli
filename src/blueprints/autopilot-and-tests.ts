@@ -218,6 +218,13 @@ export function buildEggyGitflowStrictMarkdown(params: {
   devBranch: string
   hotfixBranch?: string | null
   releaseBranch?: string | null
+  projectType?: EggyProjectType
+  domains?: {
+    production?: string
+    staging?: string
+    hotfix?: string
+    development?: string
+  } | null
 }): string {
   const hotfixPattern = formatGitflowHotfixPattern(params.hotfixBranch)
   const releasePattern = formatGitflowReleasePattern(params.releaseBranch)
@@ -225,8 +232,34 @@ export function buildEggyGitflowStrictMarkdown(params: {
   const taskBaseBranches = hotfixPattern
     ? `\`${params.devBranch}\`, \`${hotfixPattern}\`, or \`${releasePattern}\``
     : `\`${params.devBranch}\` or \`${releasePattern}\``
+  const isNonWebPackageOrAction =
+    params.projectType === 'cli' ||
+    params.projectType === 'npm-library' ||
+    params.projectType === 'github-action'
+  const devTargetLabel = params.domains?.development
+    ? `\`https://${params.domains.development}\``
+    : isNonWebPackageOrAction
+      ? 'integration branch (no web host)'
+      : '`dev.<domain>`'
+  const stgTargetLabel = params.domains?.staging
+    ? `\`https://${params.domains.staging}\``
+    : isNonWebPackageOrAction
+      ? 'release candidate gate (CI + CodeRabbit, no web host)'
+      : '`stg.<domain>`'
+  const hotTargetLabel = params.domains?.hotfix
+    ? `\`https://${params.domains.hotfix}\``
+    : isNonWebPackageOrAction
+      ? 'hotfix candidate gate (CI + CodeRabbit, no web host)'
+      : '`hot.<domain>`'
+  const prodTargetLabel = params.domains?.production
+    ? `\`https://${params.domains.production}\``
+    : params.projectType === 'github-action'
+      ? 'signed `vX.Y.Z` tag & GitHub Marketplace Action release'
+      : params.projectType === 'cli' || params.projectType === 'npm-library'
+        ? 'signed `vX.Y.Z` tag, GitHub Release, & attested npm/GitHub Packages publish'
+        : '`<domain>`, signed `vX.Y.Z` tag, GitHub Release, & package/container/store publish'
   const hotfixStagingRow = hotfixPattern
-    ? `     - **Hotfix Staging (\`fix/<slug> -> ${hotfixPattern}\` -> \`hot.<domain>\`):** Cut **exclusively** from \`${params.mainBranch}\` (\`eggy hotfix\`), squash-merged from \`fix/<slug>\` into \`${hotfixPattern}\`, verified on \`hot\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.\n`
+    ? `     - **Hotfix Staging (\`fix/<slug> -> ${hotfixPattern}\` -> ${hotTargetLabel}):** Cut **exclusively** from \`${params.mainBranch}\` (\`eggy hotfix\`), squash-merged from \`fix/<slug>\` into \`${hotfixPattern}\`, verified on \`hot\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.\n`
     : ''
   const productionSources = hotfixPattern
     ? `\`${releasePattern}\` or \`${hotfixPattern}\``
@@ -265,9 +298,9 @@ This specification defines the **immutable, zero-exception Eggy GitFlow, Branch 
    - **NEVER** deploy uncommitted working-tree edits or unmerged topic branches (\`<type>/<slug>\`) directly to \`dev\`, \`stg\`, \`hot\`, or \`prod\` via ad-hoc CLI commands (\`vercel deploy\`, \`vercel --prod\`, \`vercel alias\`, manual registry publish, or manual server push).
    - Every deployment environment is strictly bound to its governed Eggy GitFlow branch and stage:
      - **Work / Topic Branches (\`<type>/<slug>\` branched from \`${params.devBranch}\`):** Linked to a GitHub Issue (\`eggy task\`). Merged into \`${params.devBranch}\` (\`<type>: <summary> (#PR)\`) via Squash Merge **only** after CI, Codecov, and CodeRabbit gates pass.
-     - **Development (\`${params.devBranch}\` -> \`dev.<domain>\`):** Updated **exclusively** by governed Squash Merges from \`<type>/<slug>\` PRs or zero-diff back-sync from \`${params.mainBranch}\`.
-     - **Release Staging (\`${releasePattern}\` -> \`stg.<domain>\`):** Cut **exclusively** from \`${params.devBranch}\` (\`eggy release\`), verified on \`stg\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.
-${hotfixStagingRow}     - **Production (\`${params.mainBranch}\` -> \`<domain>\`, signed \`vX.Y.Z\` tag, GitHub Release, & package/container/store publish):** Updated **exclusively** by merging a verified ${productionSources} Pull Request into \`${params.mainBranch}\` (\`release: v<version> (#PR)\`) via GitHub-Verified Merge Commit, followed by signed annotated SemVer tag publication and 3-Tier Zero-Sync-Commit \`${params.mainBranch} -> ${params.devBranch}\` hash alignment.
+     - **Development (\`${params.devBranch}\` -> ${devTargetLabel}):** Updated **exclusively** by governed Squash Merges from \`<type>/<slug>\` PRs or zero-diff back-sync from \`${params.mainBranch}\`.
+     - **Release Staging (\`${releasePattern}\` -> ${stgTargetLabel}):** Cut **exclusively** from \`${params.devBranch}\` (\`eggy release\`), verified on \`stg\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.
+${hotfixStagingRow}     - **Production (\`${params.mainBranch}\` -> ${prodTargetLabel}):** Updated **exclusively** by merging a verified ${productionSources} Pull Request into \`${params.mainBranch}\` (\`release: v<version> (#PR)\`) via GitHub-Verified Merge Commit, followed by signed annotated SemVer tag publication and 3-Tier Zero-Sync-Commit \`${params.mainBranch} -> ${params.devBranch}\` hash alignment.
 
 ---
 
@@ -327,6 +360,43 @@ ${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
 
 export function buildThirdPartyStackMarkdown(params: EggyDirectoryBlueprintParams): string {
   const { stack, auth, email, monitoring } = params
+  const isNonWebNonSaaS =
+    !params.hasShadcn &&
+    !params.hasNextJs &&
+    !params.hasBackend &&
+    (params.projectType === 'cli' ||
+      params.projectType === 'npm-library' ||
+      params.projectType === 'github-action')
+  if (isNonWebNonSaaS) {
+    const distributionTarget =
+      params.projectType === 'github-action'
+        ? '**GitHub Marketplace Action** (signed `vX.Y.Z` + floating `vX.Y` / `vX` tags via `.github/workflows/release.yml`)'
+        : '**npm (`npmjs.org`) & GitHub Packages** (Sigstore build provenance via `actions/attest` + `.github/workflows/release.yml`)'
+    return `# Zero-Cost Governance, CI, & Distribution Stack — \`${params.repoName}\`
+
+This repository is a non-web \`${params.projectType}\` package governed by Eggy with **zero web hosting domains** and **zero paid 3rd-party dependencies**.
+
+---
+
+## 1. Configured Governance & Distribution Stack
+
+| Layer | Selected Provider | Cost / Free-Tier Allowance | Config Location |
+| --- | --- | --- | --- |
+| **GitOps & OIDC Governance** | **Eggy** (\`https://eggy.sh\`) | Free for public & solo | \`.github/eggy.json\` + Signed Rulesets |
+| **AI Code Review** | **CodeRabbit** (\`coderabbitai\`) | Free Plan | \`.coderabbit.yaml\` (auto-reviews Ready PRs) |
+| **Test Coverage Gate** | **Codecov** (\`codecov\`) | Free Plan (OIDC tokenless) | \`codecov.yml\` + \`.github/workflows/ci.yml\` |
+| **Static Security (SAST)** | **GitHub CodeQL & Dependency Review** | Free for public repos | \`.github/workflows/codeql.yml\` & \`ci.yml\` |
+| **Release Distribution** | ${distributionTarget} | Free | \`.github/workflows/release.yml\` |
+
+---
+
+## 2. Non-Negotiable Supply-Chain & HTTP Rules
+
+1. **Zero Secret Leakage & Least-Privilege Tokens:** Never commit \`.env*\`, private keys, or credentials; pin every external GitHub Action to a full 40-char commit SHA with \`persist-credentials: false\`.
+2. **Hardened Outbound \`fetch\` Calls:** Always pass \`redirect: 'error'\` and \`signal: AbortSignal.timeout(...)\` on every outbound HTTP call.
+`
+  }
+
   const authSummaryParts: string[] = []
   if (auth.enabled) {
     const providerLabels: Array<[boolean, string]> = [

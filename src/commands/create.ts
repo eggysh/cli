@@ -150,6 +150,7 @@ import {
   MAX_MARKETPLACE_ICON_BYTES,
   MAX_SOCIAL_AUTH_PROVIDERS,
   resolveCustomDomainSubdomainsPreview,
+  resolveFourStageCustomDomains,
   resolveMappedProjectTypeForArchitecture,
   resolveZeroDomainFallbackPreview,
   sanitizeDistributionConfig,
@@ -584,27 +585,16 @@ export function resolveMultiEnvDomains(rawInput?: string | null): {
 } | null {
   const trimmed = String(rawInput ?? '').trim()
   if (!trimmed) return null
-  const rawHost = trimmed
-    .replace(/^https?:\/\//i, '')
-    .split('/')[0]!
-    .trim()
-    .toLowerCase()
-  let hostEnd = rawHost.length
-  while (hostEnd > 0 && rawHost.charCodeAt(hostEnd - 1) === 46) hostEnd -= 1
-  const withoutProto = rawHost.slice(0, hostEnd)
-  if (!withoutProto) return null
-  const hostRe =
-    /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
-  if (!hostRe.test(withoutProto)) {
+  const four = resolveFourStageCustomDomains(trimmed)
+  if (!four) {
     throw new CliError(
       `Invalid custom domain '${rawInput}'. Expected a valid domain name such as 'example.com'.`
     )
   }
-  const apex = withoutProto.replace(/^(?:www|stg|dev)\./, '')
   return {
-    production: withoutProto,
-    staging: `stg.${apex}`,
-    development: `dev.${apex}`
+    production: four.production,
+    staging: four.staging,
+    development: four.development
   }
 }
 
@@ -2473,7 +2463,12 @@ export async function runFullCreateWorkflow(
       (decodedPreset?.domainConfig.prodSubdomainMode !== undefined &&
         decodedPreset.domainConfig.prodSubdomainMode !== 'root')
   )
-  const baseMultiDomains = resolveMultiEnvDomains(rawDomainAnswer)
+  const baseFourStageDomains = rawDomainAnswer.trim()
+    ? resolveFourStageCustomDomains(rawDomainAnswer)
+    : null
+  if (rawDomainAnswer.trim() && !baseFourStageDomains) {
+    resolveMultiEnvDomains(rawDomainAnswer)
+  }
   const resolvedDomains =
     mergedDomainConfig.rootDomain && resolvedDomainSubdomains && explicitProdSubdomainOverride
       ? {
@@ -2483,7 +2478,17 @@ export async function runFullCreateWorkflow(
           development:
             resolvedDomainSubdomains.devHost ?? `dev.${resolvedDomainSubdomains.root}`
         }
-      : baseMultiDomains
+      : baseFourStageDomains
+        ? {
+            production: baseFourStageDomains.production,
+            staging: baseFourStageDomains.staging,
+            development: baseFourStageDomains.development
+          }
+        : null
+  const resolvedHotfixDomain =
+    (mergedDomainConfig.rootDomain && resolvedDomainSubdomains && explicitProdSubdomainOverride
+      ? resolvedDomainSubdomains.hotfixHost
+      : baseFourStageDomains?.hotfix) || ''
 
   // Validate Dependabot pool ref conflicts before the first remote mutation so a conflicting
   // branch name never leaves a partially created repository behind.
@@ -3230,7 +3235,12 @@ export async function runFullCreateWorkflow(
         tester: resolvedTester,
         merger: resolvedMerger,
         botAssignee: options.botAssignee,
-        domains: resolvedDomains ?? undefined,
+        domains: resolvedDomains
+          ? {
+              ...resolvedDomains,
+              ...(resolvedHotfixDomain ? { hotfix: resolvedHotfixDomain } : {})
+            }
+          : undefined,
         domainSubdomains: resolvedDomainSubdomains,
         eggyPresetToken: resolvedEggyPresetToken,
         defaultTheme: resolvedDefaultTheme,

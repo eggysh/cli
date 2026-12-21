@@ -1573,36 +1573,192 @@ export interface ResolvedCustomDomainSubdomains {
   allHosts: string[]
 }
 
+const REGISTRABLE_MULTI_LABEL_TLDS = new Set([
+  'co.id',
+  'or.id',
+  'ac.id',
+  'go.id',
+  'web.id',
+  'my.id',
+  'biz.id',
+  'sch.id',
+  'co.uk',
+  'org.uk',
+  'gov.uk',
+  'ac.uk',
+  'me.uk',
+  'com.au',
+  'net.au',
+  'org.au',
+  'edu.au',
+  'co.nz',
+  'org.nz',
+  'co.jp',
+  'ne.jp',
+  'or.jp',
+  'ac.jp',
+  'com.br',
+  'org.br',
+  'com.sg',
+  'com.my',
+  'com.hk',
+  'com.tw',
+  'co.kr',
+  'co.in',
+  'co.za',
+  'com.mx',
+  'com.tr',
+  'com.vn',
+  'com.ph',
+  'co.th',
+  'com.ar'
+])
+
+const HOSTING_MULTI_LABEL_SUFFIXES = new Set([
+  'vercel.app',
+  'netlify.app',
+  'pages.dev',
+  'railway.app',
+  'onrender.com',
+  'fly.dev',
+  'sslip.io',
+  'nip.io',
+  'github.io'
+])
+
+export function deriveRegistrableRootDomain(rawHost: string): string {
+  const withoutProto = String(rawHost ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+  const slashIdx = withoutProto.indexOf('/')
+  const hostOnly = (slashIdx === -1 ? withoutProto : withoutProto.slice(0, slashIdx)).replace(
+    /:\d+$/,
+    ''
+  )
+  let hostEnd = hostOnly.length
+  while (hostEnd > 0 && hostOnly.charCodeAt(hostEnd - 1) === 46) hostEnd -= 1
+  const clean = hostOnly.slice(0, hostEnd)
+  if (!clean) return ''
+  const parts = clean.split('.').filter(Boolean)
+  if (parts.length <= 2) return parts.join('.')
+  const lastTwo = parts.slice(-2).join('.')
+  if (REGISTRABLE_MULTI_LABEL_TLDS.has(lastTwo) || HOSTING_MULTI_LABEL_SUFFIXES.has(lastTwo)) {
+    return parts.length >= 3 ? parts.slice(-3).join('.') : clean
+  }
+  return lastTwo
+}
+
+export interface FourStageCustomDomains {
+  root: string
+  production: string
+  staging: string
+  hotfix: string
+  development: string
+}
+
+const STRICT_CUSTOM_FQDN_RE =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
+
+export function resolveFourStageCustomDomains(
+  rawInput?: string | null
+): FourStageCustomDomains | null {
+  const trimmed = String(rawInput ?? '').trim()
+  if (!trimmed) return null
+  const withoutProto = trimmed.toLowerCase().replace(/^https?:\/\//, '')
+  const slashIdx = withoutProto.indexOf('/')
+  const hostOnly = (slashIdx === -1 ? withoutProto : withoutProto.slice(0, slashIdx))
+    .replace(/:\d+$/, '')
+    .trim()
+  let hostEnd = hostOnly.length
+  while (hostEnd > 0 && hostOnly.charCodeAt(hostEnd - 1) === 46) hostEnd -= 1
+  const clean = hostOnly.slice(0, hostEnd)
+  if (!clean || !STRICT_CUSTOM_FQDN_RE.test(clean)) {
+    return null
+  }
+  const root = deriveRegistrableRootDomain(clean)
+  if (!root) return null
+
+  if (clean === root) {
+    return {
+      root,
+      production: root,
+      staging: `stg.${root}`,
+      hotfix: `hot.${root}`,
+      development: `dev.${root}`
+    }
+  }
+
+  const suffix = `.${root}`
+  const prefix = clean.endsWith(suffix) ? clean.slice(0, -suffix.length) : ''
+  if (!prefix) {
+    return {
+      root,
+      production: clean,
+      staging: `stg.${root}`,
+      hotfix: `hot.${root}`,
+      development: `dev.${root}`
+    }
+  }
+
+  if (prefix === 'www' || prefix === 'app') {
+    return {
+      root,
+      production: clean,
+      staging: `stg.${root}`,
+      hotfix: `hot.${root}`,
+      development: `dev.${root}`
+    }
+  }
+
+  if (prefix === 'stg' || prefix === 'hot' || prefix === 'dev') {
+    return {
+      root,
+      production: root,
+      staging: `stg.${root}`,
+      hotfix: `hot.${root}`,
+      development: `dev.${root}`
+    }
+  }
+
+  const strippedStagePrefix = prefix.replace(/-(?:stg|hot|dev)$/i, '')
+  const rawServiceLabel = sanitizeSubdomainLabel(strippedStagePrefix || prefix, '')
+  const clampedService = rawServiceLabel.slice(0, 58).replace(/-+$/g, '')
+  if (!clampedService) {
+    return {
+      root,
+      production: clean,
+      staging: `stg.${root}`,
+      hotfix: `hot.${root}`,
+      development: `dev.${root}`
+    }
+  }
+  const prodHost = prefix === strippedStagePrefix ? clean : `${clampedService}.${root}`
+  return {
+    root,
+    production: prodHost,
+    staging: `${clampedService}-stg.${root}`,
+    hotfix: `${clampedService}-hot.${root}`,
+    development: `${clampedService}-dev.${root}`
+  }
+}
+
 export function resolveMultiStageDomainPreview(rawDomain: string): {
   root: string
   prod: string
   stg: string
   dev: string
 } | null {
-  const withoutProto = String(rawDomain ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, '')
-  const slashIdx = withoutProto.indexOf('/')
-  const hostOnly = slashIdx === -1 ? withoutProto : withoutProto.slice(0, slashIdx)
-  let hostEnd = hostOnly.length
-  while (hostEnd > 0 && hostOnly.charCodeAt(hostEnd - 1) === 46) hostEnd -= 1
-  const clean = hostOnly
-    .slice(0, hostEnd)
-    .replace(/^(?:www|app|stg|dev)\.(?=[a-z0-9.-]+\.[a-z]{2,}$)/, '')
-  if (
-    !clean ||
-    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
-      clean
-    )
-  ) {
-    return null
-  }
+  const four = resolveFourStageCustomDomains(rawDomain)
+  if (!four) return null
+  const isApexAlias =
+    four.production === `www.${four.root}` || four.production === `app.${four.root}`
+  const prodHost = isApexAlias ? four.root : four.production
   return {
-    root: clean,
-    prod: `https://${clean}`,
-    stg: `https://stg.${clean}`,
-    dev: `https://dev.${clean}`
+    root: four.root,
+    prod: `https://${prodHost}`,
+    stg: `https://${four.staging}`,
+    dev: `https://${four.development}`
   }
 }
 
@@ -1610,10 +1766,18 @@ export function resolveCustomDomainSubdomainsPreview(
   input: Partial<EggyCreateDomainSubdomainConfig>,
   options: { hasBackend?: boolean; isCoolify?: boolean } = {}
 ): ResolvedCustomDomainSubdomains | null {
-  const base = resolveMultiStageDomainPreview(input.rootDomain ?? '')
-  if (!base) return null
-  const root = base.root
+  const four = resolveFourStageCustomDomains(input.rootDomain ?? '')
+  if (!four) return null
+  const root = four.root
   const prodMode = input.prodSubdomainMode ?? 'root'
+  const inputHasServicePrefix =
+    four.production !== root &&
+    four.production !== `www.${root}` &&
+    four.production !== `app.${root}` &&
+    four.production.endsWith(`.${root}`)
+  const inputServiceLabel = inputHasServicePrefix
+    ? four.production.slice(0, -(root.length + 1))
+    : ''
   const prodPrefix =
     prodMode === 'app'
       ? 'app'
@@ -1621,16 +1785,33 @@ export function resolveCustomDomainSubdomainsPreview(
         ? 'www'
         : prodMode === 'custom'
           ? sanitizeSubdomainLabel(input.prodCustomSubdomain, 'app')
-          : ''
+          : inputServiceLabel
   const prodHost = prodPrefix ? `${prodPrefix}.${root}` : root
+
+  const stageServicePrefix =
+    prodMode === 'custom' && prodPrefix && prodPrefix !== 'app' && prodPrefix !== 'www'
+      ? prodPrefix
+      : prodMode === 'root' && inputServiceLabel
+        ? inputServiceLabel
+        : ''
+  const defaultStgPrefix = stageServicePrefix ? `${stageServicePrefix}-stg` : 'stg'
+  const defaultHotPrefix = stageServicePrefix ? `${stageServicePrefix}-hot` : 'hot'
+  const defaultDevPrefix = stageServicePrefix ? `${stageServicePrefix}-dev` : 'dev'
+
   const enableStaging = input.enableStaging ?? true
-  const stgPrefix = sanitizeSubdomainLabel(input.stagingSubdomain, 'stg')
+  const rawStgOverride =
+    inputHasServicePrefix && input.stagingSubdomain === 'stg' ? undefined : input.stagingSubdomain
+  const stgPrefix = sanitizeSubdomainLabel(rawStgOverride, defaultStgPrefix)
   const stgHost = enableStaging ? `${stgPrefix}.${root}` : null
   const enableHotfix = input.enableHotfix ?? true
-  const hotfixPrefix = sanitizeSubdomainLabel(input.hotfixSubdomain, 'hot')
+  const rawHotOverride =
+    inputHasServicePrefix && input.hotfixSubdomain === 'hot' ? undefined : input.hotfixSubdomain
+  const hotfixPrefix = sanitizeSubdomainLabel(rawHotOverride, defaultHotPrefix)
   const hotfixHost = enableHotfix ? `${hotfixPrefix}.${root}` : null
   const enableDev = input.enableDev ?? true
-  const devPrefix = sanitizeSubdomainLabel(input.devSubdomain, 'dev')
+  const rawDevOverride =
+    inputHasServicePrefix && input.devSubdomain === 'dev' ? undefined : input.devSubdomain
+  const devPrefix = sanitizeSubdomainLabel(rawDevOverride, defaultDevPrefix)
   const devHost = enableDev ? `${devPrefix}.${root}` : null
 
   const enableApi =

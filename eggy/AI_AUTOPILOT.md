@@ -9,7 +9,7 @@
 1. **Zero Runtime Dependencies & Subprocess Safety:**
    - Never add `"dependencies"` to `package.json`. Keep `src/*.ts` strictly on Node 24 built-ins (`node:crypto`, `node:child_process`, `node:fs`, `node:http`, `node:https`, `node:path`, `node:readline`, `node:url`, `node:util`).
    - Invoke `git` and `gh` exclusively via `execFileSync` with fixed argument arrays (`shell: false`), enforce HTTPS on `GITHUB_API_URL` (except loopback for local tests), and set `redirect: "error"` + `AbortSignal.timeout(...)` on every `fetch`.
-2. **Keep `eggy/` Blueprint Parity Across `eggy-cli` and `eggy-app`:**
+2. **Keep `eggy/` Blueprint Parity Across `@eggysh/core`, `@eggysh/cli`, and `@eggysh/platform`:**
    - Whenever updating `src/eggy-blueprint.ts`, `src/features-preset.ts`, `src/shadcn-preset.ts`, `src/backend-preset.ts`, or `src/templates.ts`, ensure all generated `.md` specifications and code blueprints live inside `eggy/*` with thin `@eggy/...` root pointers.
 3. **Run Mandatory Verification Before Declaring Done:**
    ```sh

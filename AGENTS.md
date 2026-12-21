@@ -5,7 +5,7 @@
 
 # AGENTS.md
 
-Instructions for AI coding agents working in **eggy-cli** (a zero-runtime-dependency, 100% deterministic non-AI Node 24 TypeScript ESM CLI providing the `eggy` command for creating, hardening, protecting, and scaffolding world-class production GitHub repositories).
+Instructions for AI coding agents working in **@eggysh/cli** (a zero-runtime-dependency, 100% deterministic non-AI Node 24 TypeScript ESM CLI providing the `eggy` command for creating, hardening, protecting, and scaffolding world-class production GitHub repositories).
 
 > **CENTRALIZED EGGY AI & ARCHITECTURE HUB (`eggy/`):** All AI autopilot rules, production readiness invariants, and `$0` Free-Tier 3rd-party scaffolding catalogs live inside [`eggy/`](./eggy/README.md).
 

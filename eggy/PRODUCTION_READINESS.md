@@ -1,6 +1,6 @@
 # GitHub & Production Readiness Specification (Non-Negotiable)
 
-This document defines the **immutable, zero-exception GitHub Supply-Chain, Repository Governance, Security, and Production Readiness specification** for **eggy-cli**. Every AI coding agent and human contributor **MUST** obey every rule in this specification and pass `node scripts/verify-production-readiness.mjs`.
+This document defines the **immutable, zero-exception GitHub Supply-Chain, Repository Governance, Security, and Production Readiness specification** for **@eggysh/cli**. Every AI coding agent and human contributor **MUST** obey every rule in this specification and pass `node scripts/verify-production-readiness.mjs`.
 
 ---
 
@@ -19,9 +19,11 @@ This document defines the **immutable, zero-exception GitHub Supply-Chain, Repos
 
 ---
 
-## 2. Production CLI Security & Reliability Invariants
+## 2. Production CLI Security & Reliability Invariants (`@eggysh/cli`)
 
 1. **Zero Runtime Dependencies, Remote Transport Allowlist, & Subprocess Safety:**
    - Keep `src/*.ts` strictly on Node 24 built-ins, never accept tokens via CLI flags (`ps`-visible), never write tokens into `.git/config`, enforce an explicit Git remote transport allowlist (`https://`, `ssh://`, SCP SSH, `file://`, and loopback-only `http://`, rejecting `ext::`, `<helper>::`, `git://`, `ftp://`, and embedded URL credentials), and execute `git`/`gh` subprocesses exclusively via `execFileSync` with fixed argument arrays (`shell: false`).
 2. **Hardened Outbound HTTP, Secret Hygiene, & Partial-Failure Recovery:**
    - Enforce HTTPS on `GITHUB_API_URL` (HTTP allowed only for loopback in local tests), set `redirect: "error"`, apply `AbortSignal.timeout(...)` on every `fetch`, emit actionable partial-progress recovery guidance if a post-creation GitHub step fails, and never commit `.env*` secrets or `package-lock.json` / `yarn.lock`.
+3. **Attested CLI Package Releases (No Web Deployment Domain):**
+   - Verify tarball integrity via `pnpm pack --dry-run`, keep `dist/cli.js` strictly aligned with `src/`, and publish exclusively through governed SemVer releases (`.github/workflows/release.yml` -> `npmjs.org` & GitHub Packages with Sigstore provenance).

@@ -23,6 +23,7 @@ import {
 } from '../backend-preset.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
 import { assertPublicDnsResolution, isLoopbackHostname } from '../github.js'
+import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import type { Prompter } from '../prompts.js'
 
 const NATIVE_FETCH = globalThis.fetch
@@ -340,6 +341,12 @@ function updateEggyJsonVercelDeploymentMetadata(params: {
   projectName: string
   appDomain: string
   deploymentUrl: string
+  customDomains?: {
+    production: string
+    staging: string
+    hotfix: string
+    development: string
+  } | null
 }): void {
   const eggyJsonPath = join(params.cwd, '.github/eggy.json')
   if (!existsSync(eggyJsonPath)) return
@@ -354,6 +361,7 @@ function updateEggyJsonVercelDeploymentMetadata(params: {
     const updated: Record<string, unknown> = {
       ...raw,
       ...(nextBackend ? { backend: nextBackend } : {}),
+      ...(params.customDomains ? { domains: params.customDomains } : {}),
       deployment: {
         provider: 'vercel',
         projectName: params.projectName,
@@ -639,17 +647,15 @@ export async function runVercelWorkflow(
 
   let appDomain = customAppDomain || `${projectName}.vercel.app`
   let deploymentUrl = `https://${appDomain}`
-  const initialApexForCustom = customAppDomain
-    ? customAppDomain.replace(/^(?:www|stg|hot|dev)\./i, '')
-    : null
-  let resolvedStgDomain = initialApexForCustom
-    ? `stg.${initialApexForCustom}`
+  const customFourStage = customAppDomain ? resolveFourStageCustomDomains(customAppDomain) : null
+  let resolvedStgDomain = customFourStage
+    ? customFourStage.staging
     : buildZeroDomainVercelEnvHost(projectName, 'stg')
-  let resolvedHotDomain = initialApexForCustom
-    ? `hot.${initialApexForCustom}`
+  let resolvedHotDomain = customFourStage
+    ? customFourStage.hotfix
     : buildZeroDomainVercelEnvHost(projectName, 'hot')
-  let resolvedDevDomain = initialApexForCustom
-    ? `dev.${initialApexForCustom}`
+  let resolvedDevDomain = customFourStage
+    ? customFourStage.development
     : buildZeroDomainVercelEnvHost(projectName, 'dev')
   const zeroDomainFallback = !customAppDomain
   const vercelDashboardUrl = `https://vercel.com/dashboard`
@@ -795,7 +801,15 @@ export async function runVercelWorkflow(
     cwd,
     projectName,
     appDomain,
-    deploymentUrl
+    deploymentUrl,
+    customDomains: customAppDomain
+      ? {
+          production: appDomain,
+          staging: resolvedStgDomain,
+          hotfix: resolvedHotDomain,
+          development: resolvedDevDomain
+        }
+      : null
   })
   log(`Scaffolded ${writtenFiles.length} Vercel & NestJS integration file(s).`)
 

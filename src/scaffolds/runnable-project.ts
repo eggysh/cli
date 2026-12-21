@@ -3856,15 +3856,15 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
     const appHotUrl =
       options.domains?.hotfix
         ? `https://${options.domains.hotfix}`
-        : `https://hot-${npmRepo}.vercel.app`
+        : `https://${npmRepo}-hot.vercel.app`
     const appStgUrl =
       options.domains?.staging
         ? `https://${options.domains.staging}`
-        : `https://stg-${npmRepo}.vercel.app`
+        : `https://${npmRepo}-stg.vercel.app`
     const appDevUrl =
       options.domains?.development
         ? `https://${options.domains.development}`
-        : `https://dev-${npmRepo}.vercel.app`
+        : `https://${npmRepo}-dev.vercel.app`
     const fiveStageSpecs = buildFiveStageGitHubAppManifests({
       repoName,
       description: options.description,
@@ -4930,6 +4930,7 @@ export function resolveSeoIndexingPolicy(input: {
     host.endsWith('.nip.io') ||
     host.endsWith('.ts.net') ||
     /^(?:dev|stg|staging|hot|hotfix|preview|coolify)\\./i.test(host) ||
+    /^[a-z0-9-]+-(?:dev|stg|staging|hot|hotfix|preview)\\./i.test(host) ||
     /-(?:dev|stg|staging|hot|hotfix|preview)\\.(?:vercel|netlify|railway)\\.app$/i.test(host) ||
     /-git-[a-z0-9-]+\\.vercel\\.app$/i.test(host) ||
     (Boolean(canonicalHost) && host !== canonicalHost)

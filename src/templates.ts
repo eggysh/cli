@@ -173,12 +173,13 @@ export interface ScaffoldingOptions {
   merger?: Partial<MergerFeatureConfiguration>
   /** Optional internal GitHub bot account login to assign automated init issues to. */
   botAssignee?: string
-  /** Optional multi-environment custom domains (`<domain>`, `stg.<domain>`, `dev.<domain>`). */
+  /** Optional multi-environment custom domains (`<domain>`, `stg.<domain>`, `hot.<domain>`, `dev.<domain>` or `<svc>-stg.<root>`). */
   domains?: {
     production?: string
     staging?: string
+    hotfix?: string
     development?: string
-  }
+  } | null
   eggyPresetToken?: string
   defaultTheme?: EggyCreateDefaultTheme
   additionalDatabases?: EggyCreateAdditionalDatabase[]
@@ -640,8 +641,44 @@ export function buildProductionReadinessMarkdown(options: {
   mainBranch: string
   devBranch: string
   dependabotTargetBranch?: string
+  projectType?: EggyProjectType
 }): string {
   const dependabotTarget = options.dependabotTargetBranch?.trim() || options.devBranch
+  const projectType = options.projectType
+  const isPackageOrCli = projectType === 'cli' || projectType === 'npm-library'
+  const isGitHubAction = projectType === 'github-action'
+  const section2 = isPackageOrCli
+    ? `## 2. Production Package & CLI Security & Reliability Invariants
+
+1. **Zero Secret Leakage, Safe Subprocesses, & Remote Transport Hygiene:**
+   - Never commit \`.env*\` (except \`.env.example\` with non-secret placeholders), private keys (\`*.pem\`, \`*.key\`), or credentials, and never accept tokens via CLI flags (\`ps\`-visible) or write credentials into \`.git/config\`.
+   - Execute external subprocesses exclusively via \`execFileSync\` / \`execFile\` with fixed argument arrays (\`shell: false\`) and enforce strict Git remote transport and input validation.
+2. **Hardened Outbound HTTP & Bounded Streams:**
+   - Enforce HTTPS on outbound API endpoints (loopback HTTP allowed only in local tests), set \`redirect: "error"\`, apply explicit \`AbortSignal.timeout(...)\` on every \`fetch\`, and bound response body reads before JSON parsing.
+3. **Deterministic Builds & Provenance Publishing:**
+   - Keep builds reproducible under \`pnpm\`, forbid \`package-lock.json\` / \`yarn.lock\`, validate package contents via \`pnpm pack --dry-run\`, and publish only through governed SemVer release workflows with Sigstore build provenance attestation.`
+    : isGitHubAction
+      ? `## 2. Production GitHub Action Security & Reliability Invariants
+
+1. **Untrusted Event Isolation & Zero Script Injection:**
+   - Treat all Pull Request titles, bodies, branch names, and issue comments as untrusted input; never execute untrusted PR code inside privileged workflows or interpolate event payloads directly into shell scripts.
+2. **Least-Privilege OIDC Token Lifecycle & Secret Scrubbing:**
+   - Mint short-lived, single-repository GitHub App tokens via OIDC (\`https://api.eggy.sh\`) or minimal \`GITHUB_TOKEN\` scopes, mask tokens in logs, and revoke installation tokens in \`runs.post\`.
+3. **Hardened Outbound HTTP & Fail-Closed GitOps Gates:**
+   - Enforce HTTPS with \`redirect: "error"\` and \`AbortSignal.timeout(...)\` on every GitHub/OIDC API request, bound response bodies, and fail closed on malformed \`.github/eggy.json\` or policy mismatches.`
+      : `## 2. Production Security, Reliability, & Observability Invariants
+
+1. **Zero Secret Leakage, Fail-Closed CSRF, & OAuth Account-Linking Safety:**
+   - Never commit \`.env*\` (except \`.env.example\` with non-secret placeholders), private keys (\`*.pem\`, \`*.key\`), or credentials.
+   - Validate environment configuration at startup, enforce strong signing secrets (>= 32 chars in production), pin canonical origins (\`APP_URL\` / \`AUTH_BASE_URL\`) against Host-header poisoning, require a valid matching \`Origin\` or \`Referer\` header on state-changing cookie mutations, clear unverified pre-registered password credentials + sessions on initial verified OAuth linking, require current-password confirmation on email changes, and read bounded request streams before JSON/HMAC verification.
+2. **Trusted-Proxy Rate Limiting & Two-Phase Anti-Replay Idempotency:**
+   - Extract rate-limit client IPs from trusted reverse-proxy hops (\`x-vercel-forwarded-for\` or rightmost \`TRUSTED_PROXY_HOPS\` of \`x-forwarded-for\`), enforce sliding-window rate limits (\`429 Too Many Requests\` + \`Retry-After\`), and deduplicate webhook/token replay IDs (\`X-GitHub-Delivery\`, \`svix-id\`, \`jti\`) while rolling back webhook delivery locks on transient \`>= 500\` errors.
+3. **Defense-in-Depth HTTP Security Headers & Request Correlation:**
+   - Emit \`Strict-Transport-Security\`, \`Content-Security-Policy\`, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, \`Cross-Origin-Opener-Policy: same-origin\`, \`Permissions-Policy\`, and \`Cache-Control: no-store\` on dynamic/API responses.
+   - Propagate and echo \`X-Request-Id\` across frontend, backend, and sanitized error responses without leaking internal stack traces.
+4. **Health Probes, Timeouts, & Serverless Resilience:**
+   - Apply explicit \`AbortSignal.timeout(...)\` and \`redirect: "error"\` on outbound \`fetch\` calls, \`await\` audit/sync persistence before returning serverless responses, verify live database/capability readiness on health endpoints, and evict rejected cold-start promises so serverless containers recover automatically.`
+
   return `# GitHub & Production Readiness Specification (Non-Negotiable)
 
 This document defines the **immutable, zero-exception GitHub Supply-Chain, Repository Governance, Security, Observability, and Production Readiness specification** for **${options.repoName}**. Every AI coding agent and human contributor **MUST** obey every rule in this specification and pass \`node scripts/verify-production-readiness.mjs\`.
@@ -663,18 +700,7 @@ This document defines the **immutable, zero-exception GitHub Supply-Chain, Repos
 
 ---
 
-## 2. Production Security, Reliability, & Observability Invariants
-
-1. **Zero Secret Leakage, Fail-Closed CSRF, & OAuth Account-Linking Safety:**
-   - Never commit \`.env*\` (except \`.env.example\` with non-secret placeholders), private keys (\`*.pem\`, \`*.key\`), or credentials.
-   - Validate environment configuration at startup, enforce strong signing secrets (>= 32 chars in production), pin canonical origins (\`APP_URL\` / \`AUTH_BASE_URL\`) against Host-header poisoning, require a valid matching \`Origin\` or \`Referer\` header on state-changing cookie mutations, clear unverified pre-registered password credentials + sessions on initial verified OAuth linking, require current-password confirmation on email changes, and read bounded request streams before JSON/HMAC verification.
-2. **Trusted-Proxy Rate Limiting & Two-Phase Anti-Replay Idempotency:**
-   - Extract rate-limit client IPs from trusted reverse-proxy hops (\`x-vercel-forwarded-for\` or rightmost \`TRUSTED_PROXY_HOPS\` of \`x-forwarded-for\`), enforce sliding-window rate limits (\`429 Too Many Requests\` + \`Retry-After\`), and deduplicate webhook/token replay IDs (\`X-GitHub-Delivery\`, \`svix-id\`, \`jti\`) while rolling back webhook delivery locks on transient \`>= 500\` errors.
-3. **Defense-in-Depth HTTP Security Headers & Request Correlation:**
-   - Emit \`Strict-Transport-Security\`, \`Content-Security-Policy\`, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, \`Cross-Origin-Opener-Policy: same-origin\`, \`Permissions-Policy\`, and \`Cache-Control: no-store\` on dynamic/API responses.
-   - Propagate and echo \`X-Request-Id\` across frontend, backend, and sanitized error responses without leaking internal stack traces.
-4. **Health Probes, Timeouts, & Serverless Resilience:**
-   - Apply explicit \`AbortSignal.timeout(...)\` and \`redirect: "error"\` on outbound \`fetch\` calls, \`await\` audit/sync persistence before returning serverless responses, verify live database/capability readiness on health endpoints, and evict rejected cold-start promises so serverless containers recover automatically.
+${section2}
 `
 }
 
@@ -1745,12 +1771,28 @@ updates:
       ...(validEmail.provider !== 'none' ? { email: validEmail } : {}),
       ...(validMonitoring.provider !== 'none' ? { monitoring: validMonitoring } : {}),
       ...(Object.values(validStack).some((v) => v !== 'none') ? { stack: validStack } : {}),
-      ...(projectPublishesNpmPackage(projectType) ? { publishPackage: true, npmRegistry: 'npmjs' } : {}),
+      ...(projectPublishesNpmPackage(projectType) || Boolean(options.customLayers?.publishPackage)
+        ? {
+            publishPackage: true,
+            npmRegistry:
+              options.distribution?.npm?.registryTarget === 'github-packages'
+                ? 'github'
+                : 'npmjs'
+          }
+        : projectType !== 'general'
+          ? { publishPackage: false }
+          : {}),
       ...(options.botAssignee?.trim() ? { botAssignee: options.botAssignee.trim().replace(/^@+/, '') } : {}),
       ...(options.domains &&
       (options.domains.production || options.domains.staging || options.domains.development)
         ? { domains: options.domains }
-        : {}),
+        : options.domains === null ||
+            (!projectHasWebFrontend(projectType) &&
+              !projectHasBackend(projectType) &&
+              !projectPublishesGitHubApp(projectType) &&
+              projectType !== 'general')
+          ? { domains: null }
+          : {}),
       ...(options.domainSubdomains ? { domainSubdomains: options.domainSubdomains } : {}),
       ...(options.eggyPresetToken ? { eggyPresetToken: options.eggyPresetToken } : {}),
       ...(options.defaultTheme ? { defaultTheme: options.defaultTheme } : {}),
@@ -2272,12 +2314,26 @@ ${ciPresetBlock}
     ['eggy/README.md', buildEggyDirectoryReadme(blueprintParams)],
     [
       'eggy/GITFLOW_STRICT.md',
-      buildEggyGitflowStrictMarkdown({ repoName, mainBranch, devBranch, hotfixBranch })
+      buildEggyGitflowStrictMarkdown({
+        repoName,
+        mainBranch,
+        devBranch,
+        hotfixBranch,
+        releaseBranch,
+        projectType,
+        domains: options.domains ?? null
+      })
     ],
     ['eggy/AI_AUTOPILOT.md', buildEggyAiAutopilotMarkdown(blueprintParams)],
     [
       'eggy/PRODUCTION_READINESS.md',
-      buildProductionReadinessMarkdown({ repoName, mainBranch, devBranch, dependabotTargetBranch })
+      buildProductionReadinessMarkdown({
+        repoName,
+        mainBranch,
+        devBranch,
+        dependabotTargetBranch,
+        projectType
+      })
     ],
     ['eggy/THIRD_PARTY_STACK.md', buildThirdPartyStackMarkdown(blueprintParams)],
     [
@@ -2287,7 +2343,9 @@ ${ciPresetBlock}
         auth: validAuth,
         email: validEmail,
         monitoring: validMonitoring,
-        stack: validStack
+        stack: validStack,
+        projectType,
+        domains: options.domains ?? null
       })
     ],
     ['eggy/scaffolding/integrations-blueprint.ts', buildIntegrationsBlueprintTs()],

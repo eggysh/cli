@@ -1,4 +1,4 @@
-# GitHub Copilot Instructions — eggy-cli
+# GitHub Copilot Instructions — @eggysh/cli
 
 This repository implements **Eggy CLI** (`@eggysh/cli`), a zero-runtime-dependency, 100% deterministic non-AI **Node 24** TypeScript ESM CLI (`eggy`) for creating, hardening, protecting, and scaffolding world-class production GitHub repositories.
 

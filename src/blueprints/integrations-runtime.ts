@@ -2010,6 +2010,7 @@ export function resolveSeoIndexingPolicy(input: {
     host.endsWith('.nip.io') ||
     host.endsWith('.ts.net') ||
     /^(?:dev|stg|staging|hot|hotfix|preview|coolify)\\./i.test(host) ||
+    /^[a-z0-9-]+-(?:dev|stg|staging|hot|hotfix|preview)\\./i.test(host) ||
     /-(?:dev|stg|staging|hot|hotfix|preview)\\.(?:vercel|netlify|railway)\\.app$/i.test(host) ||
     /-git-[a-z0-9-]+\\.vercel\\.app$/i.test(host) ||
     (Boolean(canonicalHost) && host !== canonicalHost)

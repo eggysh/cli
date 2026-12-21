@@ -1358,12 +1358,45 @@ export function buildFeaturesGuideMarkdown(params: {
   email: EmailFeatureConfiguration
   monitoring?: MonitoringFeatureConfiguration | null
   stack?: WorldClassStackConfiguration | null
+  projectType?: EggyProjectType
+  domains?: {
+    production?: string
+    staging?: string
+    hotfix?: string
+    development?: string
+  } | null
 }): string {
-  const { repoName, auth, email, monitoring } = params
+  const { repoName, auth, email, monitoring, projectType, domains } = params
+  if (
+    !auth.enabled &&
+    email.provider === 'none' &&
+    (!monitoring || monitoring.provider === 'none') &&
+    (projectType === 'cli' || projectType === 'npm-library' || projectType === 'github-action')
+  ) {
+    return [
+      `# Zero-Cost Repository QA & Release Setup — \`${repoName}\``,
+      '',
+      '1. **GitHub CLI Authentication (`$0`):**',
+      '   - Run `gh auth login` (or export `GH_TOKEN` / `GITHUB_TOKEN` in CI — never pass tokens via CLI arguments).',
+      '2. **Eggy GitHub App (`https://github.com/apps/eggysh`), CodeRabbit (`Free`), & Codecov (`Free`):**',
+      '   - Keep `.github/eggy.json`, `.coderabbit.yaml`, `codecov.yml`, and `.github/workflows/{ci,codeql,release}.yml` active.',
+      `3. **Release Distribution (\`${projectType}\`):**`,
+      projectType === 'github-action'
+        ? '   - Releases publish signed SemVer tags (`vX.Y.Z` + floating `vX.Y` / `vX`) and GitHub Releases via `.github/workflows/release.yml` (no web domain required).'
+        : '   - Releases publish attested packages via `.github/workflows/release.yml` (`actions/attest` + `pnpm publish`, no web domain required).',
+      ''
+    ].join('\n')
+  }
   const sections: string[] = [
     `# Authentication, Email & Monitoring Integration Guide — \`${repoName}\``,
     '',
     'This repository was scaffolded with configurable Authentication, Email, and Observability presets managed by Eggy Studio.',
+    ...(domains?.production
+      ? [
+          '',
+          `- **Configured Stage Domains:** Production \`https://${domains.production}\`${domains.staging ? ` · Staging \`https://${domains.staging}\`` : ''}${domains.hotfix ? ` · Hotfix \`https://${domains.hotfix}\`` : ''}${domains.development ? ` · Development \`https://${domains.development}\`` : ''}.`
+        ]
+      : [])
   ]
 
   if (auth.enabled) {

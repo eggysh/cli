@@ -162,6 +162,8 @@ test('parseRepoTarget, repo/dir naming rules (max 100 chars + cwd fallback), bra
   assert.throws(() => validateEggyAppInput('bad app!'), CliError)
 
   assert.equal(normalizeEggyPlatformUrl('https://eggy.sh'), 'https://api.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://stg.eggy.sh'), 'https://api-stg.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://hot.eggy.sh'), 'https://api-hot.eggy.sh')
   assert.equal(normalizeEggyPlatformUrl('https://rc.eggy.sh'), 'https://api-rc.eggy.sh')
   assert.equal(normalizeEggyPlatformUrl('https://dev.eggy.sh'), 'https://api-dev.eggy.sh')
   assert.equal(normalizeEggyPlatformUrl('http://localhost:3000'), 'http://localhost:3000')
@@ -1292,6 +1294,16 @@ test('All 7 Primary Project Types generate 100% runnable apps passing all verifi
     production: 'eggy.app',
     staging: 'stg.eggy.app',
     development: 'dev.eggy.app'
+  })
+  assert.deepEqual(resolveMultiEnvDomains('https://docs.eggy.sh/'), {
+    production: 'docs.eggy.sh',
+    staging: 'docs-stg.eggy.sh',
+    development: 'docs-dev.eggy.sh'
+  })
+  assert.deepEqual(resolveMultiEnvDomains('https://api.startupku.co.id'), {
+    production: 'api.startupku.co.id',
+    staging: 'api-stg.startupku.co.id',
+    development: 'api-dev.startupku.co.id'
   })
   assert.equal(resolveMultiEnvDomains(''), null)
   assert.equal(normalizeOptionalPhoneE164('0812 3456 7890', true), '+6281234567890')
