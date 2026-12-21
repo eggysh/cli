@@ -12,6 +12,7 @@ import {
 import { dirname, join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { buildEggyGitflowStrictMarkdown } from '../eggy-blueprint.js'
+import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import {
   CODERABBIT_GITHUB_APP_SLUG,
   CODECOV_GITHUB_APP_SLUG
@@ -569,10 +570,145 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     writtenFiles.push(relPath)
   }
 
+  const detectedRepoMeta = (() => {
+    const hasAction =
+      existsSync(join(repoRoot, 'action.yml')) || existsSync(join(repoRoot, 'action.yaml'))
+    const hasAppsWeb = existsSync(join(repoRoot, 'apps/web'))
+    const hasAppsApi = existsSync(join(repoRoot, 'apps/api'))
+    const hasVercel = existsSync(join(repoRoot, 'vercel.json'))
+    const hasCoolify = existsSync(join(repoRoot, 'coolify.compose.yaml'))
+    const hasNest = existsSync(join(repoRoot, 'nest-cli.json'))
+    const hasWebFramework =
+      hasAppsWeb ||
+      hasVercel ||
+      existsSync(join(repoRoot, 'next.config.js')) ||
+      existsSync(join(repoRoot, 'next.config.mjs')) ||
+      existsSync(join(repoRoot, 'next.config.ts')) ||
+      existsSync(join(repoRoot, 'vite.config.ts')) ||
+      existsSync(join(repoRoot, 'vite.config.js')) ||
+      existsSync(join(repoRoot, 'astro.config.mjs'))
+    type InitPkgMeta = {
+      name?: unknown
+      private?: unknown
+      bin?: unknown
+      homepage?: unknown
+      publishConfig?: { registry?: unknown } | null
+    }
+    let pkg: InitPkgMeta | null = null
+    const pkgPath = join(repoRoot, 'package.json')
+    if (existsSync(pkgPath)) {
+      try {
+        pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as InitPkgMeta
+      } catch {
+        pkg = null
+      }
+    }
+    const isWebOrBackend = hasWebFramework || hasAppsApi || hasNest || hasCoolify
+    const hasPublishablePackage = Boolean(
+      pkg && typeof pkg.name === 'string' && pkg.name.trim() && pkg.private !== true
+    )
+    const detectedPublishPackage = hasPublishablePackage
+    const detectedNpmRegistry: 'npmjs' | 'github' | undefined = hasPublishablePackage
+      ? typeof pkg?.publishConfig?.registry === 'string' &&
+        pkg.publishConfig.registry.toLowerCase().includes('npm.pkg.github.com')
+        ? 'github'
+        : 'npmjs'
+      : undefined
+    let detectedProjectType: string = 'general'
+    if (hasAppsWeb && hasAppsApi) {
+      detectedProjectType = 'fullstack'
+    } else if (hasWebFramework) {
+      detectedProjectType = 'frontend'
+    } else if (hasAppsApi || hasNest) {
+      detectedProjectType = 'backend'
+    } else if (hasAction) {
+      detectedProjectType = 'github-action'
+    } else if (hasPublishablePackage && pkg?.bin) {
+      detectedProjectType = 'cli'
+    } else if (hasPublishablePackage) {
+      detectedProjectType = 'npm-library'
+    }
+
+    const extractSafeCustomHost = (raw: unknown): string => {
+      if (typeof raw !== 'string' || !raw.trim()) return ''
+      try {
+        const u = new URL(raw.trim())
+        if (u.protocol !== 'https:') return ''
+        const h = u.hostname.toLowerCase().replace(/\.+$/, '')
+        if (
+          !h ||
+          h === 'localhost' ||
+          h === 'github.com' ||
+          h.endsWith('.github.com') ||
+          h === 'npmjs.com' ||
+          h === 'www.npmjs.com' ||
+          h === 'example.com' ||
+          h.endsWith('.example.com') ||
+          h.endsWith('.vercel.app')
+        ) {
+          return ''
+        }
+        return h
+      } catch {
+        return ''
+      }
+    }
+
+    let detectedDomains:
+      | { production: string; staging: string; hotfix: string; development: string }
+      | null
+      | undefined
+    if (!isWebOrBackend && detectedProjectType !== 'general') {
+      detectedDomains = null
+    } else if (isWebOrBackend) {
+      let hostCandidate = ''
+      const prodManifestPath = join(repoRoot, 'github-apps/app-manifest.prod.json')
+      if (existsSync(prodManifestPath)) {
+        try {
+          const m = JSON.parse(readFileSync(prodManifestPath, 'utf8')) as { url?: unknown }
+          hostCandidate = extractSafeCustomHost(m.url)
+        } catch {
+          hostCandidate = ''
+        }
+      }
+      if (!hostCandidate && pkg?.homepage) {
+        hostCandidate = extractSafeCustomHost(pkg.homepage)
+      }
+      const four = hostCandidate ? resolveFourStageCustomDomains(hostCandidate) : null
+      if (four) {
+        detectedDomains = {
+          production: four.production,
+          staging: four.staging,
+          hotfix: four.hotfix,
+          development: four.development
+        }
+      }
+    }
+
+    return {
+      projectType: detectedProjectType,
+      publishPackage: detectedPublishPackage,
+      npmRegistry: detectedNpmRegistry,
+      domains: detectedDomains
+    }
+  })()
+
   writeIfAllowed(
     '.github/eggy.json',
     `${JSON.stringify(
       {
+        ...(detectedRepoMeta.projectType !== 'general'
+          ? { projectType: detectedRepoMeta.projectType }
+          : {}),
+        ...(detectedRepoMeta.publishPackage
+          ? {
+              publishPackage: true,
+              ...(detectedRepoMeta.npmRegistry ? { npmRegistry: detectedRepoMeta.npmRegistry } : {})
+            }
+          : detectedRepoMeta.projectType !== 'general'
+            ? { publishPackage: false }
+            : {}),
+        ...(detectedRepoMeta.domains !== undefined ? { domains: detectedRepoMeta.domains } : {}),
         mainBranch,
         devBranch,
         releaseBranch: 'release/v*',

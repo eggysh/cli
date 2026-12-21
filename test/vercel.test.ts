@@ -215,9 +215,9 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
     assert.equal(res.domains.customDomainConfigured, true)
     assert.equal(attachedDomain, 'cloud.eggy.sh')
     assert.deepEqual(attachedDomains, [
-      'stg.cloud.eggy.sh',
-      'hot.cloud.eggy.sh',
-      'dev.cloud.eggy.sh',
+      'cloud-stg.eggy.sh',
+      'cloud-hot.eggy.sh',
+      'cloud-dev.eggy.sh',
       'cloud.eggy.sh'
     ])
     assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_STG_DOMAIN'))
@@ -474,6 +474,47 @@ test('TODO 14 hardening: validateSafeUpstashRestUrl blocks SSRF/HTTP/IPs, blocks
       queriedCfZones.every((z) => z === 'startupku.co.id'),
       `Expected Cloudflare zone query 'startupku.co.id', got ${JSON.stringify(queriedCfZones)}`
     )
+
+    // 4. Stage-domain input (`docs-dev.eggy.sh`) normalizes production host to `docs.eggy.sh`
+    // and preserves existing validated stage overrides (e.g. `staging: "qa.eggy.sh"`) in `.github/eggy.json`
+    const overrideDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-override-'))
+    try {
+      mkdirSync(join(overrideDir, '.github'), { recursive: true })
+      writeFileSync(
+        join(overrideDir, '.github/eggy.json'),
+        JSON.stringify({
+          mainBranch: 'main',
+          projectType: 'frontend',
+          domains: {
+            production: 'docs.eggy.sh',
+            staging: 'qa.eggy.sh',
+            hotfix: 'docs-hot.eggy.sh',
+            development: 'docs-dev.eggy.sh'
+          }
+        }),
+        'utf8'
+      )
+      const normRes = await runVercelWorkflow({
+        cwd: overrideDir,
+        repo: 'eggysh/docs',
+        appDomain: 'docs-dev.eggy.sh',
+        scaffoldOnly: true,
+        yes: true,
+        env: {}
+      })
+      assert.equal(normRes.domains.appDomain, 'docs.eggy.sh')
+      assert.equal(normRes.domains.deploymentUrl, 'https://docs.eggy.sh')
+      assert.equal(normRes.domains.stgDomain, 'qa.eggy.sh')
+      assert.equal(normRes.domains.devDomain, 'docs-dev.eggy.sh')
+      const persistedEggy = JSON.parse(
+        readFileSync(join(overrideDir, '.github/eggy.json'), 'utf8')
+      ) as { domains?: Record<string, string>; deployment?: Record<string, string> }
+      assert.equal(persistedEggy.domains?.production, 'docs.eggy.sh')
+      assert.equal(persistedEggy.domains?.staging, 'qa.eggy.sh')
+      assert.equal(persistedEggy.deployment?.domain, 'docs.eggy.sh')
+    } finally {
+      rmSync(overrideDir, { recursive: true, force: true })
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

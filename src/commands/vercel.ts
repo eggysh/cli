@@ -23,6 +23,7 @@ import {
 } from '../backend-preset.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
 import { assertPublicDnsResolution, isLoopbackHostname } from '../github.js'
+import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import type { Prompter } from '../prompts.js'
 
 const NATIVE_FETCH = globalThis.fetch
@@ -335,11 +336,63 @@ function writeSafeWorkspaceFile(rootDir: string, relPath: string, content: strin
   return relPath
 }
 
+function readExistingEggyJsonStageDomainOverrides(
+  cwd: string,
+  expectedProductionHost: string
+): { staging?: string; hotfix?: string; development?: string } {
+  const eggyJsonPath = join(cwd, '.github/eggy.json')
+  if (!existsSync(eggyJsonPath)) return {}
+  try {
+    if (lstatSync(eggyJsonPath).isSymbolicLink()) return {}
+    const raw = JSON.parse(readFileSync(eggyJsonPath, 'utf8')) as {
+      domains?: {
+        production?: unknown
+        staging?: unknown
+        hotfix?: unknown
+        development?: unknown
+      } | null
+    }
+    if (!raw?.domains || typeof raw.domains !== 'object' || Array.isArray(raw.domains)) {
+      return {}
+    }
+    const existingProdRaw =
+      typeof raw.domains.production === 'string' ? raw.domains.production.trim() : ''
+    if (!existingProdRaw) return {}
+    const existingProdResolved =
+      resolveFourStageCustomDomains(existingProdRaw)?.production ||
+      validateCoolifyDomain(existingProdRaw, 'existing production domain')
+    if (existingProdResolved.toLowerCase() !== expectedProductionHost.toLowerCase()) {
+      return {}
+    }
+    const safeValidate = (val: unknown, label: string): string | undefined => {
+      if (typeof val !== 'string' || !val.trim()) return undefined
+      try {
+        return validateCoolifyDomain(val.trim(), label)
+      } catch {
+        return undefined
+      }
+    }
+    return {
+      staging: safeValidate(raw.domains.staging, 'existing staging domain'),
+      hotfix: safeValidate(raw.domains.hotfix, 'existing hotfix domain'),
+      development: safeValidate(raw.domains.development, 'existing development domain')
+    }
+  } catch {
+    return {}
+  }
+}
+
 function updateEggyJsonVercelDeploymentMetadata(params: {
   cwd: string
   projectName: string
   appDomain: string
   deploymentUrl: string
+  customDomains?: {
+    production: string
+    staging: string
+    hotfix: string
+    development: string
+  } | null
 }): void {
   const eggyJsonPath = join(params.cwd, '.github/eggy.json')
   if (!existsSync(eggyJsonPath)) return
@@ -354,6 +407,7 @@ function updateEggyJsonVercelDeploymentMetadata(params: {
     const updated: Record<string, unknown> = {
       ...raw,
       ...(nextBackend ? { backend: nextBackend } : {}),
+      ...(params.customDomains ? { domains: params.customDomains } : {}),
       deployment: {
         provider: 'vercel',
         projectName: params.projectName,
@@ -630,26 +684,30 @@ export async function runVercelWorkflow(
     rawUserDomain && !isPlaceholderExampleDomain(rawUserDomain)
       ? normalizeUserRootDomain(rawUserDomain)
       : null
-  const customAppDomain =
+  const rawCustomAppDomain =
     rawAppDomain && !isPlaceholderExampleDomain(rawAppDomain)
       ? validateCoolifyDomain(rawAppDomain, 'production app domain')
       : userDomain
         ? userDomain
         : null
 
+  const customFourStage = rawCustomAppDomain
+    ? resolveFourStageCustomDomains(rawCustomAppDomain)
+    : null
+  const customAppDomain = customFourStage ? customFourStage.production : rawCustomAppDomain
+  const existingStageOverrides = customAppDomain
+    ? readExistingEggyJsonStageDomainOverrides(cwd, customAppDomain)
+    : {}
   let appDomain = customAppDomain || `${projectName}.vercel.app`
   let deploymentUrl = `https://${appDomain}`
-  const initialApexForCustom = customAppDomain
-    ? customAppDomain.replace(/^(?:www|stg|hot|dev)\./i, '')
-    : null
-  let resolvedStgDomain = initialApexForCustom
-    ? `stg.${initialApexForCustom}`
+  let resolvedStgDomain = customFourStage
+    ? existingStageOverrides.staging || customFourStage.staging
     : buildZeroDomainVercelEnvHost(projectName, 'stg')
-  let resolvedHotDomain = initialApexForCustom
-    ? `hot.${initialApexForCustom}`
+  let resolvedHotDomain = customFourStage
+    ? existingStageOverrides.hotfix || customFourStage.hotfix
     : buildZeroDomainVercelEnvHost(projectName, 'hot')
-  let resolvedDevDomain = initialApexForCustom
-    ? `dev.${initialApexForCustom}`
+  let resolvedDevDomain = customFourStage
+    ? existingStageOverrides.development || customFourStage.development
     : buildZeroDomainVercelEnvHost(projectName, 'dev')
   const zeroDomainFallback = !customAppDomain
   const vercelDashboardUrl = `https://vercel.com/dashboard`
@@ -795,7 +853,15 @@ export async function runVercelWorkflow(
     cwd,
     projectName,
     appDomain,
-    deploymentUrl
+    deploymentUrl,
+    customDomains: customAppDomain
+      ? {
+          production: appDomain,
+          staging: resolvedStgDomain,
+          hotfix: resolvedHotDomain,
+          development: resolvedDevDomain
+        }
+      : null
   })
   log(`Scaffolded ${writtenFiles.length} Vercel & NestJS integration file(s).`)
 

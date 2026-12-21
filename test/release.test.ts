@@ -23,6 +23,7 @@ import {
   isSameRepoPullRequestHead,
   probeProductionHealthEndpoint,
   resolveReleaseWebOrigin,
+  resolveRepoReleaseEnvironmentUrls,
   sanitizeReleaseMarkdownLine,
   sanitizeStrictFqdn,
   syncBranchOntoBaseZeroCommit,
@@ -3440,4 +3441,221 @@ test('selectLatestReleaseCheckRuns keeps highest id per app+name and handles leg
   ])
   assert.equal(legacy.length, 1)
   assert.equal(legacy[0]?.conclusion, 'success')
+})
+
+test('resolveRepoReleaseEnvironmentUrls detects npm-library, cli, github-action, service-subdomain docs, root-apex platform, and zero-domain web accurately', () => {
+  const root = mkdtempSync(join(tmpdir(), 'eggy-rel-urls-'))
+  try {
+    // 1. Bare brownfield npm-library (no projectType in .github/eggy.json)
+    const libDir = join(root, 'core')
+    mkdirSync(join(libDir, '.github'), { recursive: true })
+    writeFileSync(join(libDir, '.github/eggy.json'), JSON.stringify({ mainBranch: 'main' }), 'utf8')
+    writeFileSync(
+      join(libDir, 'package.json'),
+      JSON.stringify({
+        name: '@eggysh/core',
+        homepage: 'https://github.com/eggysh/core#readme',
+        publishConfig: { registry: 'https://registry.npmjs.org', access: 'public' }
+      }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: libDir, repoName: 'core', fullRepo: 'eggysh/core' }),
+      {
+        productionUrl: 'https://www.npmjs.com/package/@eggysh/core',
+        stagingUrl: '',
+        developmentUrl: '',
+        hasCustomDomain: false,
+        hasWebDeployment: false
+      }
+    )
+
+    // 2. Bare brownfield CLI package (`bin` in package.json)
+    const cliDir = join(root, 'cli')
+    mkdirSync(join(cliDir, '.github'), { recursive: true })
+    writeFileSync(join(cliDir, '.github/eggy.json'), JSON.stringify({ mainBranch: 'main' }), 'utf8')
+    writeFileSync(
+      join(cliDir, 'package.json'),
+      JSON.stringify({ name: '@eggysh/cli', bin: { eggy: './dist/cli.js' } }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: cliDir, repoName: 'cli', fullRepo: 'eggysh/cli' }),
+      {
+        productionUrl: 'https://www.npmjs.com/package/@eggysh/cli',
+        stagingUrl: '',
+        developmentUrl: '',
+        hasCustomDomain: false,
+        hasWebDeployment: false
+      }
+    )
+
+    // 3. Bare brownfield GitHub Action (`action.yml` without npm publish workflow)
+    const actionDir = join(root, 'gitops')
+    mkdirSync(join(actionDir, '.github'), { recursive: true })
+    writeFileSync(join(actionDir, '.github/eggy.json'), JSON.stringify({ mainBranch: 'main' }), 'utf8')
+    writeFileSync(join(actionDir, 'action.yml'), 'name: Eggy GitOps\n', 'utf8')
+    writeFileSync(
+      join(actionDir, 'package.json'),
+      JSON.stringify({ name: '@eggysh/gitops', publishConfig: { registry: 'https://registry.npmjs.org' } }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: actionDir, repoName: 'gitops', fullRepo: 'eggysh/gitops' }),
+      {
+        productionUrl: 'https://github.com/eggysh/gitops/releases',
+        stagingUrl: '',
+        developmentUrl: '',
+        hasCustomDomain: false,
+        hasWebDeployment: false
+      }
+    )
+
+    // 4. Static docs frontend with service subdomain (`docs.eggy.sh` -> `docs-stg.eggy.sh` / `docs-dev.eggy.sh`)
+    const docsDir = join(root, 'docs')
+    mkdirSync(join(docsDir, '.github'), { recursive: true })
+    writeFileSync(join(docsDir, '.github/eggy.json'), JSON.stringify({ mainBranch: 'main' }), 'utf8')
+    writeFileSync(join(docsDir, 'vercel.json'), '{"outputDirectory":"dist"}\n', 'utf8')
+    writeFileSync(
+      join(docsDir, 'package.json'),
+      JSON.stringify({ name: '@eggysh/docs', private: true, homepage: 'https://docs.eggy.sh' }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: docsDir, repoName: 'docs', fullRepo: 'eggysh/docs' }),
+      {
+        productionUrl: 'https://docs.eggy.sh',
+        stagingUrl: 'https://docs-stg.eggy.sh',
+        developmentUrl: 'https://docs-dev.eggy.sh',
+        hasCustomDomain: true,
+        hasWebDeployment: true
+      }
+    )
+
+    // 5. Fullstack platform with root apex (`eggy.sh` -> `stg.eggy.sh` / `dev.eggy.sh`)
+    const platformDir = join(root, 'platform')
+    mkdirSync(join(platformDir, '.github'), { recursive: true })
+    mkdirSync(join(platformDir, 'apps/web'), { recursive: true })
+    writeFileSync(
+      join(platformDir, '.github/eggy.json'),
+      JSON.stringify({
+        projectType: 'fullstack',
+        publishPackage: false,
+        domains: {
+          production: 'eggy.sh',
+          staging: 'stg.eggy.sh',
+          hotfix: 'hot.eggy.sh',
+          development: 'dev.eggy.sh'
+        }
+      }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: platformDir, repoName: 'platform', fullRepo: 'eggysh/platform' }),
+      {
+        productionUrl: 'https://eggy.sh',
+        stagingUrl: 'https://stg.eggy.sh',
+        developmentUrl: 'https://dev.eggy.sh',
+        hasCustomDomain: true,
+        hasWebDeployment: true
+      }
+    )
+
+    // 6. Zero-domain web app still uses deterministic `<slug>.vercel.app` fallback
+    const zeroWebDir = join(root, 'landing')
+    mkdirSync(join(zeroWebDir, '.github'), { recursive: true })
+    writeFileSync(join(zeroWebDir, '.github/eggy.json'), JSON.stringify({ projectType: 'frontend' }), 'utf8')
+    writeFileSync(join(zeroWebDir, 'vercel.json'), '{}', 'utf8')
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: zeroWebDir, repoName: 'landing', fullRepo: 'acme/landing' }),
+      {
+        productionUrl: 'https://landing.vercel.app',
+        stagingUrl: 'https://landing-stg.vercel.app',
+        developmentUrl: 'https://landing-dev.vercel.app',
+        hasCustomDomain: false,
+        hasWebDeployment: true
+      }
+    )
+
+    // 7. Saved production Vercel project slug ending in `-dev` is preserved verbatim
+    const portalDevDir = join(root, 'portal-dev')
+    mkdirSync(join(portalDevDir, '.github'), { recursive: true })
+    writeFileSync(
+      join(portalDevDir, '.github/eggy.json'),
+      JSON.stringify({
+        projectType: 'frontend',
+        deployment: { provider: 'vercel', domain: 'portal-dev.vercel.app' }
+      }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({
+        repoRoot: portalDevDir,
+        repoName: 'portal-dev',
+        fullRepo: 'acme/portal-dev'
+      }),
+      {
+        productionUrl: 'https://portal-dev.vercel.app',
+        stagingUrl: 'https://portal-dev-stg.vercel.app',
+        developmentUrl: 'https://portal-dev-dev.vercel.app',
+        hasCustomDomain: false,
+        hasWebDeployment: true
+      }
+    )
+
+    // 8. Explicit non-web `npm-library` with `vite.config.ts` stays non-web npm package
+    const viteLibDir = join(root, 'widgets')
+    mkdirSync(join(viteLibDir, '.github'), { recursive: true })
+    writeFileSync(
+      join(viteLibDir, '.github/eggy.json'),
+      JSON.stringify({ projectType: 'npm-library', publishPackage: true, domains: null }),
+      'utf8'
+    )
+    writeFileSync(join(viteLibDir, 'vite.config.ts'), 'export default {}\n', 'utf8')
+    writeFileSync(
+      join(viteLibDir, 'package.json'),
+      JSON.stringify({ name: '@acme/widgets', version: '0.1.0' }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({
+        repoRoot: viteLibDir,
+        repoName: 'widgets',
+        fullRepo: 'acme/widgets'
+      }),
+      {
+        productionUrl: 'https://www.npmjs.com/package/@acme/widgets',
+        stagingUrl: '',
+        developmentUrl: '',
+        hasCustomDomain: false,
+        hasWebDeployment: false
+      }
+    )
+
+    // 9. Explicit `backend` without framework files stays web/backend (not overridden by package name)
+    const bareBackendDir = join(root, 'bare-api')
+    mkdirSync(join(bareBackendDir, '.github'), { recursive: true })
+    writeFileSync(
+      join(bareBackendDir, '.github/eggy.json'),
+      JSON.stringify({ projectType: 'backend' }),
+      'utf8'
+    )
+    writeFileSync(join(bareBackendDir, 'package.json'), JSON.stringify({ name: 'api' }), 'utf8')
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({
+        repoRoot: bareBackendDir,
+        repoName: 'bare-api',
+        fullRepo: 'acme/bare-api'
+      }),
+      {
+        productionUrl: 'https://bare-api.vercel.app',
+        stagingUrl: 'https://bare-api-stg.vercel.app',
+        developmentUrl: 'https://bare-api-dev.vercel.app',
+        hasCustomDomain: false,
+        hasWebDeployment: true
+      }
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

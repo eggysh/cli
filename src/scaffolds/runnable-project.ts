@@ -3856,15 +3856,15 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
     const appHotUrl =
       options.domains?.hotfix
         ? `https://${options.domains.hotfix}`
-        : `https://hot-${npmRepo}.vercel.app`
+        : `https://${npmRepo}-hot.vercel.app`
     const appStgUrl =
       options.domains?.staging
         ? `https://${options.domains.staging}`
-        : `https://stg-${npmRepo}.vercel.app`
+        : `https://${npmRepo}-stg.vercel.app`
     const appDevUrl =
       options.domains?.development
         ? `https://${options.domains.development}`
-        : `https://dev-${npmRepo}.vercel.app`
+        : `https://${npmRepo}-dev.vercel.app`
     const fiveStageSpecs = buildFiveStageGitHubAppManifests({
       repoName,
       description: options.description,
@@ -4918,6 +4918,51 @@ export function resolveSeoIndexingPolicy(input: {
     '.fly.dev'
   ].some((s) => host.endsWith(s))
 
+  const hostParts = host.split('.').filter(Boolean)
+  const multiLabelTlds = new Set([
+    'co.uk',
+    'org.uk',
+    'ac.uk',
+    'gov.uk',
+    'com.au',
+    'net.au',
+    'org.au',
+    'co.id',
+    'or.id',
+    'ac.id',
+    'web.id',
+    'my.id',
+    'biz.id',
+    'co.jp',
+    'ne.jp',
+    'or.jp',
+    'co.kr',
+    'com.sg',
+    'com.my',
+    'com.br',
+    'com.mx',
+    'co.in',
+    'co.nz',
+    'co.za'
+  ])
+  const rootLabelCount =
+    hostParts.length >= 3 && multiLabelTlds.has(hostParts.slice(-2).join('.')) ? 3 : 2
+  const hasSubdomain = hostParts.length > rootLabelCount
+  const firstLabel = hostParts[0] ?? ''
+  const isDedicatedStageSubdomain =
+    hasSubdomain &&
+    ['dev', 'stg', 'staging', 'hot', 'hotfix', 'preview', 'coolify'].includes(firstLabel)
+  const isHyphenatedStageSubdomain =
+    hasSubdomain &&
+    (!canonicalHost || host !== canonicalHost) &&
+    ['-dev', '-stg', '-staging', '-hot', '-hotfix', '-preview'].some(
+      (sfx) => firstLabel.length > sfx.length && firstLabel.endsWith(sfx)
+    )
+  const isPreviewHostingSubdomain =
+    (!canonicalHost || host !== canonicalHost) &&
+    host.endsWith('.vercel.app') &&
+    firstLabel.includes('-git-')
+
   const isNonCanonicalHost =
     !host ||
     host === 'localhost' ||
@@ -4929,9 +4974,9 @@ export function resolveSeoIndexingPolicy(input: {
     host.endsWith('.sslip.io') ||
     host.endsWith('.nip.io') ||
     host.endsWith('.ts.net') ||
-    /^(?:dev|stg|staging|hot|hotfix|preview|coolify)\\./i.test(host) ||
-    /-(?:dev|stg|staging|hot|hotfix|preview)\\.(?:vercel|netlify|railway)\\.app$/i.test(host) ||
-    /-git-[a-z0-9-]+\\.vercel\\.app$/i.test(host) ||
+    isDedicatedStageSubdomain ||
+    isHyphenatedStageSubdomain ||
+    isPreviewHostingSubdomain ||
     (Boolean(canonicalHost) && host !== canonicalHost)
 
   if (isPrivateRoute) {

@@ -1,13 +1,13 @@
-# Eggy World-Class Production Hub (`eggy/`) — `eggy-cli`
+# Eggy World-Class Production Hub (`eggy/`) — `@eggysh/cli`
 
-This `eggy/` directory centralizes **100% of the AI instructions, architecture specifications, zero-cost 3rd-party stack blueprints, and production readiness rules** for `eggy-cli` (`@eggysh/cli`), keeping the repository root clean and keeping the CLI binary itself **100% deterministic, zero-runtime-dependency, and non-AI**.
+This `eggy/` directory centralizes **100% of the AI instructions, architecture specifications, zero-cost 3rd-party stack blueprints, and production readiness rules** for `@eggysh/cli` (`eggy`), keeping the repository root clean and keeping the CLI binary itself **100% deterministic, zero-runtime-dependency, and non-AI**.
 
 ---
 
 ## Dual-Mode Developer Experience
 
 1. **100% Non-AI Deterministic CLI Runtime (`src/*.ts`):**
-   - `eggy-cli` has **zero npm runtime dependencies** and **zero AI/LLM runtime dependencies** (Node 24 built-ins only).
+   - `@eggysh/cli` has **zero npm runtime dependencies**, **zero AI/LLM runtime dependencies** (Node 24 built-ins only), and **no web deployment domain** (published strictly as an npm / GitHub Packages CLI package).
    - Users working without AI execute `eggy create`, `eggy task`, `eggy commit`, `eggy push`, `eggy hotfix`, `eggy release`, `eggy production`, and `eggy daemon` directly in any terminal.
 2. **Centralized `eggy/` AI Hub for AI-Assisted Contributors & Scaffolded Projects:**
    - Every repository initialized by `eggy create` receives a tailored `eggy/` directory (`eggy/README.md`, `eggy/GITFLOW_STRICT.md`, `eggy/AI_AUTOPILOT.md`, `eggy/PRODUCTION_READINESS.md`, `eggy/THIRD_PARTY_STACK.md`, `eggy/FEATURES_SETUP.md`, `eggy/DESIGN_SYSTEM.md`, `eggy/NEXTJS_BEST_PRACTICES.md`, `eggy/BACKEND_ARCHITECTURE.md`, `eggy/scaffolding/*`) so AI users only need to type feature prompts.
