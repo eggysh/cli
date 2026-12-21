@@ -545,7 +545,7 @@ test('Eggy CLI cloud & workspace parity commands authenticate via Bearer token a
       'config',
       'simulate',
       '--head',
-      'feat/login',
+      'feat/add-login',
       '--base',
       'dev',
       '--title',
@@ -556,6 +556,20 @@ test('Eggy CLI cloud & workspace parity commands authenticate via Bearer token a
     assert.equal(simRes.exitCode, 0)
     assert.equal((JSON.parse(simRes.out) as { allowed: boolean }).allowed, true)
     assert.match(simRes.err, /available on Eggy desktop app/)
+
+    const simMismatch = await runCmd([
+      'config',
+      'simulate',
+      '--head',
+      'feat/login',
+      '--base',
+      'dev',
+      '--title',
+      'feat: add login',
+      '--json'
+    ])
+    assert.equal(simMismatch.exitCode, 0)
+    assert.equal((JSON.parse(simMismatch.out) as { allowed: boolean }).allowed, false)
 
     const graphGui = await runCmd(['graph', '--gui'])
     assert.equal(graphGui.exitCode, 0)

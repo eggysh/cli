@@ -5157,10 +5157,51 @@ export async function runReleaseWorkflow(
           cwd: repoRoot,
           env: gitLocalEnv
         })
-        exec('git', ['branch', '-D', releaseBranch], { cwd: repoRoot, env: gitLocalEnv })
+        exec('git', ['branch', '-D', '--', releaseBranch], { cwd: repoRoot, env: gitLocalEnv })
         deletedLocalBranches.push(releaseBranch)
       } catch {
         // Local ephemeral release/hotfix branch wasn't checked out locally
+      }
+    }
+
+    // Keep local repository clean: prune any remaining clean ephemeral (`release/v*`, `hotfix/v*`, `chore/dependabot`) or remote-deleted local branches
+    const standingPostProd = new Set([mainBranch, devBranch, activeLocalBranch].filter(Boolean))
+    const postProdLocalRefs = exec(
+      'git',
+      ['for-each-ref', '--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)', 'refs/heads'],
+      { cwd: repoRoot, env: gitLocalEnv }
+    )
+    for (const rawLine of postProdLocalRefs.split(/\r?\n/)) {
+      if (!rawLine.trim()) continue
+      const [localName = '', upstream = '', track = ''] = rawLine.split('\t')
+      if (!localName || standingPostProd.has(localName)) continue
+      const isEphemeral =
+        localName.startsWith('release/v') ||
+        localName === 'chore/dependabot' ||
+        (repoCfg.hotfixBranch &&
+          (localName === repoCfg.hotfixBranch || localName.startsWith(`${repoCfg.hotfixBranch}/`)))
+      const isGone = track.includes('[gone]') || (upstream.startsWith('origin/') && track.includes('gone'))
+      if (!isEphemeral && !isGone) continue
+      let safeToDelete = false
+      for (const cmpBase of [`refs/remotes/origin/${devBranch}`, `refs/remotes/origin/${mainBranch}`]) {
+        try {
+          exec('git', ['merge-base', '--is-ancestor', localName, cmpBase], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+          safeToDelete = true
+          break
+        } catch {
+          // Try next standing base
+        }
+      }
+      if (safeToDelete) {
+        try {
+          exec('git', ['branch', '-D', '--', localName], { cwd: repoRoot, env: gitLocalEnv })
+          deletedLocalBranches.push(localName)
+        } catch {
+          // Best-effort post-production prune
+        }
       }
     }
   } catch {

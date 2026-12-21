@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { CliError } from '../auth.js'
+import { deriveExpectedBranchFromCommitTitle } from './commit.js'
 import {
   CREATE_AI_MODELS,
   CREATE_AI_THINKING_LEVELS,
@@ -1261,15 +1262,34 @@ export async function runCloudParityCommand(
         /^(?:release: v\d+\.\d+\.\d+|(?:feat|fix|security|perf|refactor|docs|build|ci|chore|test|style|revert)(?:\([a-z0-9-]+\))?!?: \S+)/.test(
           title
         )
+      const isWorkBranchTarget =
+        (base === devBr || base === hotfixBr || base.startsWith(`${hotfixBr}/`) || base.startsWith('release/v')) &&
+        head !== mainBr &&
+        head !== 'chore/dependabot' &&
+        !head.startsWith('chore/sync-')
+      const expectedWorkBranch = isWorkBranchTarget
+        ? deriveExpectedBranchFromCommitTitle(title)
+        : null
+      const slugMatches =
+        !isWorkBranchTarget ||
+        !titleValid ||
+        (Boolean(expectedWorkBranch) &&
+          (head === expectedWorkBranch ||
+            (head.startsWith(`${expectedWorkBranch}-`) &&
+              /^\d+$/.test(head.slice(expectedWorkBranch!.length + 1)))))
       const simulation = {
-        allowed: allowed && titleValid,
-        branchAllowed: allowed,
+        allowed: allowed && titleValid && slugMatches,
+        branchAllowed: allowed && slugMatches,
         titleValid,
         head,
         base,
         title,
         requiredMergeMethod,
-        reason: !titleValid ? `Invalid Conventional PR/Issue title '${title}'.` : reason,
+        reason: !titleValid
+          ? `Invalid Conventional PR/Issue title '${title}'.`
+          : !slugMatches
+            ? `Branch '${head}' must match Issue/Pull Request title '${title}' 1:1 (expected branch '${expectedWorkBranch}').`
+            : reason,
         warnings
       }
       if (parsed.values.json) {

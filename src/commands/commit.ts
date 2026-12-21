@@ -265,6 +265,7 @@ export interface CommitWorkflowOptions {
   allowEmpty?: boolean
   concludeActiveMergeIfClean?: boolean
   persistBranchEggyTitle?: boolean
+  requireExplicitTaskTitleBranchMatch?: boolean
   enforceBranchPrefixOnExplicitTitle?: boolean
   commandName?: 'eggy commit' | 'eggy push'
   title?: string
@@ -588,6 +589,47 @@ export function parseConventionalCommitHeader(rawHeader: string): ParsedConventi
     breaking: bang === '!',
     summary: summary.trim()
   }
+}
+
+function toCanonicalSlugSegment(value: string): string {
+  const raw = String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+  let start = 0
+  let end = raw.length
+  while (start < end && raw.charCodeAt(start) === 45) start += 1
+  while (end > start && raw.charCodeAt(end - 1) === 45) end -= 1
+  const bounded = raw.slice(start, end).slice(0, 56)
+  let bEnd = bounded.length
+  while (bEnd > 0 && bounded.charCodeAt(bEnd - 1) === 45) bEnd -= 1
+  return bounded.slice(0, bEnd)
+}
+
+export function deriveExpectedBranchFromCommitTitle(rawTitle: string): string | null {
+  const parsed = parseConventionalCommitHeader(rawTitle)
+  if (!parsed) return null
+  const slug = toCanonicalSlugSegment(parsed.summary)
+  if (!slug) return null
+  const typePrefix = parsed.breaking ? `${parsed.type}-breaking` : parsed.type
+  if (parsed.scope) {
+    const scopeSlug = toCanonicalSlugSegment(parsed.scope)
+    if (!scopeSlug) return null
+    return `${typePrefix}/${scopeSlug}/${slug}`
+  }
+  return `${typePrefix}/${slug}`
+}
+
+export function doesCommitTitleMatchBranchSlug(rawTitle: string, branchName: string): boolean {
+  const cleanBranch = String(branchName ?? '').trim()
+  if (!cleanBranch) return false
+  const expected = deriveExpectedBranchFromCommitTitle(rawTitle)
+  if (!expected) return false
+  if (cleanBranch === expected) return true
+  if (cleanBranch.startsWith(`${expected}-`)) {
+    const suffix = cleanBranch.slice(expected.length + 1)
+    if (/^\d+$/.test(suffix)) return true
+  }
+  return false
 }
 
 export function formatConventionalCommitHeader(spec: ParsedConventionalHeader): string {
@@ -2175,6 +2217,7 @@ export async function resolveAutoCommitTitleAndDescription(options: {
   diffSnippet?: string
   allowedTypes: readonly string[]
   enforceBranchPrefixOnExplicitTitle?: boolean
+  requireExplicitTaskTitleBranchMatch?: boolean
   preserveCanonicalTaskScope?: boolean
   env?: NodeJS.ProcessEnv
   fetchImpl?: typeof fetch
@@ -2188,7 +2231,11 @@ export async function resolveAutoCommitTitleAndDescription(options: {
   scopeOmittedAsUnrelated: boolean
 }> {
   const branchDerivedTitle = deriveCommitTitleFromBranch(options.currentBranch)
-  const canonicalTaskTitle = options.configuredEggyTitle || branchDerivedTitle
+  const canonicalTaskTitle =
+    options.configuredEggyTitle &&
+    doesCommitTitleMatchBranchSlug(options.configuredEggyTitle, options.currentBranch)
+      ? options.configuredEggyTitle
+      : branchDerivedTitle
   const parsedCanonical = parseConventionalCommitHeader(canonicalTaskTitle) ?? {
     type: options.branchBaseType,
     scope: null,
@@ -2255,6 +2302,15 @@ export async function resolveAutoCommitTitleAndDescription(options: {
         summary: parsedExplicit.summary
       })
     }
+    const explicitMatchesBranch = doesCommitTitleMatchBranchSlug(
+      validatedTitle,
+      options.currentBranch
+    )
+    if (options.requireExplicitTaskTitleBranchMatch && !explicitMatchesBranch) {
+      throw new CliError(
+        `Task title '${validatedTitle}' must match branch '${options.currentBranch}' 1:1 (expected title matching '${branchDerivedTitle}'). Individual commits may use any valid title without '--set-task-title'.`
+      )
+    }
     const commitDescription =
       options.explicitDescription !== undefined
         ? sanitizeCommitDescriptionInput(options.explicitDescription)
@@ -2266,9 +2322,10 @@ export async function resolveAutoCommitTitleAndDescription(options: {
     return {
       commitTitle: validatedTitle,
       commitDescription,
-      canonicalTaskTitle: options.enforceBranchPrefixOnExplicitTitle
-        ? validatedTitle
-        : canonicalTaskTitle,
+      canonicalTaskTitle:
+        options.enforceBranchPrefixOnExplicitTitle && explicitMatchesBranch
+          ? validatedTitle
+          : canonicalTaskTitle,
       taskScope,
       effectiveScope,
       scopeOmittedAsUnrelated: false
@@ -3486,6 +3543,7 @@ export async function runCommitWorkflow(
       entries: previewEntries,
       allowedTypes: repoCfg.allowedTypes,
       enforceBranchPrefixOnExplicitTitle,
+      requireExplicitTaskTitleBranchMatch: options.requireExplicitTaskTitleBranchMatch,
       preserveCanonicalTaskScope: commandName === 'eggy push',
       env,
       warnings
@@ -3748,16 +3806,23 @@ export async function runCommitWorkflow(
     }
   }
 
-  // Persist explicit `--title` onto `branch.<currentBranch>.eggyTitle` only when requested (e.g. `eggy push --title` or `eggy commit --set-task-title`)
+  // Persist explicit `--title` onto `branch.<currentBranch>.eggyTitle` only when requested AND its slug matches `currentBranch` 1:1
   if (validatedExplicitTitle && persistBranchEggyTitle) {
-    try {
-      exec('git', ['config', `branch.${currentBranch}.eggyTitle`, validatedExplicitTitle], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      configuredEggyTitle = validatedExplicitTitle
-    } catch {
-      // Non-fatal if local config is read-only
+    if (options.requireExplicitTaskTitleBranchMatch && !doesCommitTitleMatchBranchSlug(validatedExplicitTitle, currentBranch)) {
+      throw new CliError(
+        `Task title '${validatedExplicitTitle}' must match branch '${currentBranch}' 1:1 (expected title matching '${deriveCommitTitleFromBranch(currentBranch)}').`
+      )
+    }
+    if (doesCommitTitleMatchBranchSlug(validatedExplicitTitle, currentBranch)) {
+      try {
+        exec('git', ['config', `branch.${currentBranch}.eggyTitle`, validatedExplicitTitle], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        configuredEggyTitle = validatedExplicitTitle
+      } catch {
+        // Non-fatal if local config is read-only
+      }
     }
   }
 
@@ -3893,6 +3958,7 @@ export async function runCommitWorkflow(
       diffSnippet,
       allowedTypes: repoCfg.allowedTypes,
       enforceBranchPrefixOnExplicitTitle,
+      requireExplicitTaskTitleBranchMatch: options.requireExplicitTaskTitleBranchMatch,
       preserveCanonicalTaskScope: commandName === 'eggy push',
       env,
       fetchImpl: options.fetchImpl,
@@ -4019,6 +4085,7 @@ export async function runCommitWorkflow(
       entries: [],
       allowedTypes: repoCfg.allowedTypes,
       enforceBranchPrefixOnExplicitTitle,
+      requireExplicitTaskTitleBranchMatch: options.requireExplicitTaskTitleBranchMatch,
       preserveCanonicalTaskScope: true,
       env,
       warnings

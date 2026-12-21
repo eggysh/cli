@@ -33,6 +33,7 @@ import {
   encodeRefPath,
   ensureDependabotPoolLabels,
   listOpenRepositoryIssues,
+  resolveEggyAppSlugForUrl,
   resolveEnvironmentBypassAppIds,
   resolveEnvironmentEggyAppId,
   resolveKnownEggyAppId,
@@ -274,7 +275,13 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   if (mainBranch === devBranch) {
     throw new CliError('--main-branch and --dev-branch must be distinct branches.')
   }
-  const eggyAppSlug = validateEggyAppInput(options.eggyApp ?? DEFAULT_EGGY_APP_SLUG)
+  const defaultEnvAppSlug =
+    env.EGGY_GITHUB_APP_SLUG?.trim() ||
+    env.GITHUB_APP_SLUG?.trim() ||
+    (env.EGGY_PLATFORM_URL?.trim()
+      ? resolveEggyAppSlugForUrl(env.EGGY_PLATFORM_URL)
+      : DEFAULT_EGGY_APP_SLUG)
+  const eggyAppSlug = validateEggyAppInput(options.eggyApp ?? defaultEnvAppSlug)
   const ecosystem = detectPolyglotEcosystem(repoRoot)
 
   let originUrl = ''
@@ -1536,8 +1543,40 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     env: localGitEnv
   }).trim()
 
+  const isEphemeralStagingOrPoolBranch = (name: string): boolean => {
+    if (
+      name === 'release' ||
+      name.startsWith('release/v') ||
+      name === 'chore/dependabot' ||
+      (cfg.dependabotPoolBranch && name === cfg.dependabotPoolBranch)
+    ) {
+      return true
+    }
+    if (
+      cfg.hotfixBranch &&
+      (name === cfg.hotfixBranch || name.startsWith(`${cfg.hotfixBranch}/`))
+    ) {
+      return true
+    }
+    return false
+  }
+
+  let effectiveCurrentBranch = currentBranch
+  if (
+    effectiveCurrentBranch !== cfg.mainBranch &&
+    effectiveCurrentBranch !== cfg.devBranch &&
+    isEphemeralStagingOrPoolBranch(effectiveCurrentBranch)
+  ) {
+    try {
+      exec('git', ['checkout', cfg.devBranch, '--'], { cwd: repoRoot, env: localGitEnv })
+      effectiveCurrentBranch = cfg.devBranch
+    } catch {
+      // Keep current branch if checkout fails
+    }
+  }
+
   const protectedSet = new Set(
-    [cfg.mainBranch, cfg.devBranch, cfg.hotfixBranch ?? '', currentBranch].filter(Boolean)
+    [cfg.mainBranch, cfg.devBranch, effectiveCurrentBranch].filter(Boolean)
   )
 
   const rawBranches = exec(
@@ -1549,17 +1588,55 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     if (!line.trim()) continue
     const [localName = '', upstream = '', track = ''] = line.split('\t')
     if (!localName || protectedSet.has(localName)) continue
+    const isEphemeralLocal = isEphemeralStagingOrPoolBranch(localName)
     const isGone =
       track.includes('[gone]') || (upstream && !existsRemoteRef(exec, repoRoot, localGitEnv, upstream))
-    if (!isGone) continue
-    try {
-      exec('git', ['merge-base', '--is-ancestor', localName, `origin/${cfg.devBranch}`], {
-        cwd: repoRoot,
-        env: localGitEnv
-      })
-      exec('git', ['branch', '-d', localName], { cwd: repoRoot, env: localGitEnv })
-      deletedLocalBranches.push(localName)
-    } catch {
+    if (!isGone && !isEphemeralLocal) continue
+
+    const cmpBases = [
+      ...(existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${localName}`)
+        ? [`origin/${localName}`]
+        : []),
+      `origin/${cfg.devBranch}`,
+      ...(existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${cfg.mainBranch}`)
+        ? [`origin/${cfg.mainBranch}`]
+        : [])
+    ]
+    let safelyMerged = false
+    for (const cmpBase of cmpBases) {
+      try {
+        exec('git', ['merge-base', '--is-ancestor', localName, cmpBase], {
+          cwd: repoRoot,
+          env: localGitEnv
+        })
+        safelyMerged = true
+        break
+      } catch {
+        try {
+          const cherryOut = exec('git', ['cherry', cmpBase, localName], {
+            cwd: repoRoot,
+            env: localGitEnv
+          }).trim()
+          if (!cherryOut.split(/\r?\n/).some((l) => l.trim().startsWith('+ '))) {
+            safelyMerged = true
+            break
+          }
+        } catch {
+          // Try next base
+        }
+      }
+    }
+    if (safelyMerged) {
+      try {
+        exec('git', ['branch', '-D', '--', localName], { cwd: repoRoot, env: localGitEnv })
+        deletedLocalBranches.push(localName)
+      } catch {
+        preservedLocalBranches.push({
+          branch: localName,
+          reason: `could not remove local branch '${localName}'`
+        })
+      }
+    } else {
       preservedLocalBranches.push({
         branch: localName,
         reason: `contains unmerged local commits not yet in 'origin/${cfg.devBranch}'`
@@ -1614,7 +1691,7 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
   }
 
   return {
-    currentBranch,
+    currentBranch: effectiveCurrentBranch,
     devBranch: cfg.devBranch,
     devSha,
     stashed,

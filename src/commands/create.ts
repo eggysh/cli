@@ -26,6 +26,7 @@ import {
   createGitHubClient,
   DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
   DEFAULT_EGGY_APP_SLUG,
+  resolveEggyAppSlugForUrl,
   DEPENDABOT_POOL_BRANCH,
   DEPENDABOT_POOL_RULESET_NAME,
   ensureDependabotPoolLabels,
@@ -1514,7 +1515,13 @@ export async function runFullCreateWorkflow(
       `Native OS tray notification testing is ${DESKTOP_ONLY_CLI_WARNING_TEXT}.`
     )
   }
-  const eggyAppSlug = validateEggyAppInput(options.eggyApp ?? DEFAULT_EGGY_APP_SLUG)
+  const defaultEnvAppSlug =
+    env.EGGY_GITHUB_APP_SLUG?.trim() ||
+    env.GITHUB_APP_SLUG?.trim() ||
+    (env.EGGY_PLATFORM_URL?.trim()
+      ? resolveEggyAppSlugForUrl(env.EGGY_PLATFORM_URL)
+      : DEFAULT_EGGY_APP_SLUG)
+  const eggyAppSlug = validateEggyAppInput(options.eggyApp ?? defaultEnvAppSlug)
   const gitopsMode: GitopsMode =
     options.gitopsMode ?? (eggyAppSlug === 'none' ? 'actions' : 'app')
   const hasExplicitShadcnInput =

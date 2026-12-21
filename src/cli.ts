@@ -2892,6 +2892,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         noSync: Boolean(values['no-sync']),
         allowEmpty: Boolean(values['allow-empty']),
         persistBranchEggyTitle: Boolean(values['set-task-title']),
+        requireExplicitTaskTitleBranchMatch: Boolean(values['set-task-title']),
         title: explicitTitle,
         description: explicitDesc,
         scope: values.scope as string | undefined,
@@ -5324,6 +5325,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             release: { type: 'boolean' },
             'release-branch': { type: 'string' },
             carry: { type: 'boolean' },
+            'no-carry': { type: 'boolean' },
             'pop-stash': { type: 'boolean' },
             desc: { type: 'string', short: 'd' },
             description: { type: 'string' },
@@ -5344,6 +5346,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       const { values, positionals } = parsed
       if (values.desc !== undefined && values.description !== undefined) {
         throw new CliError('Cannot specify both --desc and --description.')
+      }
+      if ((values.carry || values['pop-stash']) && values['no-carry']) {
+        throw new CliError('Cannot specify both --carry and --no-carry.')
       }
 
       const isTty = io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
@@ -5507,7 +5512,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         breaking: resolvedBreaking,
         hotfix: resolvedHotfix,
         release: releaseOption || undefined,
-        carryChanges: Boolean(values.carry || values['pop-stash']),
+        carryChanges: values['no-carry'] ? false : true,
         dryRun: Boolean(values['dry-run']),
         description: resolvedDesc,
         descriptionFile: values['desc-file'] as string | undefined,
