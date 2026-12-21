@@ -239,7 +239,7 @@ jobs:
           elif [[ "$REF_NAME" == release/* ]]; then
             VER_PART="\${REF_NAME#release/}"
             VER_PART="\${VER_PART#v}"
-            TAG_SUFFIXES+=("rc-\${VER_PART}" "stg")
+            TAG_SUFFIXES+=("stg-\${VER_PART}" "stg")
           elif [[ "$REF_NAME" == hotfix/* ]]; then
             VER_PART="\${REF_NAME#hotfix/}"
             VER_PART="\${VER_PART#v}"

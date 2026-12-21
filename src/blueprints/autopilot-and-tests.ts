@@ -245,12 +245,12 @@ export function buildEggyGitflowStrictMarkdown(params: {
   const stgTargetLabel = params.domains?.staging
     ? `\`https://${params.domains.staging}\``
     : isNonWebPackageOrAction
-      ? 'release candidate gate (CI + CodeRabbit, no web host)'
+      ? 'staging release gate (CI + CodeRabbit, no web host)'
       : '`stg.<domain>`'
   const hotTargetLabel = params.domains?.hotfix
     ? `\`https://${params.domains.hotfix}\``
     : isNonWebPackageOrAction
-      ? 'hotfix candidate gate (CI + CodeRabbit, no web host)'
+      ? 'hotfix staging gate (CI + CodeRabbit, no web host)'
       : '`hot.<domain>`'
   const prodTargetLabel = params.domains?.production
     ? `\`https://${params.domains.production}\``

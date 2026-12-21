@@ -19,11 +19,13 @@ import {
   assertPublicDnsResolution,
   checkOnlineAndApiAvailability,
   createGitHubClient,
+  formatUnsupportedPrivateRepoRulesetsMessage,
   isPrivateOrReservedIpAddress,
   listOpenRepositoryIssues,
   type AuthenticatedIdentity,
   type CreatedIssue
 } from '../github.js'
+import { selfHealDisabledEggyRulesets } from './ops.js'
 
 export { assertPublicDnsResolution, isPrivateOrReservedIpAddress }
 import type { Prompter } from '../prompts.js'
@@ -2213,6 +2215,78 @@ function isFailingConclusion(conclusion: string | null): boolean {
   )
 }
 
+async function assertRemoteProtectedBranchesEnforced(options: {
+  client: ReturnType<typeof createGitHubClient>
+  repoPath: string
+  fullRepo: string
+  accountType: 'personal' | 'organization'
+  mainBranch: string
+  devBranch: string
+  actionLabel: 'release' | 'production'
+}): Promise<void> {
+  const { client, repoPath, fullRepo, accountType, mainBranch, devBranch, actionLabel } = options
+  await selfHealDisabledEggyRulesets({
+    client,
+    repoPath,
+    mainBranch,
+    devBranch
+  }).catch(() => [])
+
+  const rulesetsCheck = await client.request<
+    Array<{ name?: unknown; target?: unknown; enforcement?: unknown }>
+  >(`${repoPath}/rulesets?per_page=100`)
+
+  if (
+    rulesetsCheck.status === 403 &&
+    /upgrade to github pro|make this repository public/i.test(rulesetsCheck.errorMessage)
+  ) {
+    throw new CliError(
+      formatUnsupportedPrivateRepoRulesetsMessage({
+        repository: fullRepo,
+        mode: accountType,
+        mainBranch,
+        devBranch
+      })
+    )
+  }
+
+  const activeBranchRulesetNames = new Set<string>()
+  if (rulesetsCheck.ok && Array.isArray(rulesetsCheck.data)) {
+    for (const rs of rulesetsCheck.data) {
+      if (
+        rs &&
+        rs.target === 'branch' &&
+        rs.enforcement === 'active' &&
+        typeof rs.name === 'string' &&
+        rs.name.trim()
+      ) {
+        activeBranchRulesetNames.add(rs.name.trim())
+      }
+    }
+  }
+
+  const hasActiveRulesetForBranch = (branchName: string): boolean =>
+    activeBranchRulesetNames.has(`Eggy ${branchName} Protection`) ||
+    activeBranchRulesetNames.has(`eggy-${branchName}-governance`)
+
+  const unprotectedBranches: string[] = []
+  for (const requiredBranch of Array.from(new Set([mainBranch, devBranch]))) {
+    if (hasActiveRulesetForBranch(requiredBranch)) continue
+    const brRes = await client.request<{ protected?: unknown }>(
+      `${repoPath}/branches/${encodeRefPath(requiredBranch)}`
+    )
+    if (!brRes.ok || brRes.data?.protected !== true) {
+      unprotectedBranches.push(requiredBranch)
+    }
+  }
+
+  if (unprotectedBranches.length > 0) {
+    throw new CliError(
+      `Refusing to run ${actionLabel} on '${fullRepo}' because required branch(es) (${unprotectedBranches.map((b) => `'${b}'`).join(', ')}) are NOT protected on GitHub. Run 'eggy init --overwrite' (or '/eggy setup') to enforce Eggy Branch & Tag Rulesets first.`
+    )
+  }
+}
+
 export async function runReleaseWorkflow(
   options: ReleaseWorkflowOptions
 ): Promise<ReleaseWorkflowResult> {
@@ -2379,6 +2453,19 @@ export async function runReleaseWorkflow(
   })
   if (hooksSetup.untrustedHooksWarning) {
     warnings.push(hooksSetup.untrustedHooksWarning)
+  }
+
+  // Fail-closed remote branch protection & ruleset verification (gates both `eggy release` & `eggy production`)
+  if (!options.dryRun) {
+    await assertRemoteProtectedBranchesEnforced({
+      client,
+      repoPath,
+      fullRepo,
+      accountType: repoCfg.accountType === 'organization' ? 'organization' : 'personal',
+      mainBranch,
+      devBranch,
+      actionLabel: options.calledFromProduction ? 'production' : 'release'
+    })
   }
 
   async function fetchPaginatedArray<T>(
@@ -5368,6 +5455,18 @@ export async function runProductionWorkflow(
     graphqlUrl: env.GITHUB_GRAPHQL_URL,
     timeoutMs: options.timeoutMs
   })
+
+  if (!options.dryRun) {
+    await assertRemoteProtectedBranchesEnforced({
+      client,
+      repoPath,
+      fullRepo,
+      accountType: repoCfg.accountType === 'organization' ? 'organization' : 'personal',
+      mainBranch,
+      devBranch: repoCfg.devBranch,
+      actionLabel: 'production'
+    })
+  }
 
   type RawOpenMainPr = {
     number?: unknown

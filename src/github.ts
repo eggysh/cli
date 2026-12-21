@@ -866,6 +866,19 @@ export async function checkNpmRegistryAvailability(options?: {
   }
 }
 
+export function formatUnsupportedPrivateRepoRulesetsMessage(params: {
+  repository: string
+  mode: GovernanceAccountMode
+  mainBranch: string
+  devBranch: string
+}): string {
+  const owner = params.repository.split('/')[0] || params.repository
+  if (params.mode === 'organization') {
+    return `Repository '${params.repository}' cannot enforce GitHub Branch & Tag Rulesets on '${params.mainBranch}' and '${params.devBranch}' because GitHub Free blocks Rulesets on private organization repositories. Upgrade organization '${owner}' to GitHub Team/Enterprise, or make '${params.repository}' public.`
+  }
+  return `Repository '${params.repository}' cannot enforce GitHub Branch & Tag Rulesets on '${params.mainBranch}' and '${params.devBranch}' because GitHub Free blocks Rulesets on private personal repositories. Upgrade '${owner}' to GitHub Pro, or make '${params.repository}' public.`
+}
+
 export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Record<string, unknown>> {
   const cleanBot = options.botReviewer?.trim().toLowerCase() ?? ''
   const hasBotReviewer = Boolean(cleanBot && cleanBot !== 'none')
@@ -1735,25 +1748,87 @@ export function createGitHubClient(options: {
       )
     }
 
+    const rejectedBypassActorIds = new Set<number>()
+    let acceptedBypassActorIds: number[] | null = null
+    const getBypassActorId = (actor: unknown): number | null => {
+      if (!actor || typeof actor !== 'object') return null
+      const id = (actor as { actor_id?: unknown }).actor_id
+      return typeof id === 'number' && Number.isSafeInteger(id) && id >= 1 ? id : null
+    }
+
     for (const ruleset of payloads) {
       const isPoolRuleset = ruleset.name === DEPENDABOT_POOL_RULESET_NAME
+      const initialActors = Array.isArray(ruleset.bypass_actors)
+        ? ruleset.bypass_actors.filter((a) => {
+            const actorId = getBypassActorId(a)
+            if (actorId === null) return true
+            if (acceptedBypassActorIds !== null) {
+              return acceptedBypassActorIds.includes(actorId)
+            }
+            return !rejectedBypassActorIds.has(actorId)
+          })
+        : []
+
       let res = await request<{ id?: unknown }>(rulesetsPath, {
         method: 'POST',
-        body: ruleset
+        body: { ...ruleset, bypass_actors: initialActors }
       })
 
-      if (
-        res.status === 422 &&
-        Array.isArray(ruleset.bypass_actors) &&
-        ruleset.bypass_actors.length > 1
-      ) {
-        for (const actor of ruleset.bypass_actors) {
-          res = await request<{ id?: unknown }>(rulesetsPath, {
-            method: 'POST',
+      if (res.status === 422 && initialActors.length > 1) {
+        let currentPath = rulesetsPath
+        let currentMethod: 'POST' | 'PUT' = 'POST'
+        const accepted: unknown[] = []
+        for (const actor of initialActors) {
+          const probeRes = await request<{ id?: unknown }>(currentPath, {
+            method: currentMethod,
             body: { ...ruleset, bypass_actors: [actor] }
           })
-          if (res.ok || res.status !== 422) break
+          if (probeRes.ok) {
+            accepted.push(actor)
+            if (
+              currentMethod === 'POST' &&
+              typeof probeRes.data?.id === 'number' &&
+              Number.isSafeInteger(probeRes.data.id) &&
+              probeRes.data.id >= 1
+            ) {
+              currentMethod = 'PUT'
+              currentPath = `${rulesetsPath}/${probeRes.data.id}`
+            }
+          } else if (probeRes.status === 422) {
+            const actorId = getBypassActorId(actor)
+            if (actorId !== null) rejectedBypassActorIds.add(actorId)
+          } else {
+            res = probeRes
+            break
+          }
         }
+        if (accepted.length > 0) {
+          acceptedBypassActorIds = accepted
+            .map(getBypassActorId)
+            .filter((id): id is number => id !== null)
+          res = await request<{ id?: unknown }>(currentPath, {
+            method: currentMethod,
+            body: { ...ruleset, bypass_actors: accepted }
+          })
+          if (res.status === 422 && accepted.length > 1) {
+            const firstId = getBypassActorId(accepted[0])
+            acceptedBypassActorIds = firstId !== null ? [firstId] : []
+            res = await request<{ id?: unknown }>(currentPath, {
+              method: currentMethod,
+              body: { ...ruleset, bypass_actors: [accepted[0]] }
+            })
+          }
+        } else if (res.status === 422) {
+          acceptedBypassActorIds = []
+        }
+      } else if (res.status === 422 && initialActors.length === 1) {
+        const onlyId = getBypassActorId(initialActors[0])
+        if (onlyId !== null) rejectedBypassActorIds.add(onlyId)
+        acceptedBypassActorIds = []
+      } else if (res.ok && initialActors.length > 0 && acceptedBypassActorIds === null) {
+        acceptedBypassActorIds = initialActors
+          .map(getBypassActorId)
+          .filter((id): id is number => id !== null)
       }
 
       if (
@@ -1784,59 +1859,14 @@ export function createGitHubClient(options: {
           method: 'PATCH',
           body: { delete_branch_on_merge: false }
         })
-        if (phase !== 'tags-only') {
-          const checkContexts = (
-            rulesetOpts.requiredStatusCheckSpecs
-              ? rulesetOpts.requiredStatusCheckSpecs.map((s) => s.context)
-              : (rulesetOpts.requiredStatusChecks ?? ['validate'])
-          ).filter(Boolean)
-          let classicProtectedCount = 0
-          for (const targetBranch of [rulesetOpts.mainBranch, rulesetOpts.devBranch]) {
-            const approvingCount =
-              targetBranch === rulesetOpts.devBranch &&
-              rulesetOpts.devRequiredApprovalsOverride !== undefined
-                ? rulesetOpts.devRequiredApprovalsOverride
-                : targetBranch === rulesetOpts.mainBranch &&
-                    rulesetOpts.mainRequiredApprovalsOverride !== undefined
-                  ? rulesetOpts.mainRequiredApprovalsOverride
-                  : rulesetOpts.mode === 'organization'
-                    ? 1
-                    : 0
-            const classicRes = await request(
-              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches/${encodeRefPath(targetBranch)}/protection`,
-              {
-                method: 'PUT',
-                body: {
-                  required_status_checks:
-                    checkContexts.length > 0 ? { strict: true, contexts: checkContexts } : null,
-                  enforce_admins: true,
-                  required_pull_request_reviews: {
-                    dismiss_stale_reviews: true,
-                    require_code_owner_reviews: rulesetOpts.mode === 'organization',
-                    required_approving_review_count: approvingCount
-                  },
-                  restrictions: null,
-                  required_linear_history: false,
-                  allow_force_pushes: false,
-                  allow_deletions: false,
-                  required_conversation_resolution: true
-                }
-              }
-            )
-            if (classicRes.ok) {
-              classicProtectedCount += 1
-            }
-          }
-          if (classicProtectedCount > 0) {
-            warnings.push(
-              `Applied Classic Branch Protection fallback on ${classicProtectedCount} branch(es) alongside local '.githooks/pre-push' guard.`
-            )
-          }
-        }
-        warnings.push(
-          `Skipped ruleset '${String(ruleset.name)}': GitHub requires a public repository or GitHub Pro/Team for private repository rulesets. Disabled auto-delete-branch-on-merge to protect '${rulesetOpts.devBranch}' (local '.githooks/pre-push' & Eggy GitHub App remain active).`
+        throw new CliError(
+          formatUnsupportedPrivateRepoRulesetsMessage({
+            repository: `${owner}/${repo}`,
+            mode: rulesetOpts.mode,
+            mainBranch: rulesetOpts.mainBranch,
+            devBranch: rulesetOpts.devBranch
+          })
         )
-        return { applied: false, warnings, rulesetIdsByName }
       }
 
       if (!res.ok) {
@@ -1901,10 +1931,31 @@ export function createGitHubClient(options: {
       Array.isArray(ruleset.bypass_actors) &&
       ruleset.bypass_actors.length > 1
     ) {
-      res = await request(rulesetPath, {
-        method: 'PUT',
-        body: { ...ruleset, bypass_actors: [ruleset.bypass_actors[0]] }
-      })
+      const accepted: unknown[] = []
+      for (const actor of ruleset.bypass_actors) {
+        const probeRes = await request(rulesetPath, {
+          method: 'PUT',
+          body: { ...ruleset, bypass_actors: [actor] }
+        })
+        if (probeRes.ok) {
+          accepted.push(actor)
+        } else if (probeRes.status !== 422) {
+          res = probeRes
+          break
+        }
+      }
+      if (accepted.length > 0) {
+        res = await request(rulesetPath, {
+          method: 'PUT',
+          body: { ...ruleset, bypass_actors: accepted }
+        })
+        if (res.status === 422 && accepted.length > 1) {
+          res = await request(rulesetPath, {
+            method: 'PUT',
+            body: { ...ruleset, bypass_actors: [accepted[0]] }
+          })
+        }
+      }
     }
     if (
       allowEmptyBypassFallback &&

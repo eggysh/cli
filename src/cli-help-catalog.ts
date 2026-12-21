@@ -514,7 +514,7 @@ export const RELEASE_HELP = `Usage:
   eggy release [options]
 
 Description:
-  End-to-end Semantic Versioning & Staging (stg) release candidate preparation:
+  End-to-end Semantic Versioning & Staging (stg) release preparation:
     1. Calculates the next monotonic SemVer 2.0 tag from commits ahead of <main-branch>
        (--breaking / '!' -> Major, 'feat:' -> Minor, any other commit including
        'fix:', 'chore:', 'docs:' -> Patch; initial release defaults to v0.1.0 or v1.0.0)

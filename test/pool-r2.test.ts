@@ -118,7 +118,7 @@ test('updatePoolRulesetAppBypass applies the App bypass and never falls back to 
       puts.length = 0
       rejectAll = true
       assert.equal(await client.updatePoolRulesetAppBypass!('o', 'r', 9, opts), false)
-      assert.equal(puts.length, 2)
+      assert.equal(puts.length, 3)
       assert.equal(
         puts.some((p) => Array.isArray(p.bypass_actors) && p.bypass_actors.length === 0),
         false

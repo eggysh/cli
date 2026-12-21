@@ -14,6 +14,7 @@ export {
   createGitHubClient,
   DEFAULT_EGGY_APP_SLUG,
   encodeRefPath,
+  formatUnsupportedPrivateRepoRulesetsMessage,
   GITHUB_ACTIONS_INTEGRATION_ID,
   isLoopbackHostname,
   KNOWN_EGGY_GITHUB_APPS,

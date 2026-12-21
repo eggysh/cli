@@ -30,6 +30,7 @@ import {
   DEPENDABOT_POOL_BRANCH,
   DEPENDABOT_POOL_RULESET_NAME,
   ensureDependabotPoolLabels,
+  formatUnsupportedPrivateRepoRulesetsMessage,
   GITHUB_ACTIONS_INTEGRATION_ID,
   resolveEnvironmentBypassAppIds,
   resolveKnownEggyAppId,
@@ -2503,6 +2504,28 @@ export async function runFullCreateWorkflow(
   // branch name never leaves a partially created repository behind.
   if (gitopsMode === 'app') {
     assertNoDependabotPoolRefConflict([mainBranch, devBranch, hotfixBranch])
+  }
+
+  // Pre-flight GitHub plan check for private repositories so GitHub Free accounts/orgs
+  // fail closed BEFORE creating an unprotected empty repository on GitHub.
+  if (visibility === 'private') {
+    const planPath =
+      accountType === 'organization' ? `/orgs/${encodeURIComponent(canonicalOwner)}` : '/user'
+    const planRes = await client.request<{ plan?: { name?: unknown } | null }>(planPath)
+    const planName =
+      planRes.ok && typeof planRes.data?.plan?.name === 'string'
+        ? planRes.data.plan.name.trim().toLowerCase()
+        : ''
+    if (planName === 'free') {
+      throw new CliError(
+        formatUnsupportedPrivateRepoRulesetsMessage({
+          repository: `${canonicalOwner}/${repoName}`,
+          mode: accountType,
+          mainBranch,
+          devBranch
+        })
+      )
+    }
   }
 
   // Create empty GitHub repository (auto_init: false, no gitignore, no license, no template)
