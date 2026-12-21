@@ -1416,7 +1416,7 @@ export function buildFeaturesGuideMarkdown(params: {
         ? isStandaloneWorkflow
           ? `   - Releases publish annotated SemVer tags (\`vX.Y.Z\` + floating \`vX.Y\` / \`vX\`) and GitHub Releases via \`${releaseWorkflowPath}\` (no web domain required).`
           : '   - Releases publish annotated SemVer tags (`vX.Y.Z` + floating `vX.Y` / `vX`) and GitHub Releases via the Eggy GitHub App (`.github/eggy.json`, no web domain required).'
-        : `   - Releases publish attested packages via \`${releaseWorkflowPath}\` (\`actions/attest\` + \`pnpm publish\`, no web domain required).`,
+        : `   - Releases publish attested packages via \`${releaseWorkflowPath}\` (\`actions/attest\` + \`npm publish\`, no web domain required).`,
       ''
     ].join('\n')
   }
