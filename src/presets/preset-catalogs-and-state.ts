@@ -1957,15 +1957,27 @@ export function resolveCustomDomainSubdomainsPreview(
           : inputServiceLabel
   const prodHost = prodPrefix ? `${prodPrefix}.${root}` : root
 
-  const stageServicePrefix =
+  const useFourStageDefaults = prodMode === 'root' && inputHasServicePrefix
+  const rawStageServicePrefix =
     prodMode === 'custom' && prodPrefix && prodPrefix !== 'app' && prodPrefix !== 'www'
       ? prodPrefix
-      : prodMode === 'root' && inputServiceLabel
-        ? inputServiceLabel
-        : ''
-  const defaultStgPrefix = stageServicePrefix ? `${stageServicePrefix}-stg` : 'stg'
-  const defaultHotPrefix = stageServicePrefix ? `${stageServicePrefix}-hot` : 'hot'
-  const defaultDevPrefix = stageServicePrefix ? `${stageServicePrefix}-dev` : 'dev'
+      : ''
+  const stageServicePrefix = rawStageServicePrefix.length <= 59 ? rawStageServicePrefix : ''
+  const defaultStgPrefix = useFourStageDefaults
+    ? four.staging.slice(0, -(root.length + 1))
+    : stageServicePrefix
+      ? `${stageServicePrefix}-stg`
+      : 'stg'
+  const defaultHotPrefix = useFourStageDefaults
+    ? four.hotfix.slice(0, -(root.length + 1))
+    : stageServicePrefix
+      ? `${stageServicePrefix}-hot`
+      : 'hot'
+  const defaultDevPrefix = useFourStageDefaults
+    ? four.development.slice(0, -(root.length + 1))
+    : stageServicePrefix
+      ? `${stageServicePrefix}-dev`
+      : 'dev'
 
   const enableStaging = input.enableStaging ?? true
   const rawStgOverride =

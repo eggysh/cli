@@ -1380,11 +1380,7 @@ export function buildFeaturesGuideMarkdown(params: {
   ) {
     const isStandaloneWorkflow =
       workflowMode === 'split-actions' || workflowMode === 'unified-action'
-    const releaseWorkflowFile = isStandaloneWorkflow
-      ? 'release.yml'
-      : projectType === 'github-action'
-        ? 'github-marketplace-release.yml'
-        : 'package.yml'
+    const releaseWorkflowFile = isStandaloneWorkflow ? 'release.yml' : 'package.yml'
     const releaseWorkflowShort = releaseWorkflowFile.replace(/\.yml$/, '')
     const releaseWorkflowPath = `.github/workflows/${releaseWorkflowFile}`
     return [
@@ -1396,7 +1392,9 @@ export function buildFeaturesGuideMarkdown(params: {
       `   - Keep \`.github/eggy.json\`, \`.coderabbit.yaml\`, \`codecov.yml\`, and \`.github/workflows/{ci,codeql,${releaseWorkflowShort}}.yml\` active.`,
       `3. **Release Distribution (\`${projectType}\`):**`,
       projectType === 'github-action'
-        ? `   - Releases publish annotated SemVer tags (\`vX.Y.Z\` + floating \`vX.Y\` / \`vX\`) and GitHub Releases via \`${releaseWorkflowPath}\` (no web domain required).`
+        ? isStandaloneWorkflow
+          ? `   - Releases publish annotated SemVer tags (\`vX.Y.Z\` + floating \`vX.Y\` / \`vX\`) and GitHub Releases via \`${releaseWorkflowPath}\` (no web domain required).`
+          : '   - Releases publish annotated SemVer tags (`vX.Y.Z` + floating `vX.Y` / `vX`) and GitHub Releases via the Eggy GitHub App (`.github/eggy.json`, no web domain required).'
         : `   - Releases publish attested packages via \`${releaseWorkflowPath}\` (\`actions/attest\` + \`pnpm publish\`, no web domain required).`,
       ''
     ].join('\n')

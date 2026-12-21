@@ -377,19 +377,20 @@ export function buildThirdPartyStackMarkdown(params: EggyDirectoryBlueprintParam
   if (isNonWebNonSaaS) {
     const isStandaloneWorkflow =
       params.workflowMode === 'split-actions' || params.workflowMode === 'unified-action'
-    const actionWorkflowPath = isStandaloneWorkflow
-      ? '.github/workflows/release.yml'
-      : '.github/workflows/github-marketplace-release.yml'
     const packageWorkflowPath = isStandaloneWorkflow
       ? '.github/workflows/release.yml'
       : '.github/workflows/package.yml'
     const distributionTarget =
       params.projectType === 'github-action'
-        ? `**GitHub Marketplace Action** (annotated \`vX.Y.Z\` + floating \`vX.Y\` / \`vX\` tags via \`${actionWorkflowPath}\`)`
+        ? isStandaloneWorkflow
+          ? '**GitHub Marketplace Action** (annotated `vX.Y.Z` + floating `vX.Y` / `vX` tags via `.github/workflows/release.yml`)'
+          : '**GitHub Marketplace Action** (annotated `vX.Y.Z` + floating `vX.Y` / `vX` tags via Eggy GitHub App)'
         : `**npm (\`npmjs.org\`) & GitHub Packages** (Sigstore build provenance via \`actions/attest\` + \`${packageWorkflowPath}\`)`
     const distributionWorkflow =
       params.projectType === 'github-action'
-        ? `\`${actionWorkflowPath}\``
+        ? isStandaloneWorkflow
+          ? '`.github/workflows/release.yml`'
+          : '`.github/eggy.json` + Eggy GitHub App'
         : `\`${packageWorkflowPath}\``
     return `# Zero-Cost Governance, CI, & Distribution Stack — \`${params.repoName}\`
 
