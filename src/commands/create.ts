@@ -2910,10 +2910,6 @@ export async function runFullCreateWorkflow(
             `Could not apply the installed Eggy App bypass to the '${DEPENDABOT_POOL_RULESET_NAME}' ruleset. Add the App (ID ${resolvedBypassAppId}) as a bypass actor in the repository ruleset settings so it can maintain '${DEPENDABOT_POOL_BRANCH}'.`
           )
         }
-      } else if (gitopsMode === 'app' && createdPoolRulesetId !== null && !resolvedBypassAppId) {
-        warnings.push(
-          `'${DEPENDABOT_POOL_RULESET_NAME}' is active in fail-closed mode without an installed Eggy App bypass actor. Install the Eggy GitHub App on '${canonicalOwner}/${repoName}' and run 'eggy deps init-pool' to grant it bypass access on '${DEPENDABOT_POOL_BRANCH}'.`
-        )
       }
       if (
         accountType === 'organization' &&
@@ -2948,6 +2944,12 @@ export async function runFullCreateWorkflow(
       client.updateDevRulesetAppBypass
     ) {
       await finalizeDevRuleset()
+    }
+
+    if (gitopsMode === 'app' && createdPoolRulesetId !== null && !resolvedBypassAppId) {
+      warnings.push(
+        `'${DEPENDABOT_POOL_RULESET_NAME}' is active in fail-closed mode without an installed Eggy App bypass actor. Install the Eggy GitHub App on '${canonicalOwner}/${repoName}' and run 'eggy deps init-pool' to grant it bypass access on '${DEPENDABOT_POOL_BRANCH}'.`
+      )
     }
 
     completedStages.push('github-apps-check')
