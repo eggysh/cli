@@ -74,7 +74,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
         run: |
           pnpm pkg set version="$RELEASE_VERSION"
-          TARBALL="$(npm pack --silent | tail -n 1)"
+          TARBALL="$(pnpm pack --out "%s-%v.tgz" | tail -n 1)"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest package provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -119,7 +119,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
         run: |
           pnpm pkg set version="$RELEASE_VERSION"
-          TARBALL="$(npm pack --silent | tail -n 1)"
+          TARBALL="$(pnpm pack --out "%s-%v.tgz" | tail -n 1)"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest SLSA build provenance (Sigstore)
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -151,7 +151,7 @@ jobs:
               set -e
               printf '%s\n' "$NPM_PUB_OUT"
               if [ "$NPM_PUB_STATUS" -ne 0 ]; then
-                if printf '%s\n' "$NPM_PUB_OUT" | grep -Eq 'ENEEDAUTH|E401|E403|E404|Access token expired'; then
+                if printf '%s\n' "$NPM_PUB_OUT" | grep -Eiq 'ENEEDAUTH|E401|Unable to authenticate|need auth|requires authentication|Access token expired|trusted publisher|oidc|404 Not Found - PUT https://registry\.npmjs\.org/'; then
                   echo "::warning::npmjs.com OIDC Trusted Publishing is not linked yet for this workflow (and NPM_TOKEN is unset). Link Trusted Publisher in npmjs.com Package Settings or configure NPM_TOKEN."
                 else
                   exit "$NPM_PUB_STATUS"
