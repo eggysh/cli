@@ -504,6 +504,8 @@ test('cli#19 hardening: fail-closed pool ruleset without App ID, non-destructive
   const { resolveFourStageCustomDomains } = await import('../src/presets/preset-catalogs-and-state.js')
   assert.equal(resolveFourStageCustomDomains('example.co.ke')?.staging, 'stg.example.co.ke')
   assert.equal(resolveFourStageCustomDomains('example.com.pk')?.staging, 'stg.example.com.pk')
+  assert.equal(resolveFourStageCustomDomains('example.co.ae')?.staging, 'stg.example.co.ae')
+  assert.equal(resolveFourStageCustomDomains('api.com.ae')?.staging, 'api-stg.com.ae')
 
   // 4. Bare CLI actions-mode scaffolding documents package.yml for npm publishing
   const { writeCommonScaffoldingFiles } = await import('../src/templates.js')
