@@ -1933,12 +1933,18 @@ export function resolveRepoReleaseEnvironmentUrls(options: {
       hasBin = Boolean(pkg.bin)
       if (pkg.publishConfig && typeof pkg.publishConfig === 'object') {
         hasPublishConfig = true
-        if (
-          !npmRegistry &&
-          typeof pkg.publishConfig.registry === 'string' &&
-          pkg.publishConfig.registry.toLowerCase().includes('npm.pkg.github.com')
-        ) {
-          npmRegistry = 'github'
+        if (!npmRegistry && typeof pkg.publishConfig.registry === 'string' && pkg.publishConfig.registry.trim()) {
+          try {
+            const parsedRegistry = new URL(pkg.publishConfig.registry.trim())
+            if (
+              parsedRegistry.protocol === 'https:' &&
+              parsedRegistry.hostname.toLowerCase() === 'npm.pkg.github.com'
+            ) {
+              npmRegistry = 'github'
+            }
+          } catch {
+            // Ignore malformed publishConfig.registry URL
+          }
         }
       }
       pkgHomepageDomain = extractCustomNonHostingDomain(pkg.homepage)

@@ -608,9 +608,17 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       pkg && typeof pkg.name === 'string' && pkg.name.trim() && pkg.private !== true
     )
     const detectedPublishPackage = hasPublishablePackage
+    const isGitHubPackagesRegistryUrl = (raw: unknown): boolean => {
+      if (typeof raw !== 'string' || !raw.trim()) return false
+      try {
+        const parsed = new URL(raw.trim())
+        return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'npm.pkg.github.com'
+      } catch {
+        return false
+      }
+    }
     const detectedNpmRegistry: 'npmjs' | 'github' | undefined = hasPublishablePackage
-      ? typeof pkg?.publishConfig?.registry === 'string' &&
-        pkg.publishConfig.registry.toLowerCase().includes('npm.pkg.github.com')
+      ? isGitHubPackagesRegistryUrl(pkg?.publishConfig?.registry)
         ? 'github'
         : 'npmjs'
       : undefined
