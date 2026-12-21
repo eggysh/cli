@@ -2038,12 +2038,10 @@ export function resolveSeoIndexingPolicy(input: {
     ['dev', 'stg', 'staging', 'hot', 'hotfix', 'preview', 'coolify'].includes(firstLabel)
   const isHyphenatedStageSubdomain =
     hasSubdomain &&
-    (!canonicalHost || host !== canonicalHost) &&
     ['-dev', '-stg', '-staging', '-hot', '-hotfix', '-preview'].some(
       (sfx) => firstLabel.length > sfx.length && firstLabel.endsWith(sfx)
     )
   const isPreviewHostingSubdomain =
-    (!canonicalHost || host !== canonicalHost) &&
     host.endsWith('.vercel.app') &&
     firstLabel.includes('-git-')
   const isNonProdHost =

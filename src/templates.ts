@@ -2294,6 +2294,8 @@ ${ciPresetBlock}
   ]
   const claudeAndGeminiMd = `${claudeAndGeminiImports.join('\n')}\n`
 
+  const resolvedWorkflowMode: 'app' | 'split-actions' =
+    mode === 'actions' ? 'split-actions' : 'app'
   const blueprintParams = {
     repoName,
     owner,
@@ -2301,6 +2303,7 @@ ${ciPresetBlock}
     devBranch,
     hotfixBranch,
     projectType,
+    workflowMode: resolvedWorkflowMode,
     hasShadcn: Boolean(validShadcn),
     shadcnPresetCode: validShadcn?.presetCode,
     hasNextJs,
@@ -2355,6 +2358,7 @@ ${ciPresetBlock}
         monitoring: validMonitoring,
         stack: validStack,
         projectType,
+        workflowMode: resolvedWorkflowMode,
         domains: options.domains ?? null
       })
     ],

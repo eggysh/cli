@@ -348,8 +348,17 @@ function isWhitespaceOnly(text: string, start: number, end: number): boolean {
  * A block is removed only when the marker appears inside that block's own leading `<summary>`, and the
  * removal spans exactly that block (including nested `<details>`), never an earlier sibling block.
  */
+function toAsciiLowerCase(text: string): string {
+  let out = ''
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    out += code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 0x20) : text[i]!
+  }
+  return out
+}
+
 function stripNoiseDetailsBlocks(text: string): string {
-  const lower = text.toLowerCase()
+  const lower = toAsciiLowerCase(text)
   const findOpenRaw = createForwardFinder(lower, '<details')
   const findClose = createForwardFinder(lower, '</details>')
   const findSummaryClose = createForwardFinder(lower, '</summary>')
@@ -2703,12 +2712,27 @@ export async function runPushWorkflow(
   // Clean up any empty orphan `<branch>-<issueNumber>` or issue-comment-linked branch created by remote issue webhooks
   if (matchedIssue && matchedIssue.number >= 1) {
     const orphanCandidates = new Set<string>([`${currentBranch}-${matchedIssue.number}`])
+    const TRUSTED_ISSUE_BRANCH_MARKER_BOTS = new Set([
+      'eggysh[bot]',
+      'eggysh-dev[bot]',
+      'eggysh-stg[bot]',
+      'eggysh-hot[bot]',
+      'eggysh-local[bot]',
+      'github-actions[bot]'
+    ])
     try {
-      const issueCommentsRes = await client.request<Array<{ body?: unknown }>>(
-        `${repoPath}/issues/${matchedIssue.number}/comments?per_page=30`
-      )
+      const issueCommentsRes = await client.request<
+        Array<{ body?: unknown; user?: { login?: unknown; type?: unknown } }>
+      >(`${repoPath}/issues/${matchedIssue.number}/comments?per_page=30`)
       if (issueCommentsRes.ok && Array.isArray(issueCommentsRes.data)) {
         for (const comment of issueCommentsRes.data) {
+          const authorType = String(comment?.user?.type ?? '').trim()
+          const authorLogin = String(comment?.user?.login ?? '')
+            .trim()
+            .toLowerCase()
+          if (authorType !== 'Bot' || !TRUSTED_ISSUE_BRANCH_MARKER_BOTS.has(authorLogin)) {
+            continue
+          }
           const m = /<!--\s*eggy-(?:gitops|app):issue-branch:([^\s>]+)\s*-->/.exec(
             String(comment?.body ?? '')
           )
@@ -2872,18 +2896,25 @@ export async function runPushWorkflow(
           timeoutMs: gitNetworkTimeoutMs
         })
       } catch {
-        // Align linearly replayed standing branch when zero unpushed local patches exist
-        const cherryOut = exec(
+        // Align linearly replayed standing branch when zero local merge commits and zero unpushed patches exist
+        const localMerges = exec(
           'git',
-          ['cherry', `origin/${postMergeCheckoutBranch}`, postMergeCheckoutBranch],
+          ['rev-list', '--merges', `origin/${postMergeCheckoutBranch}..${postMergeCheckoutBranch}`],
           { cwd: repoRoot, env: gitLocalEnv }
-        )
-        const hasUnpushed = cherryOut.split(/\r?\n/).some((line) => line.trim().startsWith('+'))
-        if (!hasUnpushed) {
-          exec('git', ['reset', '--hard', `origin/${postMergeCheckoutBranch}`], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          })
+        ).trim()
+        if (localMerges.length === 0) {
+          const cherryOut = exec(
+            'git',
+            ['cherry', `origin/${postMergeCheckoutBranch}`, postMergeCheckoutBranch],
+            { cwd: repoRoot, env: gitLocalEnv }
+          )
+          const hasUnpushed = cherryOut.split(/\r?\n/).some((line) => line.trim().startsWith('+'))
+          if (!hasUnpushed) {
+            exec('git', ['reset', '--hard', `origin/${postMergeCheckoutBranch}`], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            })
+          }
         }
       }
     }
@@ -3048,16 +3079,22 @@ export async function runPushWorkflow(
           break
         } catch {
           try {
-            const cherryOut = exec('git', ['cherry', cmpBase, branchName], {
+            const localMerges = exec('git', ['rev-list', '--merges', `${cmpBase}..${branchName}`], {
               cwd: repoRoot,
               env: gitLocalEnv
             }).trim()
-            const hasUnappliedCommit = cherryOut
-              .split(/\r?\n/)
-              .some((line) => line.trim().startsWith('+ '))
-            if (!hasUnappliedCommit) {
-              safelyApplied = true
-              break
+            if (localMerges.length === 0) {
+              const cherryOut = exec('git', ['cherry', cmpBase, branchName], {
+                cwd: repoRoot,
+                env: gitLocalEnv
+              }).trim()
+              const hasUnappliedCommit = cherryOut
+                .split(/\r?\n/)
+                .some((line) => line.trim().startsWith('+ '))
+              if (!hasUnappliedCommit) {
+                safelyApplied = true
+                break
+              }
             }
           } catch {
             // Try next base
@@ -3167,6 +3204,22 @@ export async function runPushWorkflow(
         )
       }
 
+      let hasLocalNext = false
+      try {
+        exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${validatedNextBranch}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        hasLocalNext = true
+      } catch {
+        hasLocalNext = false
+      }
+      if (hasLocalNext) {
+        throw new Error(
+          `Local branch '${validatedNextBranch}' already exists; refusing to overwrite it with --next. Check out, rename, or delete it first.`
+        )
+      }
+
       exec(
         'git',
         [
@@ -3179,7 +3232,7 @@ export async function runPushWorkflow(
       )
       exec(
         'git',
-        ['checkout', '-B', validatedNextBranch, '--track', `origin/${validatedNextBranch}`],
+        ['checkout', '-b', validatedNextBranch, '--track', `origin/${validatedNextBranch}`],
         { cwd: repoRoot, env: gitLocalEnv }
       )
       exec('git', ['config', `branch.${validatedNextBranch}.eggyBase`, targetBaseBranch], {

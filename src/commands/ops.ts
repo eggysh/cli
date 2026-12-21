@@ -426,10 +426,20 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   warnings.push(...secRes.warnings)
 
   const isAppMode = eggyAppSlug !== 'none'
-  const resolvedEggyAppId = isAppMode
-    ? resolveEnvironmentEggyAppId(env) ?? resolveKnownEggyAppId(eggyAppSlug)
-    : null
-  const resolvedBypassAppIds = isAppMode ? resolveEnvironmentBypassAppIds(env) : []
+  const selectedKnownAppId = isAppMode ? resolveKnownEggyAppId(eggyAppSlug) : null
+  const envEggyAppId = isAppMode ? resolveEnvironmentEggyAppId(env) : null
+  const resolvedEggyAppId = isAppMode ? (selectedKnownAppId ?? envEggyAppId) : null
+  const resolvedBypassAppIds = isAppMode
+    ? Array.from(
+        new Set(
+          [
+            ...(selectedKnownAppId ? [selectedKnownAppId] : []),
+            ...resolveEnvironmentBypassAppIds(env),
+            ...(envEggyAppId ? [envEggyAppId] : [])
+          ].filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0)
+        )
+      )
+    : []
   const rulesetRes = await client.applyRepositoryRulesets!(parsedRemote.owner, parsedRemote.repo, {
     mode: detectedAccountType,
     mainBranch,
@@ -614,7 +624,6 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     const hasPublishablePackage = Boolean(
       pkg && typeof pkg.name === 'string' && pkg.name.trim() && pkg.private !== true
     )
-    const detectedPublishPackage = hasPublishablePackage
     const isGitHubPackagesRegistryUrl = (raw: unknown): boolean => {
       if (typeof raw !== 'string' || !raw.trim()) return false
       try {
@@ -624,11 +633,6 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
         return false
       }
     }
-    const detectedNpmRegistry: 'npmjs' | 'github' | undefined = hasPublishablePackage
-      ? isGitHubPackagesRegistryUrl(pkg?.publishConfig?.registry)
-        ? 'github'
-        : 'npmjs'
-      : undefined
     let detectedProjectType: string = 'general'
     if (hasAppsWeb && hasAppsApi) {
       detectedProjectType = 'fullstack'
@@ -643,6 +647,12 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     } else if (hasPublishablePackage) {
       detectedProjectType = 'npm-library'
     }
+    const detectedPublishPackage = hasPublishablePackage && detectedProjectType !== 'github-action'
+    const detectedNpmRegistry: 'npmjs' | 'github' | undefined = detectedPublishPackage
+      ? isGitHubPackagesRegistryUrl(pkg?.publishConfig?.registry)
+        ? 'github'
+        : 'npmjs'
+      : undefined
 
     const extractSafeCustomHost = (raw: unknown): string => {
       if (typeof raw !== 'string' || !raw.trim()) return ''
@@ -833,7 +843,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     `1. **Work Strictly on Governed Branches:** Never commit directly on \`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, or \`hotfix/*\`. If dirty edits exist on a protected branch, move them in one command via \`eggy task feat "<short-task-title>" --carry\` (or \`npx --yes @eggysh/cli task feat "<short-task-title>" --carry\`).`,
     '2. **Pass 100% Verification Checks:** Run the repository test, security, typecheck, and lint suite and ensure **100% pass**.',
     `3. **1 Completed Prompt = 1 New Local Commit (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing), run \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`) **before** ending your reply:`,
-    `   - Syncs latest \`origin/${devBranch}\` first (falling back to local \`${devBranch}\` when offline).`,
+    `   - Syncs latest \`origin/<baseBranch>\` first (e.g. \`origin/${devBranch}\` for ordinary development, falling back to local \`<baseBranch>\` when offline).`,
     '   - If merge conflicts (`<<<<<<< / ======= / >>>>>>>`) occur, resolve every conflict semantically preserving both upstream and branch intent, then re-run `eggy commit --check`.',
     '   - Runs fast uncommitted checks and creates **1 new local Conventional Commit** without pushing.',
     '4. **Never Auto-Push, Release, or Deploy:** Never execute `eggy push`, `git push`, `eggy release`, `eggy production`, or ad-hoc deployments unless explicitly requested by the user.',
@@ -847,7 +857,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     '## Eggy GitFlow & Per-Prompt Local Auto-Commit Rule (Non-Negotiable)',
     '',
     `- **Strict Eggy GitFlow (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`):** Never commit directly on protected branches (\`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, \`hotfix/*\`), and never push, tag, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.`,
-    `- **Mandatory \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) and **100%** of tests/checks pass: sync \`origin/${devBranch}\` first (resolving any conflicts semantically), run fast uncommitted checks, and **before ending your reply**, auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`, without pushing).`,
+    `- **Mandatory \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) and **100%** of tests/checks pass: sync \`origin/<baseBranch>\` first (e.g. \`origin/${devBranch}\` for ordinary development, falling back to local \`<baseBranch>\` when offline, and resolving any conflicts semantically), run fast uncommitted checks, and **before ending your reply**, auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`, without pushing).`,
     ''
   ].join('\n')
 
@@ -1613,13 +1623,19 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
         break
       } catch {
         try {
-          const cherryOut = exec('git', ['cherry', cmpBase, localName], {
+          const localMerges = exec('git', ['rev-list', '--merges', `${cmpBase}..${localName}`], {
             cwd: repoRoot,
             env: localGitEnv
           }).trim()
-          if (!cherryOut.split(/\r?\n/).some((l) => l.trim().startsWith('+ '))) {
-            safelyMerged = true
-            break
+          if (localMerges.length === 0) {
+            const cherryOut = exec('git', ['cherry', cmpBase, localName], {
+              cwd: repoRoot,
+              env: localGitEnv
+            }).trim()
+            if (!cherryOut.split(/\r?\n/).some((l) => l.trim().startsWith('+ '))) {
+              safelyMerged = true
+              break
+            }
           }
         } catch {
           // Try next base

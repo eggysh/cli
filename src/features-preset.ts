@@ -1359,6 +1359,7 @@ export function buildFeaturesGuideMarkdown(params: {
   monitoring?: MonitoringFeatureConfiguration | null
   stack?: WorldClassStackConfiguration | null
   projectType?: EggyProjectType
+  workflowMode?: 'app' | 'split-actions' | 'unified-action'
   domains?: {
     production?: string
     staging?: string
@@ -1366,7 +1367,7 @@ export function buildFeaturesGuideMarkdown(params: {
     development?: string
   } | null
 }): string {
-  const { repoName, auth, email, monitoring, stack, projectType, domains } = params
+  const { repoName, auth, email, monitoring, stack, projectType, workflowMode, domains } = params
   const hasConfiguredStack = Boolean(
     stack && Object.values(stack).some((v) => typeof v === 'string' && v !== 'none')
   )
@@ -1377,19 +1378,26 @@ export function buildFeaturesGuideMarkdown(params: {
     !hasConfiguredStack &&
     (projectType === 'cli' || projectType === 'npm-library' || projectType === 'github-action')
   ) {
+    const isStandaloneWorkflow =
+      workflowMode === 'split-actions' || workflowMode === 'unified-action'
+    const releaseWorkflowFile = isStandaloneWorkflow
+      ? 'release.yml'
+      : projectType === 'github-action'
+        ? 'github-marketplace-release.yml'
+        : 'package.yml'
+    const releaseWorkflowShort = releaseWorkflowFile.replace(/\.yml$/, '')
+    const releaseWorkflowPath = `.github/workflows/${releaseWorkflowFile}`
     return [
       `# Zero-Cost Repository QA & Release Setup — \`${repoName}\``,
       '',
       '1. **GitHub CLI Authentication (`$0`):**',
       '   - Run `gh auth login` (or export `GH_TOKEN` / `GITHUB_TOKEN` in CI — never pass tokens via CLI arguments).',
       '2. **Eggy GitHub App (`https://github.com/apps/eggysh`), CodeRabbit (`Free`), & Codecov (`Free`):**',
-      projectType === 'github-action'
-        ? '   - Keep `.github/eggy.json`, `.coderabbit.yaml`, `codecov.yml`, and `.github/workflows/{ci,codeql,release}.yml` active.'
-        : '   - Keep `.github/eggy.json`, `.coderabbit.yaml`, `codecov.yml`, and `.github/workflows/{ci,codeql,package}.yml` active.',
+      `   - Keep \`.github/eggy.json\`, \`.coderabbit.yaml\`, \`codecov.yml\`, and \`.github/workflows/{ci,codeql,${releaseWorkflowShort}}.yml\` active.`,
       `3. **Release Distribution (\`${projectType}\`):**`,
       projectType === 'github-action'
-        ? '   - Releases publish annotated SemVer tags (`vX.Y.Z` + floating `vX.Y` / `vX`) and GitHub Releases via `.github/workflows/release.yml` (no web domain required).'
-        : '   - Releases publish attested packages via `.github/workflows/package.yml` (`actions/attest` + `pnpm publish`, no web domain required).',
+        ? `   - Releases publish annotated SemVer tags (\`vX.Y.Z\` + floating \`vX.Y\` / \`vX\`) and GitHub Releases via \`${releaseWorkflowPath}\` (no web domain required).`
+        : `   - Releases publish attested packages via \`${releaseWorkflowPath}\` (\`actions/attest\` + \`pnpm publish\`, no web domain required).`,
       ''
     ].join('\n')
   }

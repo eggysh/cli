@@ -1125,7 +1125,8 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
   if (
     cleanPoolBranch &&
     cleanPoolBranch !== options.mainBranch &&
-    cleanPoolBranch !== options.devBranch
+    cleanPoolBranch !== options.devBranch &&
+    devBypassActors.length > 0
   ) {
     // Bot-only pool: the `update` rule blocks every ref update (including PR merges) by
     // non-bypass actors, so only the installed Eggy App (which verifies dependency-bot authors)
@@ -1722,7 +1723,20 @@ export function createGitHubClient(options: {
     })
     const rulesetsPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets`
 
+    const wantsPoolRuleset =
+      Boolean(rulesetOpts.dependabotPoolBranch?.trim()) &&
+      (phase === 'all' || phase === 'branches-only')
+    if (
+      wantsPoolRuleset &&
+      !payloads.some((r) => r.name === DEPENDABOT_POOL_RULESET_NAME)
+    ) {
+      warnings.push(
+        `Skipped '${DEPENDABOT_POOL_RULESET_NAME}' ruleset because no installed Eggy GitHub App bypass actor was configured yet. Install the Eggy GitHub App and run 'eggy deps init-pool' to activate bot-only pool protection.`
+      )
+    }
+
     for (const ruleset of payloads) {
+      const isPoolRuleset = ruleset.name === DEPENDABOT_POOL_RULESET_NAME
       let res = await request<{ id?: unknown }>(rulesetsPath, {
         method: 'POST',
         body: ruleset
@@ -1733,14 +1747,18 @@ export function createGitHubClient(options: {
         Array.isArray(ruleset.bypass_actors) &&
         ruleset.bypass_actors.length > 1
       ) {
-        res = await request<{ id?: unknown }>(rulesetsPath, {
-          method: 'POST',
-          body: { ...ruleset, bypass_actors: [ruleset.bypass_actors[0]] }
-        })
+        for (const actor of ruleset.bypass_actors) {
+          res = await request<{ id?: unknown }>(rulesetsPath, {
+            method: 'POST',
+            body: { ...ruleset, bypass_actors: [actor] }
+          })
+          if (res.ok || res.status !== 422) break
+        }
       }
 
       if (
         res.status === 422 &&
+        !isPoolRuleset &&
         Array.isArray(ruleset.bypass_actors) &&
         ruleset.bypass_actors.length > 0
       ) {
@@ -1748,6 +1766,13 @@ export function createGitHubClient(options: {
           method: 'POST',
           body: { ...ruleset, bypass_actors: [] }
         })
+      }
+
+      if (res.status === 422 && isPoolRuleset) {
+        warnings.push(
+          `Skipped '${DEPENDABOT_POOL_RULESET_NAME}' ruleset because no installed Eggy GitHub App bypass actor was accepted by GitHub (HTTP 422). Install the Eggy GitHub App and run 'eggy deps init-pool' to activate bot-only pool protection.`
+        )
+        continue
       }
 
       if (
