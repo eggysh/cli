@@ -3576,6 +3576,85 @@ test('resolveRepoReleaseEnvironmentUrls detects npm-library, cli, github-action,
         hasWebDeployment: true
       }
     )
+
+    // 7. Saved production Vercel project slug ending in `-dev` is preserved verbatim
+    const portalDevDir = join(root, 'portal-dev')
+    mkdirSync(join(portalDevDir, '.github'), { recursive: true })
+    writeFileSync(
+      join(portalDevDir, '.github/eggy.json'),
+      JSON.stringify({
+        projectType: 'frontend',
+        deployment: { provider: 'vercel', domain: 'portal-dev.vercel.app' }
+      }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({
+        repoRoot: portalDevDir,
+        repoName: 'portal-dev',
+        fullRepo: 'acme/portal-dev'
+      }),
+      {
+        productionUrl: 'https://portal-dev.vercel.app',
+        stagingUrl: 'https://portal-dev-stg.vercel.app',
+        developmentUrl: 'https://portal-dev-dev.vercel.app',
+        hasCustomDomain: false,
+        hasWebDeployment: true
+      }
+    )
+
+    // 8. Explicit non-web `npm-library` with `vite.config.ts` stays non-web npm package
+    const viteLibDir = join(root, 'widgets')
+    mkdirSync(join(viteLibDir, '.github'), { recursive: true })
+    writeFileSync(
+      join(viteLibDir, '.github/eggy.json'),
+      JSON.stringify({ projectType: 'npm-library', publishPackage: true, domains: null }),
+      'utf8'
+    )
+    writeFileSync(join(viteLibDir, 'vite.config.ts'), 'export default {}\n', 'utf8')
+    writeFileSync(
+      join(viteLibDir, 'package.json'),
+      JSON.stringify({ name: '@acme/widgets', version: '0.1.0' }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({
+        repoRoot: viteLibDir,
+        repoName: 'widgets',
+        fullRepo: 'acme/widgets'
+      }),
+      {
+        productionUrl: 'https://www.npmjs.com/package/@acme/widgets',
+        stagingUrl: '',
+        developmentUrl: '',
+        hasCustomDomain: false,
+        hasWebDeployment: false
+      }
+    )
+
+    // 9. Explicit `backend` without framework files stays web/backend (not overridden by package name)
+    const bareBackendDir = join(root, 'bare-api')
+    mkdirSync(join(bareBackendDir, '.github'), { recursive: true })
+    writeFileSync(
+      join(bareBackendDir, '.github/eggy.json'),
+      JSON.stringify({ projectType: 'backend' }),
+      'utf8'
+    )
+    writeFileSync(join(bareBackendDir, 'package.json'), JSON.stringify({ name: 'api' }), 'utf8')
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({
+        repoRoot: bareBackendDir,
+        repoName: 'bare-api',
+        fullRepo: 'acme/bare-api'
+      }),
+      {
+        productionUrl: 'https://bare-api.vercel.app',
+        stagingUrl: 'https://bare-api-stg.vercel.app',
+        developmentUrl: 'https://bare-api-dev.vercel.app',
+        hasCustomDomain: false,
+        hasWebDeployment: true
+      }
+    )
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

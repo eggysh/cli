@@ -1771,7 +1771,10 @@ updates:
       ...(validEmail.provider !== 'none' ? { email: validEmail } : {}),
       ...(validMonitoring.provider !== 'none' ? { monitoring: validMonitoring } : {}),
       ...(Object.values(validStack).some((v) => v !== 'none') ? { stack: validStack } : {}),
-      ...(projectPublishesNpmPackage(projectType) || Boolean(options.customLayers?.publishPackage)
+      ...(projectPublishesNpmPackage(projectType) ||
+      (Boolean(options.customLayers?.publishPackage) &&
+        !projectHasWebFrontend(projectType) &&
+        !projectHasBackend(projectType))
         ? {
             publishPackage: true,
             npmRegistry:
@@ -1779,9 +1782,16 @@ updates:
                 ? 'github'
                 : 'npmjs'
           }
-        : projectType !== 'general'
-          ? { publishPackage: false }
-          : {}),
+        : Boolean(options.customLayers?.publishPackage)
+          ? {
+              npmRegistry:
+                options.distribution?.npm?.registryTarget === 'github-packages'
+                  ? 'github'
+                  : 'npmjs'
+            }
+          : projectType !== 'general'
+            ? { publishPackage: false }
+            : {}),
       ...(options.botAssignee?.trim() ? { botAssignee: options.botAssignee.trim().replace(/^@+/, '') } : {}),
       ...(options.domains &&
       (options.domains.production || options.domains.staging || options.domains.development)
@@ -2003,7 +2013,7 @@ jobs:
               process.exit(0);
             }
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const should = publishOverride === true || (Boolean(pkg.name) && pkg.private !== true);
+            const should = pkg.private !== true && (publishOverride === true || Boolean(pkg.name));
             const targetNpmjs = should && npmRegistry !== "github";
             const targetGh = should && (publishGithubPackages || npmRegistry === "github");
             fs.appendFileSync(

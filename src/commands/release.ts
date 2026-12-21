@@ -1858,9 +1858,7 @@ export function resolveRepoReleaseEnvironmentUrls(options: {
         } else {
           const cleanHost = sanitizeStrictFqdn(rawDeployDom)
           if (cleanHost.endsWith('.vercel.app')) {
-            savedDeploymentVercelSlug = cleanHost
-              .slice(0, -'.vercel.app'.length)
-              .replace(/-(?:stg|dev|hot)$/i, '')
+            savedDeploymentVercelSlug = cleanHost.slice(0, -'.vercel.app'.length)
           }
         }
       }
@@ -1962,13 +1960,29 @@ export function resolveRepoReleaseEnvironmentUrls(options: {
     join(options.repoRoot, 'github-apps/app-manifest.dev.json')
   )
 
+  const isExplicitWebOrBackendProject =
+    configuredProjectType !== null &&
+    configuredProjectType !== 'general' &&
+    (projectHasWebFrontend(configuredProjectType as Parameters<typeof projectHasWebFrontend>[0]) ||
+      projectHasBackend(configuredProjectType as Parameters<typeof projectHasBackend>[0]) ||
+      configuredProjectType === 'github-app')
+
+  const isExplicitNonWebProject =
+    configuredProjectType !== null &&
+    configuredProjectType !== 'general' &&
+    !isExplicitWebOrBackendProject
+
   // 1. Explicit CLI `--domain` or saved/detected custom domain on web/backend repos
   const effectiveCustomDomain =
     options.explicitDomain ||
     savedProd ||
-    (!domainsExplicitlyNull ? savedDeploymentCustomDomain : '') ||
-    (!domainsExplicitlyNull ? manifestProdDomain : '') ||
-    (!domainsExplicitlyNull && hasWebOrBackendFiles ? pkgHomepageDomain : '')
+    (!domainsExplicitlyNull && !isExplicitNonWebProject ? savedDeploymentCustomDomain : '') ||
+    (!domainsExplicitlyNull && !isExplicitNonWebProject ? manifestProdDomain : '') ||
+    (!domainsExplicitlyNull &&
+    !isExplicitNonWebProject &&
+    (hasWebOrBackendFiles || isExplicitWebOrBackendProject)
+      ? pkgHomepageDomain
+      : '')
 
   const resolvedFromCustom = effectiveCustomDomain
     ? options.explicitDomain
@@ -1987,13 +2001,6 @@ export function resolveRepoReleaseEnvironmentUrls(options: {
   }
 
   // 2. Non-web repositories (NPM libraries, CLIs, GitHub Actions, polyglot libraries, mobile/desktop/docker)
-  const isExplicitNonWebProject =
-    configuredProjectType !== null &&
-    !projectHasWebFrontend(configuredProjectType as Parameters<typeof projectHasWebFrontend>[0]) &&
-    !projectHasBackend(configuredProjectType as Parameters<typeof projectHasBackend>[0]) &&
-    configuredProjectType !== 'github-app' &&
-    configuredProjectType !== 'general'
-
   const pkgStatus = detectRepoPackagePublishSetting(options.repoRoot)
   const hasPolyglotLibraryManifest =
     existsSync(join(options.repoRoot, 'Cargo.toml')) ||
@@ -2001,16 +2008,17 @@ export function resolveRepoReleaseEnvironmentUrls(options: {
     existsSync(join(options.repoRoot, 'go.mod'))
 
   const isInferredNonWebRepo =
-    !hasWebOrBackendFiles &&
-    (domainsExplicitlyNull ||
-      isExplicitNonWebProject ||
-      publishPackageFlag === true ||
-      hasActionManifest ||
-      hasBin ||
-      hasPublishConfig ||
-      pkgStatus.packageWorkflowPresent ||
-      Boolean(pkgName) ||
-      hasPolyglotLibraryManifest)
+    domainsExplicitlyNull ||
+    isExplicitNonWebProject ||
+    (!isExplicitWebOrBackendProject &&
+      !hasWebOrBackendFiles &&
+      (publishPackageFlag === true ||
+        hasActionManifest ||
+        hasBin ||
+        hasPublishConfig ||
+        pkgStatus.packageWorkflowPresent ||
+        Boolean(pkgName) ||
+        hasPolyglotLibraryManifest))
 
   if (isInferredNonWebRepo) {
     const webOrigin = (options.repoWebOrigin || 'https://github.com').replace(/\/+$/, '')

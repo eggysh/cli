@@ -360,18 +360,28 @@ ${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
 
 export function buildThirdPartyStackMarkdown(params: EggyDirectoryBlueprintParams): string {
   const { stack, auth, email, monitoring } = params
+  const hasAnyConfiguredIntegration =
+    Boolean(auth?.enabled) ||
+    (Boolean(email?.provider) && email.provider !== 'none') ||
+    (Boolean(monitoring?.provider) && monitoring.provider !== 'none') ||
+    Boolean(stack && Object.values(stack).some((v) => typeof v === 'string' && v !== 'none'))
   const isNonWebNonSaaS =
     !params.hasShadcn &&
     !params.hasNextJs &&
     !params.hasBackend &&
+    !hasAnyConfiguredIntegration &&
     (params.projectType === 'cli' ||
       params.projectType === 'npm-library' ||
       params.projectType === 'github-action')
   if (isNonWebNonSaaS) {
     const distributionTarget =
       params.projectType === 'github-action'
-        ? '**GitHub Marketplace Action** (signed `vX.Y.Z` + floating `vX.Y` / `vX` tags via `.github/workflows/release.yml`)'
-        : '**npm (`npmjs.org`) & GitHub Packages** (Sigstore build provenance via `actions/attest` + `.github/workflows/release.yml`)'
+        ? '**GitHub Marketplace Action** (annotated `vX.Y.Z` + floating `vX.Y` / `vX` tags via `.github/workflows/release.yml`)'
+        : '**npm (`npmjs.org`) & GitHub Packages** (Sigstore build provenance via `actions/attest` + `.github/workflows/package.yml`)'
+    const distributionWorkflow =
+      params.projectType === 'github-action'
+        ? '`.github/workflows/release.yml`'
+        : '`.github/workflows/package.yml`'
     return `# Zero-Cost Governance, CI, & Distribution Stack — \`${params.repoName}\`
 
 This repository is a non-web \`${params.projectType}\` package governed by Eggy with **zero web hosting domains** and **zero paid 3rd-party dependencies**.
@@ -384,9 +394,9 @@ This repository is a non-web \`${params.projectType}\` package governed by Eggy 
 | --- | --- | --- | --- |
 | **GitOps & OIDC Governance** | **Eggy** (\`https://eggy.sh\`) | Free for public & solo | \`.github/eggy.json\` + Signed Rulesets |
 | **AI Code Review** | **CodeRabbit** (\`coderabbitai\`) | Free Plan | \`.coderabbit.yaml\` (auto-reviews Ready PRs) |
-| **Test Coverage Gate** | **Codecov** (\`codecov\`) | Free Plan (OIDC tokenless) | \`codecov.yml\` + \`.github/workflows/ci.yml\` |
+| **Test Coverage Reporting** | **Codecov** (\`codecov\`) | Free Plan (OIDC tokenless) | \`codecov.yml\` + \`.github/workflows/ci.yml\` |
 | **Static Security (SAST)** | **GitHub CodeQL & Dependency Review** | Free for public repos | \`.github/workflows/codeql.yml\` & \`ci.yml\` |
-| **Release Distribution** | ${distributionTarget} | Free | \`.github/workflows/release.yml\` |
+| **Release Distribution** | ${distributionTarget} | Free | ${distributionWorkflow} |
 
 ---
 

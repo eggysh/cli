@@ -1366,11 +1366,15 @@ export function buildFeaturesGuideMarkdown(params: {
     development?: string
   } | null
 }): string {
-  const { repoName, auth, email, monitoring, projectType, domains } = params
+  const { repoName, auth, email, monitoring, stack, projectType, domains } = params
+  const hasConfiguredStack = Boolean(
+    stack && Object.values(stack).some((v) => typeof v === 'string' && v !== 'none')
+  )
   if (
     !auth.enabled &&
     email.provider === 'none' &&
     (!monitoring || monitoring.provider === 'none') &&
+    !hasConfiguredStack &&
     (projectType === 'cli' || projectType === 'npm-library' || projectType === 'github-action')
   ) {
     return [
@@ -1379,11 +1383,13 @@ export function buildFeaturesGuideMarkdown(params: {
       '1. **GitHub CLI Authentication (`$0`):**',
       '   - Run `gh auth login` (or export `GH_TOKEN` / `GITHUB_TOKEN` in CI — never pass tokens via CLI arguments).',
       '2. **Eggy GitHub App (`https://github.com/apps/eggysh`), CodeRabbit (`Free`), & Codecov (`Free`):**',
-      '   - Keep `.github/eggy.json`, `.coderabbit.yaml`, `codecov.yml`, and `.github/workflows/{ci,codeql,release}.yml` active.',
+      projectType === 'github-action'
+        ? '   - Keep `.github/eggy.json`, `.coderabbit.yaml`, `codecov.yml`, and `.github/workflows/{ci,codeql,release}.yml` active.'
+        : '   - Keep `.github/eggy.json`, `.coderabbit.yaml`, `codecov.yml`, and `.github/workflows/{ci,codeql,package}.yml` active.',
       `3. **Release Distribution (\`${projectType}\`):**`,
       projectType === 'github-action'
-        ? '   - Releases publish signed SemVer tags (`vX.Y.Z` + floating `vX.Y` / `vX`) and GitHub Releases via `.github/workflows/release.yml` (no web domain required).'
-        : '   - Releases publish attested packages via `.github/workflows/release.yml` (`actions/attest` + `pnpm publish`, no web domain required).',
+        ? '   - Releases publish annotated SemVer tags (`vX.Y.Z` + floating `vX.Y` / `vX`) and GitHub Releases via `.github/workflows/release.yml` (no web domain required).'
+        : '   - Releases publish attested packages via `.github/workflows/package.yml` (`actions/attest` + `pnpm publish`, no web domain required).',
       ''
     ].join('\n')
   }

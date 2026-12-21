@@ -336,6 +336,52 @@ function writeSafeWorkspaceFile(rootDir: string, relPath: string, content: strin
   return relPath
 }
 
+function readExistingEggyJsonStageDomainOverrides(
+  cwd: string,
+  expectedProductionHost: string
+): { staging?: string; hotfix?: string; development?: string } {
+  const eggyJsonPath = join(cwd, '.github/eggy.json')
+  if (!existsSync(eggyJsonPath)) return {}
+  try {
+    if (lstatSync(eggyJsonPath).isSymbolicLink()) return {}
+    const raw = JSON.parse(readFileSync(eggyJsonPath, 'utf8')) as {
+      domains?: {
+        production?: unknown
+        staging?: unknown
+        hotfix?: unknown
+        development?: unknown
+      } | null
+    }
+    if (!raw?.domains || typeof raw.domains !== 'object' || Array.isArray(raw.domains)) {
+      return {}
+    }
+    const existingProdRaw =
+      typeof raw.domains.production === 'string' ? raw.domains.production.trim() : ''
+    if (!existingProdRaw) return {}
+    const existingProdResolved =
+      resolveFourStageCustomDomains(existingProdRaw)?.production ||
+      validateCoolifyDomain(existingProdRaw, 'existing production domain')
+    if (existingProdResolved.toLowerCase() !== expectedProductionHost.toLowerCase()) {
+      return {}
+    }
+    const safeValidate = (val: unknown, label: string): string | undefined => {
+      if (typeof val !== 'string' || !val.trim()) return undefined
+      try {
+        return validateCoolifyDomain(val.trim(), label)
+      } catch {
+        return undefined
+      }
+    }
+    return {
+      staging: safeValidate(raw.domains.staging, 'existing staging domain'),
+      hotfix: safeValidate(raw.domains.hotfix, 'existing hotfix domain'),
+      development: safeValidate(raw.domains.development, 'existing development domain')
+    }
+  } catch {
+    return {}
+  }
+}
+
 function updateEggyJsonVercelDeploymentMetadata(params: {
   cwd: string
   projectName: string
@@ -638,24 +684,30 @@ export async function runVercelWorkflow(
     rawUserDomain && !isPlaceholderExampleDomain(rawUserDomain)
       ? normalizeUserRootDomain(rawUserDomain)
       : null
-  const customAppDomain =
+  const rawCustomAppDomain =
     rawAppDomain && !isPlaceholderExampleDomain(rawAppDomain)
       ? validateCoolifyDomain(rawAppDomain, 'production app domain')
       : userDomain
         ? userDomain
         : null
 
+  const customFourStage = rawCustomAppDomain
+    ? resolveFourStageCustomDomains(rawCustomAppDomain)
+    : null
+  const customAppDomain = customFourStage ? customFourStage.production : rawCustomAppDomain
+  const existingStageOverrides = customAppDomain
+    ? readExistingEggyJsonStageDomainOverrides(cwd, customAppDomain)
+    : {}
   let appDomain = customAppDomain || `${projectName}.vercel.app`
   let deploymentUrl = `https://${appDomain}`
-  const customFourStage = customAppDomain ? resolveFourStageCustomDomains(customAppDomain) : null
   let resolvedStgDomain = customFourStage
-    ? customFourStage.staging
+    ? existingStageOverrides.staging || customFourStage.staging
     : buildZeroDomainVercelEnvHost(projectName, 'stg')
   let resolvedHotDomain = customFourStage
-    ? customFourStage.hotfix
+    ? existingStageOverrides.hotfix || customFourStage.hotfix
     : buildZeroDomainVercelEnvHost(projectName, 'hot')
   let resolvedDevDomain = customFourStage
-    ? customFourStage.development
+    ? existingStageOverrides.development || customFourStage.development
     : buildZeroDomainVercelEnvHost(projectName, 'dev')
   const zeroDomainFallback = !customAppDomain
   const vercelDashboardUrl = `https://vercel.com/dashboard`

@@ -604,9 +604,17 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       }
     }
     const isWebOrBackend = hasWebFramework || hasAppsApi || hasNest || hasCoolify
+    const hasPublishablePackage = Boolean(
+      pkg && typeof pkg.name === 'string' && pkg.name.trim() && pkg.private !== true
+    )
+    const detectedPublishPackage = hasPublishablePackage
+    const detectedNpmRegistry: 'npmjs' | 'github' | undefined = hasPublishablePackage
+      ? typeof pkg?.publishConfig?.registry === 'string' &&
+        pkg.publishConfig.registry.toLowerCase().includes('npm.pkg.github.com')
+        ? 'github'
+        : 'npmjs'
+      : undefined
     let detectedProjectType: string = 'general'
-    let detectedPublishPackage = false
-    let detectedNpmRegistry: 'npmjs' | 'github' | undefined
     if (hasAppsWeb && hasAppsApi) {
       detectedProjectType = 'fullstack'
     } else if (hasWebFramework) {
@@ -615,22 +623,10 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       detectedProjectType = 'backend'
     } else if (hasAction) {
       detectedProjectType = 'github-action'
-    } else if (pkg && pkg.bin && pkg.private !== true) {
+    } else if (hasPublishablePackage && pkg?.bin) {
       detectedProjectType = 'cli'
-      detectedPublishPackage = true
-      detectedNpmRegistry =
-        typeof pkg.publishConfig?.registry === 'string' &&
-        pkg.publishConfig.registry.toLowerCase().includes('npm.pkg.github.com')
-          ? 'github'
-          : 'npmjs'
-    } else if (pkg && typeof pkg.name === 'string' && pkg.name.trim() && pkg.private !== true) {
+    } else if (hasPublishablePackage) {
       detectedProjectType = 'npm-library'
-      detectedPublishPackage = true
-      detectedNpmRegistry =
-        typeof pkg.publishConfig?.registry === 'string' &&
-        pkg.publishConfig.registry.toLowerCase().includes('npm.pkg.github.com')
-          ? 'github'
-          : 'npmjs'
     }
 
     const extractSafeCustomHost = (raw: unknown): string => {

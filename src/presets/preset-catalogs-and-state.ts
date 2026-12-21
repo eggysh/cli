@@ -1627,18 +1627,18 @@ const HOSTING_MULTI_LABEL_SUFFIXES = new Set([
 ])
 
 export function deriveRegistrableRootDomain(rawHost: string): string {
-  const withoutProto = String(rawHost ?? '')
+  let s = String(rawHost ?? '')
     .trim()
     .toLowerCase()
-    .replace(/^https?:\/\//, '')
-  const slashIdx = withoutProto.indexOf('/')
-  const hostOnly = (slashIdx === -1 ? withoutProto : withoutProto.slice(0, slashIdx)).replace(
-    /:\d+$/,
-    ''
-  )
-  let hostEnd = hostOnly.length
-  while (hostEnd > 0 && hostOnly.charCodeAt(hostEnd - 1) === 46) hostEnd -= 1
-  const clean = hostOnly.slice(0, hostEnd)
+  if (s.startsWith('https://')) s = s.slice(8)
+  else if (s.startsWith('http://')) s = s.slice(7)
+  const slashIdx = s.indexOf('/')
+  if (slashIdx !== -1) s = s.slice(0, slashIdx)
+  const colonIdx = s.indexOf(':')
+  if (colonIdx !== -1) s = s.slice(0, colonIdx)
+  let hostEnd = s.length
+  while (hostEnd > 0 && s.charCodeAt(hostEnd - 1) === 46) hostEnd -= 1
+  const clean = s.slice(0, hostEnd)
   if (!clean) return ''
   const parts = clean.split('.').filter(Boolean)
   if (parts.length <= 2) return parts.join('.')
@@ -1647,6 +1647,28 @@ export function deriveRegistrableRootDomain(rawHost: string): string {
     return parts.length >= 3 ? parts.slice(-3).join('.') : clean
   }
   return lastTwo
+}
+
+function normalizeServiceSubdomainLabel(raw: string): string {
+  const lower = String(raw ?? '').toLowerCase()
+  let out = ''
+  let prevDash = false
+  for (let i = 0; i < lower.length; i += 1) {
+    const code = lower.charCodeAt(i)
+    const isAlnum = (code >= 97 && code <= 122) || (code >= 48 && code <= 57)
+    if (isAlnum) {
+      out += lower[i]!
+      prevDash = false
+    } else if (out.length > 0 && !prevDash) {
+      out += '-'
+      prevDash = true
+    }
+  }
+  let start = 0
+  let end = out.length
+  while (start < end && out.charCodeAt(start) === 45) start += 1
+  while (end > start && out.charCodeAt(end - 1) === 45) end -= 1
+  return out.slice(start, end)
 }
 
 export interface FourStageCustomDomains {
@@ -1663,13 +1685,17 @@ const STRICT_CUSTOM_FQDN_RE =
 export function resolveFourStageCustomDomains(
   rawInput?: string | null
 ): FourStageCustomDomains | null {
-  const trimmed = String(rawInput ?? '').trim()
-  if (!trimmed) return null
-  const withoutProto = trimmed.toLowerCase().replace(/^https?:\/\//, '')
-  const slashIdx = withoutProto.indexOf('/')
-  const hostOnly = (slashIdx === -1 ? withoutProto : withoutProto.slice(0, slashIdx))
-    .replace(/:\d+$/, '')
+  let s = String(rawInput ?? '')
     .trim()
+    .toLowerCase()
+  if (!s) return null
+  if (s.startsWith('https://')) s = s.slice(8)
+  else if (s.startsWith('http://')) s = s.slice(7)
+  const slashIdx = s.indexOf('/')
+  if (slashIdx !== -1) s = s.slice(0, slashIdx)
+  const colonIdx = s.indexOf(':')
+  if (colonIdx !== -1) s = s.slice(0, colonIdx)
+  const hostOnly = s.trim()
   let hostEnd = hostOnly.length
   while (hostEnd > 0 && hostOnly.charCodeAt(hostEnd - 1) === 46) hostEnd -= 1
   const clean = hostOnly.slice(0, hostEnd)
@@ -1721,10 +1747,12 @@ export function resolveFourStageCustomDomains(
     }
   }
 
-  const strippedStagePrefix = prefix.replace(/-(?:stg|hot|dev)$/i, '')
-  const rawServiceLabel = sanitizeSubdomainLabel(strippedStagePrefix || prefix, '')
-  const clampedService = rawServiceLabel.slice(0, 58).replace(/-+$/g, '')
-  if (!clampedService) {
+  const strippedStagePrefix =
+    prefix.endsWith('-stg') || prefix.endsWith('-hot') || prefix.endsWith('-dev')
+      ? prefix.slice(0, -4)
+      : prefix
+  const candidateLabel = normalizeServiceSubdomainLabel(strippedStagePrefix || prefix)
+  if (!candidateLabel) {
     return {
       root,
       production: clean,
@@ -1733,13 +1761,21 @@ export function resolveFourStageCustomDomains(
       development: `dev.${root}`
     }
   }
-  const prodHost = prefix === strippedStagePrefix ? clean : `${clampedService}.${root}`
+  // DNS labels are capped at 63 characters; appending `-stg`/`-hot`/`-dev` (4 chars) requires <= 59 chars.
+  // Reject longer service labels rather than truncating and colliding distinct services.
+  if (candidateLabel.length > 59) {
+    return null
+  }
+  const prodHost =
+    prefix === strippedStagePrefix && !prefix.includes('.')
+      ? clean
+      : `${candidateLabel}.${root}`
   return {
     root,
     production: prodHost,
-    staging: `${clampedService}-stg.${root}`,
-    hotfix: `${clampedService}-hot.${root}`,
-    development: `${clampedService}-dev.${root}`
+    staging: `${candidateLabel}-stg.${root}`,
+    hotfix: `${candidateLabel}-hot.${root}`,
+    development: `${candidateLabel}-dev.${root}`
   }
 }
 
