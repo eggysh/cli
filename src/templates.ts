@@ -2088,11 +2088,8 @@ jobs:
               set -e
               printf '%s\\n' "$NPM_PUB_OUT"
               if [ "$NPM_PUB_STATUS" -ne 0 ]; then
-                if printf '%s\\n' "$NPM_PUB_OUT" | grep -Ei '^npm (ERR!|error)' | grep -Eiq 'code E(NEEDAUTH|401)|Unable to authenticate|need auth|requires authentication|Access token expired|trusted publisher|404 Not Found - PUT https://registry\\.npmjs\\.org/'; then
-                  echo "::warning::npmjs.com OIDC Trusted Publishing is not linked yet for this workflow (and NPM_TOKEN is unset). Link Trusted Publisher in npmjs.com Package Settings or configure NPM_TOKEN."
-                else
-                  exit "$NPM_PUB_STATUS"
-                fi
+                echo "::error::npmjs.com publish failed. Link Trusted Publisher for this workflow or configure NPM_TOKEN."
+                exit "$NPM_PUB_STATUS"
               fi
             fi
           elif [ "$HAS_NPM_TOKEN" = "true" ]; then
