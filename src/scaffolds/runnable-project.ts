@@ -4754,12 +4754,63 @@ test('Smart phone normalization, masking, scrypt, TOTP 2FA, HMAC session/OTP, CS
     ],
     [
       'apps/web/next.config.ts',
-      `import type { NextConfig } from 'next'
+      `import { execFileSync } from 'node:child_process'
+import type { NextConfig } from 'next'
 import { resolveSeoIndexingPolicy } from './lib/seo'
 
+function resolveScaffoldBuildVersion(): string {
+  const semverPart =
+    '(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)(?:-(?:alpha|beta|rc)\\\\.(?:0|[1-9]\\\\d*))?'
+  const exactRe = new RegExp('^v?(' + semverPart + ')$', 'i')
+  const branchRe = new RegExp('^(?:release|hotfix)\\\\/v?(' + semverPart + ')$', 'i')
+  const subjectRe = new RegExp('^release:\\\\s+v(' + semverPart + ')(?:\\\\s*\\\\(#\\\\d+\\\\))?$', 'i')
+
+  for (const raw of [process.env.APP_VERSION, process.env.NEXT_PUBLIC_APP_VERSION]) {
+    const m = raw?.trim().match(exactRe)
+    if (m?.[1] && m[1] !== '0.0.1') return 'v' + m[1]
+  }
+  const branchRef = (
+    process.env.VERCEL_GIT_COMMIT_REF ||
+    process.env.GITHUB_REF_NAME ||
+    process.env.COOLIFY_BRANCH ||
+    ''
+  ).trim()
+  const branchMatch = branchRef.match(branchRe)
+  if (branchMatch?.[1]) return 'v' + branchMatch[1]
+
+  const msgSubject = (process.env.VERCEL_GIT_COMMIT_MESSAGE || '').split(/\\r?\\n/, 1)[0]?.trim() || ''
+  const msgMatch = msgSubject.match(subjectRe)
+  if (msgMatch?.[1]) return 'v' + msgMatch[1]
+
+  try {
+    const logOut = execFileSync('git', ['log', '-n', '200', '--format=%s'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000
+    })
+    for (const line of logOut.split(/\\r?\\n/)) {
+      const m = line.trim().match(subjectRe)
+      if (m?.[1]) return 'v' + m[1]
+    }
+  } catch {}
+  try {
+    const tagOut = execFileSync('git', ['tag', '--merged', 'HEAD', '--list', 'v*'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000
+    })
+    for (const line of tagOut.split(/\\r?\\n/).reverse()) {
+      const m = line.trim().match(exactRe)
+      if (m?.[1]) return 'v' + m[1]
+    }
+  } catch {}
+  return 'v0.0.1'
+}
+
 const isDev = process.env.NODE_ENV !== 'production'
+const RESOLVED_APP_VERSION = resolveScaffoldBuildVersion()
 const buildTimeSeo = resolveSeoIndexingPolicy({
-  appVersion: process.env.APP_VERSION || process.env.NEXT_PUBLIC_APP_VERSION || '0.0.1',
+  appVersion: RESOLVED_APP_VERSION,
   appEnv: process.env.APP_ENV || process.env.NEXT_PUBLIC_APP_ENV || process.env.VERCEL_ENV || process.env.NODE_ENV,
   appUrl: process.env.APP_URL || ${JSON.stringify(prodOrigin)},
   seoAllowIndexingOverride: process.env.SEO_ALLOW_INDEXING
@@ -4768,6 +4819,10 @@ const buildTimeSeo = resolveSeoIndexingPolicy({
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  env: {
+    NEXT_PUBLIC_APP_VERSION: RESOLVED_APP_VERSION,
+    APP_VERSION: RESOLVED_APP_VERSION
+  },
   transpilePackages: ['@workspace/ui', '@workspace/core'],
   images: {
     formats: ['image/avif', 'image/webp']
@@ -4853,11 +4908,26 @@ export function resolveSeoIndexingPolicy(input: {
   pathname?: string | null
 } = {}): SeoPolicyResult {
   const disallowPaths = [...PRIVATE_SEO_PATH_PREFIXES]
-  const rawVer = String(
-    input.appVersion ?? process.env.APP_VERSION ?? process.env.NEXT_PUBLIC_APP_VERSION ?? '0.0.1'
-  )
-    .trim()
-    .replace(/^v/i, '')
+  const resolveAutoVersion = (): string => {
+    for (const cand of [input.appVersion, process.env.APP_VERSION, process.env.NEXT_PUBLIC_APP_VERSION]) {
+      const cleaned = String(cand ?? '').trim().replace(/^v/i, '')
+      if (cleaned && cleaned !== '0.0.1' && cleaned !== '0.0.0-development' && STRICT_SEMVER_RE.test(cleaned)) {
+        return cleaned
+      }
+    }
+    const branchRef = String(
+      process.env.VERCEL_GIT_COMMIT_REF ?? process.env.GITHUB_REF_NAME ?? process.env.COOLIFY_BRANCH ?? ''
+    ).trim()
+    const brMatch = /^(?:release|hotfix)\\/v?(\\d+\\.\\d+\\.\\d+(?:-(?:alpha|beta|rc)\\.\\d+)?)$/i.exec(branchRef)
+    if (brMatch?.[1]) return brMatch[1]
+    const subject = String(process.env.VERCEL_GIT_COMMIT_MESSAGE ?? '').split(/\\r?\\n/, 1)[0]?.trim() || ''
+    const msgMatch = /^release:\\s+v(\\d+\\.\\d+\\.\\d+(?:-(?:alpha|beta|rc)\\.\\d+)?)(?:\\s*\\(#\\d+\\))?$/i.exec(subject)
+    if (msgMatch?.[1]) return msgMatch[1]
+    return String(input.appVersion ?? process.env.APP_VERSION ?? process.env.NEXT_PUBLIC_APP_VERSION ?? '0.0.1')
+      .trim()
+      .replace(/^v/i, '') || '0.0.1'
+  }
+  const rawVer = resolveAutoVersion()
   const normalizedVersion = rawVer || '0.0.1'
   const semver = STRICT_SEMVER_RE.exec(normalizedVersion)
   const major = semver ? Number(semver[1]) : 0

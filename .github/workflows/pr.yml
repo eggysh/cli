@@ -21,10 +21,11 @@ jobs:
       cancel-in-progress: true
     permissions:
       contents: read
+      checks: write
       issues: write
       pull-requests: write
     steps:
-      - uses: eggysh/gitops@20376e75230351b5d96cf31ce7e874d1eb91cc02 # v0.0.1
+      - uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
         with:
           mode: pr-validate
           use-oidc: "false"
@@ -46,7 +47,7 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - uses: eggysh/gitops@20376e75230351b5d96cf31ce7e874d1eb91cc02 # v0.0.1
+      - uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
         with:
           mode: pr-merge
           use-oidc: "false"
@@ -61,10 +62,11 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      checks: write
       issues: write
       pull-requests: read
     steps:
-      - uses: eggysh/gitops@20376e75230351b5d96cf31ce7e874d1eb91cc02 # v0.0.1
+      - uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
         with:
           mode: pr-close
           use-oidc: "false"
