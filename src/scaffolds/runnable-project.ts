@@ -4760,10 +4760,39 @@ import { resolveSeoIndexingPolicy } from './lib/seo'
 
 function resolveScaffoldBuildVersion(): string {
   const semverPart =
-    '(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)(?:-(?:alpha|beta|rc)\\\\.(?:0|[1-9]\\\\d*))?'
+    '(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)(?:-(?:0|[1-9]\\\\d*|\\\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\\\.(?:0|[1-9]\\\\d*|\\\\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\\\+[0-9A-Za-z-]+(?:\\\\.[0-9A-Za-z-]+)*)?'
   const exactRe = new RegExp('^v?(' + semverPart + ')$', 'i')
   const branchRe = new RegExp('^(?:release|hotfix)\\\\/v?(' + semverPart + ')$', 'i')
   const subjectRe = new RegExp('^release:\\\\s+v(' + semverPart + ')(?:\\\\s*\\\\(#\\\\d+\\\\))?$', 'i')
+
+  const parseTuple = (v: string): [number, number, number, string[]] | null => {
+    const m = /^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?$/.exec(v)
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ? m[4].split('.') : []] : null
+  }
+  const cmpSemver = (a: string, b: string): number => {
+    const pa = parseTuple(a)
+    const pb = parseTuple(b)
+    if (!pa || !pb) return 0
+    if (pa[0] !== pb[0]) return pa[0] - pb[0]
+    if (pa[1] !== pb[1]) return pa[1] - pb[1]
+    if (pa[2] !== pb[2]) return pa[2] - pb[2]
+    if (pa[3].length === 0 && pb[3].length > 0) return 1
+    if (pa[3].length > 0 && pb[3].length === 0) return -1
+    const len = Math.max(pa[3].length, pb[3].length)
+    for (let i = 0; i < len; i += 1) {
+      const ia = pa[3][i]
+      const ib = pb[3][i]
+      if (ia === undefined) return -1
+      if (ib === undefined) return 1
+      const na = /^\\d+$/.test(ia)
+      const nb = /^\\d+$/.test(ib)
+      if (na && nb && Number(ia) !== Number(ib)) return Number(ia) - Number(ib)
+      if (na && !nb) return -1
+      if (!na && nb) return 1
+      if (ia !== ib) return ia.localeCompare(ib)
+    }
+    return 0
+  }
 
   for (const raw of [process.env.APP_VERSION, process.env.NEXT_PUBLIC_APP_VERSION]) {
     const m = raw?.trim().match(exactRe)
@@ -4782,6 +4811,7 @@ function resolveScaffoldBuildVersion(): string {
   const msgMatch = msgSubject.match(subjectRe)
   if (msgMatch?.[1]) return 'v' + msgMatch[1]
 
+  let best = ''
   try {
     const logOut = execFileSync('git', ['log', '-n', '200', '--format=%s'], {
       encoding: 'utf8',
@@ -4790,7 +4820,10 @@ function resolveScaffoldBuildVersion(): string {
     })
     for (const line of logOut.split(/\\r?\\n/)) {
       const m = line.trim().match(subjectRe)
-      if (m?.[1]) return 'v' + m[1]
+      if (m?.[1]) {
+        const cand = 'v' + m[1]
+        if (!best || cmpSemver(cand, best) > 0) best = cand
+      }
     }
   } catch {}
   try {
@@ -4799,12 +4832,15 @@ function resolveScaffoldBuildVersion(): string {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 2000
     })
-    for (const line of tagOut.split(/\\r?\\n/).reverse()) {
+    for (const line of tagOut.split(/\\r?\\n/)) {
       const m = line.trim().match(exactRe)
-      if (m?.[1]) return 'v' + m[1]
+      if (m?.[1]) {
+        const cand = 'v' + m[1]
+        if (!best || cmpSemver(cand, best) > 0) best = cand
+      }
     }
   } catch {}
-  return 'v0.0.1'
+  return best || 'v0.0.1'
 }
 
 const isDev = process.env.NODE_ENV !== 'production'
