@@ -2084,7 +2084,7 @@ jobs:
               set -e
               printf '%s\\n' "$NPM_PUB_OUT"
               if [ "$NPM_PUB_STATUS" -ne 0 ]; then
-                if printf '%s\\n' "$NPM_PUB_OUT" | grep -Eiq 'ENEEDAUTH|E401|Unable to authenticate|need auth|requires authentication|Access token expired|trusted publisher|oidc|404 Not Found - PUT https://registry\\.npmjs\\.org/'; then
+                if printf '%s\\n' "$NPM_PUB_OUT" | grep -Ei '^npm (ERR!|error)' | grep -Eiq 'code E(NEEDAUTH|401)|Unable to authenticate|need auth|requires authentication|Access token expired|trusted publisher|404 Not Found - PUT https://registry\\.npmjs\\.org/'; then
                   echo "::warning::npmjs.com OIDC Trusted Publishing is not linked yet for this workflow (and NPM_TOKEN is unset). Link Trusted Publisher in npmjs.com Package Settings or configure NPM_TOKEN."
                 else
                   exit "$NPM_PUB_STATUS"
@@ -2103,6 +2103,7 @@ jobs:
           NODE_AUTH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
           TARBALL_PATH: \${{ steps.pack.outputs.tarball }}
           RELEASE_TAG: \${{ github.event.release.tag_name }}
+          GH_OWNER_SCOPE: \${{ github.repository_owner }}
         run: |
           NPM_DIST_TAG="latest"
           case "\${RELEASE_TAG#v}" in
@@ -2112,10 +2113,35 @@ jobs:
             *-*)       NPM_DIST_TAG="next" ;;
           esac
           GHPKG_NPMRC="$(mktemp "\${RUNNER_TEMP:-/tmp}/npmrc.ghpkg.XXXXXX")"
-          trap 'rm -f "$GHPKG_NPMRC"' EXIT
+          GHPKG_TMP_DIR=""
+          cleanup_ghpkg() {
+            rm -f "$GHPKG_NPMRC" 2>/dev/null || true
+            if [ -n "$GHPKG_TMP_DIR" ] && [ -d "$GHPKG_TMP_DIR" ]; then
+              rm -rf "$GHPKG_TMP_DIR" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_ghpkg EXIT
           chmod 600 "$GHPKG_NPMRC"
           printf '//npm.pkg.github.com/:_%s=%s\\nalways-auth=true\\n' "authToken" "\${NODE_AUTH_TOKEN}" > "$GHPKG_NPMRC"
-          NPM_CONFIG_USERCONFIG="$GHPKG_NPMRC" npm publish "$TARBALL_PATH" --registry "https://npm.pkg.github.com" --tag "$NPM_DIST_TAG"
+          GH_OWNER_LOWER="$(printf '%s' "$GH_OWNER_SCOPE" | tr '[:upper:]' '[:lower:]')"
+          PKG_NAME="$(node -p 'try { String(require("./package.json").name || "").toLowerCase() } catch { "" }')"
+          if [[ "$PKG_NAME" == "@\${GH_OWNER_LOWER}/"* ]]; then
+            NPM_CONFIG_USERCONFIG="$GHPKG_NPMRC" npm publish "$TARBALL_PATH" --registry "https://npm.pkg.github.com" --tag "$NPM_DIST_TAG"
+          else
+            GHPKG_TMP_DIR="$(mktemp -d "\${RUNNER_TEMP:-/tmp}/ghpkg.pkg.XXXXXX")"
+            tar -xzf "$TARBALL_PATH" -C "$GHPKG_TMP_DIR"
+            node -e '
+              const fs = require("node:fs");
+              const p = process.argv[1] + "/package/package.json";
+              const owner = process.argv[2];
+              const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+              const base = String(pkg.name || "pkg").replace(/^@[^/]+\\//, "").replace(/[^a-z0-9._-]/gi, "-").toLowerCase() || "pkg";
+              pkg.name = "@" + owner + "/" + base;
+              pkg.publishConfig = Object.assign({}, pkg.publishConfig, { registry: "https://npm.pkg.github.com" });
+              fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\\n");
+            ' "$GHPKG_TMP_DIR" "$GH_OWNER_LOWER"
+            NPM_CONFIG_USERCONFIG="$GHPKG_NPMRC" npm publish "$GHPKG_TMP_DIR/package" --registry "https://npm.pkg.github.com" --tag "$NPM_DIST_TAG"
+          fi
 `
 
   const codeqlBranches = [...new Set([mainBranch, devBranch])].map((b) => JSON.stringify(b)).join(', ')

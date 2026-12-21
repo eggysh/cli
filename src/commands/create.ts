@@ -2948,7 +2948,7 @@ export async function runFullCreateWorkflow(
 
     if (gitopsMode === 'app' && createdPoolRulesetId !== null && !resolvedBypassAppId) {
       warnings.push(
-        `'${DEPENDABOT_POOL_RULESET_NAME}' is active in fail-closed mode without an installed Eggy App bypass actor. Install the Eggy GitHub App on '${canonicalOwner}/${repoName}' and run 'eggy deps init-pool' to grant it bypass access on '${DEPENDABOT_POOL_BRANCH}'.`
+        `'${DEPENDABOT_POOL_RULESET_NAME}' is active in fail-closed mode without an installed Eggy App bypass actor. Install the Eggy GitHub App on '${canonicalOwner}/${repoName}', set EGGY_GITHUB_APP_ID to its numeric App ID, and run 'eggy deps init-pool' to grant it bypass access on '${DEPENDABOT_POOL_BRANCH}'.`
       )
     }
 
