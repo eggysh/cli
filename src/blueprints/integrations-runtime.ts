@@ -1,5 +1,5 @@
 const GIT_ENV_SEMVER_PART =
-  '(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:alpha|beta|rc)\\.(?:0|[1-9]\\d*))?'
+  '(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?'
 const GIT_ENV_SEMVER_EXACT_RE = new RegExp(`^v?(${GIT_ENV_SEMVER_PART})$`, 'i')
 const GIT_ENV_STAGE_BRANCH_RE = new RegExp(`^(?:release|hotfix)\\/v?(${GIT_ENV_SEMVER_PART})$`, 'i')
 const GIT_ENV_RELEASE_SUBJECT_RE = new RegExp(
@@ -1974,7 +1974,7 @@ const BLUEPRINT_PRIVATE_SEO_PREFIXES = [
 ] as const
 
 const BLUEPRINT_SEMVER_PART =
-  '(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)(?:-(?:alpha|beta|rc)\\\\.(?:0|[1-9]\\\\d*))?'
+  '(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\\\+[0-9A-Za-z.-]+)?'
 const BLUEPRINT_SEMVER_EXACT_RE = new RegExp('^v?(' + BLUEPRINT_SEMVER_PART + ')$', 'i')
 const BLUEPRINT_STAGE_BRANCH_RE = new RegExp('^(?:release|hotfix)\\\\/v?(' + BLUEPRINT_SEMVER_PART + ')$', 'i')
 const BLUEPRINT_RELEASE_SUBJECT_RE = new RegExp(
