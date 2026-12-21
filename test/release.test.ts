@@ -365,6 +365,14 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
       return sendJson(res, 200, { data: {} })
     }
 
+    if (url.startsWith('/repos/mnrendra/rel-demo/rulesets') && method === 'GET') {
+      return sendJson(res, 200, [
+        { id: 1, name: 'Eggy main Protection', target: 'branch', enforcement: 'active' },
+        { id: 2, name: 'Eggy dev Protection', target: 'branch', enforcement: 'active' },
+        { id: 3, name: 'Eggy release Protection', target: 'branch', enforcement: 'active' }
+      ])
+    }
+
     if (url.startsWith('/repos/mnrendra/rel-demo/tags') && method === 'GET') {
       return sendJson(
         res,
@@ -1412,6 +1420,14 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
       })
     }
 
+    if (url.startsWith('/repos/mnrendra/cli-tool/rulesets') && method === 'GET') {
+      return sendJson(res, 200, [
+        { id: 1, name: 'Eggy main Protection', target: 'branch', enforcement: 'active' },
+        { id: 2, name: 'Eggy dev Protection', target: 'branch', enforcement: 'active' },
+        { id: 3, name: 'Eggy release Protection', target: 'branch', enforcement: 'active' }
+      ])
+    }
+
     if (url.startsWith('/repos/mnrendra/cli-tool/tags') && method === 'GET') {
       return sendJson(
         res,
@@ -2202,6 +2218,14 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
       return sendJson(res, 200, {
         data: { repository: { id: 'R_1', pullRequest: { reviewThreads: { nodes: [] } } } }
       })
+    }
+
+    if (url.startsWith('/repos/mnrendra/prod-app/rulesets') && method === 'GET') {
+      return sendJson(res, 200, [
+        { id: 1, name: 'Eggy main Protection', target: 'branch', enforcement: 'active' },
+        { id: 2, name: 'Eggy dev Protection', target: 'branch', enforcement: 'active' },
+        { id: 3, name: 'Eggy release Protection', target: 'branch', enforcement: 'active' }
+      ])
     }
 
     if (url.startsWith('/repos/mnrendra/prod-app/tags') && method === 'GET') {
@@ -3656,6 +3680,94 @@ test('resolveRepoReleaseEnvironmentUrls detects npm-library, cli, github-action,
       }
     )
   } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('eggy release & production fail closed when remote protected branches lack active GitHub Rulesets or branch protection', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'eggy-unprotected-rel-'))
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Rendra',
+    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_COMMITTER_NAME: 'Rendra',
+    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh'
+  }
+  let rulesetMode: 'empty' | '403' = 'empty'
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const method = (req.method || 'GET').toUpperCase()
+    const url = req.url || '/'
+    if (url === '/rate_limit') return sendJson(res, 200, { resources: {} })
+    if (url === '/user') return sendJson(res, 200, { id: 101, login: 'mnrendra', type: 'User' })
+    if (url === '/graphql' && method === 'POST') {
+      return sendJson(res, 200, { data: { viewer: { login: 'mnrendra' } } })
+    }
+    if (url.startsWith('/repos/mnrendra/unprotected-demo/rulesets') && method === 'GET') {
+      if (rulesetMode === '403') {
+        return sendJson(res, 403, {
+          message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.'
+        })
+      }
+      return sendJson(res, 200, [])
+    }
+    if (url === '/repos/mnrendra/unprotected-demo/branches/main' && method === 'GET') {
+      return sendJson(res, 200, { name: 'main', protected: false })
+    }
+    if (url === '/repos/mnrendra/unprotected-demo/branches/dev' && method === 'GET') {
+      return sendJson(res, 200, { name: 'dev', protected: false })
+    }
+    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const port = (server.address() as { port: number }).port
+  const apiOrigin = `http://127.0.0.1:${port}`
+  try {
+    execFileSync('git', ['init', '-b', 'main', root], { env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/mnrendra/unprotected-demo.git'], {
+      cwd: root,
+      env: gitEnv
+    })
+    writeFileSync(join(root, 'README.md'), '# demo\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: root, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: root, env: gitEnv })
+
+    const errLogs: string[] = []
+    const runEnv: NodeJS.ProcessEnv = {
+      ...gitEnv,
+      GH_TOKEN: TOKEN,
+      GITHUB_API_URL: apiOrigin,
+      GITHUB_GRAPHQL_URL: `${apiOrigin}/graphql`,
+      GITHUB_STATUS_URL: `${apiOrigin}/rate_limit`
+    }
+
+    rulesetMode = 'empty'
+    const codeUnprotected = await runCli(
+      ['release', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'],
+      {
+        cwd: root,
+        env: runEnv,
+        stdout: () => undefined,
+        stderr: (s: string) => errLogs.push(s)
+      }
+    )
+    assert.notEqual(codeUnprotected, 0)
+    assert.match(errLogs.join('\n'), /NOT protected on GitHub/i)
+
+    errLogs.length = 0
+    rulesetMode = '403'
+    const codeFreePlan = await runCli(
+      ['production', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'],
+      {
+        cwd: root,
+        env: runEnv,
+        stdout: () => undefined,
+        stderr: (s: string) => errLogs.push(s)
+      }
+    )
+    assert.notEqual(codeFreePlan, 0)
+    assert.match(errLogs.join('\n'), /GitHub Pro|make.*public/i)
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()))
     rmSync(root, { recursive: true, force: true })
   }
 })

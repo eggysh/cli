@@ -164,7 +164,7 @@ test('parseRepoTarget, repo/dir naming rules (max 100 chars + cwd fallback), bra
   assert.equal(normalizeEggyPlatformUrl('https://eggy.sh'), 'https://api.eggy.sh')
   assert.equal(normalizeEggyPlatformUrl('https://stg.eggy.sh'), 'https://api-stg.eggy.sh')
   assert.equal(normalizeEggyPlatformUrl('https://hot.eggy.sh'), 'https://api-hot.eggy.sh')
-  assert.equal(normalizeEggyPlatformUrl('https://rc.eggy.sh'), 'https://api-rc.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://rc.eggy.sh'), 'https://rc.eggy.sh')
   assert.equal(normalizeEggyPlatformUrl('https://dev.eggy.sh'), 'https://api-dev.eggy.sh')
   assert.equal(normalizeEggyPlatformUrl('http://localhost:3000'), 'http://localhost:3000')
   assert.equal(normalizeEggyPlatformUrl('http://localhost:3001'), 'http://localhost:3001')
@@ -617,30 +617,30 @@ test('buildRulesetPayloads & hardenRepositorySettings enforce branch+tag ruleset
       ['refs/heads/master']
     )
 
-    // Simulate Free-plan private repo 403 on `/rulesets` -> must disable delete_branch_on_merge & attempt Classic Branch Protection fallback!
+    // Simulate Free-plan private repo 403 on `/rulesets` -> must disable delete_branch_on_merge AND fail closed!
     calls.length = 0
     rulesetStatus = 403
-    const rollbackRes = await client.applyRepositoryRulesets!('mnrendra', 'secure-repo', {
-      mode: 'personal',
-      mainBranch: 'main',
-      devBranch: 'dev'
-    })
-    assert.equal(rollbackRes.applied, false)
+    await assert.rejects(
+      () =>
+        client.applyRepositoryRulesets!('mnrendra', 'secure-repo', {
+          mode: 'personal',
+          mainBranch: 'main',
+          devBranch: 'dev'
+        }),
+      /GitHub Pro|make.*public/i
+    )
     const rollbackPatch = calls.find(
       (c) => c.method === 'PATCH' && c.url.endsWith('/repos/mnrendra/secure-repo')
     )
     assert.deepEqual(rollbackPatch?.body, { delete_branch_on_merge: false })
-    assert.equal(
-      calls.some(
-        (c) => c.method === 'PUT' && c.url.endsWith('/repos/mnrendra/secure-repo/branches/main/protection')
-      ),
-      true
-    )
-    assert.equal(
-      calls.some(
-        (c) => c.method === 'PUT' && c.url.endsWith('/repos/mnrendra/secure-repo/branches/dev/protection')
-      ),
-      true
+    await assert.rejects(
+      () =>
+        client.applyRepositoryRulesets!('eggysh', 'platform', {
+          mode: 'organization',
+          mainBranch: 'main',
+          devBranch: 'dev'
+        }),
+      /GitHub Team\/Enterprise/i
     )
 
     // Verify `ensureGitHubAppInstalled`: selected -> PUT attach, all -> already active, missing -> pre-filled install URL

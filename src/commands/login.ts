@@ -180,9 +180,6 @@ export function normalizeEggyPlatformUrl(rawUrl?: string): string {
   if (lowerOrigin === 'https://hot.eggy.sh') {
     return 'https://api-hot.eggy.sh'
   }
-  if (lowerOrigin === 'https://rc.eggy.sh') {
-    return 'https://api-rc.eggy.sh'
-  }
   if (lowerOrigin === 'https://dev.eggy.sh') {
     return 'https://api-dev.eggy.sh'
   }
