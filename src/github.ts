@@ -39,6 +39,12 @@ function encodeUrlRefPath(ref: string): string {
     .join('/')
 }
 
+export function stripTrailingSlashes(input: string): string {
+  let end = input.length
+  while (end > 0 && input.charCodeAt(end - 1) === 47) end -= 1
+  return input.slice(0, end)
+}
+
 export function buildDependabotPoolIssueBody(options: {
   owner: string
   repo: string
@@ -47,7 +53,7 @@ export function buildDependabotPoolIssueBody(options: {
   issueTitle?: string
   githubBaseUrl?: string
 }): string {
-  const githubBase = (options.githubBaseUrl || 'https://github.com').replace(/\/+$/, '')
+  const githubBase = stripTrailingSlashes(options.githubBaseUrl || 'https://github.com')
   const devBranch = options.devBranch?.trim() || 'dev'
   const poolBranch = options.poolBranch?.trim() || 'chore/dependabot'
   const issueTitle = options.issueTitle?.trim() || 'chore: dependabot'
@@ -565,7 +571,7 @@ export function normalizeApiUrl(raw = 'https://api.github.com', label = 'GITHUB_
     }
   }
 
-  return url.toString().replace(/\/+$/, '')
+  return stripTrailingSlashes(url.toString())
 }
 
 export function parseTimeoutMs(raw: string | number | undefined, fallback = 15_000): number {
@@ -953,21 +959,23 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
     options.releaseBranch &&
     options.releaseBranch.trim() &&
     options.releaseBranch.trim().toLowerCase() !== 'none'
-      ? options.releaseBranch
-          .trim()
-          .replace(/\/v\*$/, '')
-          .replace(/\/\*$/, '')
-          .replace(/\/+$/, '') || 'release'
+      ? stripTrailingSlashes(
+          options.releaseBranch
+            .trim()
+            .replace(/\/v\*$/, '')
+            .replace(/\/\*$/, '')
+        ) || 'release'
       : 'release'
   const resolvedHotfixStem =
     options.hotfixBranch === undefined
       ? 'hotfix'
       : options.hotfixBranch && options.hotfixBranch.trim().toLowerCase() !== 'none'
-        ? options.hotfixBranch
-            .trim()
-            .replace(/\/v\*$/, '')
-            .replace(/\/\*$/, '')
-            .replace(/\/+$/, '') || 'hotfix'
+        ? stripTrailingSlashes(
+            options.hotfixBranch
+              .trim()
+              .replace(/\/v\*$/, '')
+              .replace(/\/\*$/, '')
+          ) || 'hotfix'
         : null
   const releaseAndHotfixIncludeRefs: string[] = []
   if (
