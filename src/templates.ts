@@ -2060,7 +2060,10 @@ jobs:
             *-rc.*)    NPM_DIST_TAG="rc" ;;
             *-*)       NPM_DIST_TAG="next" ;;
           esac
-          if [ -z "\${NODE_AUTH_TOKEN:-}" ]; then
+          HAS_NPM_TOKEN="false"
+          if [ -n "\${NODE_AUTH_TOKEN:-}" ]; then
+            HAS_NPM_TOKEN="true"
+          else
             unset NODE_AUTH_TOKEN
             if [ -n "\${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "$NPM_CONFIG_USERCONFIG" ]; then
               grep -v '_authToken' "$NPM_CONFIG_USERCONFIG" > "\${NPM_CONFIG_USERCONFIG}.tmp" || true
@@ -2068,8 +2071,23 @@ jobs:
             fi
           fi
           if [ "$IS_PRIVATE_REPO" = "false" ]; then
-            npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG"
-          elif [ -n "\${NODE_AUTH_TOKEN:-}" ]; then
+            if [ "$HAS_NPM_TOKEN" = "true" ]; then
+              npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG"
+            else
+              set +e
+              NPM_PUB_OUT="$(npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG" 2>&1)"
+              NPM_PUB_STATUS=$?
+              set -e
+              printf '%s\\n' "$NPM_PUB_OUT"
+              if [ "$NPM_PUB_STATUS" -ne 0 ]; then
+                if printf '%s\\n' "$NPM_PUB_OUT" | grep -Eq 'ENEEDAUTH|E401|E403|E404|Access token expired'; then
+                  echo "::warning::npmjs.com OIDC Trusted Publishing is not linked yet for this workflow (and NPM_TOKEN is unset). Link Trusted Publisher in npmjs.com Package Settings or configure NPM_TOKEN."
+                else
+                  exit "$NPM_PUB_STATUS"
+                fi
+              fi
+            fi
+          elif [ "$HAS_NPM_TOKEN" = "true" ]; then
             echo "::warning::Sigstore public provenance badge on npmjs.com requires a public GitHub repository; publishing without --provenance."
             npm publish "$TARBALL_PATH" --tag "$NPM_DIST_TAG"
           else
@@ -2089,7 +2107,11 @@ jobs:
             *-rc.*)    NPM_DIST_TAG="rc" ;;
             *-*)       NPM_DIST_TAG="next" ;;
           esac
-          npm publish "$TARBALL_PATH" --registry "https://npm.pkg.github.com" --provenance --tag "$NPM_DIST_TAG"
+          GHPKG_NPMRC="$(mktemp "\${RUNNER_TEMP:-/tmp}/npmrc.ghpkg.XXXXXX")"
+          trap 'rm -f "$GHPKG_NPMRC"' EXIT
+          chmod 600 "$GHPKG_NPMRC"
+          printf '//npm.pkg.github.com/:_%s=%s\\nalways-auth=true\\n' "authToken" "\${NODE_AUTH_TOKEN}" > "$GHPKG_NPMRC"
+          NPM_CONFIG_USERCONFIG="$GHPKG_NPMRC" npm publish "$TARBALL_PATH" --registry "https://npm.pkg.github.com" --tag "$NPM_DIST_TAG"
 `
 
   const codeqlBranches = [...new Set([mainBranch, devBranch])].map((b) => JSON.stringify(b)).join(', ')
