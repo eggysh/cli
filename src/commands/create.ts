@@ -2493,9 +2493,11 @@ export async function runFullCreateWorkflow(
           }
         : null
   const resolvedHotfixDomain =
-    (mergedDomainConfig.rootDomain && resolvedDomainSubdomains && explicitProdSubdomainOverride
-      ? resolvedDomainSubdomains.hotfixHost
-      : baseFourStageDomains?.hotfix) || ''
+    mergedDomainConfig.enableHotfix === false
+      ? ''
+      : (mergedDomainConfig.rootDomain && resolvedDomainSubdomains?.hotfixHost
+          ? resolvedDomainSubdomains.hotfixHost
+          : baseFourStageDomains?.hotfix) || ''
 
   // Validate Dependabot pool ref conflicts before the first remote mutation so a conflicting
   // branch name never leaves a partially created repository behind.

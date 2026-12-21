@@ -202,7 +202,7 @@ async function runPoolPromote(scenario: PoolScenario) {
   const merged: string[] = []
   try {
     return await withMockGitHub(
-      (method, path, url) => {
+      (method, path, url, body) => {
         if (path === '/repos/o/r/git/ref/heads/chore/dependabot') {
           return scenario.poolRef ?? { status: 200, data: { object: { sha: poolHead } } }
         }
@@ -261,7 +261,11 @@ async function runPoolPromote(scenario: PoolScenario) {
           )
         }
         if (path === '/repos/o/r/pulls/77/merge' && method === 'PUT') {
-          merged.push(poolHead)
+          const sentSha = typeof body.sha === 'string' ? body.sha : ''
+          if (sentSha !== poolHead) {
+            return { status: 409, data: { message: 'Head branch was modified' } }
+          }
+          merged.push(sentSha)
           return { status: 200, data: { merged: true, sha: 'f'.repeat(40) } }
         }
         if (path === '/repos/o/r/issues' && method === 'GET') {

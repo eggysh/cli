@@ -8,6 +8,8 @@ import {
   buildRulesetPayloads,
   createGitHubClient,
   DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
+  DEPENDABOT_POOL_RULESET_NAME,
+  EGGY_STAGE_ENVIRONMENTS,
   encodeRefPath,
   ensureDependabotPoolLabels,
   parseTimeoutMs,
@@ -61,7 +63,15 @@ export interface DepsPullRequestSummary {
 export interface DepsActionItemResult {
   number: number
   title: string
-  action: 'retargeted' | 'rebased' | 'marked-ready' | 'merged' | 'initialized' | 'dry-run' | 'skipped'
+  action:
+    | 'retargeted'
+    | 'rebased'
+    | 'marked-ready'
+    | 'merged'
+    | 'initialized'
+    | 'incomplete'
+    | 'dry-run'
+    | 'skipped'
   fromBase?: string
   toBase?: string
   mergedSha?: string | null
@@ -85,6 +95,7 @@ export interface DepsWorkflowResult {
   devBranch: string
   dependabotMode?: string
   poolBranchStatus?: DepsPoolBranchStatus
+  warnings?: string[]
   prs: DepsPullRequestSummary[]
   processed: DepsActionItemResult[]
 }
@@ -702,14 +713,9 @@ async function assertPoolMutationAuthorized(options: {
     ) {
       continue
     }
-    const orgSource =
-      rule.ruleset_source_type === 'Organization' && typeof rule.ruleset_source === 'string'
-        ? rule.ruleset_source.trim()
-        : ''
-    rulesetPaths.set(
-      id,
-      orgSource ? `/orgs/${encodeURIComponent(orgSource)}/rulesets/${id}` : `${repoPath}/rulesets/${id}`
-    )
+    // Always inspect through the repository ruleset endpoint (which includes inherited
+    // organization rulesets and populates `current_user_can_bypass`, unlike `/orgs/.../rulesets`).
+    rulesetPaths.set(id, `${repoPath}/rulesets/${id}`)
   }
   const blocking: string[] = []
   for (const [id, path] of rulesetPaths) {
@@ -998,52 +1004,156 @@ export async function runDepsWorkflow(
         }
       }
     }
-    // Best-effort: ensure the 6th `Eggy dependabot Pool Protection` ruleset is active on GitHub
+    // Ensure the 6th `Eggy dependabot Pool Protection` ruleset is active with a verified installed
+    // Eggy App bypass actor (and repair any existing empty-bypass pool ruleset). Never create or
+    // leave the pool `update` rule with `bypass_actors: []`.
+    const initWarnings: string[] = []
+    let poolSetupIncomplete = false
     try {
       const [repoMetaRes, existingRulesetsRes] = await Promise.all([
         client.request<{ owner?: { type?: unknown } }>(repoPath),
         client.request<Array<{ id?: unknown; name?: unknown }>>(`${repoPath}/rulesets?per_page=100`)
       ])
-      const existingNames = new Set(
-        Array.isArray(existingRulesetsRes.data)
-          ? existingRulesetsRes.data
-              .map((r) => (typeof r?.name === 'string' ? r.name.trim() : ''))
-              .filter(Boolean)
-          : []
-      )
-      if (existingRulesetsRes.ok && !existingNames.has('Eggy dependabot Pool Protection')) {
-        const accountMode =
-          String(repoMetaRes.data?.owner?.type || '').toLowerCase() === 'organization'
-            ? 'organization'
-            : 'personal'
-        const poolRuleset = buildRulesetPayloads({
-          mode: accountMode,
-          botReviewer: cfg.reviewer?.provider === 'none' ? 'none' : cfg.reviewer?.provider,
-          mainBranch: cfg.mainBranch,
-          devBranch: cfg.devBranch,
-          dependabotPoolBranch: targetPool,
-          requiredStatusChecks:
-            cfg.requiredChecks.length > 0 ? cfg.requiredChecks : ['validate', 'test'],
-          statusCheckIntegrationId: null,
-          eggyAppId: resolveEnvironmentEggyAppId(env),
-          eggyAppIds: resolveEnvironmentBypassAppIds(env)
-        }).find((r) => r.name === 'Eggy dependabot Pool Protection')
-        if (poolRuleset) {
-          let createRulesetRes = await client.request(`${repoPath}/rulesets`, {
-            method: 'POST',
-            body: poolRuleset
-          })
-          if (
-            createRulesetRes.status === 422 &&
-            Array.isArray(poolRuleset.bypass_actors) &&
-            poolRuleset.bypass_actors.length > 0
-          ) {
-            await client
-              .request(`${repoPath}/rulesets`, {
-                method: 'POST',
-                body: { ...poolRuleset, bypass_actors: [] }
-              })
-              .catch(() => undefined)
+      if (existingRulesetsRes.ok && Array.isArray(existingRulesetsRes.data)) {
+        const existingPoolRuleset = existingRulesetsRes.data.find(
+          (r) => typeof r?.name === 'string' && r.name.trim() === DEPENDABOT_POOL_RULESET_NAME
+        )
+        const existingPoolId =
+          typeof existingPoolRuleset?.id === 'number' && Number.isSafeInteger(existingPoolRuleset.id)
+            ? existingPoolRuleset.id
+            : null
+
+        let needsPoolRulesetWrite = existingPoolId === null
+        if (existingPoolId !== null) {
+          const detailRes = await client.request<{
+            bypass_actors?: Array<{ actor_type?: unknown; actor_id?: unknown }>
+          }>(`${repoPath}/rulesets/${existingPoolId}`)
+          if (detailRes.ok) {
+            const hasIntegrationBypass =
+              Array.isArray(detailRes.data?.bypass_actors) &&
+              detailRes.data.bypass_actors.some(
+                (a) =>
+                  a?.actor_type === 'Integration' &&
+                  typeof a?.actor_id === 'number' &&
+                  Number.isSafeInteger(a.actor_id) &&
+                  a.actor_id > 0
+              )
+            needsPoolRulesetWrite = !hasIntegrationBypass
+          }
+        }
+
+        if (needsPoolRulesetWrite) {
+          const discoveredAppIds: number[] = []
+          for (const sibling of existingRulesetsRes.data) {
+            const siblingId =
+              typeof sibling?.id === 'number' && Number.isSafeInteger(sibling.id) ? sibling.id : null
+            const siblingName = typeof sibling?.name === 'string' ? sibling.name.trim() : ''
+            if (!siblingId || siblingId === existingPoolId || !siblingName.startsWith('Eggy ')) {
+              continue
+            }
+            const siblingDetail = await client
+              .request<{ bypass_actors?: Array<{ actor_type?: unknown; actor_id?: unknown }> }>(
+                `${repoPath}/rulesets/${siblingId}`
+              )
+              .catch(() => ({ ok: false as const, status: 0, data: null, errorMessage: '' }))
+            if (siblingDetail.ok && Array.isArray(siblingDetail.data?.bypass_actors)) {
+              for (const actor of siblingDetail.data.bypass_actors) {
+                if (
+                  actor?.actor_type === 'Integration' &&
+                  typeof actor?.actor_id === 'number' &&
+                  Number.isSafeInteger(actor.actor_id) &&
+                  actor.actor_id > 0
+                ) {
+                  discoveredAppIds.push(actor.actor_id)
+                }
+              }
+            }
+          }
+
+          const envPrimaryId = resolveEnvironmentEggyAppId(env)
+          const envBypassIds = resolveEnvironmentBypassAppIds(env)
+          const knownStageAppIds = [
+            EGGY_STAGE_ENVIRONMENTS.prod.appId,
+            EGGY_STAGE_ENVIRONMENTS.dev.appId,
+            EGGY_STAGE_ENVIRONMENTS.stg.appId,
+            EGGY_STAGE_ENVIRONMENTS.hot.appId,
+            EGGY_STAGE_ENVIRONMENTS.local.appId
+          ]
+          const candidateAppIds = Array.from(
+            new Set(
+              [
+                ...(envPrimaryId ? [envPrimaryId] : []),
+                ...envBypassIds,
+                ...discoveredAppIds,
+                ...knownStageAppIds
+              ].filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0)
+            )
+          )
+
+          const accountMode =
+            String(repoMetaRes.data?.owner?.type || '').toLowerCase() === 'organization'
+              ? 'organization'
+              : 'personal'
+          const buildPoolPayload = (ids: number[]) =>
+            buildRulesetPayloads({
+              mode: accountMode,
+              botReviewer: cfg.reviewer?.provider === 'none' ? 'none' : cfg.reviewer?.provider,
+              mainBranch: cfg.mainBranch,
+              devBranch: cfg.devBranch,
+              dependabotPoolBranch: targetPool,
+              requiredStatusChecks:
+                cfg.requiredChecks.length > 0 ? cfg.requiredChecks : ['validate', 'test'],
+              statusCheckIntegrationId: null,
+              eggyAppId: ids[0] ?? null,
+              eggyAppIds: ids
+            }).find((r) => r.name === DEPENDABOT_POOL_RULESET_NAME)
+
+          const endpoint =
+            existingPoolId !== null ? `${repoPath}/rulesets/${existingPoolId}` : `${repoPath}/rulesets`
+          const method = existingPoolId !== null ? 'PUT' : 'POST'
+          let applied = false
+          let planUnsupported = false
+
+          const attemptIdsList: number[][] = []
+          const priorityIds = Array.from(
+            new Set([
+              ...(envPrimaryId ? [envPrimaryId] : []),
+              ...envBypassIds,
+              ...discoveredAppIds
+            ])
+          )
+          if (priorityIds.length > 1) {
+            attemptIdsList.push(priorityIds)
+          }
+          for (const id of candidateAppIds) {
+            attemptIdsList.push([id])
+          }
+
+          for (const ids of attemptIdsList) {
+            const payload = buildPoolPayload(ids)
+            if (!payload) continue
+            const writeRes = await client.request(endpoint, { method, body: payload })
+            if (writeRes.ok) {
+              applied = true
+              break
+            }
+            if (
+              writeRes.status === 403 &&
+              /upgrade to github pro|make this repository public/i.test(writeRes.errorMessage)
+            ) {
+              planUnsupported = true
+              break
+            }
+            if (writeRes.status !== 422) {
+              break
+            }
+          }
+
+          if (!applied && !planUnsupported) {
+            poolSetupIncomplete = true
+            initWarnings.push(
+              `Could not activate '${DEPENDABOT_POOL_RULESET_NAME}' on '${repository}' because no installed Eggy GitHub App bypass actor was accepted (refusing to create an empty-bypass update restriction). Install the Eggy GitHub App on '${repository}' and re-run 'eggy deps init-pool'.`
+            )
           }
         }
       }
@@ -1064,12 +1174,13 @@ export async function runDepsWorkflow(
       devBranch: cfg.devBranch,
       dependabotMode: cfg.dependabotMode,
       poolBranchStatus,
+      ...(initWarnings.length > 0 ? { warnings: initWarnings } : {}),
       prs: [],
       processed: [
         {
           number: issueNumber ?? 0,
           title: POOL_ISSUE_TITLE,
-          action: 'initialized',
+          action: poolSetupIncomplete ? 'incomplete' : 'initialized',
           headSha: devSha,
           htmlUrl: ''
         }

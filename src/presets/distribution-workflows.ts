@@ -1896,11 +1896,15 @@ async function main() {
       }
       // Retry reuses the credentials already saved to the env file; the manifest
       // code is single-use, so conversion is never repeated.
-      const saved = readEnvKeys(
-        resolve(process.cwd(), stageEntry.envFile),
-        RUNTIME_ENV_TO_SECRET_NAME.map(([runtimeKey]) => runtimeKey)
-      )
-      runSecretSync(stageEntry, entry, saved)
+      const requiredKeys = RUNTIME_ENV_TO_SECRET_NAME.map(([runtimeKey]) => runtimeKey)
+      const saved = readEnvKeys(resolve(process.cwd(), stageEntry.envFile), requiredKeys)
+      const missingKeys = requiredKeys.filter((k) => !saved[k])
+      if (missingKeys.length > 0) {
+        entry.secretSync = 'failed'
+        entry.secretSyncError = \`Missing saved credentials in \${stageEntry.envFile}: \${missingKeys.join(', ')}\`
+      } else {
+        runSecretSync(stageEntry, entry, saved)
+      }
       res.writeHead(303, { Location: \`\${baseUrl}/?sync=\${encodeURIComponent(stageId)}\`, 'Cache-Control': 'no-store' })
       res.end()
       return

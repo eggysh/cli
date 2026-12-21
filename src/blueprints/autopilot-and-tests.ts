@@ -23,6 +23,7 @@ export interface EggyDirectoryBlueprintParams {
   devBranch: string
   hotfixBranch?: string | null
   projectType: EggyProjectType
+  workflowMode?: 'app' | 'split-actions' | 'unified-action'
   hasShadcn: boolean
   shadcnPresetCode?: string
   hasNextJs: boolean
@@ -374,14 +375,22 @@ export function buildThirdPartyStackMarkdown(params: EggyDirectoryBlueprintParam
       params.projectType === 'npm-library' ||
       params.projectType === 'github-action')
   if (isNonWebNonSaaS) {
+    const isStandaloneWorkflow =
+      params.workflowMode === 'split-actions' || params.workflowMode === 'unified-action'
+    const actionWorkflowPath = isStandaloneWorkflow
+      ? '.github/workflows/release.yml'
+      : '.github/workflows/github-marketplace-release.yml'
+    const packageWorkflowPath = isStandaloneWorkflow
+      ? '.github/workflows/release.yml'
+      : '.github/workflows/package.yml'
     const distributionTarget =
       params.projectType === 'github-action'
-        ? '**GitHub Marketplace Action** (annotated `vX.Y.Z` + floating `vX.Y` / `vX` tags via `.github/workflows/release.yml`)'
-        : '**npm (`npmjs.org`) & GitHub Packages** (Sigstore build provenance via `actions/attest` + `.github/workflows/package.yml`)'
+        ? `**GitHub Marketplace Action** (annotated \`vX.Y.Z\` + floating \`vX.Y\` / \`vX\` tags via \`${actionWorkflowPath}\`)`
+        : `**npm (\`npmjs.org\`) & GitHub Packages** (Sigstore build provenance via \`actions/attest\` + \`${packageWorkflowPath}\`)`
     const distributionWorkflow =
       params.projectType === 'github-action'
-        ? '`.github/workflows/release.yml`'
-        : '`.github/workflows/package.yml`'
+        ? `\`${actionWorkflowPath}\``
+        : `\`${packageWorkflowPath}\``
     return `# Zero-Cost Governance, CI, & Distribution Stack — \`${params.repoName}\`
 
 This repository is a non-web \`${params.projectType}\` package governed by Eggy with **zero web hosting domains** and **zero paid 3rd-party dependencies**.
