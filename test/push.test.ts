@@ -26,6 +26,9 @@ import {
   type ExecRunner
 } from '../src/index.js'
 import { buildStandardEggyPrDescription, cleanGitHubMarkdownForTerminal } from '../src/commands/push.js'
+import { doesCommitTitleMatchBranchSlug } from '../src/commands/commit.js'
+import { normalizeEggyPlatformUrl } from '../src/commands/login.js'
+import { resolveEggyAppSlugForUrl } from '../src/github.js'
 
 const TOKEN = 'gho_0123456789abcdefghijABCDEFGHIJ'
 
@@ -1358,7 +1361,21 @@ test('eggy hotfix cuts/fast-forwards hotfix from main, checks out fix/<slug> wit
         env: gitEnv,
         encoding: 'utf8'
       }).trim(),
-      'hotfix/v1.0.1'
+      'dev',
+      'After hotfix fix PR merges, local HEAD must return to dev (not stay on ephemeral hotfix/v*)'
+    )
+    const localBranchesAfterHotfix = execFileSync(
+      'git',
+      ['for-each-ref', '--format=%(refname:short)', 'refs/heads'],
+      { cwd: localRepo, env: gitEnv, encoding: 'utf8' }
+    )
+      .trim()
+      .split(/\r?\n/)
+      .sort()
+    assert.deepEqual(
+      localBranchesAfterHotfix,
+      ['dev', 'main'],
+      'Local repository must retain ONLY main and dev branches after hotfix PR merges'
     )
 
     // 3. Simulate `hotfix/v1.0.1 -> main` release (`v1.0.1`) + subsequent `v1.1.0` release on `main`, then run 2nd hotfix -> cuts fresh `hotfix/v1.1.1` at new `main` SHA!
@@ -1954,7 +1971,20 @@ test('eggy push 14-point audit hardening: content secret & BiDi block, --staged,
       0,
       asyncErr.join('\n')
     )
-    assert.equal(currentPrTitle, 'feat(checkout): add stripe flow')
+    assert.equal(
+      currentPrTitle,
+      'feat: init feat',
+      'PR/Issue title must stay 1:1 with branch feat/init-feat even when commit --title differs'
+    )
+    assert.equal(
+      execFileSync('git', ['log', '-1', '--format=%s'], {
+        cwd: localRepo,
+        env: gitEnv,
+        encoding: 'utf8'
+      }).trim(),
+      'feat(checkout): add stripe flow',
+      'Individual commit on branch may use custom --title message'
+    )
     assert.match(asyncErr.join('\n'), /gitopsMode: "actions"/)
     // Remove untracked `leak.ts` before full merge test
     rmSync(join(localRepo, 'leak.ts'), { force: true })
@@ -2666,4 +2696,39 @@ test('eggy checkpoint and eggy ci-local dispatch to the commit command', async (
     assert.equal(code, 0, `${alias}: ${errs.join('\n')}`)
     assert.match(out.join('\n'), /eggy commit/)
   }
+})
+
+test('doesCommitTitleMatchBranchSlug enforces 1:1 slug parity and 5-stage URL/App helpers map all environments', () => {
+  assert.equal(
+    doesCommitTitleMatchBranchSlug('perf: fast github dashboard load', 'perf/fast-github-dashboard-load'),
+    true
+  )
+  assert.equal(
+    doesCommitTitleMatchBranchSlug('feat(auth)!: drop v1', 'feat-breaking/auth/drop-v1'),
+    true
+  )
+  assert.equal(
+    doesCommitTitleMatchBranchSlug('feat: init feat', 'feat/init-feat-12'),
+    true
+  )
+  assert.equal(
+    doesCommitTitleMatchBranchSlug(
+      'perf: eliminate blocking GitHub fetch waterfall on dashboard load',
+      'perf/fast-github-dashboard-load'
+    ),
+    false
+  )
+
+  assert.equal(normalizeEggyPlatformUrl('https://eggy.sh'), 'https://api.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://hot.eggy.sh'), 'https://api-hot.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://stg.eggy.sh'), 'https://api-stg.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://dev.eggy.sh'), 'https://api-dev.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('http://localhost:3000'), 'http://localhost:3000')
+
+  assert.equal(resolveEggyAppSlugForUrl('http://localhost:3000'), 'eggysh-local')
+  assert.equal(resolveEggyAppSlugForUrl('http://localhost:3001'), 'eggysh-local')
+  assert.equal(resolveEggyAppSlugForUrl('https://api-dev.eggy.sh'), 'eggysh-dev')
+  assert.equal(resolveEggyAppSlugForUrl('https://api-stg.eggy.sh'), 'eggysh-stg')
+  assert.equal(resolveEggyAppSlugForUrl('https://api-hot.eggy.sh'), 'eggysh-hot')
+  assert.equal(resolveEggyAppSlugForUrl('https://api.eggy.sh'), 'eggysh')
 })

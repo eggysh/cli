@@ -194,6 +194,70 @@ export const KNOWN_EGGY_GITHUB_APPS = {
 
 export type KnownEggyGitHubAppSlug = keyof typeof KNOWN_EGGY_GITHUB_APPS
 
+export const EGGY_STAGE_ENVIRONMENTS = {
+  prod: {
+    appSlug: 'eggysh' as const,
+    appId: KNOWN_EGGY_GITHUB_APPS.eggysh,
+    webUrl: 'https://eggy.sh',
+    apiUrl: 'https://api.eggy.sh'
+  },
+  hot: {
+    appSlug: 'eggysh-hot' as const,
+    appId: KNOWN_EGGY_GITHUB_APPS['eggysh-hot'],
+    webUrl: 'https://hot.eggy.sh',
+    apiUrl: 'https://api-hot.eggy.sh'
+  },
+  stg: {
+    appSlug: 'eggysh-stg' as const,
+    appId: KNOWN_EGGY_GITHUB_APPS['eggysh-stg'],
+    webUrl: 'https://stg.eggy.sh',
+    apiUrl: 'https://api-stg.eggy.sh'
+  },
+  dev: {
+    appSlug: 'eggysh-dev' as const,
+    appId: KNOWN_EGGY_GITHUB_APPS['eggysh-dev'],
+    webUrl: 'https://dev.eggy.sh',
+    apiUrl: 'https://api-dev.eggy.sh'
+  },
+  local: {
+    appSlug: 'eggysh-local' as const,
+    appId: KNOWN_EGGY_GITHUB_APPS['eggysh-local'],
+    webUrl: 'http://localhost:3000',
+    apiUrl: 'http://localhost:3000'
+  }
+} as const
+
+export type EggyStageEnvironmentKey = keyof typeof EGGY_STAGE_ENVIRONMENTS
+
+export function resolveEggyAppSlugForUrl(rawUrl?: string | null): KnownEggyGitHubAppSlug {
+  const trimmed = String(rawUrl ?? '').trim()
+  if (!trimmed) return 'eggysh'
+  let hostname = ''
+  try {
+    hostname = new URL(trimmed).hostname.toLowerCase()
+  } catch {
+    return 'eggysh'
+  }
+  if (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '[::1]' ||
+    hostname === '::1'
+  ) {
+    return 'eggysh-local'
+  }
+  if (hostname === 'dev.eggy.sh' || hostname === 'api-dev.eggy.sh') {
+    return 'eggysh-dev'
+  }
+  if (hostname === 'stg.eggy.sh' || hostname === 'api-stg.eggy.sh') {
+    return 'eggysh-stg'
+  }
+  if (hostname === 'hot.eggy.sh' || hostname === 'api-hot.eggy.sh') {
+    return 'eggysh-hot'
+  }
+  return 'eggysh'
+}
+
 export function resolveKnownEggyAppId(slug?: string | null): number | null {
   const normalized = String(slug ?? '').trim().toLowerCase()
   if (!normalized || !(normalized in KNOWN_EGGY_GITHUB_APPS)) {

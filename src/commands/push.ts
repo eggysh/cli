@@ -21,6 +21,7 @@ import {
   deriveCommitTitleFromBranch,
   detectInProgressGitOperation,
   detectLocalConflicts,
+  doesCommitTitleMatchBranchSlug,
   formatGitExecError,
   isParkedDraftTrustedBotPr,
   loadRepoEggyPushConfig,
@@ -902,6 +903,16 @@ export async function runPushWorkflow(
         `Previously linked Issue #${configuredEggyIssueNumber} on '${currentBranch}' is no longer open; re-binding branch to an open matching Issue.`
       )
     }
+    const validConfiguredOpenMatch =
+      configuredOpenMatch &&
+      typeof configuredOpenMatch.title === 'string' &&
+      doesCommitTitleMatchBranchSlug(configuredOpenMatch.title, currentBranch)
+        ? configuredOpenMatch
+        : undefined
+    const explicitMatchesBranch =
+      Boolean(validatedExplicitTitle) &&
+      doesCommitTitleMatchBranchSlug(validatedExplicitTitle!, currentBranch)
+
     const exactByTitle =
       issuesRes.items.find(
         (it) =>
@@ -917,32 +928,32 @@ export async function runPushWorkflow(
       )
 
     if (
-      validatedExplicitTitle &&
-      configuredOpenMatch &&
-      typeof configuredOpenMatch.number === 'number' &&
+      explicitMatchesBranch &&
+      validConfiguredOpenMatch &&
+      typeof validConfiguredOpenMatch.number === 'number' &&
       !exactByTitle &&
-      String(configuredOpenMatch.title ?? '').trim() !== firstCommitTitle
+      String(validConfiguredOpenMatch.title ?? '').trim() !== firstCommitTitle
     ) {
       log(
-        `Updating linked GitHub Issue #${configuredOpenMatch.number} title to '${firstCommitTitle}' so Issue Title = PR Title = Squash Title...`
+        `Updating linked GitHub Issue #${validConfiguredOpenMatch.number} title casing to '${firstCommitTitle}' (preserving 1:1 branch slug '${currentBranch}')...`
       )
       const renameIssueRes = await client.request<{
         number?: unknown
         node_id?: unknown
         title?: unknown
         html_url?: unknown
-      }>(`${repoPath}/issues/${configuredOpenMatch.number}`, {
+      }>(`${repoPath}/issues/${validConfiguredOpenMatch.number}`, {
         method: 'PATCH',
         body: { title: firstCommitTitle }
       })
       if (renameIssueRes.ok) {
         matchedIssue = {
-          number: configuredOpenMatch.number,
+          number: validConfiguredOpenMatch.number,
           nodeId:
             typeof renameIssueRes.data?.node_id === 'string'
               ? renameIssueRes.data.node_id
-              : typeof configuredOpenMatch.node_id === 'string'
-                ? configuredOpenMatch.node_id
+              : typeof validConfiguredOpenMatch.node_id === 'string'
+                ? validConfiguredOpenMatch.node_id
                 : '',
           title:
             typeof renameIssueRes.data?.title === 'string' && renameIssueRes.data.title.trim()
@@ -951,8 +962,8 @@ export async function runPushWorkflow(
           htmlUrl:
             typeof renameIssueRes.data?.html_url === 'string'
               ? renameIssueRes.data.html_url
-              : typeof configuredOpenMatch.html_url === 'string'
-                ? configuredOpenMatch.html_url
+              : typeof validConfiguredOpenMatch.html_url === 'string'
+                ? validConfiguredOpenMatch.html_url
                 : ''
         }
       }
@@ -960,9 +971,9 @@ export async function runPushWorkflow(
 
     if (!matchedIssue) {
       const exact =
-        (validatedExplicitTitle ? undefined : configuredOpenMatch) ??
+        (explicitMatchesBranch ? undefined : validConfiguredOpenMatch) ??
         exactByTitle ??
-        configuredOpenMatch
+        validConfiguredOpenMatch
 
       if (exact && typeof exact.number === 'number') {
         matchedIssue = {
@@ -2689,24 +2700,49 @@ export async function runPushWorkflow(
     }
   }
 
-  // Clean up any empty orphan `<branch>-<issueNumber>` branch created by older remote issue hooks
+  // Clean up any empty orphan `<branch>-<issueNumber>` or issue-comment-linked branch created by remote issue webhooks
   if (matchedIssue && matchedIssue.number >= 1) {
-    const orphanBranch = `${currentBranch}-${matchedIssue.number}`
-    if (!protectedBranches.has(orphanBranch)) {
+    const orphanCandidates = new Set<string>([`${currentBranch}-${matchedIssue.number}`])
+    try {
+      const issueCommentsRes = await client.request<Array<{ body?: unknown }>>(
+        `${repoPath}/issues/${matchedIssue.number}/comments?per_page=30`
+      )
+      if (issueCommentsRes.ok && Array.isArray(issueCommentsRes.data)) {
+        for (const comment of issueCommentsRes.data) {
+          const m = /<!--\s*eggy-(?:gitops|app):issue-branch:([^\s>]+)\s*-->/.exec(
+            String(comment?.body ?? '')
+          )
+          const cand = m?.[1]?.trim() || ''
+          if (cand && cand !== currentBranch) {
+            orphanCandidates.add(cand)
+          }
+        }
+      }
+    } catch {
+      // Best-effort comment scan for orphan branches
+    }
+
+    for (const orphanBranch of orphanCandidates) {
+      if (
+        !orphanBranch ||
+        orphanBranch === currentBranch ||
+        protectedBranches.has(orphanBranch) ||
+        orphanBranch.startsWith(`${releaseStem}/`) ||
+        (repoCfg.hotfixBranch && orphanBranch.startsWith(`${repoCfg.hotfixBranch}/`)) ||
+        orphanBranch === repoCfg.dependabotPoolBranch
+      ) {
+        continue
+      }
       try {
         const orphanRefRes = await client.request<{ object?: { sha?: unknown } }>(
           `${repoPath}/git/ref/heads/${encodeRefPath(orphanBranch)}`
         )
         const orphanSha = orphanRefRes.ok ? orphanRefRes.data?.object?.sha : undefined
         if (typeof orphanSha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(orphanSha)) {
-          // Compare against the exact inspected SHA (not the moving branch name) so the emptiness check
-          // and the lease-guarded deletion below refer to the same commit.
           const cmpRes = await client.request<{ ahead_by?: unknown }>(
             `${repoPath}/compare/${encodeURIComponent(targetBaseBranch)}...${encodeURIComponent(orphanSha)}`
           )
           if (cmpRes.ok && cmpRes.data?.ahead_by === 0) {
-            // Delete only if the remote ref still points at the inspected SHA. If another writer advanced
-            // it meanwhile, the lease fails and the branch is intentionally left intact (no fallback DELETE).
             exec(
               'git',
               [
@@ -2726,7 +2762,7 @@ export async function runPushWorkflow(
     }
   }
 
-  // Step 13: Local workspace sync (`checkout dev`, `fetch --all --prune`, safe stale-branch cleanup, `pull origin dev`)
+  // Step 13: Local workspace sync (`checkout <devBranch>`, `fetch --all --prune`, keep ONLY `<mainBranch>` & `<devBranch>` locally!)
   const deletedLocalBranches: string[] = []
   const preservedLocalBranches: Array<{ branch: string; reason: string }> = []
 
@@ -2734,7 +2770,7 @@ export async function runPushWorkflow(
     exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: gitLocalEnv }).trim().length > 0
   if (dirtyAfterMerge) {
     warnings.push(
-      `Local working tree gained uncommitted changes while waiting for PR #${prNumber}; skipped automatic checkout to '${targetBaseBranch}' to protect your files.`
+      `Local working tree gained uncommitted changes while waiting for PR #${prNumber}; skipped automatic checkout to '${repoCfg.devBranch}' to protect your files.`
     )
     return {
       status: 'merged',
@@ -2767,8 +2803,9 @@ export async function runPushWorkflow(
     }
   }
 
+  let postMergeCheckoutBranch = repoCfg.devBranch
   log(
-    `Fetching latest refs, switching local repository to '${targetBaseBranch}', pulling latest 'origin/${targetBaseBranch}', and pruning merged branches...`
+    `Fetching latest refs, returning local workspace to '${postMergeCheckoutBranch}', and pruning merged & ephemeral local branches...`
   )
   let activeBranchOnSyncFailure = currentBranch
   try {
@@ -2778,33 +2815,115 @@ export async function runPushWorkflow(
       timeoutMs: gitNetworkTimeoutMs
     })
 
-    let hasLocalBaseBranch = false
-    try {
-      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${targetBaseBranch}`], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      hasLocalBaseBranch = true
-    } catch {
-      hasLocalBaseBranch = false
+    const hasRemoteRef = (name: string): boolean => {
+      try {
+        exec('git', ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${name}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        return true
+      } catch {
+        return false
+      }
+    }
+    const hasLocalRef = (name: string): boolean => {
+      try {
+        exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${name}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        return true
+      } catch {
+        return false
+      }
     }
 
-    if (hasLocalBaseBranch) {
-      exec('git', ['checkout', targetBaseBranch, '--'], { cwd: repoRoot, env: gitLocalEnv })
+    if (hasRemoteRef(repoCfg.devBranch) || hasLocalRef(repoCfg.devBranch)) {
+      postMergeCheckoutBranch = repoCfg.devBranch
+    } else if (hasRemoteRef(repoCfg.mainBranch) || hasLocalRef(repoCfg.mainBranch)) {
+      postMergeCheckoutBranch = repoCfg.mainBranch
     } else {
-      exec('git', ['checkout', '-b', targetBaseBranch, '--track', `origin/${targetBaseBranch}`], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
+      postMergeCheckoutBranch = targetBaseBranch
     }
-    activeBranchOnSyncFailure = targetBaseBranch
 
-    // Pull `origin/<targetBaseBranch>` (--ff-only) FIRST before deleting `<currentBranch>` so zero work can be lost if pull fails!
-    exec('git', [...credArgs, 'pull', '--ff-only', 'origin', targetBaseBranch], {
-      cwd: repoRoot,
-      env: gitNetEnv,
-      timeoutMs: gitNetworkTimeoutMs
-    })
+    if (hasLocalRef(postMergeCheckoutBranch)) {
+      exec('git', ['checkout', postMergeCheckoutBranch, '--'], { cwd: repoRoot, env: gitLocalEnv })
+    } else {
+      exec(
+        'git',
+        [
+          'checkout',
+          '-b',
+          postMergeCheckoutBranch,
+          '--track',
+          `origin/${postMergeCheckoutBranch}`
+        ],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+    }
+    activeBranchOnSyncFailure = postMergeCheckoutBranch
+
+    // Pull `origin/<postMergeCheckoutBranch>` (--ff-only) FIRST before deleting `<currentBranch>` so zero work can be lost!
+    if (hasRemoteRef(postMergeCheckoutBranch)) {
+      try {
+        exec('git', [...credArgs, 'pull', '--ff-only', 'origin', postMergeCheckoutBranch], {
+          cwd: repoRoot,
+          env: gitNetEnv,
+          timeoutMs: gitNetworkTimeoutMs
+        })
+      } catch {
+        // Align linearly replayed standing branch when zero unpushed local patches exist
+        const cherryOut = exec(
+          'git',
+          ['cherry', `origin/${postMergeCheckoutBranch}`, postMergeCheckoutBranch],
+          { cwd: repoRoot, env: gitLocalEnv }
+        )
+        const hasUnpushed = cherryOut.split(/\r?\n/).some((line) => line.trim().startsWith('+'))
+        if (!hasUnpushed) {
+          exec('git', ['reset', '--hard', `origin/${postMergeCheckoutBranch}`], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+        }
+      }
+    }
+
+    // Keep the sibling standing branch (`main` / `dev`) cleanly synced with `origin` too
+    for (const standingBranch of [repoCfg.mainBranch, repoCfg.devBranch]) {
+      if (standingBranch === postMergeCheckoutBranch) continue
+      if (!hasRemoteRef(standingBranch)) continue
+      try {
+        const remoteSha = exec('git', ['rev-parse', `refs/remotes/origin/${standingBranch}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        }).trim()
+        if (!hasLocalRef(standingBranch)) {
+          exec('git', ['branch', '--track', standingBranch, `origin/${standingBranch}`], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+        } else {
+          let safeToFastForward = false
+          try {
+            exec('git', ['merge-base', '--is-ancestor', standingBranch, remoteSha], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            })
+            safeToFastForward = true
+          } catch {
+            safeToFastForward = false
+          }
+          if (safeToFastForward) {
+            exec('git', ['branch', '-f', standingBranch, remoteSha], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            })
+          }
+        }
+      } catch {
+        // Non-fatal sibling standing branch sync
+      }
+    }
   } catch (syncErr) {
     warnings.push(
       `PR #${prNumber} was squash-merged into '${targetBaseBranch}', but local post-merge checkout/pull could not complete (${formatGitExecError(syncErr)}). Run 'git fetch --prune origin' to sync manually.`
@@ -2855,17 +2974,40 @@ export async function runPushWorkflow(
       .filter(Boolean)
   )
 
+  const standingLocalBranches = new Set(
+    [repoCfg.mainBranch, repoCfg.devBranch, postMergeCheckoutBranch].filter(Boolean)
+  )
+  const isEphemeralStagingOrPoolBranch = (name: string): boolean => {
+    if (
+      name === releaseStem ||
+      name.startsWith(`${releaseStem}/`) ||
+      name.startsWith('release/v') ||
+      name === 'chore/dependabot' ||
+      (repoCfg.dependabotPoolBranch && name === repoCfg.dependabotPoolBranch)
+    ) {
+      return true
+    }
+    if (
+      repoCfg.hotfixBranch &&
+      (name === repoCfg.hotfixBranch || name.startsWith(`${repoCfg.hotfixBranch}/`))
+    ) {
+      return true
+    }
+    return false
+  }
+
   for (const rawLine of localRefsRaw.split(/\r?\n/)) {
     const trimmed = rawLine.trim()
     if (!trimmed) continue
     const [branchName = '', branchSha = '', upstreamShort = '', upstreamTrack = ''] =
       trimmed.split('|')
-    if (!branchName || protectedBranches.has(branchName)) continue
+    if (!branchName || standingLocalBranches.has(branchName)) continue
 
     const remoteExists = remoteRefsSet.has(`origin/${branchName}`)
     const hasOriginUpstream = upstreamShort.startsWith('origin/')
     const upstreamGone =
       hasOriginUpstream && (upstreamTrack.includes('gone') || !remoteExists)
+    const isEphemeralLocal = isEphemeralStagingOrPoolBranch(branchName)
 
     if (branchName === currentBranch) {
       if (branchSha === headSha) {
@@ -2885,21 +3027,45 @@ export async function runPushWorkflow(
       continue
     }
 
-    // Only prune other local branches that previously tracked an `origin/*` branch whose remote ref was deleted (`upstreamGone`).
-    // Never touch brand-new unpushed local branches (`upstreamShort === ''`)!
-    if (upstreamGone) {
-      let ancestorOfRemoteBase = false
-      try {
-        exec('git', ['merge-base', '--is-ancestor', branchName, `origin/${targetBaseBranch}`], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
-        ancestorOfRemoteBase = true
-      } catch {
-        ancestorOfRemoteBase = false
+    // Prune local ephemeral staging/pool branches (`release/v*`, `hotfix/v*`, `chore/dependabot`) AND any local branch whose remote ref was deleted (`upstreamGone`),
+    // while strictly preserving any local branch with unpushed/unmerged local commits (Zero Data Loss).
+    if (upstreamGone || isEphemeralLocal) {
+      const comparisonBases = [
+        ...(remoteExists ? [`origin/${branchName}`] : []),
+        ...(remoteRefsSet.has(`origin/${targetBaseBranch}`) ? [`origin/${targetBaseBranch}`] : []),
+        ...(remoteRefsSet.has(`origin/${repoCfg.devBranch}`) ? [`origin/${repoCfg.devBranch}`] : []),
+        ...(remoteRefsSet.has(`origin/${repoCfg.mainBranch}`) ? [`origin/${repoCfg.mainBranch}`] : [])
+      ]
+
+      let safelyApplied = false
+      for (const cmpBase of comparisonBases) {
+        try {
+          exec('git', ['merge-base', '--is-ancestor', branchName, cmpBase], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+          safelyApplied = true
+          break
+        } catch {
+          try {
+            const cherryOut = exec('git', ['cherry', cmpBase, branchName], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            }).trim()
+            const hasUnappliedCommit = cherryOut
+              .split(/\r?\n/)
+              .some((line) => line.trim().startsWith('+ '))
+            if (!hasUnappliedCommit) {
+              safelyApplied = true
+              break
+            }
+          } catch {
+            // Try next base
+          }
+        }
       }
 
-      if (ancestorOfRemoteBase) {
+      if (safelyApplied) {
         try {
           exec('git', ['branch', '-D', '--', branchName], { cwd: repoRoot, env: gitLocalEnv })
           deletedLocalBranches.push(branchName)
@@ -2913,30 +3079,126 @@ export async function runPushWorkflow(
       }
 
       try {
-        exec('git', ['branch', '-d', branchName], { cwd: repoRoot, env: gitLocalEnv })
+        exec('git', ['branch', '-d', '--', branchName], { cwd: repoRoot, env: gitLocalEnv })
         deletedLocalBranches.push(branchName)
       } catch {
         const reason =
-          'Remote branch was deleted, but local branch has unmerged commits; preserved to prevent data loss.'
+          'Remote branch was deleted or ephemeral, but local branch has unmerged commits; preserved to prevent data loss.'
         preservedLocalBranches.push({ branch: branchName, reason })
         warnings.push(`Preserved local branch '${branchName}': ${reason}`)
       }
     }
   }
 
-  let checkedOutBranch = targetBaseBranch
+  let checkedOutBranch = postMergeCheckoutBranch
   if (validatedNextBranch) {
     try {
-      exec('git', ['checkout', '-b', validatedNextBranch, targetBaseBranch], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
+      const nextIssueTitle = deriveCommitTitleFromBranch(validatedNextBranch)
+      let nextIssue: CreatedIssue | null = null
+      try {
+        const openNextIssues = await listOpenRepositoryIssues(client, repoPath)
+        if (openNextIssues.ok) {
+          const found = openNextIssues.items.find(
+            (it) =>
+              typeof it.number === 'number' &&
+              typeof it.title === 'string' &&
+              it.title.trim() === nextIssueTitle
+          )
+          if (found && typeof found.number === 'number') {
+            nextIssue = {
+              number: found.number,
+              nodeId: typeof found.node_id === 'string' ? found.node_id : '',
+              title: typeof found.title === 'string' ? found.title.trim() : nextIssueTitle,
+              htmlUrl: typeof found.html_url === 'string' ? found.html_url : ''
+            }
+          }
+        }
+        if (!nextIssue) {
+          nextIssue = await client.createIssue!(
+            owner,
+            repo,
+            nextIssueTitle,
+            `Track implementation and delivery for branch \`${validatedNextBranch}\` (\`${nextIssueTitle}\`).`
+          )
+        }
+        if (nextIssue && nextIssue.number >= 1) {
+          await client
+            .request(`${repoPath}/issues/${nextIssue.number}/assignees`, {
+              method: 'POST',
+              body: { assignees: [identity.login] }
+            })
+            .catch(() => undefined)
+        }
+      } catch {
+        // Non-fatal if remote Issue API is restricted
+      }
+
+      let remoteNextCreated = false
+      try {
+        const remoteBaseSha =
+          mergedSha ||
+          exec('git', ['rev-parse', `refs/remotes/origin/${targetBaseBranch}`], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          }).trim()
+        await client.createLinkedBranch!({
+          owner,
+          repo,
+          issueNodeId: nextIssue?.nodeId || undefined,
+          issueNumber: nextIssue?.number,
+          baseSha: remoteBaseSha,
+          branchName: validatedNextBranch
+        })
+        remoteNextCreated = true
+      } catch {
+        remoteNextCreated = false
+      }
+
+      if (!remoteNextCreated) {
+        exec(
+          'git',
+          [
+            ...credArgs,
+            'push',
+            'origin',
+            `refs/remotes/origin/${targetBaseBranch}:refs/heads/${validatedNextBranch}`
+          ],
+          { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+        )
+      }
+
+      exec(
+        'git',
+        [
+          ...credArgs,
+          'fetch',
+          'origin',
+          `+refs/heads/${validatedNextBranch}:refs/remotes/origin/${validatedNextBranch}`
+        ],
+        { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+      )
+      exec(
+        'git',
+        ['checkout', '-B', validatedNextBranch, '--track', `origin/${validatedNextBranch}`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
       exec('git', ['config', `branch.${validatedNextBranch}.eggyBase`, targetBaseBranch], {
         cwd: repoRoot,
         env: gitLocalEnv
       })
+      exec('git', ['config', `branch.${validatedNextBranch}.eggyTitle`, nextIssueTitle], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+      if (nextIssue && nextIssue.number >= 1) {
+        exec(
+          'git',
+          ['config', `branch.${validatedNextBranch}.eggyIssue`, String(nextIssue.number)],
+          { cwd: repoRoot, env: gitLocalEnv }
+        )
+      }
       checkedOutBranch = validatedNextBranch
-      log(`Checked out new work branch '${validatedNextBranch}' from '${targetBaseBranch}'.`)
+      log(`Checked out remote-created work branch '${validatedNextBranch}' from '${targetBaseBranch}'.`)
     } catch (err) {
       warnings.push(
         `Could not check out --next branch '${validatedNextBranch}': ${formatGitExecError(err)}`

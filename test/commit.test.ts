@@ -1123,14 +1123,20 @@ test('security, best-practices, & 4-persona zero-complaint guarantees: quoted-pa
         pushErr.join('\n')
       )
       const pushJson = JSON.parse(pushOut.join('\n')) as {
+        commitTitle?: string
         commitDescription?: string
         issue: { number: number; title: string }
         pullRequest: { title: string }
       }
-      assert.equal(createdIssuesCount, 0, 'Must rename bound Issue #55 instead of creating duplicate Issue')
-      assert.equal(patchedIssueTitle, 'feat: hardened user authentication')
+      assert.equal(createdIssuesCount, 0, 'Must reuse bound Issue #55 instead of creating duplicate Issue')
+      assert.equal(
+        patchedIssueTitle,
+        '',
+        'Must NOT rename bound Issue #55 to a title whose slug differs from branch feat/user-auth'
+      )
       assert.equal(pushJson.issue.number, 55)
-      assert.equal(pushJson.pullRequest.title, 'feat: hardened user authentication')
+      assert.equal(pushJson.pullRequest.title, 'feat: user auth')
+      assert.equal(pushJson.commitTitle, 'feat: hardened user authentication')
       assert.equal(typeof pushJson.commitDescription, 'string')
     } finally {
       await new Promise<void>((r) => server.close(() => r()))
