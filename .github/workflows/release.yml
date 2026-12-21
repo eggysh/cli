@@ -39,7 +39,7 @@ jobs:
       tag: ${{ steps.gitops.outputs.tag }}
     steps:
       - id: gitops
-        uses: eggysh/gitops@2727f2d5e953117f4d840d04d33d27fb5a27f8bc # v0.1.0
+        uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
         with:
           mode: release
           use-oidc: "false"
@@ -145,6 +145,9 @@ jobs:
             unset NPM_CONFIG_USERCONFIG
           fi
           if [ "$IS_PRIVATE_REPO" = "false" ]; then
+            if [ "$HAS_NPM_TOKEN" = "false" ]; then
+              node -e 'const [maj,min,pat]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&(min>5||(min===5&&pat>=1)))?0:1)' "$(npm --version)" || npm install -g npm@latest
+            fi
             set +e
             NPM_PUB_OUT="$(npm publish "$TARBALL" --provenance --access public 2>&1)"
             NPM_PUB_STATUS=$?

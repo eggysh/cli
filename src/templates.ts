@@ -2081,6 +2081,7 @@ jobs:
             if [ "$HAS_NPM_TOKEN" = "true" ]; then
               npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG"
             else
+              node -e 'const [maj,min,pat]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&(min>5||(min===5&&pat>=1)))?0:1)' "$(npm --version)" || npm install -g npm@latest
               set +e
               NPM_PUB_OUT="$(npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG" 2>&1)"
               NPM_PUB_STATUS=$?
