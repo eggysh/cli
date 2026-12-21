@@ -419,3 +419,14 @@ test('eggy init reports an actionable warning when Dependabot pool branch creati
     rmSync(cwd, { recursive: true, force: true })
   }
 })
+
+test('stripTrailingSlashes strips trailing slashes in linear time without polynomial backtracking', async () => {
+  const { stripTrailingSlashes } = await import('../src/github.js')
+  assert.equal(stripTrailingSlashes('release///'), 'release')
+  assert.equal(stripTrailingSlashes('///'), '')
+  assert.equal(stripTrailingSlashes(''), '')
+  assert.equal(stripTrailingSlashes('https://github.com/'), 'https://github.com')
+  const started = performance.now()
+  assert.equal(stripTrailingSlashes(`a${'/'.repeat(100_000)}`), 'a')
+  assert.ok(performance.now() - started < 1000)
+})
