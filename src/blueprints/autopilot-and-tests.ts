@@ -24,6 +24,7 @@ export interface EggyDirectoryBlueprintParams {
   hotfixBranch?: string | null
   projectType: EggyProjectType
   workflowMode?: 'app' | 'split-actions' | 'unified-action'
+  hasDedicatedPackageWorkflow?: boolean
   hasShadcn: boolean
   shadcnPresetCode?: string
   hasNextJs: boolean
@@ -377,9 +378,10 @@ export function buildThirdPartyStackMarkdown(params: EggyDirectoryBlueprintParam
   if (isNonWebNonSaaS) {
     const isStandaloneWorkflow =
       params.workflowMode === 'split-actions' || params.workflowMode === 'unified-action'
-    const packageWorkflowPath = isStandaloneWorkflow
-      ? '.github/workflows/release.yml'
-      : '.github/workflows/package.yml'
+    const packageWorkflowPath =
+      isStandaloneWorkflow && !params.hasDedicatedPackageWorkflow
+        ? '.github/workflows/release.yml'
+        : '.github/workflows/package.yml'
     const distributionTarget =
       params.projectType === 'github-action'
         ? isStandaloneWorkflow

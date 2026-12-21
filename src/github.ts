@@ -1138,13 +1138,13 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
   if (
     cleanPoolBranch &&
     cleanPoolBranch !== options.mainBranch &&
-    cleanPoolBranch !== options.devBranch &&
-    devBypassActors.length > 0
+    cleanPoolBranch !== options.devBranch
   ) {
     // Bot-only pool: the `update` rule blocks every ref update (including PR merges) by
     // non-bypass actors, so only the installed Eggy App (which verifies dependency-bot authors)
-    // can merge into, reset, or sync the pool. Signatures or passing checks never establish
-    // bot identity, so they are not relied upon for this restriction.
+    // can merge into, reset, or sync the pool. Even when `devBypassActors` is initially empty
+    // (e.g. a custom App slug before App installation), emit the ruleset fail-closed so non-App
+    // writes remain blocked until the installed App ID is attached via `updatePoolRulesetAppBypass`.
     const dependabotPoolRuleset: Record<string, unknown> = {
       name: DEPENDABOT_POOL_RULESET_NAME,
       target: 'branch',
@@ -1833,7 +1833,6 @@ export function createGitHubClient(options: {
 
       if (
         res.status === 422 &&
-        !isPoolRuleset &&
         Array.isArray(ruleset.bypass_actors) &&
         ruleset.bypass_actors.length > 0
       ) {
@@ -1841,13 +1840,11 @@ export function createGitHubClient(options: {
           method: 'POST',
           body: { ...ruleset, bypass_actors: [] }
         })
-      }
-
-      if (res.status === 422 && isPoolRuleset) {
-        warnings.push(
-          `Skipped '${DEPENDABOT_POOL_RULESET_NAME}' ruleset because no installed Eggy GitHub App bypass actor was accepted by GitHub (HTTP 422). Install the Eggy GitHub App and run 'eggy deps init-pool' to activate bot-only pool protection.`
-        )
-        continue
+        if (isPoolRuleset && res.ok) {
+          warnings.push(
+            `Applied '${DEPENDABOT_POOL_RULESET_NAME}' in fail-closed mode without bypass actors because no installed Eggy GitHub App was accepted yet (HTTP 422). Install the Eggy GitHub App and run 'eggy deps init-pool' if bypass is not attached automatically.`
+          )
+        }
       }
 
       if (
@@ -1926,25 +1923,54 @@ export function createGitHubClient(options: {
 
     const rulesetPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`
     let res = await request(rulesetPath, { method: 'PUT', body: ruleset })
+    let previousBypassActors: unknown[] | null = null
+    let mutatedLiveRuleset = false
     if (
       res.status === 422 &&
       Array.isArray(ruleset.bypass_actors) &&
       ruleset.bypass_actors.length > 1
     ) {
+      const existingRes = await request<Record<string, unknown>>(rulesetPath)
+      if (existingRes.ok && Array.isArray(existingRes.data?.bypass_actors)) {
+        previousBypassActors = existingRes.data.bypass_actors
+      }
+      const extractActorId = (actor: unknown): number | null => {
+        if (!actor || typeof actor !== 'object') return null
+        const id = (actor as { actor_id?: unknown }).actor_id
+        return typeof id === 'number' && Number.isSafeInteger(id) && id >= 1 ? id : null
+      }
+      const mergeUniqueActors = (base: unknown[], extra: unknown[]): unknown[] => {
+        const merged: unknown[] = []
+        const seenIds = new Set<number>()
+        for (const item of [...base, ...extra]) {
+          const id = extractActorId(item)
+          if (id !== null) {
+            if (seenIds.has(id)) continue
+            seenIds.add(id)
+          }
+          merged.push(item)
+        }
+        return merged
+      }
       const accepted: unknown[] = []
       for (const actor of ruleset.bypass_actors) {
+        const probeActors =
+          previousBypassActors && previousBypassActors.length > 0
+            ? mergeUniqueActors(previousBypassActors, [actor])
+            : [actor]
         const probeRes = await request(rulesetPath, {
           method: 'PUT',
-          body: { ...ruleset, bypass_actors: [actor] }
+          body: { ...ruleset, bypass_actors: probeActors }
         })
         if (probeRes.ok) {
+          mutatedLiveRuleset = true
           accepted.push(actor)
         } else if (probeRes.status !== 422) {
           res = probeRes
           break
         }
       }
-      if (accepted.length > 0) {
+      if (res.status === 422 && accepted.length > 0) {
         res = await request(rulesetPath, {
           method: 'PUT',
           body: { ...ruleset, bypass_actors: accepted }
@@ -1967,6 +1993,12 @@ export function createGitHubClient(options: {
         method: 'PUT',
         body: { ...ruleset, bypass_actors: [] }
       })
+    }
+    if (!res.ok && mutatedLiveRuleset && previousBypassActors !== null) {
+      await request(rulesetPath, {
+        method: 'PUT',
+        body: { ...ruleset, bypass_actors: previousBypassActors }
+      }).catch(() => null)
     }
     return res.ok
   }

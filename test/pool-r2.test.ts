@@ -434,3 +434,99 @@ test('stripTrailingSlashes strips trailing slashes in linear time without polyno
   assert.equal(stripTrailingSlashes(`a${'/'.repeat(100_000)}`), 'a')
   assert.ok(performance.now() - started < 1000)
 })
+
+test('cli#19 hardening: fail-closed pool ruleset without App ID, non-destructive probe restore on 503, ccTLDs, & actions-mode package.yml docs', async () => {
+  // 1. Pool ruleset is emitted fail-closed even when eggyAppId is initially absent (custom App slug)
+  const rulesWithoutAppId = buildRulesetPayloads({
+    mode: 'personal',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    dependabotPoolBranch: 'chore/dependabot'
+  })
+  const poolNoApp = rulesWithoutAppId.find((r) => r.name === DEPENDABOT_POOL_RULESET_NAME)
+  assert.ok(poolNoApp, 'Expected fail-closed pool ruleset even when no App ID is known yet')
+  assert.deepEqual(poolNoApp.bypass_actors, [])
+  const poolRules = poolNoApp.rules as Array<{ type: string; parameters?: Record<string, unknown> }>
+  assert.ok(poolRules.some((r) => r.type === 'update'))
+
+  // 2. Probing preserves existing live bypass actors and restores them if the final write fails (503)
+  let currentLiveActors: unknown[] = [
+    { actor_id: 77, actor_type: 'Integration', bypass_mode: 'always' }
+  ]
+  const seenProbeActorIds: number[][] = []
+  let failFinalWrite = true
+  await withMockGitHub(
+    (method, path, _url, body) => {
+      if (method === 'GET' && path === '/repos/o/r/rulesets/9') {
+        return {
+          status: 200,
+          data: { id: 9, name: DEPENDABOT_POOL_RULESET_NAME, bypass_actors: currentLiveActors }
+        }
+      }
+      if (method === 'PUT' && path === '/repos/o/r/rulesets/9') {
+        const ids = ((body.bypass_actors as Array<{ actor_id: number }>) ?? []).map(
+          (a) => a.actor_id
+        )
+        seenProbeActorIds.push(ids)
+        if (ids.includes(88)) {
+          return { status: 422, data: { message: 'App 88 not installed' } }
+        }
+        if (failFinalWrite && ids.length === 2 && ids.includes(77) && ids.includes(99) && seenProbeActorIds.length >= 5) {
+          failFinalWrite = false
+          return { status: 503, data: { message: 'Service Unavailable' } }
+        }
+        currentLiveActors = (body.bypass_actors as unknown[]) ?? []
+        return { status: 200, data: { id: 9 } }
+      }
+      return null
+    },
+    async (baseUrl) => {
+      const client = createGitHubClient({ token: TOKEN, apiUrl: baseUrl })
+      const ok = await client.updatePoolRulesetAppBypass!('o', 'r', 9, {
+        mode: 'personal',
+        mainBranch: 'main',
+        devBranch: 'dev',
+        dependabotPoolBranch: 'chore/dependabot',
+        eggyAppId: 77,
+        eggyAppIds: [88, 99]
+      })
+      assert.equal(ok, false)
+      // Live actor 77 was never stripped during probing and was restored after 503
+      assert.ok(seenProbeActorIds.every((ids) => ids.includes(77)))
+      assert.deepEqual(
+        (currentLiveActors as Array<{ actor_id: number }>).map((a) => a.actor_id),
+        [77]
+      )
+    }
+  )
+
+  // 3. Real multi-label ccTLDs (co.ke, com.pk) resolve to root & stg.<domain>
+  const { resolveFourStageCustomDomains } = await import('../src/presets/preset-catalogs-and-state.js')
+  assert.equal(resolveFourStageCustomDomains('example.co.ke')?.staging, 'stg.example.co.ke')
+  assert.equal(resolveFourStageCustomDomains('example.com.pk')?.staging, 'stg.example.com.pk')
+
+  // 4. Bare CLI actions-mode scaffolding documents package.yml for npm publishing
+  const { writeCommonScaffoldingFiles } = await import('../src/templates.js')
+  const { readFileSync } = await import('node:fs')
+  const tmpCli = mkdtempSync(join(tmpdir(), 'eggy-cli-actions-docs-'))
+  try {
+    writeCommonScaffoldingFiles({
+      localPath: tmpCli,
+      owner: 'acme',
+      repoName: 'my-cli',
+      description: 'My CLI',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      projectType: 'cli',
+      mode: 'actions'
+    })
+    const thirdParty = readFileSync(join(tmpCli, 'eggy/THIRD_PARTY_STACK.md'), 'utf8')
+    const features = readFileSync(join(tmpCli, 'eggy/FEATURES_SETUP.md'), 'utf8')
+    assert.ok(thirdParty.includes('.github/workflows/package.yml'))
+    assert.ok(!thirdParty.includes('.github/workflows/release.yml'))
+    assert.ok(features.includes('.github/workflows/{ci,codeql,package,release}.yml'))
+    assert.ok(features.includes('via `.github/workflows/package.yml`'))
+  } finally {
+    rmSync(tmpCli, { recursive: true, force: true })
+  }
+})
