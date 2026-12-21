@@ -1,3 +1,52 @@
+const GIT_ENV_SEMVER_PART =
+  '(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:alpha|beta|rc)\\.(?:0|[1-9]\\d*))?'
+const GIT_ENV_SEMVER_EXACT_RE = new RegExp(`^v?(${GIT_ENV_SEMVER_PART})$`, 'i')
+const GIT_ENV_STAGE_BRANCH_RE = new RegExp(`^(?:release|hotfix)\\/v?(${GIT_ENV_SEMVER_PART})$`, 'i')
+const GIT_ENV_RELEASE_SUBJECT_RE = new RegExp(
+  `^release:\\s+v(${GIT_ENV_SEMVER_PART})(?:\\s*\\(#\\d+\\))?$`,
+  'i'
+)
+
+export function resolveSemverFromGitEnvironment(
+  envLike: Record<string, string | undefined> = process.env,
+  explicitAppVersion?: string | null
+): string {
+  const candidates = [explicitAppVersion, envLike.APP_VERSION, envLike.NEXT_PUBLIC_APP_VERSION]
+  for (const raw of candidates) {
+    const cleaned = String(raw ?? '').trim().replace(/^v/i, '')
+    if (
+      cleaned &&
+      cleaned !== '0.0.1' &&
+      cleaned !== '0.0.0-development' &&
+      GIT_ENV_SEMVER_EXACT_RE.test(cleaned)
+    ) {
+      return cleaned
+    }
+  }
+  const branchRef = String(
+    envLike.VERCEL_GIT_COMMIT_REF ?? envLike.GITHUB_REF_NAME ?? envLike.COOLIFY_BRANCH ?? ''
+  ).trim()
+  const branchMatch = GIT_ENV_STAGE_BRANCH_RE.exec(branchRef)
+  if (branchMatch?.[1]) return branchMatch[1]
+
+  const rawMsg = String(
+    envLike.VERCEL_GIT_COMMIT_MESSAGE ?? envLike.NEXT_PUBLIC_VERCEL_GIT_COMMIT_MESSAGE ?? ''
+  )
+  const subject = rawMsg.split(/\r?\n/, 1)[0]?.trim() || ''
+  const subjectMatch = GIT_ENV_RELEASE_SUBJECT_RE.exec(subject)
+  if (subjectMatch?.[1]) return subjectMatch[1]
+
+  const baked = String(envLike.EGGY_BUILD_RELEASE_VERSION ?? '').trim().replace(/^v/i, '')
+  if (baked && GIT_ENV_SEMVER_EXACT_RE.test(baked)) return baked
+
+  const fallback = String(
+    explicitAppVersion ?? envLike.APP_VERSION ?? envLike.NEXT_PUBLIC_APP_VERSION ?? '0.0.1'
+  )
+    .trim()
+    .replace(/^v/i, '')
+  return fallback || '0.0.1'
+}
+
 export function buildIntegrationsBlueprintTs(): string {
   return `/**
  * Eggy World-Class Zero-Dependency 3rd-Party Integrations Blueprint (Node 24+).
@@ -1924,6 +1973,53 @@ const BLUEPRINT_PRIVATE_SEO_PREFIXES = [
   '/reset',
 ] as const
 
+const BLUEPRINT_SEMVER_PART =
+  '(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)\\\\.(?:0|[1-9]\\\\d*)(?:-(?:alpha|beta|rc)\\\\.(?:0|[1-9]\\\\d*))?'
+const BLUEPRINT_SEMVER_EXACT_RE = new RegExp('^v?(' + BLUEPRINT_SEMVER_PART + ')$', 'i')
+const BLUEPRINT_STAGE_BRANCH_RE = new RegExp('^(?:release|hotfix)\\\\/v?(' + BLUEPRINT_SEMVER_PART + ')$', 'i')
+const BLUEPRINT_RELEASE_SUBJECT_RE = new RegExp(
+  '^release:\\\\s+v(' + BLUEPRINT_SEMVER_PART + ')(?:\\\\s*\\\\(#\\\\d+\\\\))?$',
+  'i'
+)
+
+export function resolveSemverFromGitEnvironment(
+  envLike: Record<string, string | undefined> = process.env,
+  explicitAppVersion?: string | null
+): string {
+  const candidates = [explicitAppVersion, envLike.APP_VERSION, envLike.NEXT_PUBLIC_APP_VERSION]
+  for (const raw of candidates) {
+    const cleaned = String(raw ?? '').trim().replace(/^v/i, '')
+    if (
+      cleaned &&
+      cleaned !== '0.0.1' &&
+      cleaned !== '0.0.0-development' &&
+      BLUEPRINT_SEMVER_EXACT_RE.test(cleaned)
+    ) {
+      return cleaned
+    }
+  }
+  const branchRef = String(
+    envLike.VERCEL_GIT_COMMIT_REF ?? envLike.GITHUB_REF_NAME ?? envLike.COOLIFY_BRANCH ?? ''
+  ).trim()
+  const branchMatch = BLUEPRINT_STAGE_BRANCH_RE.exec(branchRef)
+  if (branchMatch?.[1]) return branchMatch[1]
+
+  const rawMsg = String(
+    envLike.VERCEL_GIT_COMMIT_MESSAGE ?? envLike.NEXT_PUBLIC_VERCEL_GIT_COMMIT_MESSAGE ?? ''
+  )
+  const subject = rawMsg.split(/\\r?\\n/, 1)[0]?.trim() || ''
+  const subjectMatch = BLUEPRINT_RELEASE_SUBJECT_RE.exec(subject)
+  if (subjectMatch?.[1]) return subjectMatch[1]
+
+  const baked = String(envLike.EGGY_BUILD_RELEASE_VERSION ?? '').trim().replace(/^v/i, '')
+  if (baked && BLUEPRINT_SEMVER_EXACT_RE.test(baked)) return baked
+
+  const fallback = String(explicitAppVersion ?? envLike.APP_VERSION ?? envLike.NEXT_PUBLIC_APP_VERSION ?? '0.0.1')
+    .trim()
+    .replace(/^v/i, '')
+  return fallback || '0.0.1'
+}
+
 export function resolveSeoIndexingPolicy(input: {
   appVersion?: string | null
   appEnv?: string | null
@@ -1939,9 +2035,7 @@ export function resolveSeoIndexingPolicy(input: {
   canonicalUrl: string
   disallowPaths: string[]
 } {
-  const rawVer = String(input.appVersion ?? process.env.APP_VERSION ?? process.env.NEXT_PUBLIC_APP_VERSION ?? '0.0.1')
-    .trim()
-    .replace(/^v/i, '') || '0.0.1'
+  const rawVer = resolveSemverFromGitEnvironment(process.env, input.appVersion)
   const m = /^(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?$/.exec(rawVer)
   const major = m ? Number(m[1]) : 0
   const hasPrerelease = Boolean(m?.[4])

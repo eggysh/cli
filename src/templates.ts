@@ -2025,7 +2025,6 @@ jobs:
         if: steps.detect.outputs.should_publish == 'true'
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
       - id: pack
         name: Stamp release SemVer, build, and pack artifact
         if: steps.detect.outputs.should_publish == 'true'
@@ -2065,14 +2064,18 @@ jobs:
             *-*)       NPM_DIST_TAG="next" ;;
           esac
           HAS_NPM_TOKEN="false"
+          TMP_NPMRC=""
+          cleanup_npmjs() { rm -f "$TMP_NPMRC" 2>/dev/null || true; }
+          trap cleanup_npmjs EXIT
           if [ -n "\${NODE_AUTH_TOKEN:-}" ]; then
             HAS_NPM_TOKEN="true"
+            TMP_NPMRC="$(mktemp "\${RUNNER_TEMP:-/tmp}/npmrc.npmjs.XXXXXX")"
+            chmod 600 "$TMP_NPMRC"
+            printf '//registry.npmjs.org/:_%s=\${NODE_AUTH_TOKEN}\\n' "authToken" > "$TMP_NPMRC"
+            export NPM_CONFIG_USERCONFIG="$TMP_NPMRC"
           else
             unset NODE_AUTH_TOKEN
-            if [ -n "\${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "$NPM_CONFIG_USERCONFIG" ]; then
-              grep -v '_authToken' "$NPM_CONFIG_USERCONFIG" > "\${NPM_CONFIG_USERCONFIG}.tmp" || true
-              mv "\${NPM_CONFIG_USERCONFIG}.tmp" "$NPM_CONFIG_USERCONFIG"
-            fi
+            unset NPM_CONFIG_USERCONFIG
           fi
           if [ "$IS_PRIVATE_REPO" = "false" ]; then
             if [ "$HAS_NPM_TOKEN" = "true" ]; then

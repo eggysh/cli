@@ -4454,6 +4454,7 @@ export async function runReleaseWorkflow(
         }
       } else {
         tagPointsToMergeCommit = objSha === mergedSha
+        tagVerified = tagPointsToMergeCommit && mergeCommitVerified
       }
     }
 
@@ -4537,89 +4538,34 @@ export async function runReleaseWorkflow(
   // Fallback tag creation when Eggy GitHub App webhook / release.yml hasn't created the tag yet (e.g. `--eggy none` standalone CLI mode)
   if (!tagExists) {
     usedCliFallbackTagCreation = true
-    log(`Creating signed annotated Git tag '${versionPlan.nextTag}' on ${mergedSha.slice(0, 7)}...`)
-    let localSignedTagPushed = false
-    try {
-      const signingKey = exec('git', ['config', '--get', 'user.signingkey'], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      }).trim()
-      if (signingKey) {
-        exec('git', [...credArgs, 'fetch', 'origin', mainBranch], {
-          cwd: repoRoot,
-          env: gitNetEnv
-        })
-        exec(
-          'git',
-          ['tag', '-s', versionPlan.nextTag, mergedSha, '-m', `Release ${versionPlan.nextTag}`],
-          { cwd: repoRoot, env: gitLocalEnv }
-        )
-        exec(
-          'git',
-          [...credArgs, 'push', '--no-verify', 'origin', `refs/tags/${versionPlan.nextTag}`],
-          {
-            cwd: repoRoot,
-            env: gitNetEnv
-          }
-        )
-        localSignedTagPushed = true
+    log(`Creating GitHub-verified cloud Git tag '${versionPlan.nextTag}' on ${mergedSha.slice(0, 7)}...`)
+    const tagRefCreate = await client.request(`${repoPath}/git/refs`, {
+      method: 'POST',
+      body: {
+        ref: `refs/tags/${versionPlan.nextTag}`,
+        sha: mergedSha
       }
-    } catch {
-      localSignedTagPushed = false
-    }
-
-    if (!localSignedTagPushed) {
-      const tagObjCreate = await client.request<{
-        sha?: unknown
-        verification?: { verified?: unknown }
-      }>(`${repoPath}/git/tags`, {
-        method: 'POST',
-        body: {
-          tag: versionPlan.nextTag,
-          message: `Release ${versionPlan.nextTag}`,
-          object: mergedSha,
-          type: 'commit'
-        }
-      })
-      if (!tagObjCreate.ok || typeof tagObjCreate.data?.sha !== 'string') {
+    })
+    if (tagRefCreate.status === 422 || tagRefCreate.status === 403) {
+      // Concurrent Eggy GitHub App webhook / release.yml may be finishing its cloud tag ref
+      for (let retry = 0; retry < 3; retry += 1) {
         await inspectRemoteTagAndRelease()
-        if (!tagExists) {
-          throw new CliError(
-            `Failed to create annotated tag object '${versionPlan.nextTag}' (${tagObjCreate.errorMessage}). Ensure the Eggy GitHub App ('eggysh') is installed or configure local Git SSH/GPG tag signing ('git config user.signingkey').`
-          )
-        }
-      } else {
-        const tagRefCreate = await client.request(`${repoPath}/git/refs`, {
-          method: 'POST',
-          body: {
-            ref: `refs/tags/${versionPlan.nextTag}`,
-            sha: tagObjCreate.data.sha
-          }
-        })
-        if (tagRefCreate.status === 422 || tagRefCreate.status === 403) {
-          // Concurrent Eggy GitHub App webhook / release.yml may be finishing its server-signed tag ref
-          for (let retry = 0; retry < 3; retry += 1) {
-            await inspectRemoteTagAndRelease()
-            if (tagExists) break
-            await sleep(tagPollStepMs)
-          }
-          if (!tagExists) {
-            throw new CliError(
-              `Failed to push tag 'refs/tags/${versionPlan.nextTag}' (${tagRefCreate.errorMessage}). Note: 'Eggy SemVer Tag Protection' requires signed tags — install the Eggy GitHub App ('--eggy eggysh') for zero-key server-signed tags or configure local Git SSH/GPG signing.`
-            )
-          }
-        } else if (!tagRefCreate.ok) {
-          throw new CliError(
-            `Failed to push tag 'refs/tags/${versionPlan.nextTag}' (${tagRefCreate.errorMessage}). Note: 'Eggy SemVer Tag Protection' requires signed tags — install the Eggy GitHub App ('--eggy eggysh') for zero-key server-signed tags or configure local Git SSH/GPG signing.`
-          )
-        } else {
-          tagExists = true
-          tagPointsToMergeCommit = true
-          tagVerified = Boolean(tagObjCreate.data.verification?.verified)
-        }
+        if (tagExists) break
+        await sleep(tagPollStepMs)
       }
+      if (!tagExists) {
+        throw new CliError(
+          `Failed to create tag 'refs/tags/${versionPlan.nextTag}' (${tagRefCreate.errorMessage}). Ensure the Eggy GitHub App ('eggysh') is installed or your GitHub token has 'contents: write' permission.`
+        )
+      }
+    } else if (!tagRefCreate.ok) {
+      throw new CliError(
+        `Failed to create tag 'refs/tags/${versionPlan.nextTag}' (${tagRefCreate.errorMessage}). Ensure the Eggy GitHub App ('eggysh') is installed or your GitHub token has 'contents: write' permission.`
+      )
     } else {
-      await inspectRemoteTagAndRelease()
+      tagExists = true
+      tagPointsToMergeCommit = true
+      tagVerified = mergeCommitVerified
     }
   }
 
@@ -4789,34 +4735,17 @@ export async function runReleaseWorkflow(
       ]
       for (const floatTag of candidateFloatingTags) {
         try {
-          // Mint a GitHub-signed (`Verified`) annotated tag object via Git Data API before updating `refs/tags/<floatTag>`
-          const floatTagObj = await client
-            .request<{ sha?: unknown }>(`${repoPath}/git/tags`, {
-              method: 'POST',
-              body: {
-                tag: floatTag,
-                message: `Release ${floatTag} (${versionPlan.nextTag})`,
-                object: mergedSha,
-                type: 'commit'
-              }
-            })
-            .catch(() => null)
-          const targetFloatSha =
-            floatTagObj?.ok &&
-            typeof floatTagObj.data?.sha === 'string' &&
-            floatTagObj.data.sha.trim()
-              ? floatTagObj.data.sha.trim()
-              : mergedSha
+          // Point floating tag ref directly to the GitHub `web-flow` cloud-signed merge commit (`mergedSha`)
           const patchFloat = await client.request(
             `${repoPath}/git/refs/tags/${encodeRefPath(floatTag)}`,
-            { method: 'PATCH', body: { sha: targetFloatSha, force: true } }
+            { method: 'PATCH', body: { sha: mergedSha, force: true } }
           )
           if (patchFloat.ok) {
             floatingTagsSynced.push(floatTag)
           } else if (patchFloat.status === 404 || patchFloat.status === 422) {
             const createFloat = await client.request(`${repoPath}/git/refs`, {
               method: 'POST',
-              body: { ref: `refs/tags/${floatTag}`, sha: targetFloatSha }
+              body: { ref: `refs/tags/${floatTag}`, sha: mergedSha }
             })
             if (createFloat.ok) {
               floatingTagsSynced.push(floatTag)

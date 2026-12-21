@@ -1600,15 +1600,19 @@ export async function runVercelWorkflow(
     readiness.dockerVerified = dockerLogin.ok
   }
 
-  // 4. Push all runtime env vars to Vercel REST API v10 (including baseline APP_VERSION=0.0.1 for pre-v1.0.0 SEO shield)
-  if (!runtimeEnv.has('APP_VERSION')) {
-    runtimeEnv.set('APP_VERSION', (env.APP_VERSION || '0.0.1').trim() || '0.0.1')
+  // 4. Push all runtime env vars to Vercel REST API v10 (never hardcode static baseline 0.0.1 APP_VERSION; version auto-resolves from Git/Vercel metadata)
+  const explicitAppVer = (env.APP_VERSION || '').trim()
+  if (explicitAppVer && explicitAppVer !== '0.0.1' && explicitAppVer !== 'v0.0.1' && !runtimeEnv.has('APP_VERSION')) {
+    runtimeEnv.set('APP_VERSION', explicitAppVer)
   }
-  if (!runtimeEnv.has('NEXT_PUBLIC_APP_VERSION')) {
-    runtimeEnv.set(
-      'NEXT_PUBLIC_APP_VERSION',
-      (env.NEXT_PUBLIC_APP_VERSION || runtimeEnv.get('APP_VERSION') || '0.0.1').trim() || '0.0.1'
-    )
+  const explicitPublicAppVer = (env.NEXT_PUBLIC_APP_VERSION || '').trim()
+  if (
+    explicitPublicAppVer &&
+    explicitPublicAppVer !== '0.0.1' &&
+    explicitPublicAppVer !== 'v0.0.1' &&
+    !runtimeEnv.has('NEXT_PUBLIC_APP_VERSION')
+  ) {
+    runtimeEnv.set('NEXT_PUBLIC_APP_VERSION', explicitPublicAppVer)
   }
   const targetProjectRef = readiness.vercelProjectId || projectName
   for (const [key, value] of runtimeEnv.entries()) {
