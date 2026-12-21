@@ -23,6 +23,7 @@ import {
   isSameRepoPullRequestHead,
   probeProductionHealthEndpoint,
   resolveReleaseWebOrigin,
+  resolveRepoReleaseEnvironmentUrls,
   sanitizeReleaseMarkdownLine,
   sanitizeStrictFqdn,
   syncBranchOntoBaseZeroCommit,
@@ -362,6 +363,21 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
         })
       }
       return sendJson(res, 200, { data: {} })
+    }
+
+    if (url.startsWith('/repos/mnrendra/rel-demo/rulesets') && method === 'GET') {
+      return sendJson(res, 200, [
+        { id: 1, name: 'Eggy main Protection', target: 'branch', enforcement: 'active' },
+        { id: 2, name: 'Eggy dev Protection', target: 'branch', enforcement: 'active' },
+        { id: 3, name: 'Eggy release Protection', target: 'branch', enforcement: 'active' }
+      ])
+    }
+    if (
+      (url === '/repos/mnrendra/rel-demo/branches/main' ||
+        url === '/repos/mnrendra/rel-demo/branches/dev') &&
+      method === 'GET'
+    ) {
+      return sendJson(res, 200, { name: url.endsWith('/main') ? 'main' : 'dev', protected: true })
     }
 
     if (url.startsWith('/repos/mnrendra/rel-demo/tags') && method === 'GET') {
@@ -1411,6 +1427,21 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
       })
     }
 
+    if (url.startsWith('/repos/mnrendra/cli-tool/rulesets') && method === 'GET') {
+      return sendJson(res, 200, [
+        { id: 1, name: 'Eggy main Protection', target: 'branch', enforcement: 'active' },
+        { id: 2, name: 'Eggy dev Protection', target: 'branch', enforcement: 'active' },
+        { id: 3, name: 'Eggy release Protection', target: 'branch', enforcement: 'active' }
+      ])
+    }
+    if (
+      (url === '/repos/mnrendra/cli-tool/branches/main' ||
+        url === '/repos/mnrendra/cli-tool/branches/dev') &&
+      method === 'GET'
+    ) {
+      return sendJson(res, 200, { name: url.endsWith('/main') ? 'main' : 'dev', protected: true })
+    }
+
     if (url.startsWith('/repos/mnrendra/cli-tool/tags') && method === 'GET') {
       return sendJson(
         res,
@@ -2201,6 +2232,21 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
       return sendJson(res, 200, {
         data: { repository: { id: 'R_1', pullRequest: { reviewThreads: { nodes: [] } } } }
       })
+    }
+
+    if (url.startsWith('/repos/mnrendra/prod-app/rulesets') && method === 'GET') {
+      return sendJson(res, 200, [
+        { id: 1, name: 'Eggy main Protection', target: 'branch', enforcement: 'active' },
+        { id: 2, name: 'Eggy dev Protection', target: 'branch', enforcement: 'active' },
+        { id: 3, name: 'Eggy release Protection', target: 'branch', enforcement: 'active' }
+      ])
+    }
+    if (
+      (url === '/repos/mnrendra/prod-app/branches/main' ||
+        url === '/repos/mnrendra/prod-app/branches/dev') &&
+      method === 'GET'
+    ) {
+      return sendJson(res, 200, { name: url.endsWith('/main') ? 'main' : 'dev', protected: true })
     }
 
     if (url.startsWith('/repos/mnrendra/prod-app/tags') && method === 'GET') {
@@ -3412,4 +3458,358 @@ test('Ultra-Deep CLI Regression: cloud token origin lock, hex-IPv6/CGNAT SSRF bl
   })
   assert.match(ghAppServer, /export const handleGitHubAppNodeRequest/)
   assert.match(ghAppServer, /export default /)
+})
+
+test('selectLatestReleaseCheckRuns keeps highest id per app+name and handles legacy entries', async () => {
+  const { selectLatestReleaseCheckRuns } = await import('../src/commands/release.js')
+
+  const newestFirst = selectLatestReleaseCheckRuns([
+    { id: 200, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+    { id: 100, name: 'validate', status: 'completed', conclusion: 'cancelled', app: { slug: 'github-actions' } },
+    { id: 150, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'eggysh' } }
+  ])
+  assert.equal(newestFirst.length, 2)
+  assert.equal(newestFirst.find((c) => c.appSlug === 'github-actions')?.conclusion, 'success')
+  assert.equal(newestFirst.find((c) => c.appSlug === 'eggysh')?.conclusion, 'success')
+
+  const oldestFirst = selectLatestReleaseCheckRuns([
+    { id: 100, name: 'validate', status: 'completed', conclusion: 'cancelled', app: { slug: 'github-actions' } },
+    { id: 200, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }
+  ])
+  assert.equal(oldestFirst.length, 1)
+  assert.equal(oldestFirst[0]?.conclusion, 'success')
+
+  const legacy = selectLatestReleaseCheckRuns([
+    { name: '   ' },
+    { name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+    { name: 'test', status: 'completed', conclusion: 'failure', app: { slug: 'github-actions' } }
+  ])
+  assert.equal(legacy.length, 1)
+  assert.equal(legacy[0]?.conclusion, 'success')
+})
+
+test('resolveRepoReleaseEnvironmentUrls detects npm-library, cli, github-action, service-subdomain docs, root-apex platform, and zero-domain web accurately', () => {
+  const root = mkdtempSync(join(tmpdir(), 'eggy-rel-urls-'))
+  try {
+    // 1. Bare brownfield npm-library (no projectType in .github/eggy.json)
+    const libDir = join(root, 'core')
+    mkdirSync(join(libDir, '.github'), { recursive: true })
+    writeFileSync(join(libDir, '.github/eggy.json'), JSON.stringify({ mainBranch: 'main' }), 'utf8')
+    writeFileSync(
+      join(libDir, 'package.json'),
+      JSON.stringify({
+        name: '@eggysh/core',
+        homepage: 'https://github.com/eggysh/core#readme',
+        publishConfig: { registry: 'https://registry.npmjs.org', access: 'public' }
+      }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: libDir, repoName: 'core', fullRepo: 'eggysh/core' }),
+      {
+        productionUrl: 'https://www.npmjs.com/package/@eggysh/core',
+        stagingUrl: '',
+        developmentUrl: '',
+        hasCustomDomain: false,
+        hasWebDeployment: false
+      }
+    )
+
+    // 2. Bare brownfield CLI package (`bin` in package.json)
+    const cliDir = join(root, 'cli')
+    mkdirSync(join(cliDir, '.github'), { recursive: true })
+    writeFileSync(join(cliDir, '.github/eggy.json'), JSON.stringify({ mainBranch: 'main' }), 'utf8')
+    writeFileSync(
+      join(cliDir, 'package.json'),
+      JSON.stringify({ name: '@eggysh/cli', bin: { eggy: './dist/cli.js' } }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: cliDir, repoName: 'cli', fullRepo: 'eggysh/cli' }),
+      {
+        productionUrl: 'https://www.npmjs.com/package/@eggysh/cli',
+        stagingUrl: '',
+        developmentUrl: '',
+        hasCustomDomain: false,
+        hasWebDeployment: false
+      }
+    )
+
+    // 3. Bare brownfield GitHub Action (`action.yml` without npm publish workflow)
+    const actionDir = join(root, 'gitops')
+    mkdirSync(join(actionDir, '.github'), { recursive: true })
+    writeFileSync(join(actionDir, '.github/eggy.json'), JSON.stringify({ mainBranch: 'main' }), 'utf8')
+    writeFileSync(join(actionDir, 'action.yml'), 'name: Eggy GitOps\n', 'utf8')
+    writeFileSync(
+      join(actionDir, 'package.json'),
+      JSON.stringify({ name: '@eggysh/gitops', publishConfig: { registry: 'https://registry.npmjs.org' } }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: actionDir, repoName: 'gitops', fullRepo: 'eggysh/gitops' }),
+      {
+        productionUrl: 'https://github.com/eggysh/gitops/releases',
+        stagingUrl: '',
+        developmentUrl: '',
+        hasCustomDomain: false,
+        hasWebDeployment: false
+      }
+    )
+
+    // 4. Static docs frontend with service subdomain (`docs.eggy.sh` -> `docs-stg.eggy.sh` / `docs-dev.eggy.sh`)
+    const docsDir = join(root, 'docs')
+    mkdirSync(join(docsDir, '.github'), { recursive: true })
+    writeFileSync(join(docsDir, '.github/eggy.json'), JSON.stringify({ mainBranch: 'main' }), 'utf8')
+    writeFileSync(join(docsDir, 'vercel.json'), '{"outputDirectory":"dist"}\n', 'utf8')
+    writeFileSync(
+      join(docsDir, 'package.json'),
+      JSON.stringify({ name: '@eggysh/docs', private: true, homepage: 'https://docs.eggy.sh' }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: docsDir, repoName: 'docs', fullRepo: 'eggysh/docs' }),
+      {
+        productionUrl: 'https://docs.eggy.sh',
+        stagingUrl: 'https://docs-stg.eggy.sh',
+        developmentUrl: 'https://docs-dev.eggy.sh',
+        hasCustomDomain: true,
+        hasWebDeployment: true
+      }
+    )
+
+    // 5. Fullstack platform with root apex (`eggy.sh` -> `stg.eggy.sh` / `dev.eggy.sh`)
+    const platformDir = join(root, 'platform')
+    mkdirSync(join(platformDir, '.github'), { recursive: true })
+    mkdirSync(join(platformDir, 'apps/web'), { recursive: true })
+    writeFileSync(
+      join(platformDir, '.github/eggy.json'),
+      JSON.stringify({
+        projectType: 'fullstack',
+        publishPackage: false,
+        domains: {
+          production: 'eggy.sh',
+          staging: 'stg.eggy.sh',
+          hotfix: 'hot.eggy.sh',
+          development: 'dev.eggy.sh'
+        }
+      }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: platformDir, repoName: 'platform', fullRepo: 'eggysh/platform' }),
+      {
+        productionUrl: 'https://eggy.sh',
+        stagingUrl: 'https://stg.eggy.sh',
+        developmentUrl: 'https://dev.eggy.sh',
+        hasCustomDomain: true,
+        hasWebDeployment: true
+      }
+    )
+
+    // 6. Zero-domain web app still uses deterministic `<slug>.vercel.app` fallback
+    const zeroWebDir = join(root, 'landing')
+    mkdirSync(join(zeroWebDir, '.github'), { recursive: true })
+    writeFileSync(join(zeroWebDir, '.github/eggy.json'), JSON.stringify({ projectType: 'frontend' }), 'utf8')
+    writeFileSync(join(zeroWebDir, 'vercel.json'), '{}', 'utf8')
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({ repoRoot: zeroWebDir, repoName: 'landing', fullRepo: 'acme/landing' }),
+      {
+        productionUrl: 'https://landing.vercel.app',
+        stagingUrl: 'https://landing-stg.vercel.app',
+        developmentUrl: 'https://landing-dev.vercel.app',
+        hasCustomDomain: false,
+        hasWebDeployment: true
+      }
+    )
+
+    // 7. Saved production Vercel project slug ending in `-dev` is preserved verbatim
+    const portalDevDir = join(root, 'portal-dev')
+    mkdirSync(join(portalDevDir, '.github'), { recursive: true })
+    writeFileSync(
+      join(portalDevDir, '.github/eggy.json'),
+      JSON.stringify({
+        projectType: 'frontend',
+        deployment: { provider: 'vercel', domain: 'portal-dev.vercel.app' }
+      }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({
+        repoRoot: portalDevDir,
+        repoName: 'portal-dev',
+        fullRepo: 'acme/portal-dev'
+      }),
+      {
+        productionUrl: 'https://portal-dev.vercel.app',
+        stagingUrl: 'https://portal-dev-stg.vercel.app',
+        developmentUrl: 'https://portal-dev-dev.vercel.app',
+        hasCustomDomain: false,
+        hasWebDeployment: true
+      }
+    )
+
+    // 8. Explicit non-web `npm-library` with `vite.config.ts` stays non-web npm package
+    const viteLibDir = join(root, 'widgets')
+    mkdirSync(join(viteLibDir, '.github'), { recursive: true })
+    writeFileSync(
+      join(viteLibDir, '.github/eggy.json'),
+      JSON.stringify({ projectType: 'npm-library', publishPackage: true, domains: null }),
+      'utf8'
+    )
+    writeFileSync(join(viteLibDir, 'vite.config.ts'), 'export default {}\n', 'utf8')
+    writeFileSync(
+      join(viteLibDir, 'package.json'),
+      JSON.stringify({ name: '@acme/widgets', version: '0.1.0' }),
+      'utf8'
+    )
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({
+        repoRoot: viteLibDir,
+        repoName: 'widgets',
+        fullRepo: 'acme/widgets'
+      }),
+      {
+        productionUrl: 'https://www.npmjs.com/package/@acme/widgets',
+        stagingUrl: '',
+        developmentUrl: '',
+        hasCustomDomain: false,
+        hasWebDeployment: false
+      }
+    )
+
+    // 9. Explicit `backend` without framework files stays web/backend (not overridden by package name)
+    const bareBackendDir = join(root, 'bare-api')
+    mkdirSync(join(bareBackendDir, '.github'), { recursive: true })
+    writeFileSync(
+      join(bareBackendDir, '.github/eggy.json'),
+      JSON.stringify({ projectType: 'backend' }),
+      'utf8'
+    )
+    writeFileSync(join(bareBackendDir, 'package.json'), JSON.stringify({ name: 'api' }), 'utf8')
+    assert.deepEqual(
+      resolveRepoReleaseEnvironmentUrls({
+        repoRoot: bareBackendDir,
+        repoName: 'bare-api',
+        fullRepo: 'acme/bare-api'
+      }),
+      {
+        productionUrl: 'https://bare-api.vercel.app',
+        stagingUrl: 'https://bare-api-stg.vercel.app',
+        developmentUrl: 'https://bare-api-dev.vercel.app',
+        hasCustomDomain: false,
+        hasWebDeployment: true
+      }
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('eggy release & production fail closed when remote protected branches lack active GitHub Rulesets or branch protection', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'eggy-unprotected-rel-'))
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Rendra',
+    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_COMMITTER_NAME: 'Rendra',
+    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh'
+  }
+  let rulesetMode: 'empty' | '403' | 'misconfigured-name' = 'empty'
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const method = (req.method || 'GET').toUpperCase()
+    const url = req.url || '/'
+    if (url === '/rate_limit') return sendJson(res, 200, { resources: {} })
+    if (url === '/user') return sendJson(res, 200, { id: 101, login: 'mnrendra', type: 'User' })
+    if (url === '/graphql' && method === 'POST') {
+      return sendJson(res, 200, { data: { viewer: { login: 'mnrendra' } } })
+    }
+    if (url.startsWith('/repos/mnrendra/unprotected-demo/rulesets') && method === 'GET') {
+      if (rulesetMode === '403') {
+        return sendJson(res, 403, {
+          message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.'
+        })
+      }
+      if (rulesetMode === 'misconfigured-name') {
+        return sendJson(res, 200, [
+          { id: 1, name: 'Eggy main Protection', target: 'branch', enforcement: 'active' },
+          { id: 2, name: 'Eggy dev Protection', target: 'branch', enforcement: 'active' }
+        ])
+      }
+      return sendJson(res, 200, [])
+    }
+    if (url === '/repos/mnrendra/unprotected-demo/branches/main' && method === 'GET') {
+      return sendJson(res, 200, { name: 'main', protected: false })
+    }
+    if (url === '/repos/mnrendra/unprotected-demo/branches/dev' && method === 'GET') {
+      return sendJson(res, 200, { name: 'dev', protected: false })
+    }
+    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const port = (server.address() as { port: number }).port
+  const apiOrigin = `http://127.0.0.1:${port}`
+  try {
+    execFileSync('git', ['init', '-b', 'main', root], { env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/mnrendra/unprotected-demo.git'], {
+      cwd: root,
+      env: gitEnv
+    })
+    writeFileSync(join(root, 'README.md'), '# demo\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: root, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: root, env: gitEnv })
+
+    const errLogs: string[] = []
+    const runEnv: NodeJS.ProcessEnv = {
+      ...gitEnv,
+      GH_TOKEN: TOKEN,
+      GITHUB_API_URL: apiOrigin,
+      GITHUB_GRAPHQL_URL: `${apiOrigin}/graphql`,
+      GITHUB_STATUS_URL: `${apiOrigin}/rate_limit`
+    }
+
+    rulesetMode = 'empty'
+    const codeUnprotected = await runCli(
+      ['release', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'],
+      {
+        cwd: root,
+        env: runEnv,
+        stdout: () => undefined,
+        stderr: (s: string) => errLogs.push(s)
+      }
+    )
+    assert.notEqual(codeUnprotected, 0)
+    assert.match(errLogs.join('\n'), /NOT protected on GitHub/i)
+
+    // Matching ruleset names alone must NOT bypass per-branch effective protection check
+    errLogs.length = 0
+    rulesetMode = 'misconfigured-name'
+    const codeMisconfigured = await runCli(
+      ['release', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'],
+      {
+        cwd: root,
+        env: runEnv,
+        stdout: () => undefined,
+        stderr: (s: string) => errLogs.push(s)
+      }
+    )
+    assert.notEqual(codeMisconfigured, 0)
+    assert.match(errLogs.join('\n'), /NOT protected on GitHub/i)
+
+    errLogs.length = 0
+    rulesetMode = '403'
+    const codeFreePlan = await runCli(
+      ['production', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'],
+      {
+        cwd: root,
+        env: runEnv,
+        stdout: () => undefined,
+        stderr: (s: string) => errLogs.push(s)
+      }
+    )
+    assert.notEqual(codeFreePlan, 0)
+    assert.match(errLogs.join('\n'), /GitHub Pro|make.*public/i)
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()))
+    rmSync(root, { recursive: true, force: true })
+  }
 })

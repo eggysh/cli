@@ -1,22 +1,11 @@
-import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
-import { join, relative, resolve, sep } from 'node:path'
+import { resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
   CODERABBIT_BOT_LOGIN,
-  CODERABBIT_GITHUB_APP_SLUG,
-  validateMergerFeatureConfiguration,
-  validateReviewerFeatureConfiguration,
-  validateTesterFeatureConfiguration,
-  type MergerFeatureConfiguration,
-  type ReviewerFeatureConfiguration,
-  type TesterFeatureConfiguration
+  CODERABBIT_GITHUB_APP_SLUG
 } from '../features-preset.js'
 import {
-  checkRequiredCommands,
   defaultExecRunner,
-  reinforceLocalBranchLocksAndTrustedHooks,
-  validateGitRemoteUrl,
   type ExecRunner
 } from '../git.js'
 import {
@@ -27,74 +16,65 @@ import {
   type CreatedIssue
 } from '../github.js'
 import {
-  extractVersionedBranchStemInput,
-  parseRepoTarget,
-  validateBranchNameInput
-} from './create.js'
+  assertNoLocalConflictsOrInProgressGitOp,
+  DEFAULT_PUSH_ALLOWED_TYPES,
+  deriveCommitTitleFromBranch,
+  detectInProgressGitOperation,
+  detectLocalConflicts,
+  doesCommitTitleMatchBranchSlug,
+  formatGitExecError,
+  isParkedDraftTrustedBotPr,
+  loadRepoEggyPushConfig,
+  parseGitHubRepoFromRemoteUrl,
+  runCommitWorkflow,
+  validateExplicitPushTitle,
+  validateWorkBranchForPush,
+  type DevQueueLockMode,
+  type PushRepoConfig
+} from './commit.js'
+import { validateBranchNameInput } from './create.js'
 
-const CONFLICT_MARKER_RE = /^(?:<{7}(?:\s|$)|={7}\s*$|>{7}(?:\s|$))/m
-const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024 // 50 MiB hard guard before git commit
-const FORBIDDEN_SECRET_PATH_RE =
-  /(?:^|\/)(?:\.env(?:\..+)?|\.netrc|\.git-credentials|(?:credentials|auth)\.json|[^/]*service-account[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks)|id_(?:rsa|ed25519|ecdsa))$/i
-const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\/)\.env\.(?:example|sample|template|test)$/i
-const FORBIDDEN_NODE_MODULES_RE = /(?:^|\/)node_modules(?:\/|$)/
-const STAGED_SECRET_CONTENT_RE =
-  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"private_key"\s*:\s*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_live_[A-Za-z0-9]{20,}|_authToken\s*=\s*\S+)/
-const TROJAN_SOURCE_BIDI_RE = /[\u202A-\u202E\u2066-\u2069]/
-
-export const DEFAULT_PUSH_ALLOWED_TYPES = [
-  'feat',
-  'fix',
-  'security',
-  'perf',
-  'refactor',
-  'docs',
-  'build',
-  'ci',
-  'chore',
-  'test',
-  'style',
-  'revert'
-] as const
+export {
+  DEFAULT_PUSH_ALLOWED_TYPES,
+  deriveCommitTitleFromBranch,
+  detectInProgressGitOperation,
+  detectLocalConflicts,
+  isParkedDraftTrustedBotPr,
+  loadRepoEggyPushConfig,
+  parseGitHubRepoFromRemoteUrl,
+  validateExplicitPushTitle,
+  validateWorkBranchForPush,
+  type DevQueueLockMode,
+  type PushRepoConfig
+}
 
 const TRUSTED_TRIGGER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
-const LOCAL_GOVERNANCE_VERIFIERS = [
-  'scripts/verify-production-readiness.mjs',
-  'scripts/verify-design-system.mjs',
-  'scripts/verify-nextjs-best-practices.mjs',
-  'scripts/verify-backend-architecture.mjs'
-] as const
-
-export type DevQueueLockMode = 'all' | 'ready-only' | 'off'
-
-export interface PushRepoConfig {
-  mainBranch: string
-  devBranch: string
-  releaseBranch?: string
-  hotfixBranch: string | null
-  accountType: 'personal' | 'organization'
-  devQueueLock: DevQueueLockMode
-  allowedTypes: string[]
-  requiredChecks: string[]
-  expectedRequiredChecks: string[]
-  gitopsMode: 'app' | 'actions'
-  reviewer: ReviewerFeatureConfiguration
-  tester: TesterFeatureConfiguration
-  merger: MergerFeatureConfiguration
-}
 
 export interface PushReviewFinding {
   author: string
   path?: string
   line?: number | null
   body: string
+  htmlUrl?: string
+}
+
+export interface PushCheckAnnotation {
+  path: string
+  line?: number
+  level: string
+  title?: string
+  message: string
 }
 
 export interface PushCheckFailure {
+  id?: number
   name: string
   conclusion: string
+  appSlug?: string
+  category?: string
   detailsUrl?: string
   summary?: string
+  annotations?: PushCheckAnnotation[]
 }
 
 export interface PushWorkflowOptions {
@@ -108,8 +88,17 @@ export interface PushWorkflowOptions {
   asyncMode?: boolean
   dryRun?: boolean
   stagedOnly?: boolean
+  trackedOnly?: boolean
+  targetPaths?: string[]
   skipVerify?: boolean
+  runUncommittedChecks?: boolean
   title?: string
+  description?: string
+  scope?: string
+  noScope?: boolean
+  breaking?: boolean
+  ai?: boolean
+  fetchImpl?: typeof fetch
   nextBranch?: string
   createIssue?: boolean
   waitTimeoutMs?: number
@@ -140,6 +129,7 @@ export interface PushWorkflowResult {
   devBranch: string
   commitCreated: boolean
   commitTitle: string
+  commitDescription?: string
   firstCommitTitle: string
   headSha: string
   issue: CreatedIssue | null
@@ -167,192 +157,11 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
 }
 
-function gitCredentialArgs(remoteUrl: string): string[] {
-  if (/^https?:\/\//i.test(remoteUrl)) {
-    return ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential']
-  }
-  return []
-}
-
 function encodeRefPath(ref: string): string {
   return ref
     .split('/')
     .map((segment) => encodeURIComponent(segment))
     .join('/')
-}
-
-function formatGitExecError(err: unknown): string {
-  if (err && typeof err === 'object' && 'stderr' in err) {
-    const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim()
-    if (stderr) {
-      return stderr.replace(/[\r\n]+/g, ' ').slice(0, 320)
-    }
-  }
-  return err instanceof Error ? err.message : String(err)
-}
-
-/**
- * Convert a Git work branch name (`<type>/<slug>` -> `<type>: <summary>`,
- * `<type>/<scope>/<slug>` -> `<type>(<scope>): <summary>`, or
- * `<type>-breaking[/<scope>]/<slug>` -> `<type>[(<scope>)]!: <summary>`) into an exact
- * Conventional Commit 1.0.0 subject with empty description.
- */
-export function deriveCommitTitleFromBranch(branchName: string): string {
-  const clean = branchName.trim().replace(/^\/+|\/+$/g, '')
-  if (!clean) {
-    throw new CliError('Cannot derive commit title from an empty branch name.')
-  }
-
-  const normalizeBranchTypeSegment = (
-    seg: string
-  ): { baseType: string; breaking: boolean } => {
-    const cleaned = seg
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '')
-    if (cleaned.endsWith('-breaking') && cleaned.length > '-breaking'.length) {
-      return {
-        baseType: cleaned.slice(0, -'-breaking'.length),
-        breaking: true
-      }
-    }
-    return { baseType: cleaned, breaking: false }
-  }
-
-  const segments = clean.split('/').filter(Boolean)
-  if (segments.length === 3) {
-    const { baseType, breaking } = normalizeBranchTypeSegment(segments[0]!)
-    const rawScope = segments[1]!.trim().toLowerCase()
-    const summary = segments[2]!
-      .trim()
-      .replace(/[/_-]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (
-      /^[a-z][a-z0-9-]{0,31}$/.test(baseType) &&
-      /^[a-z0-9][a-z0-9._-]{0,31}$/.test(rawScope) &&
-      summary
-    ) {
-      return `${baseType}(${rawScope})${breaking ? '!' : ''}: ${summary}`
-    }
-  }
-
-  const slashIdx = clean.indexOf('/')
-  if (slashIdx > 0) {
-    const { baseType, breaking } = normalizeBranchTypeSegment(clean.slice(0, slashIdx))
-    const rawRest = clean.slice(slashIdx + 1).trim()
-    const summary = rawRest
-      .replace(/[/_-]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (baseType && summary) {
-      return `${baseType}${breaking ? '!' : ''}: ${summary}`
-    }
-  }
-
-  const fallbackSummary = clean
-    .replace(/[/_-]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-  return `chore: ${fallbackSummary || 'update'}`
-}
-
-const COMMON_TYPE_ALIASES: Record<string, string> = {
-  feature: 'feat',
-  features: 'feat',
-  bugfix: 'fix',
-  bug: 'fix',
-  hotfix: 'fix',
-  sec: 'security',
-  doc: 'docs',
-  documentation: 'docs',
-  tests: 'test',
-  testing: 'test'
-}
-
-/**
- * Verify that a work branch follows `<allowedType>/<slug>` (or `<allowedType>/<scope>/<slug>` /
- * `<allowedType>-breaking/...`) BEFORE committing, pushing, or creating a GitHub Issue, preventing
- * remote `validate` governance rejections and garbage Issues/PRs.
- */
-export function validateWorkBranchForPush(
-  branchName: string,
-  allowedTypes: readonly string[] = DEFAULT_PUSH_ALLOWED_TYPES
-): { baseType: string; breaking: boolean } {
-  const clean = branchName.trim().replace(/^\/+|\/+$/g, '')
-  const allowedSet = new Set(allowedTypes.map((t) => t.toLowerCase()))
-  const slashIdx = clean.indexOf('/')
-
-  if (slashIdx > 0 && clean.slice(slashIdx + 1).trim().length > 0) {
-    const rawPrefix = clean.slice(0, slashIdx).trim().toLowerCase()
-    const isBreaking =
-      rawPrefix.endsWith('-breaking') && rawPrefix.length > '-breaking'.length
-    const baseType = isBreaking ? rawPrefix.slice(0, -'-breaking'.length) : rawPrefix
-    if (allowedSet.has(baseType)) {
-      return { baseType, breaking: isBreaking }
-    }
-    const mappedType = COMMON_TYPE_ALIASES[baseType] && allowedSet.has(COMMON_TYPE_ALIASES[baseType]!)
-      ? COMMON_TYPE_ALIASES[baseType]!
-      : allowedSet.has('feat')
-        ? 'feat'
-        : (allowedTypes[0] ?? 'feat')
-    const restSlug = clean
-      .slice(slashIdx + 1)
-      .toLowerCase()
-      .replace(/[^a-z0-9/_-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'update'
-    const suggested = `${mappedType}${isBreaking ? '-breaking' : ''}/${restSlug}`
-    throw new CliError(
-      `Branch '${branchName}' uses unsupported type prefix '${rawPrefix}/'. Allowed prefixes: ${allowedTypes.map((t) => `'${t}/*'`).join(', ')}.\nRename your branch locally before pushing:\n  git branch -m ${suggested}`
-    )
-  }
-
-  const defaultType = allowedSet.has('feat') ? 'feat' : (allowedTypes[0] ?? 'feat')
-  const slug =
-    clean
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'task'
-  throw new CliError(
-    `Branch '${branchName}' must follow '<type>/<slug>' governance (${allowedTypes.map((t) => `'${t}/*'`).join(', ')}).\nRename your branch locally before pushing:\n  git branch -m ${defaultType}/${slug}`
-  )
-}
-
-/**
- * Validate an explicit `--title "<type>[(<scope>)][!]: <summary>"` override on `eggy push`.
- */
-export function validateExplicitPushTitle(
-  rawTitle: string,
-  expectedBaseType: string,
-  allowedTypes: readonly string[] = DEFAULT_PUSH_ALLOWED_TYPES
-): string {
-  const clean = rawTitle.trim()
-  if (!clean || clean.length > 72 || /[\x00-\x1f\x7f]/.test(clean)) {
-    throw new CliError(
-      'Invalid --title: commit/PR title must be 1–72 printable characters without control characters.'
-    )
-  }
-  const m = clean.match(/^([a-z][a-z0-9-]{0,31})(?:\(([a-z0-9][a-z0-9._-]{0,31})\))?(!)?:\s+(\S.*)$/)
-  if (!m) {
-    throw new CliError(
-      `Invalid --title '${clean}'. Expected Conventional Commit format '<type>[(<scope>)]: <summary>' (e.g. '${expectedBaseType}: implement checkout flow').`
-    )
-  }
-  const [, commitType = '', , bang = '', summary = ''] = m
-  if (!allowedTypes.includes(commitType)) {
-    throw new CliError(
-      `Invalid commit type '${commitType}' in --title. Allowed types: ${allowedTypes.join(', ')}.`
-    )
-  }
-  if (commitType !== expectedBaseType) {
-    throw new CliError(
-      `--title type '${commitType}' must match current branch prefix '${expectedBaseType}/' (or rename branch to '${commitType}/...').`
-    )
-  }
-  if (/[.,;:!?]$/.test(summary.trim())) {
-    throw new CliError('Invalid --title: Conventional Commit summary must not end with trailing punctuation.')
-  }
-  return clean
 }
 
 /**
@@ -372,41 +181,6 @@ export function isVerifiedCodeRabbitBotUser(
     return true
   }
   return rawType === 'bot' && login.startsWith('coderabbit')
-}
-
-/**
- * Parse a GitHub `owner/repo` slug from an HTTPS or SSH Git remote URL.
- */
-export function parseGitHubRepoFromRemoteUrl(remoteUrl: string): {
-  owner: string
-  repo: string
-} | null {
-  const clean = remoteUrl.trim()
-  const httpsOrSshMatch = clean.match(
-    /^(?:https?|ssh):\/\/(?:[^@/]+@)?[^/:]+(?::\d+)?\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i
-  )
-  if (httpsOrSshMatch?.[1] && httpsOrSshMatch[2]) {
-    try {
-      const parsed = parseRepoTarget(`${httpsOrSshMatch[1]}/${httpsOrSshMatch[2]}`)
-      if (parsed.owner) return { owner: parsed.owner, repo: parsed.name }
-    } catch {
-      return null
-    }
-  }
-
-  const scpMatch = clean.match(
-    /^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+:([^/\s]+)\/([^/\s]+?)(?:\.git)?$/
-  )
-  if (scpMatch?.[1] && scpMatch[2]) {
-    try {
-      const parsed = parseRepoTarget(`${scpMatch[1]}/${scpMatch[2]}`)
-      if (parsed.owner) return { owner: parsed.owner, repo: parsed.name }
-    } catch {
-      return null
-    }
-  }
-
-  return null
 }
 
 export function buildStandardEggyPrDescription(options: {
@@ -438,16 +212,25 @@ export function buildStandardEggyPrDescription(options: {
 
   for (const c of options.commits) {
     const subj = singleLine(c.subject)
-    const bangMatch = subj.match(/^[a-z][a-z0-9-]*(?:\([^)]+\))?!:\s*(.+)$/)
-    if (bangMatch?.[1]) {
-      const clean = singleLine(bangMatch[1])
+    const bangColonIdx = subj.indexOf('!:')
+    if (bangColonIdx > 0 && /^[a-z][a-z0-9-]*(?:\([^)]+\))?$/.test(subj.slice(0, bangColonIdx))) {
+      const clean = singleLine(subj.slice(bangColonIdx + 2))
       if (clean && !breakingNotes.includes(clean)) breakingNotes.push(clean)
     }
     for (const line of String(c.body ?? '').split(/\r?\n/)) {
-      const m = line.trim().match(/^BREAKING[ -]CHANGES?\s*:\s*(.+)$/)
-      if (m?.[1]) {
-        const clean = singleLine(m[1])
-        if (clean && !breakingNotes.includes(clean)) breakingNotes.push(clean)
+      const trimmedLine = line.trim()
+      const colonIdx = trimmedLine.indexOf(':')
+      if (colonIdx > 0) {
+        const header = trimmedLine.slice(0, colonIdx).trimEnd()
+        if (
+          header === 'BREAKING CHANGE' ||
+          header === 'BREAKING CHANGES' ||
+          header === 'BREAKING-CHANGE' ||
+          header === 'BREAKING-CHANGES'
+        ) {
+          const clean = singleLine(trimmedLine.slice(colonIdx + 1))
+          if (clean && !breakingNotes.includes(clean)) breakingNotes.push(clean)
+        }
       }
     }
   }
@@ -480,389 +263,40 @@ export function buildStandardEggyPrDescription(options: {
   return sections.join('\n\n')
 }
 
-export function loadRepoEggyPushConfig(
-  repoRoot: string,
-  explicitDevBranch?: string
-): PushRepoConfig {
-  let rawObj: Record<string, unknown> = {}
-  const cfgPath = join(repoRoot, '.github/eggy.json')
-  if (existsSync(cfgPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(cfgPath, 'utf8')) as unknown
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        rawObj = parsed as Record<string, unknown>
-      }
-    } catch {
-      // Fall back to standard defaults if .github/eggy.json is malformed
-    }
-  }
-
-  const mainBranch =
-    typeof rawObj.mainBranch === 'string' && rawObj.mainBranch.trim()
-      ? validateBranchNameInput(rawObj.mainBranch, 'mainBranch')
-      : 'main'
-  const devBranch = explicitDevBranch
-    ? validateBranchNameInput(explicitDevBranch, 'dev-branch')
-    : typeof rawObj.devBranch === 'string' && rawObj.devBranch.trim()
-      ? validateBranchNameInput(rawObj.devBranch, 'devBranch')
-      : 'dev'
-  const releaseBranch =
-    typeof rawObj.releaseBranch === 'string' && rawObj.releaseBranch.trim()
-      ? extractVersionedBranchStemInput(rawObj.releaseBranch, 'releaseBranch') || 'release'
-      : 'release'
-  const hotfixBranch =
-    rawObj.hotfixBranch === null ||
-    (typeof rawObj.hotfixBranch === 'string' &&
-      rawObj.hotfixBranch.trim().toLowerCase() === 'none')
-      ? null
-      : typeof rawObj.hotfixBranch === 'string' && rawObj.hotfixBranch.trim()
-        ? extractVersionedBranchStemInput(rawObj.hotfixBranch, 'hotfixBranch')
-        : 'hotfix'
-
-  const hasExplicitRequiredChecks = Array.isArray(rawObj.requiredChecks)
-  const requiredChecks = hasExplicitRequiredChecks
-    ? (rawObj.requiredChecks as unknown[])
-        .map((item) => String(item ?? '').trim())
-        .filter(Boolean)
-    : ['test']
-  const hasCiWorkflowFile =
-    existsSync(join(repoRoot, '.github/workflows/ci.yml')) ||
-    existsSync(join(repoRoot, '.github/workflows/ci.yaml'))
-  const expectedRequiredChecks =
-    hasExplicitRequiredChecks || hasCiWorkflowFile ? requiredChecks : []
-
-  const rawAllowedTypes = Array.isArray(rawObj.allowedTypes)
-    ? rawObj.allowedTypes.map((v) => String(v ?? '').trim().toLowerCase()).filter(Boolean)
-    : typeof rawObj.allowedTypes === 'string' && rawObj.allowedTypes.trim()
-      ? rawObj.allowedTypes
-          .split(',')
-          .map((v) => v.trim().toLowerCase())
-          .filter(Boolean)
-      : []
-  const validAllowedTypes = rawAllowedTypes.filter(
-    (t) => /^[a-z][a-z0-9-]{0,31}$/.test(t) && t !== 'release'
-  )
-  const allowedTypes =
-    validAllowedTypes.length > 0
-      ? [...new Set(validAllowedTypes)]
-      : [...DEFAULT_PUSH_ALLOWED_TYPES]
-
-  const botReviewerRaw =
-    typeof rawObj.botReviewer === 'string' ? rawObj.botReviewer.trim().toLowerCase() : undefined
-  const reviewer = validateReviewerFeatureConfiguration(
-    rawObj.reviewer && typeof rawObj.reviewer === 'object'
-      ? (rawObj.reviewer as Partial<ReviewerFeatureConfiguration>)
-      : botReviewerRaw !== undefined
-        ? { provider: !botReviewerRaw || botReviewerRaw === 'none' ? 'none' : 'coderabbit' }
-        : undefined
-  )
-  const tester = validateTesterFeatureConfiguration(
-    rawObj.tester && typeof rawObj.tester === 'object'
-      ? (rawObj.tester as Partial<TesterFeatureConfiguration>)
-      : undefined
-  )
-  const merger = validateMergerFeatureConfiguration(
-    rawObj.merger && typeof rawObj.merger === 'object'
-      ? (rawObj.merger as Partial<MergerFeatureConfiguration>)
-      : undefined
-  )
-
-  const accountType: 'personal' | 'organization' =
-    rawObj.accountType === 'organization' ? 'organization' : 'personal'
-  const devQueueLock: DevQueueLockMode =
-    rawObj.devQueueLock === 'all' ||
-    rawObj.devQueueLock === 'ready-only' ||
-    rawObj.devQueueLock === 'off'
-      ? rawObj.devQueueLock
-      : accountType === 'organization'
-        ? 'ready-only'
-        : 'all'
-
-  const gitopsMode: 'app' | 'actions' =
-    rawObj.gitopsMode === 'actions' ? 'actions' : 'app'
-
-  return {
-    mainBranch,
-    devBranch,
-    releaseBranch,
-    hotfixBranch,
-    accountType,
-    devQueueLock,
-    allowedTypes,
-    requiredChecks,
-    expectedRequiredChecks,
-    gitopsMode,
-    reviewer,
-    tester,
-    merger
-  }
-}
-
-export function detectLocalConflicts(options: {
-  repoRoot: string
-  exec: ExecRunner
-  env?: NodeJS.ProcessEnv
-}): string[] {
-  const { repoRoot, exec, env } = options
-  const conflicted = new Set<string>()
-
-  try {
-    const unmergedOut = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
-      cwd: repoRoot,
-      env
-    })
-    for (const line of unmergedOut.split(/\r?\n/)) {
-      const file = line.trim()
-      if (file) conflicted.add(file)
-    }
-  } catch {
-    // Ignore if repository has no HEAD commit yet
-  }
-
-  try {
-    const statusOut = exec('git', ['status', '--porcelain', '--untracked-files=all'], {
-      cwd: repoRoot,
-      env
-    })
-    for (const rawLine of statusOut.split(/\r?\n/)) {
-      if (rawLine.length < 4) continue
-      const xy = rawLine.slice(0, 2)
-      const relFile = rawLine.slice(3).trim()
-      if (!relFile || relFile.includes(' -> ')) continue
-      if (xy.includes('U') || xy === 'AA' || xy === 'DD') {
-        conflicted.add(relFile)
-        continue
-      }
-      const absFile = join(repoRoot, relFile)
-      if (existsSync(absFile)) {
-        try {
-          const lst = lstatSync(absFile)
-          if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 10 * 1024 * 1024) {
-            continue
-          }
-          const content = readFileSync(absFile, 'utf8')
-          if (!content.includes('\0') && CONFLICT_MARKER_RE.test(content)) {
-            conflicted.add(relFile)
-          }
-        } catch {
-          // Ignore binary / unreadable paths
-        }
-      }
-    }
-  } catch {
-    // Ignore
-  }
-
-  return [...conflicted].sort()
-}
-
-export function detectInProgressGitOperation(options: {
-  repoRoot: string
-  exec: ExecRunner
-  env?: NodeJS.ProcessEnv
-}): string | null {
-  const { repoRoot, exec, env } = options
-  const markers: Array<{ gitPath: string; label: string }> = [
-    { gitPath: 'MERGE_HEAD', label: 'merge' },
-    { gitPath: 'REBASE_HEAD', label: 'rebase' },
-    { gitPath: 'rebase-merge', label: 'rebase' },
-    { gitPath: 'rebase-apply', label: 'rebase' },
-    { gitPath: 'CHERRY_PICK_HEAD', label: 'cherry-pick' },
-    { gitPath: 'REVERT_HEAD', label: 'revert' }
-  ]
-
-  for (const marker of markers) {
-    try {
-      const resolvedGitPath = resolve(
-        repoRoot,
-        exec('git', ['rev-parse', '--git-path', marker.gitPath], {
-          cwd: repoRoot,
-          env
-        }).trim()
-      )
-      if (existsSync(resolvedGitPath)) {
-        return marker.label
-      }
-    } catch {
-      const fallbackPath = join(repoRoot, '.git', marker.gitPath)
-      if (existsSync(fallbackPath)) {
-        return marker.label
-      }
-    }
-  }
-
-  return null
-}
-
-function assertNoLocalConflictsOrInProgressGitOp(options: {
-  repoRoot: string
-  exec: ExecRunner
-  env?: NodeJS.ProcessEnv
-  devBranch: string
-  stageLabel: string
-}): void {
-  const conflicts = detectLocalConflicts(options)
-  if (conflicts.length > 0) {
-    throw new CliError(
-      [
-        `Unresolved Git merge conflicts detected (${options.stageLabel}): ${conflicts.join(', ')}.`,
-        'Automatic conflict resolution in CLI is disabled for safety. Resolve manually or ask your AI coding agent (see AGENTS.md):',
-        `  1. Resolve all '<<<<<<< / ======= / >>>>>>>' markers in [${conflicts.join(', ')}] while preserving both 'origin/${options.devBranch}' changes and your branch intent.`,
-        "  2. Stage the resolved files and conclude any active merge/rebase (e.g. 'git add -A && git commit --no-edit').",
-        "  3. Run 'eggy push' again."
-      ].join('\n')
-    )
-  }
-
-  const activeOp = detectInProgressGitOperation(options)
-  if (activeOp) {
-    throw new CliError(
-      [
-        `In-progress Git ${activeOp} operation detected (${options.stageLabel}).`,
-        `Conclude it first (e.g. 'git add -A && git commit --no-edit' or 'git ${activeOp} --continue', or abort via 'git ${activeOp} --abort'), then run 'eggy push' again.`
-      ].join('\n')
-    )
-  }
-}
-
-function assertSafeStagedFilesBeforeCommit(options: {
-  repoRoot: string
-  exec: ExecRunner
-  env?: NodeJS.ProcessEnv
-  preStagedFiles?: ReadonlySet<string>
-}): void {
-  const { repoRoot, exec, env, preStagedFiles } = options
-  const stagedRaw = exec('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR'], {
-    cwd: repoRoot,
-    env
-  })
-  const stagedPaths: string[] = []
-  const violations: string[] = []
-
-  for (const line of stagedRaw.split(/\r?\n/)) {
-    const relPath = line.trim()
-    if (!relPath) continue
-    stagedPaths.push(relPath)
-
-    if (FORBIDDEN_NODE_MODULES_RE.test(relPath)) {
-      violations.push(`${relPath} (unignored node_modules artifact — add 'node_modules/' to .gitignore)`)
-      continue
-    }
-
-    if (FORBIDDEN_SECRET_PATH_RE.test(relPath) && !ALLOWED_ENV_TEMPLATE_RE.test(relPath)) {
-      violations.push(`${relPath} (sensitive credential/private-key file)`)
-      continue
-    }
-
-    const absPath = join(repoRoot, relPath)
-    try {
-      const lst = lstatSync(absPath)
-      if (lst.isSymbolicLink()) {
-        const linkTarget = readlinkSync(absPath).replace(/\\/g, '/')
-        if (FORBIDDEN_SECRET_PATH_RE.test(linkTarget) && !ALLOWED_ENV_TEMPLATE_RE.test(linkTarget)) {
-          violations.push(`${relPath} (symlink targeting sensitive credential/private-key path '${linkTarget}')`)
-          continue
-        }
-        if (existsSync(absPath)) {
-          const rootReal = realpathSync(repoRoot)
-          const targetReal = realpathSync(absPath)
-          const normalizedReal = targetReal.replace(/\\/g, '/')
-          if (
-            FORBIDDEN_SECRET_PATH_RE.test(normalizedReal) &&
-            !ALLOWED_ENV_TEMPLATE_RE.test(normalizedReal)
-          ) {
-            violations.push(`${relPath} (symlink resolving to sensitive credential/private-key file)`)
-            continue
-          }
-          const relToRoot = relative(rootReal, targetReal)
-          if (relToRoot.startsWith('..') || relToRoot.startsWith(sep)) {
-            violations.push(`${relPath} (symlink escapes repository root boundary)`)
-            continue
-          }
-        }
-      } else if (lst.isFile() && lst.size > MAX_STAGED_FILE_BYTES) {
-        const sizeMb = (lst.size / (1024 * 1024)).toFixed(1)
-        violations.push(`${relPath} (${sizeMb} MiB exceeds 50 MiB safe Git file limit)`)
-      }
-    } catch {
-      // Ignore stat race on transient files
-    }
-  }
-
-  // Content-level secret & Trojan Source BiDi Unicode scan (protects repos even when `.githooks` is disabled!)
-  if (stagedPaths.length > 0) {
-    try {
-      const diffRaw = exec('git', ['diff', '--cached', '--no-color', '-U0', '--diff-filter=ACMR'], {
-        cwd: repoRoot,
-        env
-      })
-      let currentDiffFile = 'staged changes'
-      let flaggedSecretInFile = new Set<string>()
-      let flaggedBidiInFile = new Set<string>()
-      for (const line of diffRaw.split(/\r?\n/)) {
-        if (line.startsWith('+++ b/')) {
-          currentDiffFile = line.slice('+++ b/'.length).trim() || 'staged changes'
-          continue
-        }
-        if (!line.startsWith('+') || line.startsWith('+++')) continue
-        const addedContent = line.slice(1)
-        if (
-          !ALLOWED_ENV_TEMPLATE_RE.test(currentDiffFile) &&
-          !flaggedSecretInFile.has(currentDiffFile) &&
-          STAGED_SECRET_CONTENT_RE.test(addedContent)
-        ) {
-          flaggedSecretInFile.add(currentDiffFile)
-          violations.push(
-            `${currentDiffFile} (potential hardcoded secret, private key, or auth token detected in staged diff)`
-          )
-        }
-        if (!flaggedBidiInFile.has(currentDiffFile) && TROJAN_SOURCE_BIDI_RE.test(addedContent)) {
-          flaggedBidiInFile.add(currentDiffFile)
-          violations.push(
-            `${currentDiffFile} (bidirectional Unicode control character / Trojan Source CVE-2021-42574 detected)`
-          )
-        }
-      }
-    } catch {
-      // Non-fatal if binary diff output cannot be decoded as UTF-8
-    }
-  }
-
-  if (violations.length > 0) {
-    try {
-      if (preStagedFiles && preStagedFiles.size > 0) {
-        const violatingRelPaths = new Set(
-          violations.map((v) => v.split(' (')[0]?.trim() || '').filter(Boolean)
-        )
-        const pathsToUnstage = stagedPaths.filter(
-          (p) => !preStagedFiles.has(p) || violatingRelPaths.has(p)
-        )
-        if (pathsToUnstage.length > 0) {
-          exec('git', ['reset', '--', ...pathsToUnstage], { cwd: repoRoot, env })
-        }
-      } else {
-        exec('git', ['reset'], { cwd: repoRoot, env })
-      }
-    } catch {
-      // Best-effort unstage
-    }
-    throw new CliError(
-      [
-        "Refusing to commit unsafe or oversized files (including secret/BiDi violations; unsafe staged entries have been unstaged):",
-        ...violations.map((v) => `  - ${v}`),
-        "Remove secrets or add unintended paths to '.gitignore', then run 'eggy push' again."
-      ].join('\n')
-    )
-  }
-}
-
 interface CheckRunSummary {
+  id?: number
   name: string
   status: string
   conclusion: string | null
   appSlug: string
   detailsUrl: string
   summary: string
+}
+
+function classifyCheckFailureCategory(check: { name: string; appSlug?: string }): string {
+  const lowerName = check.name.toLowerCase()
+  const lowerSlug = (check.appSlug ?? '').toLowerCase()
+  if (
+    lowerName.includes('codeql') ||
+    lowerName.includes('analyze (') ||
+    lowerSlug === 'github-code-scanning'
+  ) {
+    return 'CodeQL Security Analysis Failure'
+  }
+  if (lowerName.includes('codecov') || lowerSlug === 'codecov') {
+    return 'Codecov Coverage Failure'
+  }
+  if (
+    lowerSlug === CODERABBIT_GITHUB_APP_SLUG ||
+    lowerSlug === 'coderabbit' ||
+    lowerName.includes('coderabbit')
+  ) {
+    return 'CodeRabbit Review Failure'
+  }
+  if (lowerSlug === 'github-actions' || lowerName === 'test' || lowerName === 'validate' || lowerName === 'dependency-review') {
+    return 'GitHub Actions CI Failure'
+  }
+  return 'Check Failure'
 }
 
 function isCodeRabbitCheck(check: CheckRunSummary): boolean {
@@ -877,9 +311,163 @@ function isCodeRabbitCheck(check: CheckRunSummary): boolean {
 
 function isFailingConclusion(conclusion: string | null): boolean {
   if (!conclusion) return false
-  return ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(
+  return ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale'].includes(
     conclusion.toLowerCase()
   )
+}
+
+const NOISE_DETAILS_SUMMARY_MARKERS = ['prompt for ai agents', 'tools', 'fingerprint']
+
+/**
+ * Returns a cached forward-only `indexOf` finder. Queries with non-decreasing `from` values reuse the
+ * previous hit, so a full left-to-right scan stays linear in the input length.
+ */
+function createForwardFinder(haystack: string, needle: string): (from: number) => number {
+  let lastFrom = -1
+  let lastHit = -1
+  return (from: number): number => {
+    if (lastFrom !== -1 && from >= lastFrom && (lastHit === -1 || lastHit >= from)) {
+      return lastHit
+    }
+    lastFrom = from
+    lastHit = haystack.indexOf(needle, from)
+    return lastHit
+  }
+}
+
+function isWhitespaceOnly(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d && code !== 0x0c) return false
+  }
+  return true
+}
+
+/**
+ * Removes CodeRabbit AI-agent prompt / tools / fingerprint `<details>` blocks using a linear string scan.
+ * A block is removed only when the marker appears inside that block's own leading `<summary>`, and the
+ * removal spans exactly that block (including nested `<details>`), never an earlier sibling block.
+ */
+function toAsciiLowerCase(text: string): string {
+  let out = ''
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    out += code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 0x20) : text[i]!
+  }
+  return out
+}
+
+function stripNoiseDetailsBlocks(text: string): string {
+  const lower = toAsciiLowerCase(text)
+  const findOpenRaw = createForwardFinder(lower, '<details')
+  const findClose = createForwardFinder(lower, '</details>')
+  const findSummaryClose = createForwardFinder(lower, '</summary>')
+  const findTagEnd = createForwardFinder(lower, '>')
+  const findSummaryOpen = createForwardFinder(lower, '<summary')
+  const findOpen = (from: number): number => {
+    let pos = from
+    while (true) {
+      const idx = findOpenRaw(pos)
+      if (idx === -1) return -1
+      const next = lower.charAt(idx + 8)
+      if (next === '>' || next === ' ' || next === '\t' || next === '\n' || next === '\r' || next === '/') {
+        return idx
+      }
+      pos = idx + 1
+    }
+  }
+
+  const pieces: string[] = []
+  let emittedUpTo = 0
+  let cursor = 0
+  while (cursor < lower.length) {
+    const openIdx = findOpen(cursor)
+    if (openIdx === -1) break
+    const openTagEnd = findTagEnd(openIdx)
+    if (openTagEnd === -1) break
+    const contentStart = openTagEnd + 1
+    cursor = contentStart
+
+    const summaryIdx = findSummaryOpen(contentStart)
+    if (summaryIdx === -1 || !isWhitespaceOnly(lower, contentStart, summaryIdx)) continue
+    const summaryClose = findSummaryClose(summaryIdx)
+    const blockClose = findClose(contentStart)
+    if (summaryClose === -1 || blockClose === -1 || summaryClose > blockClose) continue
+    const nestedOpen = findOpen(summaryIdx + 1)
+    if (nestedOpen !== -1 && nestedOpen < summaryClose) continue
+    const summaryText = lower.slice(summaryIdx, summaryClose)
+    if (!NOISE_DETAILS_SUMMARY_MARKERS.some((marker) => summaryText.includes(marker))) continue
+
+    // Find the matching `</details>` for this block, honoring nested `<details>` children.
+    let depth = 1
+    let pos = summaryClose
+    let blockEnd = -1
+    while (depth > 0) {
+      const close = findClose(pos)
+      if (close === -1) break
+      const open = findOpen(pos)
+      if (open !== -1 && open < close) {
+        depth += 1
+        pos = open + 1
+      } else {
+        depth -= 1
+        pos = close + '</details>'.length
+        if (depth === 0) blockEnd = pos
+      }
+    }
+    if (blockEnd === -1) break
+    pieces.push(text.slice(emittedUpTo, openIdx), ' ')
+    emittedUpTo = blockEnd
+    cursor = blockEnd
+  }
+  if (emittedUpTo === 0) return text
+  pieces.push(text.slice(emittedUpTo))
+  return pieces.join('')
+}
+
+export function cleanGitHubMarkdownForTerminal(raw: unknown, maxLen = 500): string {
+  const input = String(raw ?? '')
+  if (!input.trim()) return ''
+  // Strip HTML comments (e.g. <!-- coderabbit-ai-generated:v1 -->), then CodeRabbit AI-agent prompt and
+  // tools collapsible blocks (scoped to each block's own summary).
+  let text = stripNoiseDetailsBlocks(input.replace(/<!--[\s\S]*?-->/g, ' '))
+    // Replace informative <img alt="..."> with [alt] before stripping HTML tags
+    .replace(/<img[^>]*alt=["']([^"']+)["'][^>]*>/gi, ' [$1] ')
+    // Strip remaining HTML tags
+    .replace(/<\/?(?:picture|source|img|details|summary|blockquote|sub|sup|br|p|div|span|table|thead|tbody|tr|td|th|a|hr|dl|dd|dt|strong|em|b|i|code|pre)\b[^>]*>/gi, ' ')
+    // Decode common HTML entities in a single pass (prevents double-unescaping)
+    .replace(/&(nbsp|amp|lt|gt|quot|#39);/gi, (match, entity: string) => {
+      switch (entity.toLowerCase()) {
+        case 'nbsp': return ' '
+        case 'amp': return '&'
+        case 'lt': return '<'
+        case 'gt': return '>'
+        case 'quot': return '"'
+        case '#39': return "'"
+        default: return match
+      }
+    })
+    // Normalize newlines/tabs/control chars cleanly without gluing words
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (text.length > maxLen) {
+    text = `${text.slice(0, Math.max(0, maxLen - 3)).trimEnd()}...`
+  }
+  return text
+}
+
+function compareHotfixBranchSemver(a: string, b: string, hotfixPrefix: string): number {
+  const verA = a.startsWith(hotfixPrefix) ? a.slice(hotfixPrefix.length).replace(/^v/i, '') : a
+  const verB = b.startsWith(hotfixPrefix) ? b.slice(hotfixPrefix.length).replace(/^v/i, '') : b
+  const partsA = verA.split('.').map((n) => Number.parseInt(n, 10) || 0)
+  const partsB = verB.split('.').map((n) => Number.parseInt(n, 10) || 0)
+  for (let i = 0; i < Math.max(partsA.length, partsB.length); i += 1) {
+    const diff = (partsA[i] ?? 0) - (partsB[i] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return a.localeCompare(b)
 }
 
 export async function runPushWorkflow(
@@ -893,7 +481,19 @@ export async function runPushWorkflow(
   const createIssue = options.createIssue ?? true
   const waitTimeoutMs = Math.max(2_000, options.waitTimeoutMs ?? 900_000)
   const pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 5_000)
+  const parsedTimeoutOpt = Number(options.timeoutMs ?? 0)
+  const gitNetworkTimeoutMs =
+    Number.isFinite(parsedTimeoutOpt) && parsedTimeoutOpt > 0 ? parsedTimeoutOpt : 120_000
   const warnings: string[] = []
+  // The shared check/review wait budget (`--wait-timeout-ms`) starts when the first check/review gate
+  // begins waiting, so preflight, auth, sync, local checks, commit, and push never consume it.
+  let workflowDeadlineAt = Number.POSITIVE_INFINITY
+  let waitBudgetStarted = false
+  const startWaitBudget = (): void => {
+    if (waitBudgetStarted) return
+    waitBudgetStarted = true
+    workflowDeadlineAt = Date.now() + waitTimeoutMs
+  }
 
   if (
     [options.draftOnly, options.readyOnly, options.asyncMode, options.dryRun].filter(Boolean)
@@ -902,151 +502,51 @@ export async function runPushWorkflow(
     throw new CliError('Specify at most one of --dry-run, --draft-only, --ready-only, or --async.')
   }
 
-  checkRequiredCommands({ exec, env })
+  // Preflight via `eggy commit` dry-run: validates Git repo, non-detached HEAD, protected branch guard,
+  // `<type>/<slug>` branch governance, `--base main` rejection, `--title` syntax, remote `origin`, and conflict markers.
+  const preflight = await runCommitWorkflow({
+    cwd: baseCwd,
+    repo: options.repo,
+    devBranch: options.devBranch,
+    baseBranch: options.baseBranch,
+    hotfix: options.hotfix,
+    dryRun: true,
+    stagedOnly: options.stagedOnly,
+    trackedOnly: options.trackedOnly,
+    targetPaths: options.targetPaths,
+    skipVerify: options.skipVerify,
+    runUncommittedChecks: options.runUncommittedChecks,
+    title: options.title,
+    description: options.description,
+    scope: options.scope,
+    noScope: options.noScope,
+    breaking: options.breaking,
+    ai: options.ai,
+    fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs,
+    commandName: 'eggy push',
+    requireOriginRemote: true,
+    requireRemoteBaseSync: true,
+    allowZeroChangesIfAheadOfBase: true,
+    concludeActiveMergeIfClean: false,
+    persistBranchEggyTitle: true,
+    enforceBranchPrefixOnExplicitTitle: true,
+    env,
+    exec,
+    readGhCliToken: options.readGhCliToken
+  })
 
-  let repoRoot: string
-  try {
-    repoRoot = resolve(
-      exec('git', ['rev-parse', '--show-toplevel'], { cwd: baseCwd, env }).trim()
-    )
-  } catch {
-    throw new CliError(
-      `Current directory '${baseCwd}' is not inside a Git repository. Run 'eggy push' inside a cloned or 'eggy create'-initialized repository.`
-    )
-  }
-
-  let currentBranch = ''
-  try {
-    currentBranch = exec('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
-      cwd: repoRoot,
-      env
-    }).trim()
-  } catch {
-    throw new CliError(
-      'Repository is in detached HEAD state. Check out a work branch (`<type>/<slug>`) before running `eggy push`.'
-    )
-  }
-
-  const repoCfg = loadRepoEggyPushConfig(repoRoot, options.devBranch)
+  const { repoRoot, repoCfg, owner, repo, featureBranch: currentBranch } = preflight
+  const fullRepo = `${owner}/${repo}`
+  const releaseStem = repoCfg.releaseBranch || 'release'
   const protectedBranches = new Set(
-    [repoCfg.mainBranch, repoCfg.devBranch, repoCfg.hotfixBranch ?? '', 'release'].filter(Boolean)
+    [repoCfg.mainBranch, repoCfg.devBranch, repoCfg.hotfixBranch ?? '', releaseStem].filter(Boolean)
   )
-  if (protectedBranches.has(currentBranch)) {
-    throw new CliError(
-      `Refusing to run 'eggy push' directly on protected branch '${currentBranch}'. Switch to a feature/fix branch ('<type>/<slug>') first.`
-    )
-  }
-  if (currentBranch.startsWith('release/')) {
-    throw new CliError(
-      `Refusing to run 'eggy push' directly on release branch '${currentBranch}'. Run 'eggy release' to ship '${currentBranch}' into '${repoCfg.mainBranch}', or run 'eggy task fix "<title>" --release' to create a 'fix/...' branch targeting '${currentBranch}'.`
-    )
-  }
-  if (repoCfg.hotfixBranch && currentBranch.startsWith(`${repoCfg.hotfixBranch}/`)) {
-    throw new CliError(
-      `Refusing to run 'eggy push' directly on hotfix branch '${currentBranch}'. Run 'eggy production --hotfix' to ship '${currentBranch}' into '${repoCfg.mainBranch}', or run 'eggy task fix "<title>" --hotfix' to create a 'fix/...' branch targeting '${currentBranch}'.`
-    )
-  }
-
-  let configuredBranchBase = ''
-  try {
-    configuredBranchBase = exec(
-      'git',
-      ['config', '--get', `branch.${currentBranch}.eggyBase`],
-      { cwd: repoRoot, env }
-    ).trim()
-  } catch {
-    configuredBranchBase = ''
-  }
-
-  let targetBaseBranch: string
-  let needsRemoteHotfixBaseResolution = false
-  if (options.hotfix) {
-    if (!repoCfg.hotfixBranch) {
-      throw new CliError(
-        "Hotfix branch is disabled ('hotfixBranch: null' in .github/eggy.json). Configure 'hotfixBranch' before running 'eggy push --hotfix'."
-      )
-    }
-    if (
-      configuredBranchBase &&
-      (configuredBranchBase === repoCfg.hotfixBranch ||
-        configuredBranchBase.startsWith(`${repoCfg.hotfixBranch}/`))
-    ) {
-      targetBaseBranch = validateBranchNameInput(configuredBranchBase, 'branch eggyBase')
-    } else {
-      let localTrackedHotfix = ''
-      try {
-        const trackedOut = exec(
-          'git',
-          [
-            'for-each-ref',
-            '--sort=-refname',
-            '--format=%(refname:short)',
-            `refs/remotes/origin/${repoCfg.hotfixBranch}/v*`
-          ],
-          { cwd: repoRoot, env }
-        ).trim()
-        const firstLine = trackedOut.split(/\r?\n/)[0]?.trim() ?? ''
-        if (firstLine.startsWith('origin/')) {
-          localTrackedHotfix = firstLine.slice('origin/'.length)
-        }
-      } catch {
-        localTrackedHotfix = ''
-      }
-      targetBaseBranch = localTrackedHotfix || `${repoCfg.hotfixBranch}/v0.1.0`
-      needsRemoteHotfixBaseResolution = true
-    }
-  } else if (options.baseBranch) {
-    targetBaseBranch = validateBranchNameInput(options.baseBranch, 'base-branch')
-  } else if (options.devBranch) {
-    targetBaseBranch = repoCfg.devBranch
-  } else if (configuredBranchBase) {
-    targetBaseBranch = validateBranchNameInput(configuredBranchBase, 'branch eggyBase')
-  } else {
-    targetBaseBranch = repoCfg.devBranch
-  }
-
-  if (targetBaseBranch === repoCfg.mainBranch) {
-    throw new CliError(
-      `Refusing to target production branch '${repoCfg.mainBranch}' with 'eggy push'. Merge your work branch into '${repoCfg.devBranch}'${repoCfg.hotfixBranch ? ` (or '${repoCfg.hotfixBranch}/v*')` : ''} first, then run 'eggy release' / 'eggy production'.`
-    )
-  }
-
-  const isHotfixOrReleaseStagingTarget =
-    Boolean(
-      repoCfg.hotfixBranch &&
-        (targetBaseBranch === repoCfg.hotfixBranch ||
-          targetBaseBranch.startsWith(`${repoCfg.hotfixBranch}/v`))
-    ) || /^release\/v\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$/.test(targetBaseBranch)
-
-  if (isHotfixOrReleaseStagingTarget) {
-    const isFixWorkBranch = currentBranch.startsWith('fix/') && currentBranch.length > 'fix/'.length
-    if (!isFixWorkBranch) {
-      const fixCmdHint = targetBaseBranch.startsWith('release/')
-        ? 'eggy task fix "<title>" --release'
-        : 'eggy task fix "<title>" --hotfix'
-      throw new CliError(
-        `Pull Requests targeting '${targetBaseBranch}' must originate from a 'fix/...' branch without breaking changes (got '${currentBranch}'). Run '${fixCmdHint}' to create a valid fix branch.`
-      )
-    }
-  }
-
-  const branchSpec = currentBranch.startsWith('chore/sync-')
-    ? { baseType: 'chore', breaking: false }
-    : validateWorkBranchForPush(currentBranch, repoCfg.allowedTypes)
-
-  let validatedExplicitTitle: string | null = null
-  if (options.title !== undefined) {
-    validatedExplicitTitle = validateExplicitPushTitle(
-      options.title,
-      branchSpec.baseType,
-      repoCfg.allowedTypes
-    )
-  }
 
   let validatedNextBranch: string | null = null
   if (options.nextBranch !== undefined && options.nextBranch.trim()) {
     const candidateNext = validateBranchNameInput(options.nextBranch.trim(), 'next branch')
-    if (protectedBranches.has(candidateNext) || candidateNext.startsWith('release/')) {
+    if (protectedBranches.has(candidateNext) || candidateNext.startsWith(`${releaseStem}/`)) {
       throw new CliError(
         `--next branch '${candidateNext}' cannot be a protected or release branch.`
       )
@@ -1055,82 +555,42 @@ export async function runPushWorkflow(
     validatedNextBranch = candidateNext
   }
 
-  let rawOriginUrl = ''
-  try {
-    rawOriginUrl = exec('git', ['remote', 'get-url', 'origin'], { cwd: repoRoot, env }).trim()
-  } catch {
-    throw new CliError("Git remote 'origin' is not configured in this repository.")
-  }
-  const safeOriginUrl = validateGitRemoteUrl(rawOriginUrl)
-
-  const parsedRemoteRepo = options.repo
-    ? (() => {
-        const t = parseRepoTarget(options.repo)
-        if (!t.owner) {
-          throw new CliError(`--repo must be in '<owner>/<repo>' format (got '${options.repo}').`)
-        }
-        return { owner: t.owner, repo: t.name }
-      })()
-    : parseGitHubRepoFromRemoteUrl(safeOriginUrl)
-
-  if (!parsedRemoteRepo) {
-    throw new CliError(
-      `Could not infer GitHub '<owner>/<repo>' from remote origin '${safeOriginUrl}'. Pass '--repo <owner>/<repo>'.`
-    )
-  }
-
-  const { owner, repo } = parsedRemoteRepo
-  const fullRepo = `${owner}/${repo}`
-
-  const gitLocalEnv: NodeJS.ProcessEnv = {
-    ...env,
-    GIT_TERMINAL_PROMPT: '0'
-  }
-  delete gitLocalEnv.GH_TOKEN
-  delete gitLocalEnv.GITHUB_TOKEN
-  delete gitLocalEnv.EGGY_TOKEN
-  delete gitLocalEnv.NPM_TOKEN
-
   if (options.dryRun) {
-    assertNoLocalConflictsOrInProgressGitOp({
-      repoRoot,
-      exec,
-      env: gitLocalEnv,
-      devBranch: targetBaseBranch,
-      stageLabel: 'dry-run preflight'
-    })
-    let dryEggyTitle = ''
-    try {
-      dryEggyTitle = exec('git', ['config', '--get', `branch.${currentBranch}.eggyTitle`], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      }).trim()
-    } catch {
-      dryEggyTitle = ''
+    if (preflight.stagedFiles.length === 0 && preflight.aheadOfBase === 0) {
+      let hasAheadCommits = false
+      try {
+        const aheadRaw = exec(
+          'git',
+          ['rev-list', '--count', `origin/${preflight.baseBranch}..HEAD`],
+          { cwd: repoRoot, env: preflight.gitLocalEnv }
+        ).trim()
+        hasAheadCommits = (Number.parseInt(aheadRaw, 10) || 0) > 0
+      } catch {
+        hasAheadCommits = false
+      }
+      if (!hasAheadCommits) {
+        warnings.push(
+          `Branch '${currentBranch}' currently has no local changes or unpushed commits compared to 'origin/${preflight.baseBranch}'.`
+        )
+      }
     }
-    const dryCommitTitle =
-      validatedExplicitTitle || dryEggyTitle || deriveCommitTitleFromBranch(currentBranch)
-    let dryHeadSha = ''
-    try {
-      dryHeadSha = exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv }).trim()
-    } catch {
-      dryHeadSha = '0000000'
-    }
+    warnings.push(...preflight.warnings)
     return {
       status: 'dry-run',
       repository: fullRepo,
       featureBranch: currentBranch,
-      devBranch: targetBaseBranch,
+      devBranch: preflight.baseBranch,
       commitCreated: false,
-      commitTitle: dryCommitTitle,
-      firstCommitTitle: dryCommitTitle,
-      headSha: dryHeadSha,
+      commitTitle: preflight.commitTitle,
+      commitDescription: preflight.commitDescription,
+      firstCommitTitle: preflight.canonicalTaskTitle,
+      headSha: preflight.commitSha,
       issue: null,
       issueAutoCreated: false,
       pullRequest: {
         number: 0,
         nodeId: '',
-        title: dryCommitTitle,
+        title: preflight.canonicalTaskTitle,
         htmlUrl: '',
         draft: true,
         merged: false,
@@ -1140,7 +600,7 @@ export async function runPushWorkflow(
       reviewFindings: [],
       deletedLocalBranches: [],
       preservedLocalBranches: [],
-      checkedOutBranch: validatedNextBranch ?? targetBaseBranch,
+      checkedOutBranch: validatedNextBranch ?? preflight.baseBranch,
       warnings,
       actor: {
         login: 'dry-run',
@@ -1154,6 +614,7 @@ export async function runPushWorkflow(
     }
   }
 
+  log(`Verifying GitHub connectivity, authentication, and '${preflight.baseBranch}' queue lock...`)
   await checkOnlineAndApiAvailability({
     apiUrl: env.GITHUB_API_URL,
     graphqlUrl: env.GITHUB_GRAPHQL_URL,
@@ -1169,46 +630,42 @@ export async function runPushWorkflow(
     timeoutMs: options.timeoutMs
   })
   const identity = await client.verifyAuthAndIdentity!(auth.hostname)
-
-  const gitNetEnv: NodeJS.ProcessEnv = {
-    ...gitLocalEnv,
-    GH_TOKEN: auth.token,
-    GH_HOST: auth.hostname || 'github.com',
-    GIT_TERMINAL_PROMPT: '0'
-  }
-  const credArgs = gitCredentialArgs(safeOriginUrl)
   const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
 
-  if (needsRemoteHotfixBaseResolution && repoCfg.hotfixBranch) {
-    const matchingRefs = await client.request<Array<{ ref?: unknown }>>(
-      `${repoPath}/git/matching-refs/heads/${repoCfg.hotfixBranch.split('/').map(encodeURIComponent).join('/')}/v`
-    )
-    if (matchingRefs.ok && Array.isArray(matchingRefs.data)) {
-      const matchedShort = matchingRefs.data
-        .map((r) => (typeof r?.ref === 'string' && r.ref.startsWith('refs/heads/') ? r.ref.slice('refs/heads/'.length) : ''))
-        .filter((s) => s.startsWith(`${repoCfg.hotfixBranch}/v`))
-        .sort()
-      if (matchedShort.length > 0) {
-        targetBaseBranch = matchedShort[matchedShort.length - 1]!
+  let targetBaseBranch = preflight.baseBranch
+  if (options.hotfix && repoCfg.hotfixBranch) {
+    let configuredBranchBase = ''
+    try {
+      configuredBranchBase = exec(
+        'git',
+        ['config', '--get', `branch.${currentBranch}.eggyBase`],
+        { cwd: repoRoot, env: preflight.gitLocalEnv }
+      ).trim()
+    } catch {
+      configuredBranchBase = ''
+    }
+    const alreadyPinnedToHotfix =
+      Boolean(configuredBranchBase) &&
+      (configuredBranchBase === repoCfg.hotfixBranch ||
+        configuredBranchBase.startsWith(`${repoCfg.hotfixBranch}/`))
+    if (!alreadyPinnedToHotfix) {
+      const matchingRefs = await client.request<Array<{ ref?: unknown }>>(
+        `${repoPath}/git/matching-refs/heads/${repoCfg.hotfixBranch.split('/').map(encodeURIComponent).join('/')}/v`
+      )
+      if (matchingRefs.ok && Array.isArray(matchingRefs.data)) {
+        const matchedShort = matchingRefs.data
+          .map((r) =>
+            typeof r?.ref === 'string' && r.ref.startsWith('refs/heads/')
+              ? r.ref.slice('refs/heads/'.length)
+              : ''
+          )
+          .filter((s) => s.startsWith(`${repoCfg.hotfixBranch}/v`))
+          .sort((a, b) => compareHotfixBranchSemver(a, b, `${repoCfg.hotfixBranch}/`))
+        if (matchedShort.length > 0) {
+          targetBaseBranch = matchedShort[matchedShort.length - 1]!
+        }
       }
     }
-  }
-
-  // Safely reinforce local dev/hotfix branch merge locks & only auto-enable `.githooks` on trusted repositories
-  const hooksSetup = reinforceLocalBranchLocksAndTrustedHooks({
-    repoRoot,
-    repoOwner: owner,
-    actorLogin: identity.login,
-    devBranch: repoCfg.devBranch,
-    hotfixBranch:
-      repoCfg.hotfixBranch && targetBaseBranch.startsWith(`${repoCfg.hotfixBranch}/`)
-        ? targetBaseBranch
-        : repoCfg.hotfixBranch,
-    exec,
-    env: gitLocalEnv
-  })
-  if (hooksSetup.untrustedHooksWarning) {
-    warnings.push(hooksSetup.untrustedHooksWarning)
   }
 
   async function fetchPaginatedArray<T>(
@@ -1241,7 +698,8 @@ export async function runPushWorkflow(
       title?: unknown
       html_url?: unknown
       draft?: unknown
-      head?: { ref?: unknown; repo?: { full_name?: unknown } | null } | null
+      user?: { login?: unknown; type?: unknown } | null
+      head?: { ref?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
     }>(
       `${repoPath}/pulls?state=open&base=${encodeURIComponent(targetBaseBranch)}&per_page=100`
     )
@@ -1261,7 +719,8 @@ export async function runPushWorkflow(
         draft: Boolean(item.draft),
         headRef: typeof item.head?.ref === 'string' ? item.head.ref : '',
         headRepoFullName:
-          typeof item.head?.repo?.full_name === 'string' ? item.head.repo.full_name : ''
+          typeof item.head?.repo?.full_name === 'string' ? item.head.repo.full_name : '',
+        isParkedBotDraft: isParkedDraftTrustedBotPr(item, fullRepo, repoCfg.devAllowedBots)
       }))
       .sort((a, b) => a.number - b.number)
 
@@ -1269,8 +728,8 @@ export async function runPushWorkflow(
       (item) =>
         (knownOwnPrNumber !== undefined && item.number === knownOwnPrNumber) ||
         (item.headRef === currentBranch &&
-          (!item.headRepoFullName ||
-            item.headRepoFullName.toLowerCase() === fullRepo.toLowerCase()))
+          Boolean(item.headRepoFullName) &&
+          item.headRepoFullName.toLowerCase() === fullRepo.toLowerCase())
     )
 
     const prioritySyncPr = parsedPrs.find(
@@ -1287,10 +746,13 @@ export async function runPushWorkflow(
       }
     }
 
+    const nonBotParkedPool = parsedPrs.filter(
+      (item) => !item.isParkedBotDraft || (ownPr && item.number === ownPr.number)
+    )
     const candidatePool =
       repoCfg.devQueueLock === 'ready-only'
-        ? parsedPrs.filter((item) => !item.draft || (ownPr && item.number === ownPr.number))
-        : parsedPrs
+        ? nonBotParkedPool.filter((item) => !item.draft || (ownPr && item.number === ownPr.number))
+        : nonBotParkedPool
 
     const blockingPr =
       prioritySyncPr ??
@@ -1314,36 +776,67 @@ export async function runPushWorkflow(
     options.draftOnly || options.asyncMode ? 'draft' : 'ready-or-merge'
   )
 
-  // Step 1: Fail-closed preflight check for unresolved conflicts or unfinished merge/rebase
-  log('Checking local workspace for unresolved merge conflicts...')
-  assertNoLocalConflictsOrInProgressGitOp({
-    repoRoot,
+  // Steps 1–4: Delegate 100% of conflict check, remote base-branch sync, fast governance/uncommitted verification,
+  // staging (`git add` / `--staged` / `--tracked`), secret/BiDi/symlink security guards, and Conventional Commit + description creation to `eggy commit`!
+  const committed = await runCommitWorkflow({
+    cwd: baseCwd,
+    repo: options.repo,
+    devBranch: options.devBranch,
+    baseBranch: options.baseBranch,
+    hotfix: options.hotfix,
+    dryRun: false,
+    stagedOnly: options.stagedOnly,
+    trackedOnly: options.trackedOnly,
+    targetPaths: options.targetPaths,
+    skipVerify: options.skipVerify,
+    runUncommittedChecks: options.runUncommittedChecks,
+    title: options.title,
+    description: options.description,
+    scope: options.scope,
+    noScope: options.noScope,
+    breaking: options.breaking,
+    ai: options.ai,
+    fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs,
+    commandName: 'eggy push',
+    requireOriginRemote: true,
+    requireRemoteBaseSync: true,
+    allowZeroChangesIfAheadOfBase: true,
+    concludeActiveMergeIfClean: false,
+    persistBranchEggyTitle: true,
+    enforceBranchPrefixOnExplicitTitle: true,
+    preResolvedIdentity: identity,
+    preResolvedAuth: { token: auth.token, hostname: auth.hostname || 'github.com' },
+    preResolvedTargetBaseBranch: targetBaseBranch,
+    env,
     exec,
-    env: gitLocalEnv,
-    devBranch: targetBaseBranch,
-    stageLabel: 'pre-sync workspace check'
+    readGhCliToken: options.readGhCliToken,
+    log
   })
 
-  // Step 2: Fetch remote refs & verify `origin/<targetBaseBranch>` exists
-  log(`Fetching latest refs from 'origin' and checking 'origin/${targetBaseBranch}'...`)
-  try {
-    exec('git', [...credArgs, 'fetch', '--prune', 'origin'], {
-      cwd: repoRoot,
-      env: gitNetEnv
-    })
-  } catch (err) {
-    throw new CliError(`Failed to fetch from 'origin': ${formatGitExecError(err)}`)
-  }
+  warnings.push(...committed.warnings)
+  const {
+    credArgs,
+    gitLocalEnv,
+    gitNetEnv,
+    commitCreated,
+    commitTitle: branchCommitTitle,
+    commitDescription: branchCommitDescription,
+    canonicalTaskTitle: firstCommitTitle,
+    porcelainBeforeCommit,
+    needsForceWithLease
+  } = committed
+  const validatedExplicitTitle = options.title !== undefined ? branchCommitTitle : null
+  let headSha = committed.commitSha
 
-  try {
-    exec(
-      'git',
-      ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${targetBaseBranch}`],
-      { cwd: repoRoot, env: gitLocalEnv }
-    )
-  } catch {
+  if (committed.aheadOfBase === 0) {
+    if (options.stagedOnly && porcelainBeforeCommit.length > 0) {
+      throw new CliError(
+        `No staged changes found for '--staged' on '${currentBranch}'. Stage files with 'git add <file>' first or omit '--staged'.`
+      )
+    }
     throw new CliError(
-      `Base branch 'origin/${targetBaseBranch}' does not exist on remote 'origin'. Ensure '${targetBaseBranch}' is pushed before running 'eggy push'.`
+      `No new commits or local file changes found on '${currentBranch}' compared to 'origin/${targetBaseBranch}'.`
     )
   }
 
@@ -1356,421 +849,25 @@ export async function runPushWorkflow(
     return Number.parseInt(countRaw, 10) || 0
   }
 
-  // Step 3a: Fast-forward onto `origin/<targetBaseBranch>` before committing when possible (preserves linear history)
-  const initialBehindBase = countCommitsBehindBase()
-  if (initialBehindBase > 0) {
-    try {
-      exec('git', ['merge', '--ff-only', `origin/${targetBaseBranch}`], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      log(`Fast-forwarded '${currentBranch}' onto latest 'origin/${targetBaseBranch}'.`)
-    } catch {
-      // Non-fast-forward or overlapping uncommitted files; will commit local edits first and run a 3-way merge next.
-    }
-  }
-
-  // Run fast local governance/architecture verifiers (<1s) on trusted repositories before committing/pushing
-  if (!options.skipVerify && hooksSetup.hooksActivated) {
-    let rootReal = repoRoot
-    try {
-      rootReal = realpathSync(repoRoot)
-    } catch {
-      rootReal = repoRoot
-    }
-    for (const relScript of LOCAL_GOVERNANCE_VERIFIERS) {
-      const fullScript = join(repoRoot, relScript)
-      if (!existsSync(fullScript)) continue
-      try {
-        const lst = lstatSync(fullScript)
-        if (lst.isSymbolicLink() || !lst.isFile()) continue
-        const scriptReal = realpathSync(fullScript)
-        const relToRoot = relative(rootReal, scriptReal)
-        if (!relToRoot || relToRoot.startsWith('..') || relToRoot.startsWith(sep)) continue
-      } catch {
-        continue
-      }
-      log(`Running fast local verifier '${relScript}'...`)
-      try {
-        execFileSync(process.execPath, [fullScript], {
-          cwd: repoRoot,
-          env: gitLocalEnv,
-          timeout: 60_000,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe']
-        })
-      } catch (err) {
-        throw new CliError(
-          `Local pre-push governance check '${relScript}' failed: ${formatGitExecError(err)}\nFix the reported violation locally (or pass '--skip-verify') and run 'eggy push' again.`
-        )
-      }
-    }
-  }
-
-  // Step 4: Stage, guard against secrets/large binaries, & commit local changes using explicit `--title`, configured Eggy task title, or branch-derived title
-  if (validatedExplicitTitle) {
-    try {
-      exec('git', ['config', `branch.${currentBranch}.eggyTitle`, validatedExplicitTitle], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-    } catch {
-      // Non-fatal if local config is read-only
-    }
-  }
-  let configuredEggyTitle = ''
-  try {
-    configuredEggyTitle = exec(
-      'git',
-      ['config', '--get', `branch.${currentBranch}.eggyTitle`],
-      { cwd: repoRoot, env: gitLocalEnv }
-    ).trim()
-  } catch {
-    configuredEggyTitle = ''
-  }
-  const branchCommitTitle =
-    validatedExplicitTitle || configuredEggyTitle || deriveCommitTitleFromBranch(currentBranch)
-  const porcelainBeforeCommit = exec('git', ['status', '--porcelain'], {
-    cwd: repoRoot,
-    env: gitLocalEnv
-  }).trim()
-  const preStagedList = exec('git', ['diff', '--cached', '--name-only'], {
-    cwd: repoRoot,
-    env: gitLocalEnv
-  })
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const preStagedFiles = new Set(preStagedList)
-
-  let commitCreated = false
-  if (options.stagedOnly) {
-    if (preStagedFiles.size > 0) {
-      log(`Committing ${preStagedFiles.size} pre-staged file(s) (--staged) as '${branchCommitTitle}'...`)
-      assertSafeStagedFilesBeforeCommit({
-        repoRoot,
-        exec,
-        env: gitLocalEnv,
-        preStagedFiles
-      })
-      try {
-        exec('git', ['commit', '-m', branchCommitTitle], { cwd: repoRoot, env: gitLocalEnv })
-        commitCreated = true
-      } catch (err) {
-        const errDetail = formatGitExecError(err)
-        const signingHint = /gpg failed|signing failed|agent refused/i.test(errDetail)
-          ? ` (Tip: unlock your SSH/GPG signing agent, or disable 'commit.gpgsign' locally — work commits on '${currentBranch}' are automatically signed by GitHub upon Squash & Merge into '${targetBaseBranch}')`
-          : ''
-        throw new CliError(`Failed to create local Git commit: ${errDetail}${signingHint}`)
-      }
-    }
-  } else if (porcelainBeforeCommit.length > 0) {
-    log(`Staging and committing local changes as '${branchCommitTitle}'...`)
-    exec('git', ['add', '-A'], { cwd: repoRoot, env: gitLocalEnv })
-    assertSafeStagedFilesBeforeCommit({
-      repoRoot,
-      exec,
-      env: gitLocalEnv,
-      preStagedFiles
-    })
-    try {
-      exec('git', ['commit', '-m', branchCommitTitle], { cwd: repoRoot, env: gitLocalEnv })
-      commitCreated = true
-    } catch (err) {
-      const errDetail = formatGitExecError(err)
-      const signingHint = /gpg failed|signing failed|agent refused/i.test(errDetail)
-        ? ` (Tip: unlock your SSH/GPG signing agent, or disable 'commit.gpgsign' locally — work commits on '${currentBranch}' are automatically signed by GitHub upon Squash & Merge into '${targetBaseBranch}')`
-        : ''
-      throw new CliError(`Failed to create local Git commit: ${errDetail}${signingHint}`)
-    }
-  }
-
-  // Step 3b: Guarantee branch is 100% up-to-date with cascade-replayed `origin/<currentBranch>` & `origin/<targetBaseBranch>` BEFORE `git push` (fail-closed on conflict)
-  let remoteBranchSha = ''
-  try {
-    remoteBranchSha = exec(
-      'git',
-      ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${currentBranch}`],
-      { cwd: repoRoot, env: gitLocalEnv }
-    ).trim()
-  } catch {
-    remoteBranchSha = ''
-  }
-
-  const isCommitAncestorOfHead = (sha: string): boolean => {
-    if (!sha) return false
-    try {
-      exec('git', ['merge-base', '--is-ancestor', sha, 'HEAD'], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      return true
-    } catch {
-      return false
-    }
-  }
-
-  let rebasedOntoReplayedBase = false
-  if (remoteBranchSha && !isCommitAncestorOfHead(remoteBranchSha)) {
-    let baseIsAncestorOfRemoteBranch = false
-    try {
-      exec(
-        'git',
-        [
-          'merge-base',
-          '--is-ancestor',
-          `refs/remotes/origin/${targetBaseBranch}`,
-          `refs/remotes/origin/${currentBranch}`
-        ],
-        { cwd: repoRoot, env: gitLocalEnv }
-      )
-      baseIsAncestorOfRemoteBranch = true
-    } catch {
-      baseIsAncestorOfRemoteBranch = false
-    }
-
-    if (baseIsAncestorOfRemoteBranch) {
-      let cherryEntries: Array<{ sign: '+' | '-'; sha: string }> = []
-      let cherryQuerySucceeded = false
-      try {
-        const cherryOut = exec('git', ['cherry', `origin/${currentBranch}`, 'HEAD'], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
-        cherryEntries = cherryOut
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean)
-          .map((l) => ({
-            sign: (l.startsWith('-') ? '-' : '+') as '+' | '-',
-            sha: l.slice(1).trim().split(/\s+/)[0] || ''
-          }))
-          .filter((e) => Boolean(e.sha))
-        cherryQuerySucceeded = true
-      } catch {
-        cherryQuerySucceeded = false
-      }
-
-      let remoteHasMinusEquivalents = false
-      try {
-        const reverseCherryOut = exec('git', ['cherry', 'HEAD', `origin/${currentBranch}`], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
-        remoteHasMinusEquivalents = reverseCherryOut
-          .split(/\r?\n/)
-          .some((l) => l.trim().startsWith('-'))
-      } catch {
-        remoteHasMinusEquivalents = false
-      }
-
-      if (cherryQuerySucceeded) {
-        const plusEntries = cherryEntries.filter((e) => e.sign === '+')
-        const minusEntries = cherryEntries.filter((e) => e.sign === '-')
-
-        if (plusEntries.length === 0) {
-          log(
-            `'origin/${currentBranch}' was already cascade-replayed onto 'origin/${targetBaseBranch}' on GitHub with zero unpushed local commits; fast-resetting local '${currentBranch}' to preserve server-verified commits...`
-          )
-          let stashedUnstagedForReset = false
-          if (options.stagedOnly) {
-            const unstagedNow = exec('git', ['status', '--porcelain'], {
-              cwd: repoRoot,
-              env: gitLocalEnv
-            }).trim()
-            if (unstagedNow.length > 0) {
-              exec('git', ['stash', 'push', '--include-untracked', '-m', 'eggy-push-cascade-reset'], {
-                cwd: repoRoot,
-                env: gitLocalEnv
-              })
-              stashedUnstagedForReset = true
-            }
-          }
-          exec('git', ['reset', '--hard', `origin/${currentBranch}`], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          })
-          if (stashedUnstagedForReset) {
-            try {
-              exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
-            } catch (popErr) {
-              assertNoLocalConflictsOrInProgressGitOp({
-                repoRoot,
-                exec,
-                env: gitLocalEnv,
-                devBranch: targetBaseBranch,
-                stageLabel: `restoring unstaged changes onto 'origin/${currentBranch}'`
-              })
-              throw new CliError(
-                `Failed to restore unstaged changes after syncing 'origin/${currentBranch}': ${formatGitExecError(popErr)}`
-              )
-            }
-          }
-          remoteBranchSha = exec('git', ['rev-parse', 'HEAD'], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          }).trim()
-        } else if (minusEntries.length > 0 || remoteHasMinusEquivalents) {
-          log(
-            `'origin/${currentBranch}' was cascade-replayed onto 'origin/${targetBaseBranch}'; rebasing ${plusEntries.length} unique local commit(s) onto 'origin/${currentBranch}'...`
-          )
-          let lastMinusIdx = -1
-          for (let i = cherryEntries.length - 1; i >= 0; i -= 1) {
-            if (cherryEntries[i]?.sign === '-') {
-              lastMinusIdx = i
-              break
-            }
-          }
-          const lastMinusSha = lastMinusIdx >= 0 ? cherryEntries[lastMinusIdx]!.sha : ''
-          const rebaseArgs = lastMinusSha
-            ? ['rebase', '--onto', `origin/${currentBranch}`, lastMinusSha]
-            : ['rebase', `origin/${currentBranch}`]
-          try {
-            exec('git', rebaseArgs, {
-              cwd: repoRoot,
-              env: gitLocalEnv
-            })
-          } catch (err) {
-            assertNoLocalConflictsOrInProgressGitOp({
-              repoRoot,
-              exec,
-              env: gitLocalEnv,
-              devBranch: targetBaseBranch,
-              stageLabel: `rebasing '${currentBranch}' onto cascade-replayed 'origin/${currentBranch}'`
-            })
-            try {
-              exec('git', ['rebase', '--abort'], { cwd: repoRoot, env: gitLocalEnv })
-            } catch {
-              // Ignore if no rebase state active
-            }
-            throw new CliError(
-              `Failed to rebase '${currentBranch}' onto cascade-replayed 'origin/${currentBranch}': ${formatGitExecError(err)}`
-            )
-          }
-        }
-      }
-    }
-  }
-
-  const stillBehindBase = countCommitsBehindBase()
-  if (stillBehindBase > 0) {
-    let baseHasReplayedEquivalentAncestors = false
-    try {
-      const cherryLines = exec('git', ['cherry', `origin/${targetBaseBranch}`, 'HEAD'], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      baseHasReplayedEquivalentAncestors = cherryLines
-        .split(/\r?\n/)
-        .some((line) => line.trim().startsWith('-'))
-    } catch {
-      baseHasReplayedEquivalentAncestors = false
-    }
-
-    if (baseHasReplayedEquivalentAncestors) {
-      log(
-        `'origin/${targetBaseBranch}' was linearly replayed after a release; rebasing unique commits on '${currentBranch}' onto 'origin/${targetBaseBranch}'...`
-      )
-      try {
-        exec('git', ['rebase', `origin/${targetBaseBranch}`], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
-        rebasedOntoReplayedBase = true
-      } catch (err) {
-        assertNoLocalConflictsOrInProgressGitOp({
-          repoRoot,
-          exec,
-          env: gitLocalEnv,
-          devBranch: targetBaseBranch,
-          stageLabel: `rebasing '${currentBranch}' onto 'origin/${targetBaseBranch}'`
-        })
-        try {
-          exec('git', ['rebase', '--abort'], { cwd: repoRoot, env: gitLocalEnv })
-        } catch {
-          // Ignore if no rebase state active
-        }
-        throw new CliError(
-          `Failed to rebase '${currentBranch}' onto linearly replayed 'origin/${targetBaseBranch}': ${formatGitExecError(err)}`
-        )
-      }
-    } else if (countCommitsBehindBase() > 0) {
-      log(
-        `'origin/${targetBaseBranch}' is ahead by ${stillBehindBase} commit(s); merging 'origin/${targetBaseBranch}' into '${currentBranch}'...`
-      )
-      try {
-        exec('git', ['merge', '--no-edit', `origin/${targetBaseBranch}`], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
-      } catch (err) {
-        assertNoLocalConflictsOrInProgressGitOp({
-          repoRoot,
-          exec,
-          env: gitLocalEnv,
-          devBranch: targetBaseBranch,
-          stageLabel: `merging 'origin/${targetBaseBranch}' into '${currentBranch}'`
-        })
-        throw new CliError(
-          `Failed to merge 'origin/${targetBaseBranch}' into '${currentBranch}': ${formatGitExecError(err)}`
-        )
-      }
-    }
-  }
-
-  // Mandatory Pre-Push Invariant: zero conflicts + zero commits behind `origin/<targetBaseBranch>` + >= 1 commit ahead
-  assertNoLocalConflictsOrInProgressGitOp({
-    repoRoot,
-    exec,
-    env: gitLocalEnv,
-    devBranch: targetBaseBranch,
-    stageLabel: 'pre-push up-to-date verification'
-  })
-
-  const remainingBehindBase = countCommitsBehindBase()
-  if (remainingBehindBase > 0) {
-    throw new CliError(
-      `Refusing to push '${currentBranch}': branch is still behind 'origin/${targetBaseBranch}' by ${remainingBehindBase} commit(s).`
-    )
-  }
-
-  // Canonical Issue / PR / Squash Commit title is ALWAYS anchored to `branchCommitTitle`
-  // (`eggyTitle` or `deriveCommitTitleFromBranch(currentBranch)`), so intermediate manual local
-  // checkpoints (e.g. `git commit -m "wip"`) NEVER corrupt `Issue Title = PR Title = Squash Commit Title`!
-  const firstCommitTitle = branchCommitTitle
-
-  let headSha = exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv }).trim()
-
-  const aheadOfBase =
-    Number.parseInt(
-      exec('git', ['rev-list', '--count', `origin/${targetBaseBranch}..HEAD`], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      }).trim(),
-      10
-    ) || 0
-  if (aheadOfBase === 0) {
-    if (options.stagedOnly && porcelainBeforeCommit.length > 0) {
-      throw new CliError(
-        `No staged changes found for '--staged' on '${currentBranch}'. Stage files with 'git add <file>' first or omit '--staged'.`
-      )
-    }
-    throw new CliError(
-      `No new commits or local file changes found on '${currentBranch}' compared to 'origin/${targetBaseBranch}'.`
-    )
-  }
-
   // Step 5: Push local branch to `origin/<currentBranch>` (only use `--force-with-lease` when local branch was rebased onto a replayed base and `origin/<currentBranch>` is not an ancestor of `HEAD`)
-  const needsForceWithLease =
-    rebasedOntoReplayedBase && Boolean(remoteBranchSha) && !isCommitAncestorOfHead(remoteBranchSha)
   log(`Pushing '${currentBranch}' (${headSha.slice(0, 7)}) to 'origin'...`)
   try {
     const pushArgs = needsForceWithLease
-      ? [...credArgs, 'push', '--force-with-lease', '--set-upstream', 'origin', currentBranch]
+      ? [
+          ...credArgs,
+          'push',
+          ...(committed.remoteBranchSha
+            ? [`--force-with-lease=refs/heads/${currentBranch}:${committed.remoteBranchSha}`]
+            : ['--force-with-lease']),
+          '--set-upstream',
+          'origin',
+          currentBranch
+        ]
       : [...credArgs, 'push', '--set-upstream', 'origin', currentBranch]
     exec('git', pushArgs, {
       cwd: repoRoot,
-      env: gitNetEnv
+      env: gitNetEnv,
+      timeoutMs: gitNetworkTimeoutMs
     })
   } catch (err) {
     throw new CliError(
@@ -1815,8 +912,17 @@ export async function runPushWorkflow(
         `Previously linked Issue #${configuredEggyIssueNumber} on '${currentBranch}' is no longer open; re-binding branch to an open matching Issue.`
       )
     }
-    const exact =
-      (validatedExplicitTitle ? undefined : configuredOpenMatch) ??
+    const validConfiguredOpenMatch =
+      configuredOpenMatch &&
+      typeof configuredOpenMatch.title === 'string' &&
+      doesCommitTitleMatchBranchSlug(configuredOpenMatch.title, currentBranch)
+        ? configuredOpenMatch
+        : undefined
+    const explicitMatchesBranch =
+      Boolean(validatedExplicitTitle) &&
+      doesCommitTitleMatchBranchSlug(validatedExplicitTitle!, currentBranch)
+
+    const exactByTitle =
       issuesRes.items.find(
         (it) =>
           typeof it.number === 'number' &&
@@ -1828,15 +934,63 @@ export async function runPushWorkflow(
           typeof it.number === 'number' &&
           typeof it.title === 'string' &&
           it.title.trim().toLowerCase() === firstCommitTitle.toLowerCase()
-      ) ??
-      configuredOpenMatch
+      )
 
-    if (exact && typeof exact.number === 'number') {
-      matchedIssue = {
-        number: exact.number,
-        nodeId: typeof exact.node_id === 'string' ? exact.node_id : '',
-        title: typeof exact.title === 'string' ? exact.title.trim() : firstCommitTitle,
-        htmlUrl: typeof exact.html_url === 'string' ? exact.html_url : ''
+    if (
+      explicitMatchesBranch &&
+      validConfiguredOpenMatch &&
+      typeof validConfiguredOpenMatch.number === 'number' &&
+      !exactByTitle &&
+      String(validConfiguredOpenMatch.title ?? '').trim() !== firstCommitTitle
+    ) {
+      log(
+        `Updating linked GitHub Issue #${validConfiguredOpenMatch.number} title casing to '${firstCommitTitle}' (preserving 1:1 branch slug '${currentBranch}')...`
+      )
+      const renameIssueRes = await client.request<{
+        number?: unknown
+        node_id?: unknown
+        title?: unknown
+        html_url?: unknown
+      }>(`${repoPath}/issues/${validConfiguredOpenMatch.number}`, {
+        method: 'PATCH',
+        body: { title: firstCommitTitle }
+      })
+      if (renameIssueRes.ok) {
+        matchedIssue = {
+          number: validConfiguredOpenMatch.number,
+          nodeId:
+            typeof renameIssueRes.data?.node_id === 'string'
+              ? renameIssueRes.data.node_id
+              : typeof validConfiguredOpenMatch.node_id === 'string'
+                ? validConfiguredOpenMatch.node_id
+                : '',
+          title:
+            typeof renameIssueRes.data?.title === 'string' && renameIssueRes.data.title.trim()
+              ? renameIssueRes.data.title.trim()
+              : firstCommitTitle,
+          htmlUrl:
+            typeof renameIssueRes.data?.html_url === 'string'
+              ? renameIssueRes.data.html_url
+              : typeof validConfiguredOpenMatch.html_url === 'string'
+                ? validConfiguredOpenMatch.html_url
+                : ''
+        }
+      }
+    }
+
+    if (!matchedIssue) {
+      const exact =
+        (explicitMatchesBranch ? undefined : validConfiguredOpenMatch) ??
+        exactByTitle ??
+        validConfiguredOpenMatch
+
+      if (exact && typeof exact.number === 'number') {
+        matchedIssue = {
+          number: exact.number,
+          nodeId: typeof exact.node_id === 'string' ? exact.node_id : '',
+          title: typeof exact.title === 'string' ? exact.title.trim() : firstCommitTitle,
+          htmlUrl: typeof exact.html_url === 'string' ? exact.html_url : ''
+        }
       }
     }
   }
@@ -1850,10 +1004,15 @@ export async function runPushWorkflow(
       [
         '## Summary',
         '',
-        `Track implementation and delivery for branch \`${currentBranch}\` (\`${firstCommitTitle}\`).`
+        `Track implementation and delivery for branch \`${currentBranch}\` (\`${firstCommitTitle}\`).`,
+        '',
+        `<!-- eggy-existing-branch: ${currentBranch} -->`
       ].join('\n')
     )
     issueAutoCreated = true
+    if (matchedIssue?.htmlUrl) {
+      log(`Linked GitHub Issue #${matchedIssue.number}: ${matchedIssue.htmlUrl}`)
+    }
   } else if (!matchedIssue && !createIssue) {
     warnings.push(
       `No open GitHub Issue matched '${firstCommitTitle}' (--no-create-issue); Eggy '1 Issue = 1 PR' governance requires linking an open Issue before merging.`
@@ -1969,6 +1128,9 @@ export async function runPushWorkflow(
     prNodeId = typeof createPrRes.data.node_id === 'string' ? createPrRes.data.node_id : ''
     prHtmlUrl = typeof createPrRes.data.html_url === 'string' ? createPrRes.data.html_url : ''
     prIsDraft = Boolean(createPrRes.data.draft ?? true)
+    if (prHtmlUrl) {
+      log(`Opened Draft Pull Request #${prNumber}: ${prHtmlUrl}`)
+    }
   }
 
   // Assign Pull Request to the user who committed
@@ -1998,6 +1160,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -2029,23 +1192,29 @@ export async function runPushWorkflow(
     return `https://${auth.hostname || 'github.com'}`
   })()
 
-  async function fetchAllCheckRunsForSha(sha: string): Promise<
-    Array<{
+  async function fetchAllCheckRunsForSha(sha: string): Promise<{
+    runs: Array<{
+      id?: unknown
       name?: unknown
       status?: unknown
       conclusion?: unknown
       html_url?: unknown
       details_url?: unknown
+      check_suite?: { id?: unknown } | null
       app?: { slug?: unknown } | null
       output?: { title?: unknown; summary?: unknown } | null
     }>
-  > {
+    apiError: boolean
+    retryAfterMs: number
+  }> {
     const allRuns: Array<{
+      id?: unknown
       name?: unknown
       status?: unknown
       conclusion?: unknown
       html_url?: unknown
       details_url?: unknown
+      check_suite?: { id?: unknown } | null
       app?: { slug?: unknown } | null
       output?: { title?: unknown; summary?: unknown } | null
     }> = []
@@ -2055,32 +1224,185 @@ export async function runPushWorkflow(
       const res = await client.request<{
         total_count?: unknown
         check_runs?: Array<{
+          id?: unknown
           name?: unknown
           status?: unknown
           conclusion?: unknown
           html_url?: unknown
           details_url?: unknown
+          check_suite?: { id?: unknown } | null
           app?: { slug?: unknown } | null
           output?: { title?: unknown; summary?: unknown } | null
         }>
       }>(pagePath)
+      if (!res.ok) {
+        const isRateLimit =
+          res.status === 429 ||
+          (res.status === 403 &&
+            (res.headers?.['x-ratelimit-remaining'] === '0' ||
+              Boolean(res.headers?.['retry-after']) ||
+              /rate limit|secondary rate limit/i.test(res.errorMessage)))
+        if (res.status === 401 || (res.status === 403 && !isRateLimit)) {
+          throw new CliError(
+            `GitHub API access failed while reading check runs for PR #${prNumber} (HTTP ${res.status}: ${res.errorMessage}). Re-authenticate via 'gh auth login' or inspect ${prHtmlUrl}/checks.`
+          )
+        }
+        const retrySec = Number.parseInt(res.headers?.['retry-after'] || '', 10)
+        const retryAfterMs =
+          Number.isFinite(retrySec) && retrySec > 0 ? Math.min(retrySec * 1000, 60_000) : 10_000
+        return { runs: allRuns, apiError: res.status !== 404, retryAfterMs }
+      }
       const pageRuns = Array.isArray(res.data?.check_runs) ? res.data.check_runs : []
       allRuns.push(...pageRuns)
       if (pageRuns.length < 100) break
     }
-    return allRuns
+    const maxActiveIdByKey = new Map<string, number>()
+    for (const run of allRuns) {
+      const id = typeof run.id === 'number' ? run.id : -1
+      const name = typeof run.name === 'string' ? run.name.trim().toLowerCase() : ''
+      const slug = typeof run.app?.slug === 'string' ? run.app.slug.trim().toLowerCase() : ''
+      const conclusion =
+        typeof run.conclusion === 'string' ? run.conclusion.trim().toLowerCase() : ''
+      if (id >= 0 && name && conclusion !== 'cancelled') {
+        const key = `${slug}::${name}`
+        const prev = maxActiveIdByKey.get(key) ?? -1
+        if (id > prev) maxActiveIdByKey.set(key, id)
+      }
+    }
+    const filteredRuns = allRuns.filter((run) => {
+      const conclusion =
+        typeof run.conclusion === 'string' ? run.conclusion.trim().toLowerCase() : ''
+      if (conclusion !== 'cancelled') return true
+      const id = typeof run.id === 'number' ? run.id : -1
+      const name = typeof run.name === 'string' ? run.name.trim().toLowerCase() : ''
+      const slug = typeof run.app?.slug === 'string' ? run.app.slug.trim().toLowerCase() : ''
+      if (id < 0 || !name) return true
+      const activeId = maxActiveIdByKey.get(`${slug}::${name}`)
+      return activeId === undefined || activeId <= id
+    })
+    return { runs: filteredRuns, apiError: false, retryAfterMs: 0 }
+  }
+
+  async function inspectPullRequestLifecycle(): Promise<{
+    state: string
+    merged: boolean
+    mergedSha: string | null
+    mergeable: boolean | null
+    mergeableState: string
+  }> {
+    try {
+      const res = await client.request<{
+        state?: unknown
+        merged?: unknown
+        merge_commit_sha?: unknown
+        mergeable?: unknown
+        mergeable_state?: unknown
+      }>(`${repoPath}/pulls/${prNumber}`)
+      if (!res.ok || !res.data) {
+        if (res.status === 401) {
+          throw new CliError(
+            `GitHub API access failed while inspecting Pull Request #${prNumber} (HTTP ${res.status}: ${res.errorMessage}). Inspect ${prHtmlUrl}.`
+          )
+        }
+        return { state: 'open', merged: false, mergedSha: null, mergeable: null, mergeableState: 'unknown' }
+      }
+      return {
+        state: typeof res.data.state === 'string' ? res.data.state.toLowerCase() : 'open',
+        merged: res.data.merged === true,
+        mergedSha: typeof res.data.merge_commit_sha === 'string' ? res.data.merge_commit_sha : null,
+        mergeable: typeof res.data.mergeable === 'boolean' ? res.data.mergeable : null,
+        mergeableState:
+          typeof res.data.mergeable_state === 'string' ? res.data.mergeable_state.toLowerCase() : 'unknown'
+      }
+    } catch (err) {
+      if (err instanceof CliError) throw err
+      return { state: 'open', merged: false, mergedSha: null, mergeable: null, mergeableState: 'unknown' }
+    }
+  }
+
+  async function enrichCheckFailuresWithAnnotations(
+    failures: PushCheckFailure[]
+  ): Promise<PushCheckFailure[]> {
+    const targets = failures.filter((f) => typeof f.id === 'number' && f.id > 0).slice(0, 5)
+    if (targets.length === 0) return failures
+    await Promise.all(
+      targets.map(async (failure) => {
+        try {
+          const [annRes, jobRes] = await Promise.all([
+            client.request<
+              Array<{
+                path?: unknown
+                start_line?: unknown
+                annotation_level?: unknown
+                title?: unknown
+                message?: unknown
+              }>
+            >(`${repoPath}/check-runs/${failure.id}/annotations?per_page=10`),
+            failure.appSlug === 'github-actions'
+              ? client.request<{
+                  steps?: Array<{ name?: unknown; conclusion?: unknown; number?: unknown }>
+                }>(`${repoPath}/actions/jobs/${failure.id}`)
+              : Promise.resolve({ ok: false, status: 404, data: null, errorMessage: '', headers: {} })
+          ])
+          if (jobRes.ok && Array.isArray(jobRes.data?.steps)) {
+            const failedStep = jobRes.data.steps.find(
+              (s) =>
+                typeof s.conclusion === 'string' &&
+                ['failure', 'timed_out', 'cancelled'].includes(s.conclusion.toLowerCase()) &&
+                typeof s.name === 'string' &&
+                s.name.trim()
+            )
+            if (failedStep && typeof failedStep.name === 'string') {
+              const stepPrefix = `Failing step: '${failedStep.name.trim()}'`
+              failure.summary = failure.summary
+                ? `${stepPrefix} — ${failure.summary}`
+                : stepPrefix
+            }
+          }
+          if (!annRes.ok || !Array.isArray(annRes.data)) return
+          const parsed: PushCheckAnnotation[] = []
+          for (const item of annRes.data) {
+            const level = typeof item.annotation_level === 'string' ? item.annotation_level : 'failure'
+            if (level === 'notice') continue
+            const msg = cleanGitHubMarkdownForTerminal(item.message, 240)
+            const title = cleanGitHubMarkdownForTerminal(item.title, 120)
+            const path = typeof item.path === 'string' ? item.path.trim() : ''
+            if (!msg && !title) continue
+            parsed.push({
+              path: path || '(repository)',
+              ...(typeof item.start_line === 'number' && item.start_line > 0
+                ? { line: item.start_line }
+                : {}),
+              level,
+              ...(title ? { title } : {}),
+              message: msg
+            })
+            if (parsed.length >= 5) break
+          }
+          if (parsed.length > 0) {
+            failure.annotations = parsed
+          }
+        } catch {
+          // Best-effort annotation enrichment
+        }
+      })
+    )
+    return failures
   }
 
   // Helper to inspect Check Runs + legacy Commit Statuses on `headSha`
   async function inspectCommitChecks(includeCodeRabbit: boolean): Promise<{
     pending: string[]
+    waitingChecks: Array<{ name: string; detailsUrl: string }>
     failures: PushCheckFailure[]
     totalSeen: number
     seenLowerNames: Set<string>
     codeRabbitCheckDone: boolean
     codeRabbitCheckSeen: boolean
+    apiError: boolean
+    retryAfterMs: number
   }> {
-    const [allCheckRuns, statusRes] = await Promise.all([
+    const [checkRunsFetch, statusRes] = await Promise.all([
       fetchAllCheckRunsForSha(headSha),
       client.request<{
         state?: unknown
@@ -2092,29 +1414,69 @@ export async function runPushWorkflow(
         }>
       }>(`${repoPath}/commits/${encodeURIComponent(headSha)}/status`)
     ])
+    const statusRateLimited =
+      !statusRes.ok &&
+      (statusRes.status === 429 ||
+        (statusRes.status === 403 &&
+          (statusRes.headers?.['x-ratelimit-remaining'] === '0' ||
+            Boolean(statusRes.headers?.['retry-after']) ||
+            /rate limit|secondary rate limit/i.test(statusRes.errorMessage))))
+    if (
+      !statusRes.ok &&
+      (statusRes.status === 401 || (statusRes.status === 403 && !statusRateLimited))
+    ) {
+      throw new CliError(
+        `GitHub API access failed while reading commit statuses for PR #${prNumber} (HTTP ${statusRes.status}: ${statusRes.errorMessage}). Inspect ${prHtmlUrl}/checks.`
+      )
+    }
+
+    const statusTransientErr =
+      !statusRes.ok &&
+      (statusRes.status === 429 || statusRateLimited || statusRes.status >= 500 || statusRes.status === 0)
+    const apiError = checkRunsFetch.apiError || statusTransientErr
+    const retryAfterMs = Math.max(
+      checkRunsFetch.retryAfterMs,
+      statusTransientErr ? 10_000 : 0
+    )
 
     const latestByName = new Map<string, CheckRunSummary>()
-    for (const raw of allCheckRuns) {
+    for (const raw of checkRunsFetch.runs) {
       const name = typeof raw.name === 'string' ? raw.name.trim() : ''
       if (!name) continue
-      latestByName.set(name, {
+      const appSlug = typeof raw.app?.slug === 'string' ? raw.app.slug : ''
+      const suiteId =
+        typeof raw.check_suite?.id === 'number' || typeof raw.check_suite?.id === 'string'
+          ? String(raw.check_suite.id)
+          : ''
+      const compositeKey = `${appSlug}::${suiteId}::${name}`
+      const candidateId = typeof raw.id === 'number' ? raw.id : undefined
+      const existing = latestByName.get(compositeKey)
+      if (
+        existing?.id !== undefined &&
+        candidateId !== undefined &&
+        candidateId < existing.id
+      ) {
+        continue
+      }
+      const rawTitle = cleanGitHubMarkdownForTerminal(raw.output?.title, 180)
+      const rawSummary = cleanGitHubMarkdownForTerminal(raw.output?.summary, 240)
+      latestByName.set(compositeKey, {
+        id: candidateId,
         name,
         status: typeof raw.status === 'string' ? raw.status : 'queued',
         conclusion: typeof raw.conclusion === 'string' ? raw.conclusion : null,
-        appSlug: typeof raw.app?.slug === 'string' ? raw.app.slug : '',
+        appSlug,
         detailsUrl:
           (typeof raw.details_url === 'string' && raw.details_url) ||
           (typeof raw.html_url === 'string' && raw.html_url) ||
           '',
-        summary:
-          (typeof raw.output?.title === 'string' && raw.output.title) ||
-          (typeof raw.output?.summary === 'string' && raw.output.summary.slice(0, 240)) ||
-          ''
+        summary: rawTitle && rawSummary && rawTitle !== rawSummary ? `${rawTitle}: ${rawSummary}` : rawTitle || rawSummary
       })
     }
 
     const seenLowerNames = new Set<string>()
     const pending: string[] = []
+    const waitingChecks: Array<{ name: string; detailsUrl: string }> = []
     const failures: PushCheckFailure[] = []
     let codeRabbitCheckSeen = false
     let codeRabbitCheckDone = true
@@ -2133,11 +1495,18 @@ export async function runPushWorkflow(
       }
 
       if (check.status !== 'completed') {
+        const lowerStatus = check.status.toLowerCase()
+        if (lowerStatus === 'waiting' || lowerStatus === 'requested') {
+          waitingChecks.push({ name: check.name, detailsUrl: check.detailsUrl || `${prHtmlUrl}/checks` })
+        }
         pending.push(check.name)
       } else if (isFailingConclusion(check.conclusion)) {
         failures.push({
+          ...(check.id !== undefined ? { id: check.id } : {}),
           name: check.name,
           conclusion: check.conclusion ?? 'failure',
+          ...(check.appSlug ? { appSlug: check.appSlug } : {}),
+          category: classifyCheckFailureCategory(check),
           detailsUrl: check.detailsUrl || undefined,
           summary: check.summary || undefined
         })
@@ -2154,7 +1523,7 @@ export async function runPushWorkflow(
       latestStatusByCtx.set(ctx, {
         state: typeof st.state === 'string' ? st.state : 'pending',
         url: typeof st.target_url === 'string' ? st.target_url : '',
-        description: typeof st.description === 'string' ? st.description : ''
+        description: cleanGitHubMarkdownForTerminal(st.description, 240)
       })
     }
 
@@ -2172,6 +1541,7 @@ export async function runPushWorkflow(
         failures.push({
           name: ctx,
           conclusion: st.state,
+          category: classifyCheckFailureCategory({ name: ctx }),
           detailsUrl: st.url || undefined,
           summary: st.description || undefined
         })
@@ -2180,28 +1550,93 @@ export async function runPushWorkflow(
 
     return {
       pending,
+      waitingChecks,
       failures,
       totalSeen: latestByName.size + latestStatusByCtx.size,
       seenLowerNames,
       codeRabbitCheckDone,
-      codeRabbitCheckSeen
+      codeRabbitCheckSeen,
+      apiError,
+      retryAfterMs
     }
   }
 
-  async function waitForCiChecksGate(stageLabel: string): Promise<PushCheckFailure[] | null> {
+  async function waitForCiChecksGate(stageLabel: string): Promise<
+    | { outcome: 'passed' }
+    | { outcome: 'already-merged'; mergedSha: string | null }
+    | { outcome: 'failed'; failures: PushCheckFailure[] }
+  > {
+    const checksUrl = prHtmlUrl ? `${prHtmlUrl}/checks` : `${actionsWebOrigin}/${fullRepo}/actions`
     log(
-      `Waiting for CI${repoCfg.tester.provider === 'codecov' ? ' & Codecov' : ''} checks on ${stageLabel} PR #${prNumber} — watch live at ${actionsWebOrigin}/${fullRepo}/actions ...`
+      `Waiting for CI${repoCfg.tester.provider === 'codecov' ? ' & Codecov' : ''} checks on ${stageLabel} PR #${prNumber} — watch live at ${checksUrl} ...`
     )
     const waitStart = Date.now()
+    startWaitBudget()
+    let lastHeartbeatAt = waitStart
+    let lastPendingSig = ''
+    let pollCount = 0
     let emptyCheckPolls = 0
     let missingRequiredPolls = 0
+    let cancelledGracePolls = 0
+    let warnedWaitingEnv = false
     const maxEmptyCheckPolls = pollIntervalMs >= 1_000 ? 8 : 2
     const maxMissingRequiredPolls = pollIntervalMs >= 1_000 ? 12 : 2
+    const maxCancelledGracePolls = pollIntervalMs >= 1_000 ? 6 : 2
 
     while (true) {
-      const snap = await inspectCommitChecks(false)
+      pollCount += 1
+      const [snap, lifecycle] = await Promise.all([
+        inspectCommitChecks(false),
+        inspectPullRequestLifecycle()
+      ])
+      if (lifecycle.merged) {
+        log(`Pull Request #${prNumber} was already merged automatically into '${targetBaseBranch}'.`)
+        return { outcome: 'already-merged', mergedSha: lifecycle.mergedSha }
+      }
+      if (lifecycle.state === 'closed') {
+        throw new CliError(
+          `Pull Request #${prNumber} was closed before checks finished (${prHtmlUrl}).`
+        )
+      }
+      if (snap.apiError) {
+        const waitMs = Math.max(pollIntervalMs, snap.retryAfterMs)
+        const sec = Math.max(1, Math.round(waitMs / 1000))
+        log(`GitHub API rate-limited or transient error while polling checks on PR #${prNumber}; backing off ${sec}s...`)
+        if (Date.now() >= workflowDeadlineAt) {
+          throw new CliError(
+            `Timed out waiting for GitHub checks API on PR #${prNumber} (${checksUrl}). Re-run 'eggy push' shortly.`
+          )
+        }
+        await sleep(Math.min(waitMs, Math.max(25, workflowDeadlineAt - Date.now())))
+        continue
+      }
+
+      if (snap.waitingChecks.length > 0 && !warnedWaitingEnv) {
+        warnedWaitingEnv = true
+        for (const wc of snap.waitingChecks) {
+          warnings.push(
+            `Check '${wc.name}' is in 'waiting' status (manual deployment/environment approval may be required): ${wc.detailsUrl}`
+          )
+        }
+      }
+
       if (snap.failures.length > 0) {
-        return snap.failures
+        const onlyCancelled = snap.failures.every(
+          (f) => f.conclusion.toLowerCase() === 'cancelled'
+        )
+        if (onlyCancelled && cancelledGracePolls < maxCancelledGracePolls) {
+          cancelledGracePolls += 1
+          if (Date.now() >= workflowDeadlineAt) {
+            const enrichedFailures = await enrichCheckFailuresWithAnnotations(snap.failures)
+            return { outcome: 'failed', failures: enrichedFailures }
+          }
+          await sleep(pollIntervalMs)
+          continue
+        }
+        const enrichedFailures = await enrichCheckFailuresWithAnnotations(snap.failures)
+        return { outcome: 'failed', failures: enrichedFailures }
+      } else {
+        cancelledGracePolls = 0
       }
 
       const missingRequired = repoCfg.expectedRequiredChecks.filter(
@@ -2212,18 +1647,43 @@ export async function runPushWorkflow(
         if (missingRequired.length > 0 && missingRequiredPolls < maxMissingRequiredPolls) {
           missingRequiredPolls += 1
         } else if (snap.totalSeen > 0 || emptyCheckPolls >= maxEmptyCheckPolls) {
-          if (missingRequired.length > 0 && snap.totalSeen > 0) {
+          if (missingRequired.length > 0) {
+            if (repoCfg.expectedRequiredChecks.length > 0 && snap.totalSeen === 0) {
+              throw new CliError(
+                `Required check(s) [${missingRequired.join(', ')}] never registered on PR #${prNumber} (${checksUrl}). Verify GitHub Actions / required apps are enabled.`
+              )
+            }
             warnings.push(
               `Expected required check(s) [${missingRequired.join(', ')}] did not register on '${fullRepo}' within cold-start grace window; continuing.`
             )
           }
-          return null
+          return { outcome: 'passed' }
         } else {
           emptyCheckPolls += 1
         }
       }
 
-      if (Date.now() - waitStart >= waitTimeoutMs) {
+      const now = Date.now()
+      const pendingItems =
+        snap.pending.length > 0
+          ? snap.pending
+          : missingRequired.length > 0
+            ? missingRequired
+            : ['CI checks']
+      const pendingSig = [...pendingItems].sort().join(', ')
+      if (
+        (pollIntervalMs >= 1_000 && pendingSig !== lastPendingSig) ||
+        now - lastHeartbeatAt >= 30_000
+      ) {
+        const elapsedSec = Math.max(1, Math.round((now - waitStart) / 1000))
+        log(
+          `Still waiting for checks [${pendingSig}] on ${stageLabel} PR #${prNumber} (${elapsedSec}s elapsed)...`
+        )
+        lastHeartbeatAt = now
+      }
+      lastPendingSig = pendingSig
+
+      if (now >= workflowDeadlineAt) {
         const waitingFor =
           snap.pending.length > 0
             ? snap.pending.join(', ')
@@ -2231,16 +1691,16 @@ export async function runPushWorkflow(
               ? missingRequired.join(', ')
               : 'checks'
         throw new CliError(
-          `Timed out waiting for CI/Codecov checks on PR #${prNumber} (still pending: ${waitingFor}). Re-run 'eggy push' once checks finish.`
+          `Timed out waiting for CI${repoCfg.tester.provider === 'codecov' ? '/Codecov' : ''} checks on PR #${prNumber} (still pending: ${waitingFor}) — ${checksUrl}. Re-run 'eggy push' once checks finish.`
         )
       }
       await sleep(pollIntervalMs)
     }
   }
 
-  // Step 7 & 8: Wait for CI & Codecov tests while PR is still Draft
-  const draftCheckFailures = await waitForCiChecksGate('Draft')
-  if (draftCheckFailures) {
+  // Step 7 & 8: Wait for CI checks while PR is still Draft (or Open if re-pushed)
+  const draftCheckGate = await waitForCiChecksGate(prIsDraft ? 'Draft' : 'Open')
+  if (draftCheckGate.outcome === 'failed') {
     return {
       status: 'draft-checks-failed',
       repository: fullRepo,
@@ -2248,6 +1708,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -2261,7 +1722,7 @@ export async function runPushWorkflow(
         merged: false,
         mergedSha: null
       },
-      failedChecks: draftCheckFailures,
+      failedChecks: draftCheckGate.failures,
       reviewFindings: [],
       deletedLocalBranches: [],
       preservedLocalBranches: [],
@@ -2270,9 +1731,25 @@ export async function runPushWorkflow(
     }
   }
 
-  // Step 9: Mark Draft PR as "Ready for Review"
-  if (prIsDraft) {
-    log(`CI & Codecov checks passed! Marking Pull Request #${prNumber} as 'Ready for Review'...`)
+  // Step 9: Mark Draft PR as "Ready for Review" (unless already merged during Draft wait)
+  let mergedSha: string | null = null
+  let alreadyMerged = false
+  if (draftCheckGate.outcome === 'already-merged') {
+    alreadyMerged = true
+    mergedSha = draftCheckGate.mergedSha
+    prIsDraft = false
+  }
+
+  if (!alreadyMerged && prIsDraft) {
+    log(
+      `CI${repoCfg.tester.provider === 'codecov' ? ' & Codecov' : ''} checks passed! Marking Pull Request #${prNumber} as 'Ready for Review'...`
+    )
+    if (!prNodeId) {
+      const prInfoRes = await client.request<{ node_id?: unknown }>(`${repoPath}/pulls/${prNumber}`)
+      if (prInfoRes.ok && typeof prInfoRes.data?.node_id === 'string') {
+        prNodeId = prInfoRes.data.node_id
+      }
+    }
     if (prNodeId && client.graphql) {
       const readyRes = await client.graphql<{
         markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } }
@@ -2322,14 +1799,19 @@ export async function runPushWorkflow(
 
   async function inspectPullRequestReviewsAndThreads(): Promise<{
     codeRabbitResponded: boolean
+    codeRabbitSkippedReason: string | null
     changesRequested: boolean
     hasHumanApproval: boolean
+    hasMoreThreads: boolean
+    reviewDecision: string | null
+    apiError: boolean
     findings: PushReviewFinding[]
   }> {
     const [reviewsRes, commentsRes, threadsGql] = await Promise.all([
       fetchPaginatedArray<{
         state?: unknown
         body?: unknown
+        html_url?: unknown
         commit_id?: unknown
         author_association?: unknown
         user?: { login?: unknown; type?: unknown } | null
@@ -2343,7 +1825,9 @@ export async function runPushWorkflow(
         ? client.graphql<{
             repository?: {
               pullRequest?: {
+                reviewDecision?: string | null
                 reviewThreads?: {
+                  pageInfo?: { hasNextPage?: boolean }
                   nodes?: Array<{
                     isResolved?: boolean
                     isOutdated?: boolean
@@ -2352,6 +1836,7 @@ export async function runPushWorkflow(
                         body?: string
                         path?: string
                         line?: number | null
+                        url?: string
                         author?: { login?: string } | null
                       }>
                     }
@@ -2363,7 +1848,9 @@ export async function runPushWorkflow(
             `query($owner: String!, $name: String!, $pr: Int!) {
               repository(owner: $owner, name: $name) {
                 pullRequest(number: $pr) {
+                  reviewDecision
                   reviewThreads(first: 100) {
+                    pageInfo { hasNextPage }
                     nodes {
                       isResolved
                       isOutdated
@@ -2372,6 +1859,7 @@ export async function runPushWorkflow(
                           body
                           path
                           line
+                          url
                           author { login }
                         }
                       }
@@ -2385,16 +1873,46 @@ export async function runPushWorkflow(
         : Promise.resolve({ status: 200, ok: true, data: null, errorMessage: '' })
     ])
 
+    const isTransientFetchError = (res: { ok: boolean; status: number }): boolean =>
+      !res.ok && (res.status === 429 || res.status === 403 || res.status >= 500 || res.status === 0)
+    if (isTransientFetchError(reviewsRes) || isTransientFetchError(commentsRes)) {
+      return {
+        codeRabbitResponded: false,
+        codeRabbitSkippedReason: null,
+        changesRequested: false,
+        hasHumanApproval: false,
+        hasMoreThreads: false,
+        reviewDecision: null,
+        apiError: true,
+        findings: []
+      }
+    }
+
+    const threadsInspectOk = Boolean(
+      threadsGql?.ok && threadsGql?.data?.repository?.pullRequest
+    )
+    const reviewDecision =
+      typeof threadsGql.data?.repository?.pullRequest?.reviewDecision === 'string'
+        ? threadsGql.data.repository.pullRequest.reviewDecision
+        : null
+    const threadNodes = threadsGql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []
+    const hasMoreThreads = Boolean(
+      threadsGql.data?.repository?.pullRequest?.reviewThreads?.pageInfo?.hasNextPage
+    )
+    const hasUnresolvedThreads =
+      hasMoreThreads || threadNodes.some((t) => !t.isResolved && !t.isOutdated)
+
     const latestReviewStateByAuthor = new Map<
       string,
-      { state: string; body: string; isBot: boolean; authorAssociation: string }
+      { state: string; body: string; htmlUrl: string; isBot: boolean; authorAssociation: string; commitId: string }
     >()
     let codeRabbitReviewedHead = false
 
     for (const rev of reviewsRes.items) {
       const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
       const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
-      const body = typeof rev.body === 'string' ? rev.body.trim() : ''
+      const body = cleanGitHubMarkdownForTerminal(rev.body, 500)
+      const htmlUrl = typeof rev.html_url === 'string' ? rev.html_url.trim() : ''
       const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : ''
       const authorAssociation =
         typeof rev.author_association === 'string' ? rev.author_association.trim().toUpperCase() : ''
@@ -2404,12 +1922,26 @@ export async function runPushWorkflow(
         login.toLowerCase().endsWith('[bot]') ||
         (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
       if (!login || !state || state === 'PENDING') continue
-      if (state !== 'COMMENTED' || !latestReviewStateByAuthor.has(login)) {
+
+      const prev = latestReviewStateByAuthor.get(login)
+      const botSupersededOnHead =
+        threadsInspectOk &&
+        isAnyBot &&
+        prev?.state === 'CHANGES_REQUESTED' &&
+        prev.commitId !== headSha &&
+        commitId === headSha &&
+        state === 'COMMENTED' &&
+        !hasUnresolvedThreads &&
+        reviewDecision !== 'CHANGES_REQUESTED'
+
+      if (state !== 'COMMENTED' || !prev || botSupersededOnHead) {
         latestReviewStateByAuthor.set(login, {
           state,
           body,
+          htmlUrl,
           isBot: isAnyBot,
-          authorAssociation
+          authorAssociation,
+          commitId
         })
       }
       if (isCrBot && (!commitId || commitId === headSha)) {
@@ -2430,20 +1962,35 @@ export async function runPushWorkflow(
       }
     }
 
-    const codeRabbitCommented = allComments.some((c, idx) => {
-      if (triggerIdx >= 0 && idx <= triggerIdx) return false
+    const codeRabbitCommentsAfterTrigger = allComments.filter((c, idx) => {
+      // Without a trusted trigger for the current head, no CodeRabbit comment can be attributed to it
+      // (a previous head's "Review skipped" reply must not satisfy the current head's review gate).
+      if (triggerIdx < 0 || idx <= triggerIdx) return false
       return isVerifiedCodeRabbitBotUser(c.user)
     })
+    const codeRabbitCommented = codeRabbitCommentsAfterTrigger.length > 0
+    let codeRabbitSkippedReason: string | null = null
+    for (const c of codeRabbitCommentsAfterTrigger) {
+      const cleanedBody = cleanGitHubMarkdownForTerminal(c.body, 300)
+      if (/rate limit|review skipped|reviews are paused|configuration error|base branch/i.test(cleanedBody)) {
+        codeRabbitSkippedReason = cleanedBody
+        break
+      }
+    }
 
     const findings: PushReviewFinding[] = []
-    let changesRequested = false
+    let changesRequested = reviewDecision === 'CHANGES_REQUESTED'
     let humanApproved = false
 
     for (const [author, rev] of latestReviewStateByAuthor.entries()) {
       if (rev.state === 'CHANGES_REQUESTED') {
         changesRequested = true
         if (rev.body) {
-          findings.push({ author, body: rev.body.slice(0, 500) })
+          findings.push({
+            author,
+            body: rev.body,
+            ...(rev.htmlUrl ? { htmlUrl: rev.htmlUrl } : {})
+          })
         }
       } else if (
         rev.state === 'APPROVED' &&
@@ -2455,7 +2002,6 @@ export async function runPushWorkflow(
       }
     }
 
-    const threadNodes = threadsGql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []
     for (const thread of threadNodes) {
       if (thread.isResolved || thread.isOutdated) continue
       const firstComment = thread.comments?.nodes?.[0]
@@ -2464,30 +2010,75 @@ export async function runPushWorkflow(
         author: firstComment.author?.login || 'reviewer',
         path: firstComment.path,
         line: firstComment.line ?? null,
-        body: (firstComment.body || '').trim().slice(0, 500)
+        body: cleanGitHubMarkdownForTerminal(firstComment.body, 500),
+        ...(typeof firstComment.url === 'string' && firstComment.url
+          ? { htmlUrl: firstComment.url }
+          : {})
       })
     }
 
     return {
       codeRabbitResponded: codeRabbitReviewedHead || codeRabbitCommented,
+      codeRabbitSkippedReason,
       changesRequested,
       hasHumanApproval: humanApproved,
+      hasMoreThreads,
+      reviewDecision,
+      apiError: false,
       findings
     }
   }
 
   async function runCodeRabbitReviewGate(): Promise<
     | { outcome: 'passed' }
+    | { outcome: 'already-merged'; mergedSha: string | null }
     | { outcome: 'checks-failed'; failures: PushCheckFailure[]; findings: PushReviewFinding[] }
     | { outcome: 'changes-requested'; findings: PushReviewFinding[] }
   > {
+    startWaitBudget()
     if (repoCfg.reviewer.provider !== 'coderabbit') {
-      const snap = await inspectPullRequestReviewsAndThreads()
+      const postReadyCi = await waitForCiChecksGate('Open')
+      if (postReadyCi.outcome === 'already-merged') {
+        return { outcome: 'already-merged', mergedSha: postReadyCi.mergedSha }
+      }
+      if (postReadyCi.outcome === 'failed') {
+        return { outcome: 'checks-failed', failures: postReadyCi.failures, findings: [] }
+      }
+      let [snap, lifecycle] = await Promise.all([
+        inspectPullRequestReviewsAndThreads(),
+        inspectPullRequestLifecycle()
+      ])
+      for (let retry = 0; retry < 3 && snap.apiError && !lifecycle.merged; retry += 1) {
+        await sleep(3000)
+        ;[snap, lifecycle] = await Promise.all([
+          inspectPullRequestReviewsAndThreads(),
+          inspectPullRequestLifecycle()
+        ])
+      }
+      if (lifecycle.merged) {
+        return { outcome: 'already-merged', mergedSha: lifecycle.mergedSha }
+      }
+      if (snap.apiError) {
+        throw new CliError(
+          `GitHub API error while checking Pull Request #${prNumber} reviews (${prHtmlUrl}). Retry 'eggy push' shortly.`
+        )
+      }
       hasPeerHumanApproval = snap.hasHumanApproval
       if (snap.changesRequested || snap.findings.length > 0) {
         return { outcome: 'changes-requested', findings: snap.findings }
       }
       return { outcome: 'passed' }
+    }
+
+    const preReviewLifecycle = await inspectPullRequestLifecycle()
+    if (preReviewLifecycle.merged) {
+      log(`Pull Request #${prNumber} was already merged automatically into '${targetBaseBranch}'.`)
+      return { outcome: 'already-merged', mergedSha: preReviewLifecycle.mergedSha }
+    }
+    if (preReviewLifecycle.state === 'closed') {
+      throw new CliError(
+        `Pull Request #${prNumber} was closed before review completed (${prHtmlUrl}).`
+      )
     }
 
     const pushReviewMarker = `<!-- eggy-push-review:${headSha} -->`
@@ -2506,29 +2097,81 @@ export async function runPushWorkflow(
       )
     if (!alreadyRequestedForSha) {
       log(`Requesting CodeRabbit review on Pull Request #${prNumber}...`)
-      await client.request(`${repoPath}/issues/${prNumber}/comments`, {
+      const postTriggerRes = await client.request(`${repoPath}/issues/${prNumber}/comments`, {
         method: 'POST',
         body: {
           body: `@coderabbitai review\n${pushReviewMarker}`
         }
       })
+      if (!postTriggerRes.ok) {
+        warnings.push(
+          `Could not post CodeRabbit review trigger comment on PR #${prNumber} (HTTP ${postTriggerRes.status}: ${postTriggerRes.errorMessage}).`
+        )
+      }
+    } else {
+      log(`Waiting for existing CodeRabbit review on Pull Request #${prNumber}...`)
     }
 
     const reviewWaitStart = Date.now()
-    const maxReviewGracePolls = pollIntervalMs >= 1_000 ? 6 : 3
+    let lastReviewHeartbeatAt = reviewWaitStart
+    const maxReviewGracePolls = pollIntervalMs >= 1_000 ? 10 : 3
     let reviewPolls = 0
+    let doneWithoutCommentPolls = 0
     while (true) {
-      const [checkSnap, reviewSnap] = await Promise.all([
+      const [checkSnap, reviewSnap, lifecycle] = await Promise.all([
         inspectCommitChecks(true),
-        inspectPullRequestReviewsAndThreads()
+        inspectPullRequestReviewsAndThreads(),
+        inspectPullRequestLifecycle()
       ])
       hasPeerHumanApproval = reviewSnap.hasHumanApproval
 
+      if (lifecycle.merged) {
+        log(`Pull Request #${prNumber} was already merged automatically into '${targetBaseBranch}'.`)
+        return { outcome: 'already-merged', mergedSha: lifecycle.mergedSha }
+      }
+      if (lifecycle.state === 'closed') {
+        throw new CliError(
+          `Pull Request #${prNumber} was closed before review completed (${prHtmlUrl}).`
+        )
+      }
+      if (checkSnap.apiError || reviewSnap.apiError) {
+        const waitMs = Math.max(pollIntervalMs, checkSnap.retryAfterMs || 10_000)
+        const sec = Math.max(1, Math.round(waitMs / 1000))
+        log(`GitHub API rate-limited or transient error while polling PR #${prNumber} reviews; backing off ${sec}s...`)
+        if (Date.now() >= workflowDeadlineAt) {
+          throw new CliError(
+            `Timed out waiting for CodeRabbit review on Pull Request #${prNumber} (${prHtmlUrl}). Re-run 'eggy push' shortly.`
+          )
+        }
+        await sleep(Math.min(waitMs, Math.max(25, workflowDeadlineAt - Date.now())))
+        continue
+      }
+
       if (checkSnap.failures.length > 0) {
+        const enrichedFailures = await enrichCheckFailuresWithAnnotations(checkSnap.failures)
         return {
           outcome: 'checks-failed',
-          failures: checkSnap.failures,
+          failures: enrichedFailures,
           findings: reviewSnap.findings
+        }
+      }
+
+      if (reviewSnap.changesRequested) {
+        return { outcome: 'changes-requested', findings: reviewSnap.findings }
+      }
+
+      if (reviewSnap.codeRabbitSkippedReason) {
+        if (reviewSnap.findings.length > 0) {
+          return { outcome: 'changes-requested', findings: reviewSnap.findings }
+        }
+        const nonCrPending = checkSnap.pending.filter(
+          (name) => !name.toLowerCase().includes('coderabbit')
+        )
+        if (nonCrPending.length === 0) {
+          warnings.push(
+            `CodeRabbit did not complete a full review on PR #${prNumber}: ${reviewSnap.codeRabbitSkippedReason} (${prHtmlUrl})`
+          )
+          return { outcome: 'passed' }
         }
       }
 
@@ -2544,7 +2187,26 @@ export async function runPushWorkflow(
         return { outcome: 'passed' }
       }
 
-      reviewPolls += 1
+      if (
+        checkSnap.codeRabbitCheckSeen &&
+        checkSnap.codeRabbitCheckDone &&
+        !reviewSnap.codeRabbitResponded &&
+        checkSnap.pending.length === 0
+      ) {
+        doneWithoutCommentPolls += 1
+        if (doneWithoutCommentPolls >= 2) {
+          if (reviewSnap.changesRequested || reviewSnap.findings.length > 0) {
+            return { outcome: 'changes-requested', findings: reviewSnap.findings }
+          }
+          return { outcome: 'passed' }
+        }
+      } else {
+        doneWithoutCommentPolls = 0
+      }
+
+      if (checkSnap.pending.length === 0) {
+        reviewPolls += 1
+      }
       if (
         !checkSnap.codeRabbitCheckSeen &&
         !reviewSnap.codeRabbitResponded &&
@@ -2557,7 +2219,18 @@ export async function runPushWorkflow(
         return { outcome: 'passed' }
       }
 
-      if (Date.now() - reviewWaitStart >= waitTimeoutMs) {
+      const now = Date.now()
+      if (now - lastReviewHeartbeatAt >= 30_000) {
+        const elapsedSec = Math.max(1, Math.round((now - reviewWaitStart) / 1000))
+        const pendingSuffix =
+          checkSnap.pending.length > 0 ? ` [pending checks: ${checkSnap.pending.join(', ')}]` : ''
+        log(
+          `Still waiting for CodeRabbit review on Pull Request #${prNumber}${pendingSuffix} (${elapsedSec}s elapsed)...`
+        )
+        lastReviewHeartbeatAt = now
+      }
+
+      if (now >= workflowDeadlineAt) {
         throw new CliError(
           `Timed out waiting for CodeRabbit review on Pull Request #${prNumber}. Check ${prHtmlUrl} and re-run 'eggy push'.`
         )
@@ -2566,8 +2239,13 @@ export async function runPushWorkflow(
     }
   }
 
-  const initialReviewGate = await runCodeRabbitReviewGate()
-  if (initialReviewGate.outcome === 'checks-failed') {
+  const initialReviewGate = alreadyMerged
+    ? ({ outcome: 'already-merged', mergedSha } as const)
+    : await runCodeRabbitReviewGate()
+  if (initialReviewGate.outcome === 'already-merged') {
+    alreadyMerged = true
+    mergedSha = initialReviewGate.mergedSha
+  } else if (initialReviewGate.outcome === 'checks-failed') {
     return {
       status: 'draft-checks-failed',
       repository: fullRepo,
@@ -2575,6 +2253,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -2604,6 +2283,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -2627,7 +2307,7 @@ export async function runPushWorkflow(
   }
 
   // Step 12: If `--ready-only`, stop cleanly once Ready for Review + Codecov/CI + CodeRabbit checks are green (ideal for Organization human peer review)
-  if (options.readyOnly) {
+  if (!alreadyMerged && options.readyOnly) {
     return {
       status: 'ready-for-review',
       repository: fullRepo,
@@ -2635,6 +2315,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -2658,8 +2339,7 @@ export async function runPushWorkflow(
   }
 
   // Re-verify remote `<targetBaseBranch>` lock, then Auto-Squash Merge PR into `<targetBaseBranch>` (with 1x auto-sync retry on non-conflicting base drift & graceful Org peer-review handoff!)
-  let mergedSha: string | null = null
-  for (let mergeAttempt = 0; mergeAttempt < 2; mergeAttempt += 1) {
+  for (let mergeAttempt = 0; !alreadyMerged && mergeAttempt < 2; mergeAttempt += 1) {
     await assertRemoteTargetBranchUnlocked(prNumber, 'ready-or-merge')
     log(
       `All checks and reviews passed! Squash-merging Pull Request #${prNumber} into '${targetBaseBranch}'...`
@@ -2684,10 +2364,13 @@ export async function runPushWorkflow(
       break
     }
 
-    // Concurrent auto-merge recovery: if Eggy GitHub App webhook squash-merged PR #prNumber milliseconds ago
-    const prStateRes = await client.request<{ merged?: unknown; merge_commit_sha?: unknown }>(
-      `${repoPath}/pulls/${prNumber}`
-    )
+    // Concurrent auto-merge recovery or async mergeable calculation
+    const prStateRes = await client.request<{
+      merged?: unknown
+      merge_commit_sha?: unknown
+      mergeable?: unknown
+      mergeable_state?: unknown
+    }>(`${repoPath}/pulls/${prNumber}`)
     if (prStateRes.ok && prStateRes.data?.merged === true) {
       mergedSha =
         typeof prStateRes.data.merge_commit_sha === 'string'
@@ -2696,14 +2379,54 @@ export async function runPushWorkflow(
       break
     }
 
-    // Organization peer-review handoff: when ruleset requires >= 1 human review approval and none exists yet, exit 0 cleanly as `ready-for-review`!
+    let mergeableState =
+      typeof prStateRes.data?.mergeable_state === 'string'
+        ? prStateRes.data.mergeable_state.toLowerCase()
+        : 'unknown'
+    let mergeableFlag =
+      typeof prStateRes.data?.mergeable === 'boolean' ? prStateRes.data.mergeable : null
+
+    if (mergeAttempt === 0 && mergeRes.status === 405 && (mergeableFlag === null || mergeableState === 'unknown')) {
+      log(`Waiting for GitHub to finish computing mergeability on Pull Request #${prNumber}...`)
+      const maxMergeablePolls = pollIntervalMs >= 1_000 ? 4 : 2
+      for (let mp = 0; mp < maxMergeablePolls; mp += 1) {
+        await sleep(Math.min(pollIntervalMs, 3_000))
+        const recheck = await client.request<{
+          merged?: unknown
+          merge_commit_sha?: unknown
+          mergeable?: unknown
+          mergeable_state?: unknown
+        }>(`${repoPath}/pulls/${prNumber}`)
+        if (recheck.ok && recheck.data?.merged === true) {
+          mergedSha =
+            typeof recheck.data.merge_commit_sha === 'string' ? recheck.data.merge_commit_sha : null
+          break
+        }
+        if (typeof recheck.data?.mergeable === 'boolean') {
+          mergeableFlag = recheck.data.mergeable
+          mergeableState =
+            typeof recheck.data.mergeable_state === 'string'
+              ? recheck.data.mergeable_state.toLowerCase()
+              : 'unknown'
+          break
+        }
+      }
+      if (mergedSha !== null) break
+      if (mergeableFlag === true && mergeableState === 'clean') {
+        continue
+      }
+    }
+
+    // Organization peer-review handoff: ONLY when PR is NOT dirty/conflicted and requires human review approval!
     const requiresPeerApproval =
-      /approving review|review is required|at least \d+ approving|required review/i.test(
+      mergeableState !== 'dirty' &&
+      (/approving review|review is required|at least \d+ approving|required review/i.test(
         mergeRes.errorMessage
       ) ||
-      (repoCfg.accountType === 'organization' &&
-        (mergeRes.status === 405 || mergeRes.status === 422) &&
-        (!hasPeerHumanApproval || /review/i.test(mergeRes.errorMessage)))
+        (repoCfg.accountType === 'organization' &&
+          (mergeRes.status === 405 || mergeRes.status === 422) &&
+          !hasPeerHumanApproval &&
+          mergeableState !== 'dirty'))
 
     // Before concluding peer-approval handoff or failure on 405/409, check if `origin/<targetBaseBranch>` advanced cleanly while CI/CodeRabbit ran!
     if (mergeAttempt === 0 && (mergeRes.status === 405 || mergeRes.status === 409)) {
@@ -2711,7 +2434,8 @@ export async function runPushWorkflow(
       try {
         exec('git', [...credArgs, 'fetch', '--prune', 'origin'], {
           cwd: repoRoot,
-          env: gitNetEnv
+          env: gitNetEnv,
+          timeoutMs: gitNetworkTimeoutMs
         })
         newlyBehind = countCommitsBehindBase()
       } catch {
@@ -2749,7 +2473,8 @@ export async function runPushWorkflow(
         headSha = exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv }).trim()
         exec('git', [...credArgs, 'push', '--set-upstream', 'origin', currentBranch], {
           cwd: repoRoot,
-          env: gitNetEnv
+          env: gitNetEnv,
+          timeoutMs: gitNetworkTimeoutMs
         })
         // Refresh `commits:` list in PR description so merged squash message & GitHub PR reflect the synced HEAD
         try {
@@ -2795,8 +2520,12 @@ export async function runPushWorkflow(
         } catch {
           // Best-effort PR body refresh
         }
-        const retryCiFailures = await waitForCiChecksGate('Re-synced')
-        if (retryCiFailures) {
+        const retryCiGate = await waitForCiChecksGate('Re-synced')
+        if (retryCiGate.outcome === 'already-merged') {
+          mergedSha = retryCiGate.mergedSha
+          break
+        }
+        if (retryCiGate.outcome === 'failed') {
           return {
             status: 'draft-checks-failed',
             repository: fullRepo,
@@ -2804,6 +2533,7 @@ export async function runPushWorkflow(
             devBranch: targetBaseBranch,
             commitCreated,
             commitTitle: branchCommitTitle,
+            commitDescription: branchCommitDescription,
             firstCommitTitle,
             headSha,
             issue: matchedIssue,
@@ -2817,7 +2547,7 @@ export async function runPushWorkflow(
               merged: false,
               mergedSha: null
             },
-            failedChecks: retryCiFailures,
+            failedChecks: retryCiGate.failures,
             reviewFindings: [],
             deletedLocalBranches: [],
             preservedLocalBranches: [],
@@ -2826,6 +2556,10 @@ export async function runPushWorkflow(
           }
         }
         const retryReviewGate = await runCodeRabbitReviewGate()
+        if (retryReviewGate.outcome === 'already-merged') {
+          mergedSha = retryReviewGate.mergedSha
+          break
+        }
         if (retryReviewGate.outcome === 'checks-failed') {
           return {
             status: 'draft-checks-failed',
@@ -2834,6 +2568,7 @@ export async function runPushWorkflow(
             devBranch: targetBaseBranch,
             commitCreated,
             commitTitle: branchCommitTitle,
+            commitDescription: branchCommitDescription,
             firstCommitTitle,
             headSha,
             issue: matchedIssue,
@@ -2863,6 +2598,7 @@ export async function runPushWorkflow(
             devBranch: targetBaseBranch,
             commitCreated,
             commitTitle: branchCommitTitle,
+            commitDescription: branchCommitDescription,
             firstCommitTitle,
             headSha,
             issue: matchedIssue,
@@ -2899,6 +2635,7 @@ export async function runPushWorkflow(
         devBranch: targetBaseBranch,
         commitCreated,
         commitTitle: branchCommitTitle,
+        commitDescription: branchCommitDescription,
         firstCommitTitle,
         headSha,
         issue: matchedIssue,
@@ -2925,12 +2662,16 @@ export async function runPushWorkflow(
     const sigHint = /signature|verified/i.test(mergeRes.errorMessage)
       ? ' Ensure your primary email is verified in GitHub Settings -> Emails so GitHub signs the squash commit as Verified.'
       : ''
+    const dirtyHint =
+      mergeableState === 'dirty'
+        ? ` Pull Request has merge conflicts against '${targetBaseBranch}' — resolve them locally and run 'eggy push' again.`
+        : ''
     const driftHint =
-      !sigHint && (mergeRes.status === 405 || mergeRes.status === 409)
-        ? ` Base branch '${targetBaseBranch}' may have advanced or conflicted on GitHub — run 'eggy push' again to sync latest 'origin/${targetBaseBranch}' locally.`
+      !sigHint && !dirtyHint && (mergeRes.status === 405 || mergeRes.status === 409)
+        ? ` Base branch '${targetBaseBranch}' may have advanced or branch ruleset checks/approvals may be blocking — inspect ${prHtmlUrl}.`
         : ''
     throw new CliError(
-      `Failed to squash-merge Pull Request #${prNumber} into '${targetBaseBranch}' (${mergeRes.errorMessage}).${sigHint}${driftHint}`
+      `Failed to squash-merge Pull Request #${prNumber} into '${targetBaseBranch}' (${mergeRes.errorMessage}) — ${prHtmlUrl}.${sigHint}${dirtyHint}${driftHint}`
     )
   }
 
@@ -2955,17 +2696,97 @@ export async function runPushWorkflow(
       `Remote branch '${currentBranch}' could not be deleted via API (${delRemoteRes.errorMessage}).`
     )
   }
-  // Ensure bare/local test remotes also reflect the remote branch deletion if API mock didn't mutate bare repo directly
-  try {
-    exec('git', [...credArgs, 'push', 'origin', '--delete', currentBranch], {
-      cwd: repoRoot,
-      env: gitNetEnv
-    })
-  } catch {
-    // Expected 99% of the time on GitHub where REST DELETE above already removed the ref
+  const isRemoteNetworkUrl = /^https?:\/\/|^ssh:\/\/|@/i.test(committed.safeOriginUrl)
+  if (!isRemoteNetworkUrl || (!delRemoteRes.ok && delRemoteRes.status !== 404)) {
+    try {
+      exec('git', [...credArgs, 'push', 'origin', '--delete', '--', currentBranch], {
+        cwd: repoRoot,
+        env: gitNetEnv,
+        timeoutMs: gitNetworkTimeoutMs
+      })
+    } catch {
+      // Expected on GitHub where REST DELETE above already removed the ref
+    }
   }
 
-  // Step 13: Local workspace sync (`checkout dev`, `fetch --all --prune`, safe stale-branch cleanup, `pull origin dev`)
+  // Clean up any empty orphan `<branch>-<issueNumber>` or issue-comment-linked branch created by remote issue webhooks
+  if (matchedIssue && matchedIssue.number >= 1) {
+    const orphanCandidates = new Set<string>([`${currentBranch}-${matchedIssue.number}`])
+    const TRUSTED_ISSUE_BRANCH_MARKER_BOTS = new Set([
+      'eggysh[bot]',
+      'eggysh-dev[bot]',
+      'eggysh-stg[bot]',
+      'eggysh-hot[bot]',
+      'eggysh-local[bot]',
+      'github-actions[bot]'
+    ])
+    try {
+      const issueCommentsRes = await client.request<
+        Array<{ body?: unknown; user?: { login?: unknown; type?: unknown } }>
+      >(`${repoPath}/issues/${matchedIssue.number}/comments?per_page=30`)
+      if (issueCommentsRes.ok && Array.isArray(issueCommentsRes.data)) {
+        for (const comment of issueCommentsRes.data) {
+          const authorType = String(comment?.user?.type ?? '').trim()
+          const authorLogin = String(comment?.user?.login ?? '')
+            .trim()
+            .toLowerCase()
+          if (authorType !== 'Bot' || !TRUSTED_ISSUE_BRANCH_MARKER_BOTS.has(authorLogin)) {
+            continue
+          }
+          const m = /<!--\s*eggy-(?:gitops|app):issue-branch:([^\s>]+)\s*-->/.exec(
+            String(comment?.body ?? '')
+          )
+          const cand = m?.[1]?.trim() || ''
+          if (cand && cand !== currentBranch) {
+            orphanCandidates.add(cand)
+          }
+        }
+      }
+    } catch {
+      // Best-effort comment scan for orphan branches
+    }
+
+    for (const orphanBranch of orphanCandidates) {
+      if (
+        !orphanBranch ||
+        orphanBranch === currentBranch ||
+        protectedBranches.has(orphanBranch) ||
+        orphanBranch.startsWith(`${releaseStem}/`) ||
+        (repoCfg.hotfixBranch && orphanBranch.startsWith(`${repoCfg.hotfixBranch}/`)) ||
+        orphanBranch === repoCfg.dependabotPoolBranch
+      ) {
+        continue
+      }
+      try {
+        const orphanRefRes = await client.request<{ object?: { sha?: unknown } }>(
+          `${repoPath}/git/ref/heads/${encodeRefPath(orphanBranch)}`
+        )
+        const orphanSha = orphanRefRes.ok ? orphanRefRes.data?.object?.sha : undefined
+        if (typeof orphanSha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(orphanSha)) {
+          const cmpRes = await client.request<{ ahead_by?: unknown }>(
+            `${repoPath}/compare/${encodeURIComponent(targetBaseBranch)}...${encodeURIComponent(orphanSha)}`
+          )
+          if (cmpRes.ok && cmpRes.data?.ahead_by === 0) {
+            exec(
+              'git',
+              [
+                ...credArgs,
+                'push',
+                `--force-with-lease=refs/heads/${orphanBranch}:${orphanSha}`,
+                'origin',
+                `:refs/heads/${orphanBranch}`
+              ],
+              { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+            )
+          }
+        }
+      } catch {
+        // Best-effort non-fatal orphan branch cleanup (a failed lease leaves the branch intact)
+      }
+    }
+  }
+
+  // Step 13: Local workspace sync (`checkout <devBranch>`, `fetch --all --prune`, keep ONLY `<mainBranch>` & `<devBranch>` locally!)
   const deletedLocalBranches: string[] = []
   const preservedLocalBranches: Array<{ branch: string; reason: string }> = []
 
@@ -2973,7 +2794,7 @@ export async function runPushWorkflow(
     exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: gitLocalEnv }).trim().length > 0
   if (dirtyAfterMerge) {
     warnings.push(
-      `Local working tree gained uncommitted changes while waiting for PR #${prNumber}; skipped automatic checkout to '${targetBaseBranch}' to protect your files.`
+      `Local working tree gained uncommitted changes while waiting for PR #${prNumber}; skipped automatic checkout to '${repoCfg.devBranch}' to protect your files.`
     )
     return {
       status: 'merged',
@@ -2982,6 +2803,7 @@ export async function runPushWorkflow(
       devBranch: targetBaseBranch,
       commitCreated,
       commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
       firstCommitTitle,
       headSha,
       issue: matchedIssue,
@@ -3005,36 +2827,173 @@ export async function runPushWorkflow(
     }
   }
 
+  let postMergeCheckoutBranch = repoCfg.devBranch
   log(
-    `Fetching latest refs, switching local repository to '${targetBaseBranch}', pulling latest 'origin/${targetBaseBranch}', and pruning merged branches...`
+    `Fetching latest refs, returning local workspace to '${postMergeCheckoutBranch}', and pruning merged & ephemeral local branches...`
   )
-  exec('git', [...credArgs, 'fetch', '--all', '--prune'], { cwd: repoRoot, env: gitNetEnv })
-
-  let hasLocalBaseBranch = false
+  let activeBranchOnSyncFailure = currentBranch
   try {
-    exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${targetBaseBranch}`], {
+    exec('git', [...credArgs, 'fetch', '--all', '--prune'], {
       cwd: repoRoot,
-      env: gitLocalEnv
+      env: gitNetEnv,
+      timeoutMs: gitNetworkTimeoutMs
     })
-    hasLocalBaseBranch = true
-  } catch {
-    hasLocalBaseBranch = false
-  }
 
-  if (hasLocalBaseBranch) {
-    exec('git', ['checkout', targetBaseBranch], { cwd: repoRoot, env: gitLocalEnv })
-  } else {
-    exec('git', ['checkout', '-b', targetBaseBranch, '--track', `origin/${targetBaseBranch}`], {
-      cwd: repoRoot,
-      env: gitLocalEnv
-    })
-  }
+    const hasRemoteRef = (name: string): boolean => {
+      try {
+        exec('git', ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${name}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        return true
+      } catch {
+        return false
+      }
+    }
+    const hasLocalRef = (name: string): boolean => {
+      try {
+        exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${name}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        return true
+      } catch {
+        return false
+      }
+    }
 
-  // Pull `origin/<targetBaseBranch>` (--ff-only) FIRST before deleting `<currentBranch>` so zero work can be lost if pull fails!
-  exec('git', [...credArgs, 'pull', '--ff-only', 'origin', targetBaseBranch], {
-    cwd: repoRoot,
-    env: gitNetEnv
-  })
+    if (hasRemoteRef(repoCfg.devBranch) || hasLocalRef(repoCfg.devBranch)) {
+      postMergeCheckoutBranch = repoCfg.devBranch
+    } else if (hasRemoteRef(repoCfg.mainBranch) || hasLocalRef(repoCfg.mainBranch)) {
+      postMergeCheckoutBranch = repoCfg.mainBranch
+    } else {
+      postMergeCheckoutBranch = targetBaseBranch
+    }
+
+    if (hasLocalRef(postMergeCheckoutBranch)) {
+      exec('git', ['checkout', postMergeCheckoutBranch, '--'], { cwd: repoRoot, env: gitLocalEnv })
+    } else {
+      exec(
+        'git',
+        [
+          'checkout',
+          '-b',
+          postMergeCheckoutBranch,
+          '--track',
+          `origin/${postMergeCheckoutBranch}`
+        ],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+    }
+    activeBranchOnSyncFailure = postMergeCheckoutBranch
+
+    // Pull `origin/<postMergeCheckoutBranch>` (--ff-only) FIRST before deleting `<currentBranch>` so zero work can be lost!
+    if (hasRemoteRef(postMergeCheckoutBranch)) {
+      try {
+        exec('git', [...credArgs, 'pull', '--ff-only', 'origin', postMergeCheckoutBranch], {
+          cwd: repoRoot,
+          env: gitNetEnv,
+          timeoutMs: gitNetworkTimeoutMs
+        })
+      } catch (pullErr) {
+        // Align linearly replayed standing branch when zero local merge commits and zero unpushed patches exist
+        const localMerges = exec(
+          'git',
+          ['rev-list', '--merges', `origin/${postMergeCheckoutBranch}..${postMergeCheckoutBranch}`],
+          { cwd: repoRoot, env: gitLocalEnv }
+        ).trim()
+        let resetAligned = false
+        if (localMerges.length === 0) {
+          const cherryOut = exec(
+            'git',
+            ['cherry', `origin/${postMergeCheckoutBranch}`, postMergeCheckoutBranch],
+            { cwd: repoRoot, env: gitLocalEnv }
+          )
+          const hasUnpushed = cherryOut.split(/\r?\n/).some((line) => line.trim().startsWith('+'))
+          if (!hasUnpushed) {
+            exec('git', ['reset', '--hard', `origin/${postMergeCheckoutBranch}`], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            })
+            resetAligned = true
+          }
+        }
+        if (!resetAligned) {
+          throw pullErr
+        }
+      }
+    }
+
+    // Keep the sibling standing branch (`main` / `dev`) cleanly synced with `origin` too
+    for (const standingBranch of [repoCfg.mainBranch, repoCfg.devBranch]) {
+      if (standingBranch === postMergeCheckoutBranch) continue
+      if (!hasRemoteRef(standingBranch)) continue
+      try {
+        const remoteSha = exec('git', ['rev-parse', `refs/remotes/origin/${standingBranch}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        }).trim()
+        if (!hasLocalRef(standingBranch)) {
+          exec('git', ['branch', '--track', standingBranch, `origin/${standingBranch}`], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+        } else {
+          let safeToFastForward = false
+          try {
+            exec('git', ['merge-base', '--is-ancestor', standingBranch, remoteSha], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            })
+            safeToFastForward = true
+          } catch {
+            safeToFastForward = false
+          }
+          if (safeToFastForward) {
+            exec('git', ['branch', '-f', standingBranch, remoteSha], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            })
+          }
+        }
+      } catch {
+        // Non-fatal sibling standing branch sync
+      }
+    }
+  } catch (syncErr) {
+    warnings.push(
+      `PR #${prNumber} was squash-merged into '${targetBaseBranch}', but local post-merge checkout/pull could not complete (${formatGitExecError(syncErr)}). Run 'git fetch --prune origin' to sync manually.`
+    )
+    return {
+      status: 'merged',
+      repository: fullRepo,
+      featureBranch: currentBranch,
+      devBranch: targetBaseBranch,
+      commitCreated,
+      commitTitle: branchCommitTitle,
+      commitDescription: branchCommitDescription,
+      firstCommitTitle,
+      headSha,
+      issue: matchedIssue,
+      issueAutoCreated,
+      pullRequest: {
+        number: prNumber,
+        nodeId: prNodeId,
+        title: prTitle,
+        htmlUrl: prHtmlUrl,
+        draft: false,
+        merged: true,
+        mergedSha
+      },
+      failedChecks: [],
+      reviewFindings: [],
+      deletedLocalBranches,
+      preservedLocalBranches,
+      checkedOutBranch: activeBranchOnSyncFailure,
+      warnings,
+      actor: identity
+    }
+  }
 
   const localRefsRaw = exec(
     'git',
@@ -3051,22 +3010,45 @@ export async function runPushWorkflow(
       .filter(Boolean)
   )
 
+  const standingLocalBranches = new Set(
+    [repoCfg.mainBranch, repoCfg.devBranch, postMergeCheckoutBranch].filter(Boolean)
+  )
+  const isEphemeralStagingOrPoolBranch = (name: string): boolean => {
+    if (
+      name === releaseStem ||
+      name.startsWith(`${releaseStem}/`) ||
+      name.startsWith('release/v') ||
+      name === 'chore/dependabot' ||
+      (repoCfg.dependabotPoolBranch && name === repoCfg.dependabotPoolBranch)
+    ) {
+      return true
+    }
+    if (
+      repoCfg.hotfixBranch &&
+      (name === repoCfg.hotfixBranch || name.startsWith(`${repoCfg.hotfixBranch}/`))
+    ) {
+      return true
+    }
+    return false
+  }
+
   for (const rawLine of localRefsRaw.split(/\r?\n/)) {
     const trimmed = rawLine.trim()
     if (!trimmed) continue
     const [branchName = '', branchSha = '', upstreamShort = '', upstreamTrack = ''] =
       trimmed.split('|')
-    if (!branchName || protectedBranches.has(branchName)) continue
+    if (!branchName || standingLocalBranches.has(branchName)) continue
 
     const remoteExists = remoteRefsSet.has(`origin/${branchName}`)
     const hasOriginUpstream = upstreamShort.startsWith('origin/')
     const upstreamGone =
       hasOriginUpstream && (upstreamTrack.includes('gone') || !remoteExists)
+    const isEphemeralLocal = isEphemeralStagingOrPoolBranch(branchName)
 
     if (branchName === currentBranch) {
       if (branchSha === headSha) {
         try {
-          exec('git', ['branch', '-D', branchName], { cwd: repoRoot, env: gitLocalEnv })
+          exec('git', ['branch', '-D', '--', branchName], { cwd: repoRoot, env: gitLocalEnv })
           deletedLocalBranches.push(branchName)
         } catch (err) {
           const reason = formatGitExecError(err)
@@ -3081,23 +3063,53 @@ export async function runPushWorkflow(
       continue
     }
 
-    // Only prune other local branches that previously tracked an `origin/*` branch whose remote ref was deleted (`upstreamGone`).
-    // Never touch brand-new unpushed local branches (`upstreamShort === ''`)!
-    if (upstreamGone) {
-      let ancestorOfRemoteBase = false
-      try {
-        exec('git', ['merge-base', '--is-ancestor', branchName, `origin/${targetBaseBranch}`], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
-        ancestorOfRemoteBase = true
-      } catch {
-        ancestorOfRemoteBase = false
+    // Prune local ephemeral staging/pool branches (`release/v*`, `hotfix/v*`, `chore/dependabot`) AND any local branch whose remote ref was deleted (`upstreamGone`),
+    // while strictly preserving any local branch with unpushed/unmerged local commits (Zero Data Loss).
+    if (upstreamGone || isEphemeralLocal) {
+      const comparisonBases = [
+        ...(remoteExists ? [`origin/${branchName}`] : []),
+        ...(remoteRefsSet.has(`origin/${targetBaseBranch}`) ? [`origin/${targetBaseBranch}`] : []),
+        ...(remoteRefsSet.has(`origin/${repoCfg.devBranch}`) ? [`origin/${repoCfg.devBranch}`] : []),
+        ...(remoteRefsSet.has(`origin/${repoCfg.mainBranch}`) ? [`origin/${repoCfg.mainBranch}`] : [])
+      ]
+
+      let safelyApplied = false
+      for (const cmpBase of comparisonBases) {
+        try {
+          exec('git', ['merge-base', '--is-ancestor', branchName, cmpBase], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+          safelyApplied = true
+          break
+        } catch {
+          try {
+            const localMerges = exec('git', ['rev-list', '--merges', `${cmpBase}..${branchName}`], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            }).trim()
+            if (localMerges.length === 0) {
+              const cherryOut = exec('git', ['cherry', cmpBase, branchName], {
+                cwd: repoRoot,
+                env: gitLocalEnv
+              }).trim()
+              const hasUnappliedCommit = cherryOut
+                .split(/\r?\n/)
+                .some((line) => line.trim().startsWith('+ '))
+              if (!hasUnappliedCommit) {
+                safelyApplied = true
+                break
+              }
+            }
+          } catch {
+            // Try next base
+          }
+        }
       }
 
-      if (ancestorOfRemoteBase) {
+      if (safelyApplied) {
         try {
-          exec('git', ['branch', '-D', branchName], { cwd: repoRoot, env: gitLocalEnv })
+          exec('git', ['branch', '-D', '--', branchName], { cwd: repoRoot, env: gitLocalEnv })
           deletedLocalBranches.push(branchName)
           continue
         } catch (err) {
@@ -3109,30 +3121,142 @@ export async function runPushWorkflow(
       }
 
       try {
-        exec('git', ['branch', '-d', branchName], { cwd: repoRoot, env: gitLocalEnv })
+        exec('git', ['branch', '-d', '--', branchName], { cwd: repoRoot, env: gitLocalEnv })
         deletedLocalBranches.push(branchName)
       } catch {
         const reason =
-          'Remote branch was deleted, but local branch has unmerged commits; preserved to prevent data loss.'
+          'Remote branch was deleted or ephemeral, but local branch has unmerged commits; preserved to prevent data loss.'
         preservedLocalBranches.push({ branch: branchName, reason })
         warnings.push(`Preserved local branch '${branchName}': ${reason}`)
       }
     }
   }
 
-  let checkedOutBranch = targetBaseBranch
+  let checkedOutBranch = postMergeCheckoutBranch
   if (validatedNextBranch) {
     try {
-      exec('git', ['checkout', '-b', validatedNextBranch, targetBaseBranch], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
+      const nextIssueTitle = deriveCommitTitleFromBranch(validatedNextBranch)
+      let nextIssue: CreatedIssue | null = null
+      try {
+        const openNextIssues = await listOpenRepositoryIssues(client, repoPath)
+        if (openNextIssues.ok) {
+          const found = openNextIssues.items.find(
+            (it) =>
+              typeof it.number === 'number' &&
+              typeof it.title === 'string' &&
+              it.title.trim() === nextIssueTitle
+          )
+          if (found && typeof found.number === 'number') {
+            nextIssue = {
+              number: found.number,
+              nodeId: typeof found.node_id === 'string' ? found.node_id : '',
+              title: typeof found.title === 'string' ? found.title.trim() : nextIssueTitle,
+              htmlUrl: typeof found.html_url === 'string' ? found.html_url : ''
+            }
+          }
+        }
+        if (!nextIssue) {
+          nextIssue = await client.createIssue!(
+            owner,
+            repo,
+            nextIssueTitle,
+            `Track implementation and delivery for branch \`${validatedNextBranch}\` (\`${nextIssueTitle}\`).`
+          )
+        }
+        if (nextIssue && nextIssue.number >= 1) {
+          await client
+            .request(`${repoPath}/issues/${nextIssue.number}/assignees`, {
+              method: 'POST',
+              body: { assignees: [identity.login] }
+            })
+            .catch(() => undefined)
+        }
+      } catch {
+        // Non-fatal if remote Issue API is restricted
+      }
+
+      let remoteNextCreated = false
+      try {
+        const remoteBaseSha =
+          mergedSha ||
+          exec('git', ['rev-parse', `refs/remotes/origin/${targetBaseBranch}`], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          }).trim()
+        await client.createLinkedBranch!({
+          owner,
+          repo,
+          issueNodeId: nextIssue?.nodeId || undefined,
+          issueNumber: nextIssue?.number,
+          baseSha: remoteBaseSha,
+          branchName: validatedNextBranch
+        })
+        remoteNextCreated = true
+      } catch {
+        remoteNextCreated = false
+      }
+
+      if (!remoteNextCreated) {
+        exec(
+          'git',
+          [
+            ...credArgs,
+            'push',
+            'origin',
+            `refs/remotes/origin/${targetBaseBranch}:refs/heads/${validatedNextBranch}`
+          ],
+          { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+        )
+      }
+
+      let hasLocalNext = false
+      try {
+        exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${validatedNextBranch}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        hasLocalNext = true
+      } catch {
+        hasLocalNext = false
+      }
+      if (hasLocalNext) {
+        throw new Error(
+          `Local branch '${validatedNextBranch}' already exists; refusing to overwrite it with --next. Check out, rename, or delete it first.`
+        )
+      }
+
+      exec(
+        'git',
+        [
+          ...credArgs,
+          'fetch',
+          'origin',
+          `+refs/heads/${validatedNextBranch}:refs/remotes/origin/${validatedNextBranch}`
+        ],
+        { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+      )
+      exec(
+        'git',
+        ['checkout', '-b', validatedNextBranch, '--track', `origin/${validatedNextBranch}`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
       exec('git', ['config', `branch.${validatedNextBranch}.eggyBase`, targetBaseBranch], {
         cwd: repoRoot,
         env: gitLocalEnv
       })
+      exec('git', ['config', `branch.${validatedNextBranch}.eggyTitle`, nextIssueTitle], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+      if (nextIssue && nextIssue.number >= 1) {
+        exec(
+          'git',
+          ['config', `branch.${validatedNextBranch}.eggyIssue`, String(nextIssue.number)],
+          { cwd: repoRoot, env: gitLocalEnv }
+        )
+      }
       checkedOutBranch = validatedNextBranch
-      log(`Checked out new work branch '${validatedNextBranch}' from '${targetBaseBranch}'.`)
+      log(`Checked out remote-created work branch '${validatedNextBranch}' from '${targetBaseBranch}'.`)
     } catch (err) {
       warnings.push(
         `Could not check out --next branch '${validatedNextBranch}': ${formatGitExecError(err)}`
@@ -3147,6 +3271,7 @@ export async function runPushWorkflow(
     devBranch: targetBaseBranch,
     commitCreated,
     commitTitle: branchCommitTitle,
+    commitDescription: branchCommitDescription,
     firstCommitTitle,
     headSha,
     issue: matchedIssue,

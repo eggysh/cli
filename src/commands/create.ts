@@ -20,11 +20,21 @@ import {
   type HashAlgorithm
 } from '../git.js'
 import {
+  buildDependabotPoolIssueBody,
   checkNpmRegistryAvailability,
   checkOnlineAndApiAvailability,
   createGitHubClient,
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
   DEFAULT_EGGY_APP_SLUG,
+  resolveEggyAppSlugForUrl,
+  DEPENDABOT_POOL_BRANCH,
+  DEPENDABOT_POOL_RULESET_NAME,
+  ensureDependabotPoolLabels,
+  formatUnsupportedPrivateRepoRulesetsMessage,
   GITHUB_ACTIONS_INTEGRATION_ID,
+  resolveEnvironmentBypassAppIds,
+  resolveKnownEggyAppId,
+  setIssuePriorityField,
   type AuthenticatedIdentity,
   type CreatedIssue,
   type GitHubAppInstallResult,
@@ -133,11 +143,16 @@ import {
   decodeEggyCreatePresetToken,
   DESKTOP_ONLY_CLI_WARNING_TEXT,
   encodeEggyCreatePresetToken,
+  getRegisteredEggyPresetTokenPayload,
+  isRegistryBackedEggyPresetToken,
+  resolveEggyCreatePresetTokenAsync,
+  syncEggyPresetTokenToRegistryAsync,
   getCompatibleBackendDatabaseOptions,
   isValidReverseDnsAppId,
   MAX_MARKETPLACE_ICON_BYTES,
   MAX_SOCIAL_AUTH_PROVIDERS,
   resolveCustomDomainSubdomainsPreview,
+  resolveFourStageCustomDomains,
   resolveMappedProjectTypeForArchitecture,
   resolveZeroDomainFallbackPreview,
   sanitizeDistributionConfig,
@@ -572,27 +587,16 @@ export function resolveMultiEnvDomains(rawInput?: string | null): {
 } | null {
   const trimmed = String(rawInput ?? '').trim()
   if (!trimmed) return null
-  const rawHost = trimmed
-    .replace(/^https?:\/\//i, '')
-    .split('/')[0]!
-    .trim()
-    .toLowerCase()
-  let hostEnd = rawHost.length
-  while (hostEnd > 0 && rawHost.charCodeAt(hostEnd - 1) === 46) hostEnd -= 1
-  const withoutProto = rawHost.slice(0, hostEnd)
-  if (!withoutProto) return null
-  const hostRe =
-    /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
-  if (!hostRe.test(withoutProto)) {
+  const four = resolveFourStageCustomDomains(trimmed)
+  if (!four) {
     throw new CliError(
       `Invalid custom domain '${rawInput}'. Expected a valid domain name such as 'example.com'.`
     )
   }
-  const apex = withoutProto.replace(/^(?:www|stg|dev)\./, '')
   return {
-    production: withoutProto,
-    staging: `stg.${apex}`,
-    development: `dev.${apex}`
+    production: four.production,
+    staging: four.staging,
+    development: four.development
   }
 }
 
@@ -785,6 +789,111 @@ export function validateBranchNameInput(raw: string, label = 'branch'): string {
     throw new CliError(`Invalid ${label} name: '${raw}'.`)
   }
   return value
+}
+
+/**
+ * Returns true when `ref` cannot coexist with the Dependabot pool ref in Git's ref namespace:
+ * it is equal to the pool ref, a parent directory of it (e.g. `chore`), or nested under it
+ * (e.g. `chore/dependabot/x`). Siblings such as `chore/integration` are valid.
+ */
+export function conflictsWithDependabotPoolRef(
+  ref: string,
+  poolBranch: string = DEPENDABOT_POOL_BRANCH
+): boolean {
+  const cleanRef = ref.trim()
+  if (!cleanRef) return false
+  return (
+    cleanRef === poolBranch ||
+    poolBranch.startsWith(`${cleanRef}/`) ||
+    cleanRef.startsWith(`${poolBranch}/`)
+  )
+}
+
+/**
+ * Best-effort Day-0 provisioning of the `chore: dependabot` issue and its linked bot-only pool branch.
+ * Returns `null` on success, or an actionable warning (failed step, completed steps, and the
+ * `eggy deps init-pool` recovery command) so a nonfatal failure is never silently hidden while the
+ * generated Dependabot configuration already targets the pool branch.
+ */
+export async function provisionDependabotPoolDay0(
+  client: GitHubClient,
+  params: {
+    owner: string
+    repo: string
+    repositoryNodeId?: string
+    devBranch: string
+    baseSha: string
+    assigneeLogin?: string | null
+  }
+): Promise<string | null> {
+  const poolBranch = DEPENDABOT_POOL_BRANCH
+  let step = "creating the 'chore: dependabot' pool issue"
+  let issueRef = ''
+  try {
+    if (!client.createIssue || (!client.createLinkedBranch && !client.createRemoteBranch)) {
+      throw new CliError('the GitHub client does not support issue or branch creation')
+    }
+    await ensureDependabotPoolLabels(client, params.owner, params.repo).catch(() => undefined)
+    const poolIssue = await client.createIssue(
+      params.owner,
+      params.repo,
+      'chore: dependabot',
+      buildDependabotPoolIssueBody({
+        owner: params.owner,
+        repo: params.repo,
+        devBranch: params.devBranch,
+        poolBranch
+      }),
+      {
+        labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+        ...(params.assigneeLogin ? { assignees: [params.assigneeLogin] } : {})
+      }
+    )
+    issueRef = ` (pool issue #${poolIssue.number} was created)`
+    await setIssuePriorityField(client, {
+      owner: params.owner,
+      issueNodeId: poolIssue.nodeId
+    }).catch(() => false)
+    step = `creating the '${poolBranch}' branch`
+    const createPlainBranch = async (): Promise<void> => {
+      if (!client.createRemoteBranch) {
+        throw new CliError('the GitHub client does not support branch creation')
+      }
+      await client.createRemoteBranch(params.owner, params.repo, poolBranch, params.baseSha)
+    }
+    if (client.createLinkedBranch) {
+      await client
+        .createLinkedBranch({
+          owner: params.owner,
+          repo: params.repo,
+          ...(params.repositoryNodeId ? { repositoryNodeId: params.repositoryNodeId } : {}),
+          issueNodeId: poolIssue.nodeId,
+          baseSha: params.baseSha,
+          branchName: poolBranch
+        })
+        .catch(createPlainBranch)
+    } else {
+      await createPlainBranch()
+    }
+    return null
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    return `Dependabot pool setup failed while ${step}${issueRef}: ${detail}. Dependabot is configured to target '${poolBranch}'; fix the error, then run 'eggy deps init-pool' to finish the pool setup.`
+  }
+}
+
+export function assertNoDependabotPoolRefConflict(
+  refs: ReadonlyArray<string | null | undefined>,
+  poolBranch: string = DEPENDABOT_POOL_BRANCH
+): void {
+  for (const reservedRef of refs) {
+    const cleanRef = typeof reservedRef === 'string' ? reservedRef.trim() : ''
+    if (cleanRef && conflictsWithDependabotPoolRef(cleanRef, poolBranch)) {
+      throw new CliError(
+        `Cannot use '${cleanRef}' as a protected branch in Eggy App mode because it conflicts with Dependabot pool branch '${poolBranch}' in Git refs.`
+      )
+    }
+  }
 }
 
 export function extractVersionedBranchStemInput(
@@ -1059,7 +1168,10 @@ export async function runFullCreateWorkflow(
   rawOptions: FullCreateOptions
 ): Promise<FullCreateResult> {
   const decodedPreset: EggyCreatePresetState | null = rawOptions.eggyPresetToken?.trim()
-    ? decodeEggyCreatePresetToken(rawOptions.eggyPresetToken.trim())
+    ? await resolveEggyCreatePresetTokenAsync(rawOptions.eggyPresetToken.trim(), {
+        brokerUrl:
+          rawOptions.env?.EGGY_PLATFORM_URL || process.env.EGGY_PLATFORM_URL,
+      })
     : null
 
   const presetAuthPatch: Partial<AuthFeatureConfiguration> | undefined = decodedPreset
@@ -1404,7 +1516,13 @@ export async function runFullCreateWorkflow(
       `Native OS tray notification testing is ${DESKTOP_ONLY_CLI_WARNING_TEXT}.`
     )
   }
-  const eggyAppSlug = validateEggyAppInput(options.eggyApp ?? DEFAULT_EGGY_APP_SLUG)
+  const defaultEnvAppSlug =
+    env.EGGY_GITHUB_APP_SLUG?.trim() ||
+    env.GITHUB_APP_SLUG?.trim() ||
+    (env.EGGY_PLATFORM_URL?.trim()
+      ? resolveEggyAppSlugForUrl(env.EGGY_PLATFORM_URL)
+      : DEFAULT_EGGY_APP_SLUG)
+  const eggyAppSlug = validateEggyAppInput(options.eggyApp ?? defaultEnvAppSlug)
   const gitopsMode: GitopsMode =
     options.gitopsMode ?? (eggyAppSlug === 'none' ? 'actions' : 'app')
   const hasExplicitShadcnInput =
@@ -2353,7 +2471,12 @@ export async function runFullCreateWorkflow(
       (decodedPreset?.domainConfig.prodSubdomainMode !== undefined &&
         decodedPreset.domainConfig.prodSubdomainMode !== 'root')
   )
-  const baseMultiDomains = resolveMultiEnvDomains(rawDomainAnswer)
+  const baseFourStageDomains = rawDomainAnswer.trim()
+    ? resolveFourStageCustomDomains(rawDomainAnswer)
+    : null
+  if (rawDomainAnswer.trim() && !baseFourStageDomains) {
+    resolveMultiEnvDomains(rawDomainAnswer)
+  }
   const resolvedDomains =
     mergedDomainConfig.rootDomain && resolvedDomainSubdomains && explicitProdSubdomainOverride
       ? {
@@ -2363,7 +2486,48 @@ export async function runFullCreateWorkflow(
           development:
             resolvedDomainSubdomains.devHost ?? `dev.${resolvedDomainSubdomains.root}`
         }
-      : baseMultiDomains
+      : baseFourStageDomains
+        ? {
+            production: baseFourStageDomains.production,
+            staging: baseFourStageDomains.staging,
+            development: baseFourStageDomains.development
+          }
+        : null
+  const resolvedHotfixDomain =
+    mergedDomainConfig.enableHotfix === false
+      ? ''
+      : (mergedDomainConfig.rootDomain && resolvedDomainSubdomains?.hotfixHost
+          ? resolvedDomainSubdomains.hotfixHost
+          : baseFourStageDomains?.hotfix) || ''
+
+  // Validate Dependabot pool ref conflicts before the first remote mutation so a conflicting
+  // branch name never leaves a partially created repository behind.
+  if (gitopsMode === 'app') {
+    assertNoDependabotPoolRefConflict([mainBranch, devBranch, hotfixBranch])
+  }
+
+  // Pre-flight GitHub plan check for private repositories so GitHub Free accounts/orgs
+  // fail closed BEFORE creating an unprotected empty repository on GitHub.
+  if (visibility === 'private') {
+    const planOwnerMode: GovernanceAccountMode = availability.ownerType
+    const planPath =
+      planOwnerMode === 'organization' ? `/orgs/${encodeURIComponent(canonicalOwner)}` : '/user'
+    const planRes = await client.request<{ plan?: { name?: unknown } | null }>(planPath)
+    const planName =
+      planRes.ok && typeof planRes.data?.plan?.name === 'string'
+        ? planRes.data.plan.name.trim().toLowerCase()
+        : ''
+    if (planName === 'free') {
+      throw new CliError(
+        formatUnsupportedPrivateRepoRulesetsMessage({
+          repository: `${canonicalOwner}/${repoName}`,
+          mode: planOwnerMode,
+          mainBranch,
+          devBranch
+        })
+      )
+    }
+  }
 
   // Create empty GitHub repository (auto_init: false, no gitignore, no license, no template)
   log(`Creating empty GitHub repository '${canonicalOwner}/${repoName}' (${visibility})...`)
@@ -2464,20 +2628,18 @@ export async function runFullCreateWorkflow(
     completedStages.push('dev-branch')
 
     const rawEnvEggyAppId = Number(env.EGGY_GITHUB_APP_ID)
-    const fallbackKnownEggyAppId =
-      eggyAppSlug === 'eggysh'
-        ? 6149935
-        : eggyAppSlug === 'eggysh-dev'
-          ? 6151206
-          : null
+    const fallbackKnownEggyAppId = resolveKnownEggyAppId(eggyAppSlug)
     const preConfiguredEggyAppId =
       eggyAppSlug !== 'none' &&
       Number.isSafeInteger(rawEnvEggyAppId) &&
       rawEnvEggyAppId >= 1
         ? rawEnvEggyAppId
         : fallbackKnownEggyAppId
+    const preConfiguredBypassAppIds =
+      eggyAppSlug !== 'none' ? resolveEnvironmentBypassAppIds(env) : []
     let createdDevRulesetId: number | null = null
     let createdMainRulesetId: number | null = null
+    let createdPoolRulesetId: number | null = null
 
     const isRealGitHubCom = client.apiUrl === 'https://api.github.com'
     const actionsIntegrationId = isRealGitHubCom ? GITHUB_ACTIONS_INTEGRATION_ID : null
@@ -2501,12 +2663,14 @@ export async function runFullCreateWorkflow(
         devBranch,
         releaseBranch,
         hotfixBranch,
+        dependabotPoolBranch: gitopsMode === 'app' ? 'chore/dependabot' : null,
         phase: 'branches-only',
         requiredStatusCheckSpecs: initialStatusCheckSpecs,
         ...(accountType === 'organization'
           ? { devRequiredApprovalsOverride: 0, mainRequiredApprovalsOverride: 0 }
           : {}),
-        ...(preConfiguredEggyAppId ? { eggyAppId: preConfiguredEggyAppId } : {})
+        ...(preConfiguredEggyAppId ? { eggyAppId: preConfiguredEggyAppId } : {}),
+        ...(preConfiguredBypassAppIds.length > 0 ? { eggyAppIds: preConfiguredBypassAppIds } : {})
       })
       warnings.push(...branchRulesetRes.warnings)
       const devId = branchRulesetRes.rulesetIdsByName?.[`Eggy ${devBranch} Protection`]
@@ -2516,6 +2680,10 @@ export async function runFullCreateWorkflow(
       const mainId = branchRulesetRes.rulesetIdsByName?.[`Eggy ${mainBranch} Protection`]
       if (typeof mainId === 'number') {
         createdMainRulesetId = mainId
+      }
+      const poolId = branchRulesetRes.rulesetIdsByName?.[DEPENDABOT_POOL_RULESET_NAME]
+      if (typeof poolId === 'number') {
+        createdPoolRulesetId = poolId
       }
       completedStages.push('branch-rulesets')
     }
@@ -2706,10 +2874,42 @@ export async function runFullCreateWorkflow(
             devBranch,
             releaseBranch,
             hotfixBranch,
+            dependabotPoolBranch: gitopsMode === 'app' ? 'chore/dependabot' : null,
             requiredStatusCheckSpecs: finalStatusCheckSpecs,
-            ...(resolvedBypassAppId ? { eggyAppId: resolvedBypassAppId } : {})
+            ...(resolvedBypassAppId ? { eggyAppId: resolvedBypassAppId } : {}),
+            ...(preConfiguredBypassAppIds.length > 0
+              ? { eggyAppIds: preConfiguredBypassAppIds }
+              : {})
           })
           .catch(() => false)
+      }
+      if (
+        gitopsMode === 'app' &&
+        createdPoolRulesetId !== null &&
+        resolvedBypassAppId &&
+        client.updatePoolRulesetAppBypass
+      ) {
+        const poolUpdated = await client
+          .updatePoolRulesetAppBypass(canonicalOwner, repoName, createdPoolRulesetId, {
+            mode: accountType,
+            botReviewer,
+            mainBranch,
+            devBranch,
+            releaseBranch,
+            hotfixBranch,
+            dependabotPoolBranch: DEPENDABOT_POOL_BRANCH,
+            requiredStatusCheckSpecs: finalStatusCheckSpecs,
+            eggyAppId: resolvedBypassAppId,
+            ...(preConfiguredBypassAppIds.length > 0
+              ? { eggyAppIds: preConfiguredBypassAppIds }
+              : {})
+          })
+          .catch(() => false)
+        if (!poolUpdated) {
+          warnings.push(
+            `Could not apply the installed Eggy App bypass to the '${DEPENDABOT_POOL_RULESET_NAME}' ruleset. Add the App (ID ${resolvedBypassAppId}) as a bypass actor in the repository ruleset settings so it can maintain '${DEPENDABOT_POOL_BRANCH}'.`
+          )
+        }
       }
       if (
         accountType === 'organization' &&
@@ -2744,6 +2944,12 @@ export async function runFullCreateWorkflow(
       client.updateDevRulesetAppBypass
     ) {
       await finalizeDevRuleset()
+    }
+
+    if (gitopsMode === 'app' && createdPoolRulesetId !== null && !resolvedBypassAppId) {
+      warnings.push(
+        `'${DEPENDABOT_POOL_RULESET_NAME}' is active in fail-closed mode without an installed Eggy App bypass actor. Install the Eggy GitHub App on '${canonicalOwner}/${repoName}', set EGGY_GITHUB_APP_ID to its numeric App ID, and run 'eggy deps init-pool' to grant it bypass access on '${DEPENDABOT_POOL_BRANCH}'.`
+      )
     }
 
     completedStages.push('github-apps-check')
@@ -2961,7 +3167,31 @@ export async function runFullCreateWorkflow(
         containerRegistry: resolvedStack.containerRegistry ?? 'none'
       }
     }
-    const resolvedEggyPresetToken = encodeEggyCreatePresetToken(presetStateForToken)
+    let resolvedEggyPresetToken = encodeEggyCreatePresetToken(presetStateForToken)
+    if (isRegistryBackedEggyPresetToken(resolvedEggyPresetToken)) {
+      const shouldAttemptPublish =
+        Boolean(rawOptions.fetchImpl) ||
+        Boolean(env.EGGY_PLATFORM_URL?.trim()) ||
+        client.apiUrl === 'https://api.github.com'
+      const published = shouldAttemptPublish
+        ? await syncEggyPresetTokenToRegistryAsync(resolvedEggyPresetToken, {
+            brokerUrl: env.EGGY_PLATFORM_URL,
+            fetchImpl: rawOptions.fetchImpl
+          })
+        : false
+      if (!published) {
+        const fallbackPayload = getRegisteredEggyPresetTokenPayload(resolvedEggyPresetToken)
+        warnings.push(
+          `Eggy preset token ${resolvedEggyPresetToken} could not be published to the Eggy Preset Registry, so it resolves only on this machine.` +
+            (fallbackPayload
+              ? ` Falling back to the self-contained preset payload (${fallbackPayload}); re-run with network access (or a reachable EGGY_PLATFORM_URL) to publish the short token.`
+              : ' Re-run with network access (or a reachable EGGY_PLATFORM_URL) to publish it.')
+        )
+        if (fallbackPayload) {
+          resolvedEggyPresetToken = fallbackPayload
+        }
+      }
+    }
 
     const hasAiPromptFlags = Boolean(
       rawOptions.aiPromptConfig?.model ||
@@ -3044,7 +3274,12 @@ export async function runFullCreateWorkflow(
         tester: resolvedTester,
         merger: resolvedMerger,
         botAssignee: options.botAssignee,
-        domains: resolvedDomains ?? undefined,
+        domains: resolvedDomains
+          ? {
+              ...resolvedDomains,
+              ...(resolvedHotfixDomain ? { hotfix: resolvedHotfixDomain } : {})
+            }
+          : undefined,
         domainSubdomains: resolvedDomainSubdomains,
         eggyPresetToken: resolvedEggyPresetToken,
         defaultTheme: resolvedDefaultTheme,
@@ -3640,6 +3875,22 @@ export async function runFullCreateWorkflow(
         })
         completedStages.push('linked-feature-branch')
 
+        if (gitopsMode === 'app') {
+          const poolWarning = await provisionDependabotPoolDay0(client, {
+            owner: canonicalOwner,
+            repo: repoName,
+            repositoryNodeId: repo.node_id,
+            devBranch,
+            baseSha: initHeadSha,
+            assigneeLogin: identity?.login
+          })
+          if (poolWarning) {
+            warnings.push(poolWarning)
+          } else {
+            completedStages.push('dependabot-pool')
+          }
+        }
+
         effectiveExec('git', [...credArgs, 'fetch', '--all', '--prune'], {
           cwd: localPath,
           env: gitNetEnv
@@ -4112,6 +4363,22 @@ export async function runFullCreateWorkflow(
         })
         completedStages.push('linked-feature-branch')
 
+        if (gitopsMode === 'app') {
+          const poolWarning = await provisionDependabotPoolDay0(client, {
+            owner: canonicalOwner,
+            repo: repoName,
+            repositoryNodeId: repo.node_id,
+            devBranch,
+            baseSha: updatedDevSha,
+            assigneeLogin: identity?.login
+          })
+          if (poolWarning) {
+            warnings.push(poolWarning)
+          } else {
+            completedStages.push('dependabot-pool')
+          }
+        }
+
         // 11. In-process temporary sync (`ide.txt` lines 29–34): stash any dirty files, sync `dev`, prune merged local `feat/init-scaff`, checkout `feat/init-feat`, restore stash, bootstrap 0o600 `.env`, re-verify tests, 0 background daemon!
         currentStage = 'syncing local dev, pruning merged branches, and checking out feat/init-feat'
         const dirtyStatus = effectiveExec('git', ['status', '--porcelain'], {
@@ -4221,6 +4488,22 @@ export async function runFullCreateWorkflow(
         branchName: 'feat/init-feat'
       })
       completedStages.push('linked-feature-branch')
+
+      if (gitopsMode === 'app') {
+        const poolWarning = await provisionDependabotPoolDay0(client, {
+          owner: canonicalOwner,
+          repo: repoName,
+          repositoryNodeId: repo.node_id,
+          devBranch,
+          baseSha: devRemoteSha,
+          assigneeLogin: identity?.login
+        })
+        if (poolWarning) {
+          warnings.push(poolWarning)
+        } else {
+          completedStages.push('dependabot-pool')
+        }
+      }
 
       currentStage = `initializing local Git workspace at '${localPath}'`
       log(`Initializing local Git repository in '${localPath}' and syncing branches...`)

@@ -743,6 +743,7 @@ export async function runCloneWorkflow(
     repoRoot: localPath,
     repoOwner: parsedTarget.owner || 'local',
     actorLogin: effectiveActor,
+    explicitTrust: Boolean(options.trustHooks || parsedTarget.isLocalPath),
     devBranch: resolvedDevBranch,
     hotfixBranch: resolvedHotfixBranch,
     exec,

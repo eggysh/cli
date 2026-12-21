@@ -58,6 +58,7 @@ SYNOPSIS
     eggy clone <owner/repo | url> [directory] [options]
     eggy init [options]
     eggy task [<commit-convention>] ["<task-title>"] [--scope <scope-name>] [--desc <description>]
+    eggy commit [options]
     eggy push [options]
     eggy release [options]
     eggy production [options]
@@ -97,7 +98,8 @@ COMMANDS
     clone <owner/repo> [dir]   Clone an Eggy repository, check out 'feat/init-feat', & bootstrap 0600 .env
     init [options]             Adopt an existing brownfield or polyglot repo into Eggy governance
     task [type] ["<title>"]    Create & assign Issue '<type>(<scope>): <title>', branch '<type>/<slug>' from dev (or hotfix/release for fix), sync, & check out
-    push [options]             Automated branch sync, Draft PR, Codecov/CodeRabbit gate, squash-merge, & prune
+    commit [options]           Sync remote/local base branch, verify uncommitted files, stage, & commit with Eggy convention + diff description
+    push [options]             Run 'eggy commit', push, open Draft PR, gate Codecov/CodeRabbit, squash-merge, & prune
     release [options]          Stage monotonic SemVer release branch 'release/v<ver>' -> Staging (stg) & gate checks/CodeRabbit
     production [options]       Promote staged release/hotfix into main via Signed Merge Commit, publish Signed Tag/Release, & deploy Production
     status [options]           Show current branch, linked Issue, dev queue lock state, ahead/behind counts, & next SemVer tag

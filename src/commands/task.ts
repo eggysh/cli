@@ -52,6 +52,7 @@ export const RESERVED_CLI_COMMANDS = new Set([
   'clone',
   'init',
   'task',
+  'commit',
   'push',
   'status',
   'sync',
@@ -1104,6 +1105,14 @@ export async function runTaskWorkflow(
     }
   }
 
+  const gitNetEnv: NodeJS.ProcessEnv = {
+    ...gitLocalEnv,
+    GH_TOKEN: auth.token,
+    GH_HOST: auth.hostname || 'github.com',
+    GIT_TERMINAL_PROMPT: '0'
+  }
+  const credArgs = gitCredentialArgs(safeOriginUrl)
+
   let hasPreExistingLocalTargetBranch = false
   try {
     exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${taskSpec.branchName}`], {
@@ -1115,9 +1124,32 @@ export async function runTaskWorkflow(
     hasPreExistingLocalTargetBranch = false
   }
   if (hasPreExistingLocalTargetBranch) {
+    try {
+      exec(
+        'git',
+        [
+          ...credArgs,
+          'fetch',
+          'origin',
+          `+refs/heads/${targetBaseBranch}:refs/remotes/origin/${targetBaseBranch}`
+        ],
+        { cwd: repoRoot, env: gitNetEnv }
+      )
+    } catch {
+      // Best-effort refresh before ancestry guard
+    }
+    let guardBaseRef = `refs/remotes/origin/${targetBaseBranch}`
+    try {
+      exec('git', ['show-ref', '--verify', '--quiet', guardBaseRef], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+    } catch {
+      guardBaseRef = targetBaseBranch
+    }
     let isMergedIntoBase = false
     try {
-      exec('git', ['merge-base', '--is-ancestor', taskSpec.branchName, targetBaseBranch], {
+      exec('git', ['merge-base', '--is-ancestor', taskSpec.branchName, guardBaseRef], {
         cwd: repoRoot,
         env: gitLocalEnv
       })
@@ -1131,14 +1163,6 @@ export async function runTaskWorkflow(
       )
     }
   }
-
-  const gitNetEnv: NodeJS.ProcessEnv = {
-    ...gitLocalEnv,
-    GH_TOKEN: auth.token,
-    GH_HOST: auth.hostname || 'github.com',
-    GIT_TERMINAL_PROMPT: '0'
-  }
-  const credArgs = gitCredentialArgs(safeOriginUrl)
 
   let previousBranch: string | null = null
   try {
@@ -1155,7 +1179,7 @@ export async function runTaskWorkflow(
   let stashed = false
   let stashCarried = false
   let stashMessage: string | null = null
-  let checkedOutDev = false
+  let checkedOutRecoveryBranch: string | null = null
   let createdIssue: CreatedIssue | null = null
   let issueReused = false
 
@@ -1191,63 +1215,98 @@ export async function runTaskWorkflow(
     warnings.push(hooksSetup.untrustedHooksWarning)
   }
 
-  try {
-    // Step #3: Checkout `<targetBaseBranch>` locally
-    log(`Checking out '${targetBaseBranch}' locally...`)
-    let hasLocalBase = false
-    try {
-      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${targetBaseBranch}`], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      hasLocalBase = true
-    } catch {
-      hasLocalBase = false
-    }
+  const isStandingLocalBase =
+    targetBaseBranch === repoCfg.devBranch || targetBaseBranch === repoCfg.mainBranch
 
-    try {
-      if (hasLocalBase) {
-        if (previousBranch !== targetBaseBranch) {
-          exec('git', ['checkout', targetBaseBranch], { cwd: repoRoot, env: gitLocalEnv })
-        }
-      } else {
-        let hasRemoteBaseRef = false
-        try {
-          exec(
-            'git',
-            ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${targetBaseBranch}`],
-            { cwd: repoRoot, env: gitLocalEnv }
-          )
-          hasRemoteBaseRef = true
-        } catch {
-          hasRemoteBaseRef = false
-        }
-        if (!hasRemoteBaseRef) {
-          exec(
-            'git',
-            [
-              ...credArgs,
-              'fetch',
-              'origin',
-              `+refs/heads/${targetBaseBranch}:refs/remotes/origin/${targetBaseBranch}`
-            ],
-            { cwd: repoRoot, env: gitNetEnv }
-          )
-        }
-        exec(
-          'git',
-          ['checkout', '-b', targetBaseBranch, '--track', `origin/${targetBaseBranch}`],
-          {
-            cwd: repoRoot,
-            env: gitLocalEnv
+  try {
+    // Step #3: Ensure local base ref is synced without ever creating ephemeral local `release/v*` or `hotfix/v*` branches
+    if (isStandingLocalBase) {
+      log(`Checking out '${targetBaseBranch}' locally...`)
+      let hasLocalBase = false
+      try {
+        exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${targetBaseBranch}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        hasLocalBase = true
+      } catch {
+        hasLocalBase = false
+      }
+
+      try {
+        if (hasLocalBase) {
+          if (previousBranch !== targetBaseBranch) {
+            exec('git', ['checkout', targetBaseBranch], { cwd: repoRoot, env: gitLocalEnv })
           }
+        } else {
+          let hasRemoteBaseRef = false
+          try {
+            exec(
+              'git',
+              ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${targetBaseBranch}`],
+              { cwd: repoRoot, env: gitLocalEnv }
+            )
+            hasRemoteBaseRef = true
+          } catch {
+            hasRemoteBaseRef = false
+          }
+          if (!hasRemoteBaseRef) {
+            exec(
+              'git',
+              [
+                ...credArgs,
+                'fetch',
+                'origin',
+                `+refs/heads/${targetBaseBranch}:refs/remotes/origin/${targetBaseBranch}`
+              ],
+              { cwd: repoRoot, env: gitNetEnv }
+            )
+          }
+          exec(
+            'git',
+            ['checkout', '-b', targetBaseBranch, '--track', `origin/${targetBaseBranch}`],
+            {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            }
+          )
+        }
+        checkedOutRecoveryBranch = targetBaseBranch
+      } catch (err) {
+        throw new CliError(
+          `Failed to check out '${targetBaseBranch}' locally: ${formatGitExecError(err)}`
         )
       }
-      checkedOutDev = true
-    } catch (err) {
-      throw new CliError(
-        `Failed to check out '${targetBaseBranch}' locally: ${formatGitExecError(err)}`
-      )
+    } else {
+      log(`Fetching remote base '${targetBaseBranch}' (keeping local branches limited to '${repoCfg.mainBranch}' & '${repoCfg.devBranch}')...`)
+      try {
+        exec(
+          'git',
+          [
+            ...credArgs,
+            'fetch',
+            'origin',
+            `+refs/heads/${targetBaseBranch}:refs/remotes/origin/${targetBaseBranch}`
+          ],
+          { cwd: repoRoot, env: gitNetEnv }
+        )
+        if (previousBranch && previousBranch !== repoCfg.devBranch && previousBranch !== repoCfg.mainBranch) {
+          try {
+            exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${repoCfg.devBranch}`], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            })
+            exec('git', ['checkout', repoCfg.devBranch], { cwd: repoRoot, env: gitLocalEnv })
+            checkedOutRecoveryBranch = repoCfg.devBranch
+          } catch {
+            // Keep current HEAD until Step #10 checks out the newly created remote task branch
+          }
+        }
+      } catch (err) {
+        throw new CliError(
+          `Failed to fetch remote base '${targetBaseBranch}': ${formatGitExecError(err)}`
+        )
+      }
     }
 
     // Step #4: Reuse orphaned open Issue with identical title (idempotent retry across paginated open issues) or create new GitHub Issue
@@ -1351,93 +1410,107 @@ export async function runTaskWorkflow(
     )
   }
 
-  try {
-    exec(
-      'git',
-      ['branch', `--set-upstream-to=origin/${targetBaseBranch}`, targetBaseBranch],
-      { cwd: repoRoot, env: gitLocalEnv }
-    )
-  } catch {
-    // Ignore if upstream is already set identically
-  }
-
-  const tryFastResetReplayedBaseBranch = (): boolean => {
-    try {
-      const cherryOut = exec('git', ['cherry', `origin/${targetBaseBranch}`, targetBaseBranch], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      const hasUnpushedLocalCommits = cherryOut
-        .split(/\r?\n/)
-        .some((line) => line.trim().startsWith('+'))
-      if (!hasUnpushedLocalCommits) {
-        log(
-          `'origin/${targetBaseBranch}' was linearly replayed; fast-resetting local '${targetBaseBranch}' to 'origin/${targetBaseBranch}'...`
-        )
-        exec('git', ['reset', '--hard', `origin/${targetBaseBranch}`], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
-        return true
-      }
-    } catch {
-      return false
-    }
-    return false
-  }
-
-  try {
-    exec('git', [...credArgs, 'pull', '--all', '--prune', '--ff-only'], {
-      cwd: repoRoot,
-      env: gitNetEnv
-    })
-  } catch {
-    try {
-      exec('git', [...credArgs, 'pull', 'origin', targetBaseBranch, '--prune', '--ff-only'], {
-        cwd: repoRoot,
-        env: gitNetEnv
-      })
-    } catch (err) {
-      if (!tryFastResetReplayedBaseBranch()) {
-        throw new CliError(
-          `Failed to pull latest 'origin/${targetBaseBranch}' into local '${targetBaseBranch}' (--ff-only): ${formatGitExecError(err)}`
-        )
-      }
-    }
-  }
-
-  // Step #8: Verify local `<targetBaseBranch>` is 100% up to date with `origin/<targetBaseBranch>` AND `origin/<branchName>` is fetched locally
-  const localBaseSha = exec('git', ['rev-parse', `refs/heads/${targetBaseBranch}`], {
-    cwd: repoRoot,
-    env: gitLocalEnv
-  }).trim()
   const remoteTrackingBaseSha = exec(
     'git',
     ['rev-parse', `refs/remotes/origin/${targetBaseBranch}`],
     { cwd: repoRoot, env: gitLocalEnv }
   ).trim()
 
-  if (localBaseSha !== remoteTrackingBaseSha) {
+  if (isStandingLocalBase) {
     try {
-      exec('git', ['merge', '--ff-only', `origin/${targetBaseBranch}`], {
+      exec(
+        'git',
+        ['branch', `--set-upstream-to=origin/${targetBaseBranch}`, targetBaseBranch],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+    } catch {
+      // Ignore if upstream is already set identically
+    }
+
+    const tryFastResetReplayedBaseBranch = (): boolean => {
+      try {
+        const localMerges = exec(
+          'git',
+          ['rev-list', '--merges', `origin/${targetBaseBranch}..${targetBaseBranch}`],
+          { cwd: repoRoot, env: gitLocalEnv }
+        ).trim()
+        if (localMerges.length > 0) return false
+        const cherryOut = exec('git', ['cherry', `origin/${targetBaseBranch}`, targetBaseBranch], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        const hasUnpushedLocalCommits = cherryOut
+          .split(/\r?\n/)
+          .some((line) => line.trim().startsWith('+'))
+        if (!hasUnpushedLocalCommits) {
+          log(
+            `'origin/${targetBaseBranch}' was linearly replayed; fast-resetting local '${targetBaseBranch}' to 'origin/${targetBaseBranch}'...`
+          )
+          exec('git', ['reset', '--hard', `origin/${targetBaseBranch}`], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+          return true
+        }
+      } catch {
+        return false
+      }
+      return false
+    }
+
+    try {
+      exec('git', [...credArgs, 'pull', '--all', '--prune', '--ff-only'], {
         cwd: repoRoot,
-        env: gitLocalEnv
+        env: gitNetEnv
       })
-    } catch (err) {
-      if (!tryFastResetReplayedBaseBranch()) {
-        throw new CliError(
-          `Local '${targetBaseBranch}' (${localBaseSha.slice(0, 7)}) diverged from 'origin/${targetBaseBranch}' (${remoteTrackingBaseSha.slice(0, 7)}): ${formatGitExecError(err)}`
-        )
+    } catch {
+      try {
+        exec('git', [...credArgs, 'pull', 'origin', targetBaseBranch, '--prune', '--ff-only'], {
+          cwd: repoRoot,
+          env: gitNetEnv
+        })
+      } catch (err) {
+        if (!tryFastResetReplayedBaseBranch()) {
+          throw new CliError(
+            `Failed to pull latest 'origin/${targetBaseBranch}' into local '${targetBaseBranch}' (--ff-only): ${formatGitExecError(err)}`
+          )
+        }
       }
     }
-    const verifiedBaseSha = exec('git', ['rev-parse', `refs/heads/${targetBaseBranch}`], {
+
+    // Step #8: Refresh remote-tracking SHA after the final pull, then verify local `<targetBaseBranch>` is 100% up to date
+    const latestRemoteTrackingBaseSha = exec(
+      'git',
+      ['rev-parse', `refs/remotes/origin/${targetBaseBranch}`],
+      { cwd: repoRoot, env: gitLocalEnv }
+    ).trim()
+    const localBaseSha = exec('git', ['rev-parse', `refs/heads/${targetBaseBranch}`], {
       cwd: repoRoot,
       env: gitLocalEnv
     }).trim()
-    if (verifiedBaseSha !== remoteTrackingBaseSha) {
-      throw new CliError(
-        `Local '${targetBaseBranch}' is not up to date with 'origin/${targetBaseBranch}'.`
-      )
+
+    if (localBaseSha !== latestRemoteTrackingBaseSha) {
+      try {
+        exec('git', ['merge', '--ff-only', `origin/${targetBaseBranch}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+      } catch (err) {
+        if (!tryFastResetReplayedBaseBranch()) {
+          throw new CliError(
+            `Local '${targetBaseBranch}' (${localBaseSha.slice(0, 7)}) diverged from 'origin/${targetBaseBranch}' (${latestRemoteTrackingBaseSha.slice(0, 7)}): ${formatGitExecError(err)}`
+          )
+        }
+      }
+      const verifiedBaseSha = exec('git', ['rev-parse', `refs/heads/${targetBaseBranch}`], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      }).trim()
+      if (verifiedBaseSha !== latestRemoteTrackingBaseSha) {
+        throw new CliError(
+          `Local '${targetBaseBranch}' is not up to date with 'origin/${targetBaseBranch}'.`
+        )
+      }
     }
   }
 
@@ -1477,18 +1550,27 @@ export async function runTaskWorkflow(
     }
   }
 
-  // Step #9: Delete local branches whose remote tracking branches have been deleted on remote
-  log('Pruning stale local branches already deleted on remote...')
+  // Step #9: Delete local ephemeral (`release/v*`, `hotfix/v*`, `chore/dependabot`) and remote-deleted merged branches so local stays clean (`main` & `dev` + active task only)
+  log('Pruning stale and ephemeral local branches...')
   const protectedBranches = new Set(
     [
       repoCfg.mainBranch,
       repoCfg.devBranch,
-      repoCfg.hotfixBranch ?? '',
-      targetBaseBranch,
-      'release',
       taskSpec.branchName
     ].filter(Boolean)
   )
+  const isEphemeralStagingOrPoolBranch = (name: string): boolean => {
+    if (name === 'release' || name.startsWith('release/v') || name === 'chore/dependabot') {
+      return true
+    }
+    if (
+      repoCfg.hotfixBranch &&
+      (name === repoCfg.hotfixBranch || name.startsWith(`${repoCfg.hotfixBranch}/`))
+    ) {
+      return true
+    }
+    return false
+  }
   const deletedLocalBranches: string[] = []
   const preservedLocalBranches: Array<{ branch: string; reason: string }> = []
 
@@ -1510,49 +1592,72 @@ export async function runTaskWorkflow(
       .map((s) => s.trim())
       .filter(Boolean)
   )
+  const currentHeadBranchBeforePrune = (() => {
+    try {
+      return exec('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      }).trim()
+    } catch {
+      return ''
+    }
+  })()
 
   for (const rawLine of localRefsRaw.split(/\r?\n/)) {
     const trimmed = rawLine.trim()
     if (!trimmed) continue
     const [branch = '', , upstreamShort = '', upstreamTrack = ''] = trimmed.split('|')
-    if (!branch || protectedBranches.has(branch) || branch.startsWith('release/v')) continue
+    if (!branch || protectedBranches.has(branch) || branch === currentHeadBranchBeforePrune) continue
 
+    const isEphemeralLocal = isEphemeralStagingOrPoolBranch(branch)
     const hasRemoteUpstream = upstreamShort.includes('/')
     const upstreamGone =
       hasRemoteUpstream && (upstreamTrack.includes('gone') || !remoteRefsSet.has(upstreamShort))
-    if (!upstreamGone) continue
+    if (!upstreamGone && !isEphemeralLocal) continue
 
-    let safelyAppliedToDev = false
-    try {
-      exec('git', ['merge-base', '--is-ancestor', branch, `origin/${repoCfg.devBranch}`], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      safelyAppliedToDev = true
-    } catch {
-      safelyAppliedToDev = false
-    }
+    const comparisonBases = [
+      ...(remoteRefsSet.has(`origin/${branch}`) ? [`origin/${branch}`] : []),
+      ...(remoteRefsSet.has(`origin/${repoCfg.devBranch}`) ? [`origin/${repoCfg.devBranch}`] : []),
+      ...(remoteRefsSet.has(`origin/${repoCfg.mainBranch}`) ? [`origin/${repoCfg.mainBranch}`] : [])
+    ]
 
-    if (!safelyAppliedToDev) {
+    let safelyApplied = false
+    for (const cmpBase of comparisonBases) {
       try {
-        const cherryOut = exec('git', ['cherry', `origin/${repoCfg.devBranch}`, branch], {
+        exec('git', ['merge-base', '--is-ancestor', branch, cmpBase], {
           cwd: repoRoot,
           env: gitLocalEnv
-        }).trim()
-        const hasUnappliedCommit = cherryOut
-          .split(/\r?\n/)
-          .some((line) => line.trim().startsWith('+ '))
-        if (!hasUnappliedCommit) {
-          safelyAppliedToDev = true
-        }
+        })
+        safelyApplied = true
+        break
       } catch {
-        safelyAppliedToDev = false
+        try {
+          const localMerges = exec('git', ['rev-list', '--merges', `${cmpBase}..${branch}`], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          }).trim()
+          if (localMerges.length === 0) {
+            const cherryOut = exec('git', ['cherry', cmpBase, branch], {
+              cwd: repoRoot,
+              env: gitLocalEnv
+            }).trim()
+            const hasUnappliedCommit = cherryOut
+              .split(/\r?\n/)
+              .some((line) => line.trim().startsWith('+ '))
+            if (!hasUnappliedCommit) {
+              safelyApplied = true
+              break
+            }
+          }
+        } catch {
+          // Try next comparison base
+        }
       }
     }
 
-    if (safelyAppliedToDev) {
+    if (safelyApplied) {
       try {
-        exec('git', ['branch', '-D', branch], { cwd: repoRoot, env: gitLocalEnv })
+        exec('git', ['branch', '-D', '--', branch], { cwd: repoRoot, env: gitLocalEnv })
         deletedLocalBranches.push(branch)
         continue
       } catch (err) {
@@ -1564,11 +1669,11 @@ export async function runTaskWorkflow(
     }
 
     try {
-      exec('git', ['branch', '-d', branch], { cwd: repoRoot, env: gitLocalEnv })
+      exec('git', ['branch', '-d', '--', branch], { cwd: repoRoot, env: gitLocalEnv })
       deletedLocalBranches.push(branch)
     } catch {
       const reason =
-        'Remote branch was deleted, but local branch has unmerged commits; preserved to prevent data loss.'
+        'Remote branch was deleted or ephemeral, but local branch has unmerged commits; preserved to prevent data loss.'
       preservedLocalBranches.push({ branch, reason })
       warnings.push(`Preserved local branch '${branch}': ${reason}`)
     }
@@ -1615,14 +1720,21 @@ export async function runTaskWorkflow(
       cwd: repoRoot,
       env: gitLocalEnv
     })
+    if (taskSpec.scope) {
+      exec('git', ['config', `branch.${taskSpec.branchName}.eggyScope`, taskSpec.scope], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+    }
   } catch (err) {
     throw new CliError(
       `Failed to check out '${taskSpec.branchName}' locally: ${formatGitExecError(err)}`
     )
   }
 
-    if (stashed && options.carryChanges) {
-      log(`Restoring stashed working tree changes onto '${taskSpec.branchName}' (--carry)...`)
+    const shouldCarryChanges = options.carryChanges ?? true
+    if (stashed && shouldCarryChanges) {
+      log(`Restoring stashed working tree changes onto '${taskSpec.branchName}'...`)
       try {
         exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
         stashCarried = true
@@ -1666,9 +1778,9 @@ export async function runTaskWorkflow(
         `  - Uncommitted local changes were safely stashed as '${stashMessage}' (restore anytime with 'git stash pop').`
       )
     }
-    if (checkedOutDev && previousBranch && previousBranch !== targetBaseBranch) {
+    if (checkedOutRecoveryBranch && previousBranch && previousBranch !== checkedOutRecoveryBranch) {
       recoveryLines.push(
-        `  - Local Git HEAD switched from '${previousBranch}' to '${targetBaseBranch}'.`
+        `  - Local Git HEAD switched from '${previousBranch}' to '${checkedOutRecoveryBranch}'.`
       )
     }
     if (createdIssue) {

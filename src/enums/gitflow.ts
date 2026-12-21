@@ -63,6 +63,30 @@ export type CliGitopsMode = (typeof CLI_GITOPS_MODES)[number]
 export const DEV_QUEUE_LOCK_MODES = ['all', 'ready-only', 'off'] as const
 export type DevQueueLockMode = (typeof DEV_QUEUE_LOCK_MODES)[number]
 
+export const DEPENDABOT_POOL_MODES = ['draft-pool', 'branch-pool', 'auto-merge'] as const
+export type DependabotPoolMode = (typeof DEPENDABOT_POOL_MODES)[number]
+
+export const DEPENDABOT_PROMOTE_MODES = ['rolling-pr', 'manual', 'auto-merge'] as const
+export type DependabotPromoteMode = (typeof DEPENDABOT_PROMOTE_MODES)[number]
+
+export const DEPENDABOT_PROMOTE_SCHEDULES = ['weekly', 'biweekly', 'monthly'] as const
+export type DependabotPromoteSchedule = (typeof DEPENDABOT_PROMOTE_SCHEDULES)[number]
+
+export const DEPENDABOT_PROMOTE_DAYS = [
+  'monday',
+  'tuesday',
+  'wednesday',
+  'thursday',
+] as const
+export type DependabotPromoteDay = (typeof DEPENDABOT_PROMOTE_DAYS)[number]
+
+export const DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS = [
+  'dependencies',
+  'do-not-close',
+] as const
+export type DependabotPoolIssueLabel =
+  (typeof DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS)[number]
+
 export const GOVERNANCE_ACCOUNT_MODES = ['personal', 'organization'] as const
 export type GovernanceAccountMode = (typeof GOVERNANCE_ACCOUNT_MODES)[number]
 

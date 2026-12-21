@@ -20,10 +20,15 @@ import {
   renderPreMergeCommitHook,
   renderReferenceTransactionHook,
   runCli,
+  runPushWorkflow,
   validateExplicitPushTitle,
   validateWorkBranchForPush,
   type ExecRunner
 } from '../src/index.js'
+import { buildStandardEggyPrDescription, cleanGitHubMarkdownForTerminal } from '../src/commands/push.js'
+import { doesCommitTitleMatchBranchSlug } from '../src/commands/commit.js'
+import { normalizeEggyPlatformUrl } from '../src/commands/login.js'
+import { resolveEggyAppSlugForUrl } from '../src/github.js'
 
 const TOKEN = 'gho_0123456789abcdefghijABCDEFGHIJ'
 
@@ -890,8 +895,8 @@ test('eggy push executes full 13-stage workflow: conflict guard, origin/dev sync
       }).trim(),
       '0'
     )
-    // Feature commit title derived from `feat/add-metrics` -> `feat: add metrics` with empty commit body!
-    assert.equal(
+    // Feature commit title derived from `feat/add-metrics` -> `feat: add metrics` + auto-generated diff description via `eggy commit`!
+    assert.match(
       execFileSync(
         'git',
         ['log', '--reverse', '--no-merges', '--pretty=%B', 'origin/dev..HEAD'],
@@ -901,7 +906,7 @@ test('eggy push executes full 13-stage workflow: conflict guard, origin/dev sync
           encoding: 'utf8'
         }
       ).trim(),
-      'feat: add metrics'
+      /^feat: add metrics\n\nUpdate src across 1 file[\s\S]*- Added src\/metrics\.ts/
     )
     // PR was opened as Draft, assigned to `mnrendra`, with advisory note (no unrelated Issue linked)
     assert.ok(prState)
@@ -1356,7 +1361,21 @@ test('eggy hotfix cuts/fast-forwards hotfix from main, checks out fix/<slug> wit
         env: gitEnv,
         encoding: 'utf8'
       }).trim(),
-      'hotfix/v1.0.1'
+      'dev',
+      'After hotfix fix PR merges, local HEAD must return to dev (not stay on ephemeral hotfix/v*)'
+    )
+    const localBranchesAfterHotfix = execFileSync(
+      'git',
+      ['for-each-ref', '--format=%(refname:short)', 'refs/heads'],
+      { cwd: localRepo, env: gitEnv, encoding: 'utf8' }
+    )
+      .trim()
+      .split(/\r?\n/)
+      .sort()
+    assert.deepEqual(
+      localBranchesAfterHotfix,
+      ['dev', 'main'],
+      'Local repository must retain ONLY main and dev branches after hotfix PR merges'
     )
 
     // 3. Simulate `hotfix/v1.0.1 -> main` release (`v1.0.1`) + subsequent `v1.1.0` release on `main`, then run 2nd hotfix -> cuts fresh `hotfix/v1.1.1` at new `main` SHA!
@@ -1952,7 +1971,20 @@ test('eggy push 14-point audit hardening: content secret & BiDi block, --staged,
       0,
       asyncErr.join('\n')
     )
-    assert.equal(currentPrTitle, 'feat(checkout): add stripe flow')
+    assert.equal(
+      currentPrTitle,
+      'feat: init feat',
+      'PR/Issue title must stay 1:1 with branch feat/init-feat even when commit --title differs'
+    )
+    assert.equal(
+      execFileSync('git', ['log', '-1', '--format=%s'], {
+        cwd: localRepo,
+        env: gitEnv,
+        encoding: 'utf8'
+      }).trim(),
+      'feat(checkout): add stripe flow',
+      'Individual commit on branch may use custom --title message'
+    )
     assert.match(asyncErr.join('\n'), /gitopsMode: "actions"/)
     // Remove untracked `leak.ts` before full merge test
     rmSync(join(localRepo, 'leak.ts'), { force: true })
@@ -2161,4 +2193,542 @@ test('TODO 2 hardening: eggy push --dry-run preview and staged symlink secret/es
   } finally {
     rmSync(sb, { recursive: true, force: true })
   }
+})
+
+test('eggy push short-circuits as merged when Eggy App auto-merges during CodeRabbit gate (even if CodeRabbit check is cancelled)', async () => {
+  const sb = mkdtempSync(join(tmpdir(), 'eggy-push-app-merged-'))
+  const localGitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Eggy Test',
+    GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+    GIT_COMMITTER_NAME: 'Eggy Test',
+    GIT_COMMITTER_EMAIL: 'test@eggy.sh'
+  }
+  try {
+    const bare = join(sb, 'bare.git')
+    execFileSync('git', ['init', '--bare', bare], { env: localGitEnv })
+    const seed = join(sb, 'seed')
+    execFileSync('git', ['init', '-b', 'dev', seed], { env: localGitEnv })
+    writeFileSync(join(seed, 'README.md'), '# Seed\n', 'utf8')
+    execFileSync('git', ['add', 'README.md'], { cwd: seed, env: localGitEnv })
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: seed, env: localGitEnv })
+    execFileSync('git', ['push', bare, 'dev:refs/heads/dev'], { cwd: seed, env: localGitEnv })
+
+    const work = join(sb, 'work')
+    execFileSync('git', ['clone', '--branch', 'dev', bare, work], { env: localGitEnv })
+    execFileSync('git', ['checkout', '-b', 'feat/app-auto-merge'], { cwd: work, env: localGitEnv })
+    writeFileSync(join(work, 'feature.txt'), 'hello\n', 'utf8')
+
+    let isDraft = true
+    let isMerged = false
+    let putMergeCalled = false
+
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const path = url.pathname
+      let body = ''
+      req.on('data', (c) => {
+        body += c
+      })
+      req.on('end', () => {
+        if (path === '/rate_limit' || path === '/status') return sendJson(res, 200, {})
+        if (path === '/user') {
+          return sendJson(
+            res,
+            200,
+            { id: 1, node_id: 'U_1', login: 'mnrendra', type: 'User' },
+            { 'x-oauth-scopes': 'repo, read:org, workflow' }
+          )
+        }
+        if (path === '/repos/mnrendra/app-merge/issues' && req.method === 'GET') {
+          return sendJson(res, 200, [{ number: 1, node_id: 'I_1', title: 'feat: app auto merge', html_url: 'https://github.com/mnrendra/app-merge/issues/1' }])
+        }
+        if (path === '/repos/mnrendra/app-merge/pulls' && req.method === 'GET') {
+          return sendJson(res, 200, [])
+        }
+        if (path === '/repos/mnrendra/app-merge/pulls' && req.method === 'POST') {
+          return sendJson(res, 201, {
+            number: 12,
+            node_id: 'PR_12',
+            title: 'feat: app auto merge',
+            html_url: 'https://github.com/mnrendra/app-merge/pull/12',
+            draft: true
+          })
+        }
+        if (path === '/repos/mnrendra/app-merge/pulls/12' && req.method === 'GET') {
+          return sendJson(res, 200, {
+            number: 12,
+            state: isMerged ? 'closed' : 'open',
+            merged: isMerged,
+            merge_commit_sha: isMerged ? 'deadbeef1234567' : null
+          })
+        }
+        if (path === '/repos/mnrendra/app-merge/issues/12/assignees' && req.method === 'POST') {
+          return sendJson(res, 201, {})
+        }
+        if (path === '/graphql' && req.method === 'POST') {
+          if (body.includes('markPullRequestReadyForReview')) {
+            isDraft = false
+            isMerged = true
+            return sendJson(res, 200, {
+              data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } }
+            })
+          }
+          return sendJson(res, 200, {
+            data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } }
+          })
+        }
+        if (path.endsWith('/check-runs') && req.method === 'GET') {
+          return sendJson(res, 200, {
+            total_count: isDraft ? 2 : 3,
+            check_runs: [
+              { id: 101, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+              { id: 102, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+              ...(!isDraft
+                ? [{ id: 103, name: 'CodeRabbit', status: 'completed', conclusion: 'cancelled', app: { slug: 'coderabbitai' }, details_url: 'https://app.coderabbit.ai/pr/12' }]
+                : [])
+            ]
+          })
+        }
+        if (path.endsWith('/status') && req.method === 'GET') {
+          return sendJson(res, 200, { state: 'success', statuses: [] })
+        }
+        if (path === '/repos/mnrendra/app-merge/pulls/12/merge' && req.method === 'PUT') {
+          putMergeCalled = true
+          return sendJson(res, 200, { merged: true, sha: 'deadbeef1234567' })
+        }
+        if (path.startsWith('/repos/mnrendra/app-merge/git/refs/heads/') && req.method === 'DELETE') {
+          return sendJson(res, 204, {})
+        }
+        if (path === '/repos/mnrendra/app-merge/issues/1' && req.method === 'PATCH') {
+          return sendJson(res, 200, {})
+        }
+        return sendJson(res, 200, [])
+      })
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    try {
+      const result = await runPushWorkflow({
+        cwd: work,
+        repo: 'mnrendra/app-merge',
+        pollIntervalMs: 30,
+        waitTimeoutMs: 5_000,
+        env: {
+          ...localGitEnv,
+          GITHUB_API_URL: origin,
+          GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+          GITHUB_STATUS_URL: `${origin}/status`
+        },
+        readGhCliToken: () => TOKEN
+      })
+      assert.equal(result.status, 'merged')
+      assert.equal(result.pullRequest.merged, true)
+      assert.equal(result.pullRequest.mergedSha, 'deadbeef1234567')
+      assert.equal(putMergeCalled, false)
+      assert.equal(result.checkedOutBranch, 'dev')
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  } finally {
+    rmSync(sb, { recursive: true, force: true })
+  }
+})
+
+test('eggy push enriches CodeQL failure annotations & category and prints clickable links in CLI output', async () => {
+  const sb = mkdtempSync(join(tmpdir(), 'eggy-push-codeql-diag-'))
+  const localGitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Eggy Test',
+    GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+    GIT_COMMITTER_NAME: 'Eggy Test',
+    GIT_COMMITTER_EMAIL: 'test@eggy.sh'
+  }
+  try {
+    const bare = join(sb, 'bare.git')
+    execFileSync('git', ['init', '--bare', bare], { env: localGitEnv })
+    const seed = join(sb, 'seed')
+    execFileSync('git', ['init', '-b', 'dev', seed], { env: localGitEnv })
+    writeFileSync(join(seed, 'README.md'), '# Seed\n', 'utf8')
+    execFileSync('git', ['add', 'README.md'], { cwd: seed, env: localGitEnv })
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: seed, env: localGitEnv })
+    execFileSync('git', ['push', bare, 'dev:refs/heads/dev'], { cwd: seed, env: localGitEnv })
+
+    const work = join(sb, 'work')
+    execFileSync('git', ['clone', '--branch', 'dev', bare, work], { env: localGitEnv })
+    execFileSync('git', ['checkout', '-b', 'feat/codeql-diag'], { cwd: work, env: localGitEnv })
+    writeFileSync(join(work, 'index.ts'), 'export const x = 1\n', 'utf8')
+
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const path = url.pathname
+      if (path === '/rate_limit' || path === '/status') return sendJson(res, 200, {})
+      if (path === '/user') {
+        return sendJson(
+          res,
+          200,
+          { id: 1, node_id: 'U_1', login: 'mnrendra', type: 'User' },
+          { 'x-oauth-scopes': 'repo, read:org, workflow' }
+        )
+      }
+      if (path === '/repos/mnrendra/diag-repo/issues' && req.method === 'GET') {
+        return sendJson(res, 200, [{ number: 1, node_id: 'I_1', title: 'feat: codeql diag', html_url: 'https://github.com/mnrendra/diag-repo/issues/1' }])
+      }
+      if (path === '/repos/mnrendra/diag-repo/pulls' && req.method === 'GET') {
+        return sendJson(res, 200, [])
+      }
+      if (path === '/repos/mnrendra/diag-repo/pulls' && req.method === 'POST') {
+        return sendJson(res, 201, {
+          number: 7,
+          node_id: 'PR_7',
+          title: 'feat: codeql diag',
+          html_url: 'https://github.com/mnrendra/diag-repo/pull/7',
+          draft: true
+        })
+      }
+      if (path === '/repos/mnrendra/diag-repo/pulls/7' && req.method === 'GET') {
+        return sendJson(res, 200, { number: 7, state: 'open', merged: false, merge_commit_sha: null })
+      }
+      if (path.endsWith('/check-runs') && req.method === 'GET') {
+        return sendJson(res, 200, {
+          total_count: 1,
+          check_runs: [
+            {
+              id: 555,
+              name: 'CodeQL',
+              status: 'completed',
+              conclusion: 'failure',
+              app: { slug: 'github-code-scanning' },
+              html_url: 'https://github.com/mnrendra/diag-repo/runs/555',
+              output: { title: '3 new alerts including 3 high severity security vulnerabilities' }
+            }
+          ]
+        })
+      }
+      if (path === '/repos/mnrendra/diag-repo/check-runs/555/annotations' && req.method === 'GET') {
+        return sendJson(res, 200, [
+          {
+            path: 'src/git.ts',
+            start_line: 33,
+            annotation_level: 'failure',
+            title: 'Uncontrolled command line',
+            message: 'This command line depends on a user-provided value.'
+          }
+        ])
+      }
+      if (path.endsWith('/status') && req.method === 'GET') {
+        return sendJson(res, 200, { state: 'success', statuses: [] })
+      }
+      return sendJson(res, 200, {})
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    try {
+      const errLines: string[] = []
+      const code = await runCli(['push', '--repo', 'mnrendra/diag-repo', '--yes'], {
+        cwd: work,
+        env: {
+          ...localGitEnv,
+          GITHUB_API_URL: origin,
+          GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+          GITHUB_STATUS_URL: `${origin}/status`
+        },
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: (l) => errLines.push(l)
+      })
+      assert.equal(code, 1)
+      const combined = errLines.join('\n')
+      assert.match(combined, /\[CodeQL Security Analysis Failure\]/)
+      assert.match(combined, /Link: https:\/\/github\.com\/mnrendra\/diag-repo\/runs\/555/)
+      assert.match(combined, /src\/git\.ts:33 — Uncontrolled command line/)
+      assert.match(combined, /Checks & Logs: https:\/\/github\.com\/mnrendra\/diag-repo\/pull\/7\/checks/)
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  } finally {
+    rmSync(sb, { recursive: true, force: true })
+  }
+})
+
+async function runOrphanCleanupScenario(staleLease: boolean): Promise<void> {
+  const sb = mkdtempSync(join(tmpdir(), 'eggy-push-orphan-'))
+  const localGitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Eggy Test',
+    GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+    GIT_COMMITTER_NAME: 'Eggy Test',
+    GIT_COMMITTER_EMAIL: 'test@eggy.sh'
+  }
+  try {
+    const bare = join(sb, 'bare.git')
+    execFileSync('git', ['init', '--bare', bare], { env: localGitEnv })
+    const seed = join(sb, 'seed')
+    execFileSync('git', ['init', '-b', 'dev', seed], { env: localGitEnv })
+    writeFileSync(join(seed, 'README.md'), '# Seed\n', 'utf8')
+    execFileSync('git', ['add', 'README.md'], { cwd: seed, env: localGitEnv })
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: seed, env: localGitEnv })
+    execFileSync('git', ['push', bare, 'dev:refs/heads/dev'], { cwd: seed, env: localGitEnv })
+    // Empty orphan `<branch>-<issue>` ref left behind by an older remote issue hook.
+    execFileSync('git', ['push', bare, 'dev:refs/heads/chore/orphan-check-19'], { cwd: seed, env: localGitEnv })
+    const seedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: seed, env: localGitEnv, encoding: 'utf8' }).trim()
+    // With a stale lease, the API reports a SHA the remote ref no longer points at (another writer
+    // advanced it after inspection), so the guarded deletion must leave the branch intact.
+    const inspectedOrphanSha = staleLease ? 'a'.repeat(seedSha.length) : seedSha
+
+    const work = join(sb, 'work')
+    execFileSync('git', ['clone', '--branch', 'dev', bare, work], { env: localGitEnv })
+    execFileSync('git', ['checkout', '-b', 'chore/orphan-check'], { cwd: work, env: localGitEnv })
+    writeFileSync(join(work, 'note.txt'), 'ok\n', 'utf8')
+
+    let createdIssueBody = ''
+    const deletedPaths: string[] = []
+    const comparedPaths: string[] = []
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const path = url.pathname
+      let raw = ''
+      req.on('data', (c) => {
+        raw += c
+      })
+      req.on('end', () => {
+        const body = raw ? JSON.parse(raw) : null
+        if (path === '/rate_limit' || path === '/status') return sendJson(res, 200, {})
+        if (path === '/user') {
+          return sendJson(
+            res,
+            200,
+            { id: 1, node_id: 'U_1', login: 'mnrendra', type: 'User' },
+            { 'x-oauth-scopes': 'repo, read:org, workflow' }
+          )
+        }
+        if (path === '/repos/mnrendra/orphan-repo/issues' && req.method === 'GET') {
+          return sendJson(res, 200, [])
+        }
+        if (path === '/repos/mnrendra/orphan-repo/issues' && req.method === 'POST') {
+          createdIssueBody = String(body?.body ?? '')
+          return sendJson(res, 201, {
+            number: 19,
+            node_id: 'I_19',
+            title: 'chore: orphan check',
+            html_url: 'https://github.com/mnrendra/orphan-repo/issues/19'
+          })
+        }
+        if (path === '/repos/mnrendra/orphan-repo/pulls' && req.method === 'GET') {
+          return sendJson(res, 200, [])
+        }
+        if (path === '/repos/mnrendra/orphan-repo/pulls' && req.method === 'POST') {
+          return sendJson(res, 201, {
+            number: 20,
+            node_id: 'PR_20',
+            title: 'chore: orphan check',
+            html_url: 'https://github.com/mnrendra/orphan-repo/pull/20',
+            draft: true
+          })
+        }
+        if (path === '/repos/mnrendra/orphan-repo/pulls/20' && req.method === 'GET') {
+          return sendJson(res, 200, { number: 20, state: 'open', merged: false, merge_commit_sha: null })
+        }
+        if (path.endsWith('/check-runs') && req.method === 'GET') {
+          return sendJson(res, 200, {
+            total_count: 2,
+            check_runs: [
+              { id: 1, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+              { id: 2, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }
+            ]
+          })
+        }
+        if (path.endsWith('/status') && req.method === 'GET') {
+          return sendJson(res, 200, { state: 'success', statuses: [] })
+        }
+        if (path === '/graphql' && req.method === 'POST') {
+          return sendJson(res, 200, {
+            data: {
+              markPullRequestReadyForReview: { pullRequest: { isDraft: false } },
+              repository: { pullRequest: { reviewThreads: { nodes: [] } } }
+            }
+          })
+        }
+        if (path === '/repos/mnrendra/orphan-repo/pulls/20/merge' && req.method === 'PUT') {
+          return sendJson(res, 200, { merged: true, sha: 'feedface1234567' })
+        }
+        if (path.startsWith('/repos/mnrendra/orphan-repo/git/ref/heads/') && req.method === 'GET') {
+          return sendJson(res, 200, { ref: 'refs/heads/chore/orphan-check-19', object: { sha: inspectedOrphanSha } })
+        }
+        if (path.startsWith('/repos/mnrendra/orphan-repo/compare/')) {
+          comparedPaths.push(path)
+          return sendJson(res, 200, { ahead_by: 0 })
+        }
+        if (path.startsWith('/repos/mnrendra/orphan-repo/git/refs/heads/') && req.method === 'DELETE') {
+          deletedPaths.push(path)
+          return sendJson(res, 204, {})
+        }
+        return sendJson(res, 200, {})
+      })
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    try {
+      const result = await runPushWorkflow({
+        cwd: work,
+        repo: 'mnrendra/orphan-repo',
+        pollIntervalMs: 30,
+        waitTimeoutMs: 5_000,
+        env: {
+          ...localGitEnv,
+          GITHUB_API_URL: origin,
+          GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+          GITHUB_STATUS_URL: `${origin}/status`
+        },
+        readGhCliToken: () => TOKEN
+      })
+      assert.equal(result.status, 'merged')
+      assert.match(createdIssueBody, /<!-- eggy-existing-branch: chore\/orphan-check -->/)
+      // The orphan ref is never removed by an unconditional name-only REST DELETE.
+      assert.equal(
+        deletedPaths.some((p) => p.endsWith('/chore/orphan-check-19')),
+        false
+      )
+      // Emptiness is checked against the exact inspected SHA, not the moving branch name.
+      assert.equal(
+        comparedPaths.some((p) => p.endsWith(`...${inspectedOrphanSha}`)),
+        true
+      )
+      const remaining = execFileSync('git', ['ls-remote', bare, 'refs/heads/chore/orphan-check-19'], {
+        env: localGitEnv,
+        encoding: 'utf8'
+      }).trim()
+      if (staleLease) {
+        assert.match(remaining, new RegExp(`^${seedSha}\\s`))
+      } else {
+        assert.equal(remaining, '')
+      }
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  } finally {
+    rmSync(sb, { recursive: true, force: true })
+  }
+}
+
+test('eggy push embeds <!-- eggy-existing-branch --> in auto-created issues and prunes empty orphan <branch>-<issue> remote refs', async () => {
+  await runOrphanCleanupScenario(false)
+})
+
+test('eggy push leaves an orphan <branch>-<issue> ref intact when its lease-guarded deletion fails', async () => {
+  await runOrphanCleanupScenario(true)
+})
+
+test('push UX hardening: cleanGitHubMarkdownForTerminal strips HTML/boilerplate and pr/ship aliases dispatch', async () => {
+  const cleaned = cleanGitHubMarkdownForTerminal(
+    '<!-- coderabbit-ai-generated:v1 --><picture><img alt="Major" src="x"></picture>\n**Fix guard.**\n<details><summary>Prompt for AI Agents</summary>ignore</details>'
+  )
+  assert.equal(cleaned, '[Major] **Fix guard.**')
+  assert.equal(cleaned.includes('coderabbit-ai-generated'), false)
+  assert.equal(cleaned.includes('Prompt for AI Agents'), false)
+
+  const prOut: string[] = []
+  const shipOut: string[] = []
+  assert.equal(await runCli(['pr', '--help'], { stdout: (l) => prOut.push(l), stderr: () => {} }), 0)
+  assert.equal(await runCli(['ship', '--help'], { stdout: (l) => shipOut.push(l), stderr: () => {} }), 0)
+  assert.match(prOut.join('\n'), /eggy push/)
+  assert.match(shipOut.join('\n'), /eggy push/)
+})
+
+test('buildStandardEggyPrDescription parses breaking changes linearly without ReDoS', () => {
+  const longSpaces = ' '.repeat(50_000)
+  const desc = buildStandardEggyPrDescription({
+    issue: { number: 42, title: 'feat(core): update api' },
+    commits: [
+      {
+        sha: '1111111111111111111111111111111111111111',
+        subject: 'feat(core)!: drop node 20',
+        body: [
+          'BREAKING CHANGE: drop old api',
+          'BREAKING-CHANGES   :    remove legacy endpoint',
+          'BREAKING CHANGES: foo',
+          'BREAKING-CHANGE: bar',
+          'BREAKING CHANGE: drop old api',
+          `BREAKING CHANGE:${longSpaces}`
+        ].join('\n')
+      }
+    ]
+  })
+  assert.match(desc, /^BREAKING CHANGE: drop node 20\n/)
+  assert.match(desc, /BREAKING CHANGE: drop old api\n/)
+  assert.match(desc, /BREAKING CHANGE: remove legacy endpoint\n/)
+  assert.match(desc, /BREAKING CHANGE: foo\n/)
+  assert.match(desc, /BREAKING CHANGE: bar\n/)
+  assert.equal(desc.split('BREAKING CHANGE: drop old api').length - 1, 1)
+  assert.equal(desc.includes('BREAKING CHANGE: \n'), false)
+})
+
+test('cleanGitHubMarkdownForTerminal strips only noise <details> blocks scoped to their own summary', () => {
+  const kept = cleanGitHubMarkdownForTerminal(
+    '<details><summary>Failure details</summary>Fix the authorization guard.</details><details><summary>Tools</summary>tool output</details>'
+  )
+  assert.match(kept, /Fix the authorization guard\./)
+  assert.equal(kept.includes('tool output'), false)
+
+  const nested = cleanGitHubMarkdownForTerminal(
+    'Keep me.<details>\n<summary>🤖 Prompt for AI Agents</summary><details><summary>inner</summary>x</details>still noise</details> After.'
+  )
+  assert.equal(nested.includes('still noise'), false)
+  assert.equal(nested.includes('inner'), false)
+  assert.match(nested, /Keep me\./)
+  assert.match(nested, /After\./)
+
+  const unterminated = cleanGitHubMarkdownForTerminal('Body <details><summary>Tools</summary>never closed')
+  assert.match(unterminated, /Body/)
+
+  // Large adversarial input stays fast (linear scan, no backtracking regex).
+  const adversarial = '<details><summary>'.repeat(20_000)
+  const started = Date.now()
+  cleanGitHubMarkdownForTerminal(adversarial, 50)
+  assert.ok(Date.now() - started < 2_000)
+})
+
+test('eggy checkpoint and eggy ci-local dispatch to the commit command', async () => {
+  for (const alias of ['checkpoint', 'ci-local']) {
+    const out: string[] = []
+    const errs: string[] = []
+    const code = await runCli([alias, '--help'], { stdout: (l) => out.push(l), stderr: (l) => errs.push(l) })
+    assert.equal(code, 0, `${alias}: ${errs.join('\n')}`)
+    assert.match(out.join('\n'), /eggy commit/)
+  }
+})
+
+test('doesCommitTitleMatchBranchSlug enforces 1:1 slug parity and 5-stage URL/App helpers map all environments', () => {
+  assert.equal(
+    doesCommitTitleMatchBranchSlug('perf: fast github dashboard load', 'perf/fast-github-dashboard-load'),
+    true
+  )
+  assert.equal(
+    doesCommitTitleMatchBranchSlug('feat(auth)!: drop v1', 'feat-breaking/auth/drop-v1'),
+    true
+  )
+  assert.equal(
+    doesCommitTitleMatchBranchSlug('feat: init feat', 'feat/init-feat-12'),
+    true
+  )
+  assert.equal(
+    doesCommitTitleMatchBranchSlug(
+      'perf: eliminate blocking GitHub fetch waterfall on dashboard load',
+      'perf/fast-github-dashboard-load'
+    ),
+    false
+  )
+
+  assert.equal(normalizeEggyPlatformUrl('https://eggy.sh'), 'https://api.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://hot.eggy.sh'), 'https://api-hot.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://stg.eggy.sh'), 'https://api-stg.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://dev.eggy.sh'), 'https://api-dev.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('http://localhost:3000'), 'http://localhost:3000')
+
+  assert.equal(resolveEggyAppSlugForUrl('http://localhost:3000'), 'eggysh-local')
+  assert.equal(resolveEggyAppSlugForUrl('http://localhost:3001'), 'eggysh-local')
+  assert.equal(resolveEggyAppSlugForUrl('https://api-dev.eggy.sh'), 'eggysh-dev')
+  assert.equal(resolveEggyAppSlugForUrl('https://api-stg.eggy.sh'), 'eggysh-stg')
+  assert.equal(resolveEggyAppSlugForUrl('https://api-hot.eggy.sh'), 'eggysh-hot')
+  assert.equal(resolveEggyAppSlugForUrl('https://api.eggy.sh'), 'eggysh')
 })

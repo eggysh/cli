@@ -162,7 +162,9 @@ test('parseRepoTarget, repo/dir naming rules (max 100 chars + cwd fallback), bra
   assert.throws(() => validateEggyAppInput('bad app!'), CliError)
 
   assert.equal(normalizeEggyPlatformUrl('https://eggy.sh'), 'https://api.eggy.sh')
-  assert.equal(normalizeEggyPlatformUrl('https://rc.eggy.sh'), 'https://api-rc.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://stg.eggy.sh'), 'https://api-stg.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://hot.eggy.sh'), 'https://api-hot.eggy.sh')
+  assert.equal(normalizeEggyPlatformUrl('https://rc.eggy.sh'), 'https://rc.eggy.sh')
   assert.equal(normalizeEggyPlatformUrl('https://dev.eggy.sh'), 'https://api-dev.eggy.sh')
   assert.equal(normalizeEggyPlatformUrl('http://localhost:3000'), 'http://localhost:3000')
   assert.equal(normalizeEggyPlatformUrl('http://localhost:3001'), 'http://localhost:3001')
@@ -315,8 +317,9 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       botReviewer: 'coderabbit',
       mode: 'actions'
     })
-    assert.equal(scaffoldedActions.length, 39)
+    assert.equal(scaffoldedActions.length, 40)
     assert.deepEqual(scaffoldedActions, getScaffoldingPaths('actions'))
+    assert.equal(existsSync(join(rootActions, 'eggy/GITFLOW_STRICT.md')), true)
     assert.equal(existsSync(join(rootActions, '.github/release.yml')), true)
     assert.equal(existsSync(join(rootActions, '.github/workflows/package.yml')), true)
     assert.equal(existsSync(join(rootActions, '.coderabbit.yaml')), true)
@@ -359,6 +362,10 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       readFileSync(join(rootActions, '.github/dependabot.yml'), 'utf8'),
       /package-ecosystem: npm/
     )
+    assert.match(
+      readFileSync(join(rootActions, 'eggy/PRODUCTION_READINESS.md'), 'utf8'),
+      /updates with a 7-day supply-chain cooldown targeting `development` active\./
+    )
     const parsedEggyJson = JSON.parse(
       readFileSync(join(rootActions, '.github/eggy.json'), 'utf8')
     ) as { mainBranch: string; devBranch: string; botReviewer: string }
@@ -371,11 +378,11 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     )
     assert.match(
       readFileSync(join(rootActions, 'AGENTS.md'), 'utf8'),
-      /AI automated conflict resolution/
+      /Mandatory Per-Prompt Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit \(`1 Prompt Completed = 1 New Commit` via `eggy commit`\)/
     )
     assert.match(
       readFileSync(join(rootActions, '.github/copilot-instructions.md'), 'utf8'),
-      /Up-to-Date Base Sync & AI Conflict Resolution/
+      /Per-Prompt Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit \(`1 Prompt Completed = 1 New Commit` via `eggy commit`\)/
     )
     const hookStat = statSync(join(rootActions, '.githooks/pre-commit'))
     assert.ok((hookStat.mode & 0o111) !== 0, 'pre-commit hook must be executable')
@@ -396,7 +403,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       mode: 'app',
       preserveExisting: true
     })
-    assert.equal(scaffoldedApp.length, 34)
+    assert.equal(scaffoldedApp.length, 35)
     assert.equal(existsSync(join(rootApp, '.github/release.yml')), true)
     assert.equal(existsSync(join(rootApp, '.github/workflows/package.yml')), true)
     assert.equal(readFileSync(join(rootApp, 'AGENTS.md'), 'utf8'), '# Custom User Agents\n')
@@ -405,6 +412,26 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     assert.equal(existsSync(join(rootApp, '.github/workflows/codeql.yml')), true)
     assert.equal(existsSync(join(rootApp, '.github/workflows/issue.yml')), false)
     assert.equal(existsSync(join(rootApp, '.github/eggy-token-policy.json')), false)
+    assert.match(
+      readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
+      /target-branch: "chore\/dependabot"/
+    )
+    assert.match(
+      readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
+      /cooldown:\n\s+default-days: 7/
+    )
+    assert.match(
+      readFileSync(join(rootApp, 'eggy/PRODUCTION_READINESS.md'), 'utf8'),
+      /updates with a 7-day supply-chain cooldown targeting `chore\/dependabot` active\./
+    )
+    const appEggyJson = JSON.parse(
+      readFileSync(join(rootApp, '.github/eggy.json'), 'utf8')
+    ) as { dependabotPromote?: { mode?: string; schedule?: string; day?: string } }
+    assert.deepEqual(appEggyJson.dependabotPromote, {
+      mode: 'rolling-pr',
+      schedule: 'weekly',
+      day: 'wednesday'
+    })
   } finally {
     rmSync(rootActions, { recursive: true, force: true })
     rmSync(rootApp, { recursive: true, force: true })
@@ -590,30 +617,30 @@ test('buildRulesetPayloads & hardenRepositorySettings enforce branch+tag ruleset
       ['refs/heads/master']
     )
 
-    // Simulate Free-plan private repo 403 on `/rulesets` -> must disable delete_branch_on_merge & attempt Classic Branch Protection fallback!
+    // Simulate Free-plan private repo 403 on `/rulesets` -> must disable delete_branch_on_merge AND fail closed!
     calls.length = 0
     rulesetStatus = 403
-    const rollbackRes = await client.applyRepositoryRulesets!('mnrendra', 'secure-repo', {
-      mode: 'personal',
-      mainBranch: 'main',
-      devBranch: 'dev'
-    })
-    assert.equal(rollbackRes.applied, false)
+    await assert.rejects(
+      () =>
+        client.applyRepositoryRulesets!('mnrendra', 'secure-repo', {
+          mode: 'personal',
+          mainBranch: 'main',
+          devBranch: 'dev'
+        }),
+      /GitHub Pro|make.*public/i
+    )
     const rollbackPatch = calls.find(
       (c) => c.method === 'PATCH' && c.url.endsWith('/repos/mnrendra/secure-repo')
     )
     assert.deepEqual(rollbackPatch?.body, { delete_branch_on_merge: false })
-    assert.equal(
-      calls.some(
-        (c) => c.method === 'PUT' && c.url.endsWith('/repos/mnrendra/secure-repo/branches/main/protection')
-      ),
-      true
-    )
-    assert.equal(
-      calls.some(
-        (c) => c.method === 'PUT' && c.url.endsWith('/repos/mnrendra/secure-repo/branches/dev/protection')
-      ),
-      true
+    await assert.rejects(
+      () =>
+        client.applyRepositoryRulesets!('eggysh', 'platform', {
+          mode: 'organization',
+          mainBranch: 'main',
+          devBranch: 'dev'
+        }),
+      /GitHub Team\/Enterprise/i
     )
 
     // Verify `ensureGitHubAppInstalled`: selected -> PUT attach, all -> already active, missing -> pre-filled install URL
@@ -864,7 +891,7 @@ test('Official shadcn preset codec & web-frontend scaffolding generate executabl
       devBranch: 'dev',
       projectType: 'web-frontend'
     })
-    assert.equal(written.length, 52)
+    assert.equal(written.length, 53)
     assert.deepEqual(
       written,
       getScaffoldingPaths('actions', { projectType: 'web-frontend', monorepo: true })
@@ -1267,6 +1294,16 @@ test('All 7 Primary Project Types generate 100% runnable apps passing all verifi
     production: 'eggy.app',
     staging: 'stg.eggy.app',
     development: 'dev.eggy.app'
+  })
+  assert.deepEqual(resolveMultiEnvDomains('https://docs.eggy.sh/'), {
+    production: 'docs.eggy.sh',
+    staging: 'docs-stg.eggy.sh',
+    development: 'docs-dev.eggy.sh'
+  })
+  assert.deepEqual(resolveMultiEnvDomains('https://api.startupku.co.id'), {
+    production: 'api.startupku.co.id',
+    staging: 'api-stg.startupku.co.id',
+    development: 'api-dev.startupku.co.id'
   })
   assert.equal(resolveMultiEnvDomains(''), null)
   assert.equal(normalizeOptionalPhoneE164('0812 3456 7890', true), '+6281234567890')
@@ -1888,9 +1925,12 @@ test('CLI 4-Stage Multi-Target Distribution Parity: Docker Image projectType, cu
   assert.equal(defaultCustomProj.dockerImage, false)
   assert.equal(defaultCustomProj.customStack, false)
 
-  // 1. Default 4-char token ('e09m') + v5 Docker & Custom multi-target distribution round-trip
+  // 1. Consistent 9-char default token (+ legacy 'e09m' decode) & v6 Docker / Custom multi-target distribution round-trip
   const defState = createDefaultEggyCreatePresetState()
-  assert.equal(encodeEggyCreatePresetToken(defState), 'e09m')
+  const defTok = encodeEggyCreatePresetToken(defState)
+  assert.equal(defTok.length, 9)
+  assert.match(defTok, /^e[0-9A-Za-z]{8}$/)
+  assert.equal(decodeEggyCreatePresetToken('e09m').architecture, 'fullstack')
 
   const customState = createDefaultEggyCreatePresetState()
   customState.architecture = 'custom'
@@ -1981,11 +2021,14 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
   } = await import('../src/eggy-preset-token.js')
 
   // 1. --hotfix-subdomain and --no-hotfix-subdomain encode cleanly in --print-preset
+  // Registry-backed tokens are published by --print-preset; stub the registry offline.
+  const registryFetch = (async () =>
+    new Response(JSON.stringify({ ok: true }), { status: 201 })) as unknown as typeof fetch
   const hotCustomOut: string[] = []
   assert.equal(
     await runCli(
       ['create', '--hotfix-subdomain', 'emergency', '--print-preset'],
-      { stdout: (l) => hotCustomOut.push(l), stderr: () => {} }
+      { stdout: (l) => hotCustomOut.push(l), stderr: () => {}, fetchImpl: registryFetch }
     ),
     0
   )
@@ -1997,7 +2040,7 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
   assert.equal(
     await runCli(
       ['create', '--no-hotfix-subdomain', '--print-preset'],
-      { stdout: (l) => noHotOut.push(l), stderr: () => {} }
+      { stdout: (l) => noHotOut.push(l), stderr: () => {}, fetchImpl: registryFetch }
     ),
     0
   )
@@ -2009,7 +2052,7 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
   assert.notEqual(
     await runCli(
       ['create', '--hotfix-subdomain', 'hot2', '--no-hotfix-subdomain', '--print-preset'],
-      { stdout: () => {}, stderr: (l) => conflictErr.push(l) }
+      { stdout: () => {}, stderr: (l) => conflictErr.push(l), fetchImpl: registryFetch }
     ),
     0
   )
@@ -2059,4 +2102,51 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
   assert.equal(npmYaml.includes('npm config set "//npm.pkg.github.com/:_authToken"'), false)
   assert.match(npmYaml, /GH_PKG_TOKEN: \$\{\{ secrets\.GITHUB_TOKEN \}\}/)
   assert.match(npmYaml, /NPM_CONFIG_USERCONFIG="\$GHPKG_NPMRC" npm publish/)
+})
+
+test('github-app scaffolding emits 5-stage GitHub App manifests (1 Public + 4 Private) & provisioner', async () => {
+  const { existsSync, mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { writeRunnableProjectFiles } = await import('../src/scaffolds/runnable-project.js')
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'eggy-cli-ghapp-'))
+  try {
+    writeRunnableProjectFiles({
+      localPath: tempDir,
+      projectType: 'github-app',
+      owner: 'acme',
+      repoName: 'acme-bot',
+      description: '5-stage GitHub App bot',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      domains: {
+        production: 'bot.acme.dev',
+        hotfix: 'hot.bot.acme.dev',
+        staging: 'stg.bot.acme.dev',
+        development: 'dev.bot.acme.dev',
+      },
+    })
+
+    assert.equal(existsSync(join(tempDir, 'app-manifest.json')), true)
+    assert.equal(existsSync(join(tempDir, 'scripts/provision-github-apps.mjs')), true)
+    for (const [stage, expectedPublic] of [
+      ['prod', true],
+      ['hot', false],
+      ['stg', false],
+      ['dev', false],
+      ['local', false],
+    ] as const) {
+      const manifestPath = join(tempDir, `github-apps/app-manifest.${stage}.json`)
+      assert.equal(existsSync(manifestPath), true, `Missing ${stage} manifest`)
+      const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as { public: boolean }
+      assert.equal(parsed.public, expectedPublic)
+    }
+    const pkg = JSON.parse(readFileSync(join(tempDir, 'package.json'), 'utf8')) as {
+      scripts: Record<string, string>
+    }
+    assert.equal(pkg.scripts['github-apps:provision'], 'node scripts/provision-github-apps.mjs')
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
 })

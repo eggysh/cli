@@ -70,6 +70,7 @@ import {
 import {
   buildEggyAiAutopilotMarkdown,
   buildEggyDirectoryReadme,
+  buildEggyGitflowStrictMarkdown,
   buildFullstackAppBlueprintMarkdown,
   buildFullstackUiBlocksTsx,
   buildIntegrationsBlueprintTs,
@@ -172,12 +173,13 @@ export interface ScaffoldingOptions {
   merger?: Partial<MergerFeatureConfiguration>
   /** Optional internal GitHub bot account login to assign automated init issues to. */
   botAssignee?: string
-  /** Optional multi-environment custom domains (`<domain>`, `stg.<domain>`, `dev.<domain>`). */
+  /** Optional multi-environment custom domains (`<domain>`, `stg.<domain>`, `hot.<domain>`, `dev.<domain>` or `<svc>-stg.<root>`). */
   domains?: {
     production?: string
     staging?: string
+    hotfix?: string
     development?: string
-  }
+  } | null
   eggyPresetToken?: string
   defaultTheme?: EggyCreateDefaultTheme
   additionalDatabases?: EggyCreateAdditionalDatabase[]
@@ -212,6 +214,7 @@ const SCAFFOLDING_PATHS = [
   'SECURITY.md',
   'SUPPORT.md',
   'eggy/README.md',
+  'eggy/GITFLOW_STRICT.md',
   'eggy/AI_AUTOPILOT.md',
   'eggy/PRODUCTION_READINESS.md',
   'eggy/THIRD_PARTY_STACK.md',
@@ -424,9 +427,9 @@ case "$branch" in
     ;;
 esac
 
-added_lines=$(git diff --cached --no-color -U0 --diff-filter=ACMR | grep -E '^\\+' | grep -Ev '^\\+\\+\\+' || true)
+added_lines=$(git -c core.quotePath=false diff --cached --no-ext-diff --no-color -U0 --diff-filter=ACMRT | awk '/^@@ /{h=1;next} /^diff --git /{h=0} h && /^\\+/{print substr($0,2)}' || true)
 
-secret_pattern='(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"private_key"[[:space:]]*:[[:space:]]*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_live_[A-Za-z0-9]{20,}|_authToken[[:space:]]*=[[:space:]]*[^[:space:]]+)'
+secret_pattern='(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|"private_key"[[:space:]]*:[[:space:]]*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https://hooks\\.slack\\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{16,}|(sk|rk)_live_[A-Za-z0-9]{20,}|(^|[^[:alnum:]_])re_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}|sbp_[a-f0-9]{40}|_authToken[[:space:]]*=[[:space:]]*[^$<{[:space:]][^[:space:]]*)'
 if [ -n "$added_lines" ] && printf '%s\\n' "$added_lines" | grep -Eq "$secret_pattern"; then
   echo "eggy: potential secret or credential detected in staged changes. Remove it before committing." >&2
   exit 1
@@ -439,31 +442,33 @@ if [ -n "$added_lines" ] && command -v node >/dev/null 2>&1; then
   fi
 fi
 
-sensitive_files=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '(^|/)(\\.env(\\..+)?|[^/]*\\.(pem|key|p8|p12|pfx)|id_(rsa|ed25519|ecdsa))$' | grep -Ev '\\.env\\.example$' || true)
+sensitive_files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT | grep -Ei '(^|/)(\\.env(\\..+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$' | grep -Eiv '(^|/)(\\.env|[^/]+\\.env)\\.(example|sample|template)$' || true)
 if [ -n "$sensitive_files" ]; then
   echo "eggy: refusing to commit sensitive files:" >&2
   echo "$sensitive_files" >&2
   exit 1
 fi
 
-if [ -f "scripts/verify-design-system.mjs" ] && command -v node >/dev/null 2>&1; then
-  node scripts/verify-design-system.mjs
-fi
+if [ "\${EGGY_VERIFIERS_ALREADY_RAN:-0}" != "1" ]; then
+  if [ -f "scripts/verify-design-system.mjs" ] && command -v node >/dev/null 2>&1; then
+    node scripts/verify-design-system.mjs
+  fi
 
-if [ -f "scripts/verify-nextjs-best-practices.mjs" ] && command -v node >/dev/null 2>&1; then
-  node scripts/verify-nextjs-best-practices.mjs
-fi
+  if [ -f "scripts/verify-nextjs-best-practices.mjs" ] && command -v node >/dev/null 2>&1; then
+    node scripts/verify-nextjs-best-practices.mjs
+  fi
 
-if [ -f "scripts/verify-backend-architecture.mjs" ] && command -v node >/dev/null 2>&1; then
-  node scripts/verify-backend-architecture.mjs
-fi
+  if [ -f "scripts/verify-backend-architecture.mjs" ] && command -v node >/dev/null 2>&1; then
+    node scripts/verify-backend-architecture.mjs
+  fi
 
-if [ -f "scripts/verify-production-readiness.mjs" ] && command -v node >/dev/null 2>&1; then
-  node scripts/verify-production-readiness.mjs
-fi
+  if [ -f "scripts/verify-production-readiness.mjs" ] && command -v node >/dev/null 2>&1; then
+    node scripts/verify-production-readiness.mjs
+  fi
 
-if [ -f "scripts/verify-marketplace-readiness.mjs" ] && command -v node >/dev/null 2>&1; then
-  node scripts/verify-marketplace-readiness.mjs
+  if [ -f "scripts/verify-marketplace-readiness.mjs" ] && command -v node >/dev/null 2>&1; then
+    node scripts/verify-marketplace-readiness.mjs
+  fi
 fi
 
 exit 0
@@ -635,7 +640,45 @@ export function buildProductionReadinessMarkdown(options: {
   repoName: string
   mainBranch: string
   devBranch: string
+  dependabotTargetBranch?: string
+  projectType?: EggyProjectType
 }): string {
+  const dependabotTarget = options.dependabotTargetBranch?.trim() || options.devBranch
+  const projectType = options.projectType
+  const isPackageOrCli = projectType === 'cli' || projectType === 'npm-library'
+  const isGitHubAction = projectType === 'github-action'
+  const section2 = isPackageOrCli
+    ? `## 2. Production Package & CLI Security & Reliability Invariants
+
+1. **Zero Secret Leakage, Safe Subprocesses, & Remote Transport Hygiene:**
+   - Never commit \`.env*\` (except \`.env.example\` with non-secret placeholders), private keys (\`*.pem\`, \`*.key\`), or credentials, and never accept tokens via CLI flags (\`ps\`-visible) or write credentials into \`.git/config\`.
+   - Execute external subprocesses exclusively via \`execFileSync\` / \`execFile\` with fixed argument arrays (\`shell: false\`) and enforce strict Git remote transport and input validation.
+2. **Hardened Outbound HTTP & Bounded Streams:**
+   - Enforce HTTPS on outbound API endpoints (loopback HTTP allowed only in local tests), set \`redirect: "error"\`, apply explicit \`AbortSignal.timeout(...)\` on every \`fetch\`, and bound response body reads before JSON parsing.
+3. **Deterministic Builds & Provenance Publishing:**
+   - Keep builds reproducible under \`pnpm\`, forbid \`package-lock.json\` / \`yarn.lock\`, validate package contents via \`pnpm pack --dry-run\`, and publish only through governed SemVer release workflows with Sigstore build provenance attestation.`
+    : isGitHubAction
+      ? `## 2. Production GitHub Action Security & Reliability Invariants
+
+1. **Untrusted Event Isolation & Zero Script Injection:**
+   - Treat all Pull Request titles, bodies, branch names, and issue comments as untrusted input; never execute untrusted PR code inside privileged workflows or interpolate event payloads directly into shell scripts.
+2. **Least-Privilege OIDC Token Lifecycle & Secret Scrubbing:**
+   - Mint short-lived, single-repository GitHub App tokens via OIDC (\`https://api.eggy.sh\`) or minimal \`GITHUB_TOKEN\` scopes, mask tokens in logs, and revoke installation tokens in \`runs.post\`.
+3. **Hardened Outbound HTTP & Fail-Closed GitOps Gates:**
+   - Enforce HTTPS with \`redirect: "error"\` and \`AbortSignal.timeout(...)\` on every GitHub/OIDC API request, bound response bodies, and fail closed on malformed \`.github/eggy.json\` or policy mismatches.`
+      : `## 2. Production Security, Reliability, & Observability Invariants
+
+1. **Zero Secret Leakage, Fail-Closed CSRF, & OAuth Account-Linking Safety:**
+   - Never commit \`.env*\` (except \`.env.example\` with non-secret placeholders), private keys (\`*.pem\`, \`*.key\`), or credentials.
+   - Validate environment configuration at startup, enforce strong signing secrets (>= 32 chars in production), pin canonical origins (\`APP_URL\` / \`AUTH_BASE_URL\`) against Host-header poisoning, require a valid matching \`Origin\` or \`Referer\` header on state-changing cookie mutations, clear unverified pre-registered password credentials + sessions on initial verified OAuth linking, require current-password confirmation on email changes, and read bounded request streams before JSON/HMAC verification.
+2. **Trusted-Proxy Rate Limiting & Two-Phase Anti-Replay Idempotency:**
+   - Extract rate-limit client IPs from trusted reverse-proxy hops (\`x-vercel-forwarded-for\` or rightmost \`TRUSTED_PROXY_HOPS\` of \`x-forwarded-for\`), enforce sliding-window rate limits (\`429 Too Many Requests\` + \`Retry-After\`), and deduplicate webhook/token replay IDs (\`X-GitHub-Delivery\`, \`svix-id\`, \`jti\`) while rolling back webhook delivery locks on transient \`>= 500\` errors.
+3. **Defense-in-Depth HTTP Security Headers & Request Correlation:**
+   - Emit \`Strict-Transport-Security\`, \`Content-Security-Policy\`, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, \`Cross-Origin-Opener-Policy: same-origin\`, \`Permissions-Policy\`, and \`Cache-Control: no-store\` on dynamic/API responses.
+   - Propagate and echo \`X-Request-Id\` across frontend, backend, and sanitized error responses without leaking internal stack traces.
+4. **Health Probes, Timeouts, & Serverless Resilience:**
+   - Apply explicit \`AbortSignal.timeout(...)\` and \`redirect: "error"\` on outbound \`fetch\` calls, \`await\` audit/sync persistence before returning serverless responses, verify live database/capability readiness on health endpoints, and evict rejected cold-start promises so serverless containers recover automatically.`
+
   return `# GitHub & Production Readiness Specification (Non-Negotiable)
 
 This document defines the **immutable, zero-exception GitHub Supply-Chain, Repository Governance, Security, Observability, and Production Readiness specification** for **${options.repoName}**. Every AI coding agent and human contributor **MUST** obey every rule in this specification and pass \`node scripts/verify-production-readiness.mjs\`.
@@ -651,24 +694,13 @@ This document defines the **immutable, zero-exception GitHub Supply-Chain, Repos
 3. **Zero Workflow Script Injection:**
    - Never interpolate untrusted GitHub event expressions (\`github.event.issue.title\`, \`github.event.issue.body\`, \`github.event.pull_request.title\`, \`github.event.pull_request.body\`, \`github.event.comment.body\`, \`github.head_ref\`) directly inside \`run:\` shell scripts. Pass values exclusively through \`env:\` variables or verified Node 24 actions.
 4. **Automated SAST (\`CodeQL\`), Dependency Review, & Dependabot:**
-   - Keep \`.github/workflows/codeql.yml\` (CodeQL static analysis), PR \`dependency-review\` in \`.github/workflows/ci.yml\`, and weekly \`.github/dependabot.yml\` updates targeting \`${options.devBranch}\` active.
+   - Keep \`.github/workflows/codeql.yml\` (CodeQL static analysis), PR \`dependency-review\` in \`.github/workflows/ci.yml\`, and weekly \`.github/dependabot.yml\` updates with a 7-day supply-chain cooldown targeting \`${dependabotTarget}\` active.
 5. **Repository Governance & Signed GitOps Discipline:**
    - Protect critical paths via \`.github/CODEOWNERS\`, maintain private vulnerability reporting instructions in \`SECURITY.md\`, enforce signed commits + branch/tag rulesets across \`${options.devBranch}\` and \`${options.mainBranch}\`, and run \`.githooks/pre-commit\` locally (\`git config core.hooksPath .githooks\`).
 
 ---
 
-## 2. Production Security, Reliability, & Observability Invariants
-
-1. **Zero Secret Leakage, Fail-Closed CSRF, & OAuth Account-Linking Safety:**
-   - Never commit \`.env*\` (except \`.env.example\` with non-secret placeholders), private keys (\`*.pem\`, \`*.key\`), or credentials.
-   - Validate environment configuration at startup, enforce strong signing secrets (>= 32 chars in production), pin canonical origins (\`APP_URL\` / \`AUTH_BASE_URL\`) against Host-header poisoning, require a valid matching \`Origin\` or \`Referer\` header on state-changing cookie mutations, clear unverified pre-registered password credentials + sessions on initial verified OAuth linking, require current-password confirmation on email changes, and read bounded request streams before JSON/HMAC verification.
-2. **Trusted-Proxy Rate Limiting & Two-Phase Anti-Replay Idempotency:**
-   - Extract rate-limit client IPs from trusted reverse-proxy hops (\`x-vercel-forwarded-for\` or rightmost \`TRUSTED_PROXY_HOPS\` of \`x-forwarded-for\`), enforce sliding-window rate limits (\`429 Too Many Requests\` + \`Retry-After\`), and deduplicate webhook/token replay IDs (\`X-GitHub-Delivery\`, \`svix-id\`, \`jti\`) while rolling back webhook delivery locks on transient \`>= 500\` errors.
-3. **Defense-in-Depth HTTP Security Headers & Request Correlation:**
-   - Emit \`Strict-Transport-Security\`, \`Content-Security-Policy\`, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, \`Cross-Origin-Opener-Policy: same-origin\`, \`Permissions-Policy\`, and \`Cache-Control: no-store\` on dynamic/API responses.
-   - Propagate and echo \`X-Request-Id\` across frontend, backend, and sanitized error responses without leaking internal stack traces.
-4. **Health Probes, Timeouts, & Serverless Resilience:**
-   - Apply explicit \`AbortSignal.timeout(...)\` and \`redirect: "error"\` on outbound \`fetch\` calls, \`await\` audit/sync persistence before returning serverless responses, verify live database/capability readiness on health endpoints, and evict rejected cold-start promises so serverless containers recover automatically.
+${section2}
 `
 }
 
@@ -686,6 +718,7 @@ function fail(msg) {
 
 for (const reqFile of [
   "eggy/README.md",
+  "eggy/GITFLOW_STRICT.md",
   "eggy/AI_AUTOPILOT.md",
   "eggy/PRODUCTION_READINESS.md",
   "eggy/THIRD_PARTY_STACK.md",
@@ -708,13 +741,21 @@ for (const reqFile of [
 }
 
 for (const [docPath, marker] of [
+  ["AGENTS.md", "eggy/GITFLOW_STRICT.md"],
   ["AGENTS.md", "eggy/PRODUCTION_READINESS.md"],
   ["AGENTS.md", "eggy/AI_AUTOPILOT.md"],
+  ["AGENTS.md", "eggy commit"],
+  ["eggy/GITFLOW_STRICT.md", "eggy commit"],
+  ["eggy/AI_AUTOPILOT.md", "eggy commit"],
+  ["CLAUDE.md", "@eggy/GITFLOW_STRICT.md"],
   ["CLAUDE.md", "@eggy/PRODUCTION_READINESS.md"],
   ["CLAUDE.md", "@eggy/AI_AUTOPILOT.md"],
+  ["GEMINI.md", "@eggy/GITFLOW_STRICT.md"],
   ["GEMINI.md", "@eggy/PRODUCTION_READINESS.md"],
   ["GEMINI.md", "@eggy/AI_AUTOPILOT.md"],
+  [".github/copilot-instructions.md", "eggy/GITFLOW_STRICT.md"],
   [".github/copilot-instructions.md", "eggy/PRODUCTION_READINESS.md"],
+  [".github/copilot-instructions.md", "eggy commit"],
 ]) {
   const full = join(ROOT_DIR, docPath);
   if (existsSync(full)) {
@@ -1143,15 +1184,17 @@ ${validateStepBlock}
           github-token: \${{ github.token }}${branchInputsWithHeader}
 
   close-linked-issue:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    if: github.event_name == 'pull_request_target' && github.event.action == 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
       group: pr-close-\${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
+      checks: write
+      contents: write
       issues: write
-      pull-requests: read
+      pull-requests: write
     steps:
 ${validateStepBlock}
 `
@@ -1298,8 +1341,17 @@ export function writeCommonScaffoldingFiles(options: ScaffoldingOptions): string
       .replace(/\/\*$/, '')
       .replace(/\/+$/, '') || 'release'
   const releaseBranch = `${releaseStem}/v*`
+  const effectiveDependabotMode = mode === 'app' ? 'branch-pool' : 'draft-pool'
+  const dependabotPoolBranch = effectiveDependabotMode === 'branch-pool' ? 'chore/dependabot' : null
+  const dependabotTargetBranch = dependabotPoolBranch ?? devBranch
   const protectedBranches = [
-    ...new Set([mainBranch, devBranch, ...(hotfixStem ? [hotfixStem] : []), releaseStem])
+    ...new Set([
+      mainBranch,
+      devBranch,
+      ...(hotfixStem ? [hotfixStem] : []),
+      releaseStem,
+      ...(dependabotPoolBranch ? [dependabotPoolBranch] : [])
+    ])
   ]
 
   const editorconfig = `root = true
@@ -1331,6 +1383,7 @@ trim_trailing_whitespace = false
     `/.github/ @${owner}`,
     `/.githooks/ @${owner}`,
     `/eggy/ @${owner}`,
+    `/eggy/GITFLOW_STRICT.md @${owner}`,
     `/.gitattributes @${owner}`,
     `/.editorconfig @${owner}`,
     `/SECURITY.md @${owner}`,
@@ -1386,7 +1439,10 @@ trim_trailing_whitespace = false
       codeownersLines.push(`/action.yml @${owner}`)
     }
     if (hasGitHubApp) {
-      codeownersLines.push(`/app-manifest.json @${owner}`)
+      codeownersLines.push(
+        `/app-manifest.json @${owner}`,
+        `/github-apps/ @${owner}`
+      )
     }
   }
   const codeowners = `${codeownersLines.join('\n')}\n`
@@ -1406,6 +1462,7 @@ trim_trailing_whitespace = false
   const shadcnInitCmd = validShadcn ? buildShadcnInitCommand(validShadcn) : ''
   const nestInitCmd = validBackend ? buildNestJsInitCommand(validBackend) : ''
   const agentsImportList = [
+    '@eggy/GITFLOW_STRICT.md',
     '@eggy/AI_AUTOPILOT.md',
     ...(validShadcn ? ['@eggy/DESIGN_SYSTEM.md'] : []),
     ...(hasNextJs ? ['@eggy/NEXTJS_BEST_PRACTICES.md'] : []),
@@ -1460,8 +1517,8 @@ ${governanceLines}
 ## Non-Negotiable Rules
 
 1. **Supply-chain, GitHub, & production safety (\`eggy/PRODUCTION_READINESS.md\` & \`eggy/THIRD_PARTY_STACK.md\`).** Never commit secrets (\`.env*\`, \`*.pem\`), never log credentials, never bypass \`.githooks/pre-commit\` with \`--no-verify\`, pin third-party GitHub Actions to full 40-char commit SHAs with \`persist-credentials: false\`, keep CodeQL & Dependency Review active, reuse zero-bloat blueprints in \`eggy/scaffolding/*\`, and pass \`node scripts/verify-production-readiness.mjs\`.
-2. **Prompt-first AI Autopilot & GitOps discipline (\`eggy/AI_AUTOPILOT.md\`).** Follow \`CONTRIBUTING.md\` (\`<type>: <summary>\` for work tasks on linked branches from \`${devBranch}\`, and \`release: v<version>\` for releases into \`${mainBranch}\`). For urgent production fixes, run \`eggy hotfix <slug>\` to branch \`fix/<slug>\` from \`hotfix\` (cut from \`${mainBranch}\`), squash-merge \`fix/<slug> -> hotfix\` via \`eggy push\` (ensuring GitHub-signed commits even when local commits are unsigned), and release \`hotfix -> ${mainBranch}\` (which automatically syncs 100% of \`${mainBranch}\` commit hashes back into \`${devBranch}\`). Do not commit, tag, or push unless explicitly requested by the user.
-3. **Base-branch (\`origin/${devBranch}\`) up-to-date invariant & AI automated conflict resolution.** Before pushing, the active work branch MUST be 100% up to date with \`origin/${devBranch}\` (\`HEAD..origin/${devBranch} == 0\`). \`eggy push\` intentionally fails closed (exit code \`1\`, zero CLI auto-resolution) on Git conflicts. Whenever asked to run \`eggy push\`, sync \`${devBranch}\`, or fix conflicts — or whenever \`eggy push\` / \`git merge origin/${devBranch}\` stops on conflicts — the AI coding agent MUST automatically resolve all \`<<<<<<< / ======= / >>>>>>>\` markers by semantically preserving both upstream \`origin/${devBranch}\` changes and the branch's intent (never blindly dropping changes with \`--ours\`/\`--theirs\`), run verification, conclude the merge (\`git add <files> && git commit --no-edit\`), and re-run \`eggy push\` if pushing was requested (escalating to the user only on genuine business-logic contradictions).${agentsDesignRule}
+2. **Strict Eggy GitFlow, Zero Out-of-Band Deployments, & AI Autopilot (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`).** Direct commits and local merges on ${protectedBranches.map((b) => `\`${b}\``).join(', ')} are blocked; follow \`CONTRIBUTING.md\` (\`<type>: <summary>\` or \`<type>(<scope>): <summary>\` for work tasks on linked branches from \`${devBranch}\`, and \`release: v<version>\` for releases into \`${mainBranch}\`). For urgent production fixes, run \`eggy hotfix <slug>\` to branch \`fix/<slug>\` from \`hotfix\` (cut from \`${mainBranch}\`), squash-merge \`fix/<slug> -> hotfix\` via \`eggy push\` (ensuring GitHub-signed commits even when local commits are unsigned), and release \`hotfix -> ${mainBranch}\` (which automatically syncs 100% of \`${mainBranch}\` commit hashes back into \`${devBranch}\`). NEVER deploy uncommitted or unmerged code to \`dev\`, \`stg\`, \`hot\`, or \`prod\` via ad-hoc CLI commands (\`vercel deploy\`, \`vercel --prod\`, \`npm publish\`, \`docker push\`, etc.) before governed PR merge & SemVer release, and NEVER tag, push, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.
+3. **Mandatory Per-Prompt Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`).** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) on a governed work branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`; if dirty edits occurred on a protected branch, rescue them first via \`eggy task feat "<short-task-title>" --carry\`) and **100%** of unit tests, security checks, lint, typechecks, and verifiers pass: (a) always sync/pull from the task's actual base branch first — prioritizing remote \`origin/<baseBranch>\` (falling back to local \`<baseBranch>\` only when offline), e.g. \`origin/${devBranch}\` for ordinary development tasks, while release-fix tasks sync from their \`${releaseBranch}\` base${hotfixStem ? ` and hotfix tasks from their \`${hotfixBranch}\` base` : ''}; (b) if any conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) occur, immediately resolve all conflicts semantically preserving both upstream \`origin/<baseBranch>\` changes and the branch's intent (never blindly drop code with \`--ours\`/\`--theirs\`); (c) re-run **non-committing** checks scoped strictly to **only the uncommitted / newly affected files** (incremental lint/security/typecheck and targeted unit tests — do **not** run \`eggy commit --check\` here because it stages and commits once checks pass) so checking stays fast while guaranteeing **100% pass**; and (d) **before ending your reply**, auto-commit locally by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`; following the task's scope when applicable or omitting scope when unscoped/unrelated, without pushing — **1 completed prompt = 1 new local commit**, all squashing cleanly when merged into \`${devBranch}\`).${agentsDesignRule}
 `
 
   const contributingPresetParts = [
@@ -1553,6 +1610,7 @@ Check [README.md](./README.md) and [CONTRIBUTING.md](./CONTRIBUTING.md) first.
     : ''
   const copilotDocLinks = [
     '[AGENTS.md](../AGENTS.md)',
+    '[eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md)',
     '[eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md)',
     ...(validShadcn ? ['[eggy/DESIGN_SYSTEM.md](../eggy/DESIGN_SYSTEM.md) (**mandatory UI Design System**)'] : []),
     ...(hasNextJs
@@ -1593,8 +1651,8 @@ ${copilotDesignSee}
 
 - Never log or hardcode tokens, credentials, or private keys.
 - Pin all GitHub Actions in \`.github/workflows/*.yml\` to full 40-char commit SHAs with minimal \`permissions\` and \`persist-credentials: false\`.
-- Follow governed GitFlow branch rules: squash-merge \`<type>: <summary>\` PRs into \`${devBranch}\`, use \`eggy hotfix <slug>\` (\`fix/<slug> -> hotfix -> ${mainBranch}\`) for signed production hotfixes (auto-syncing all \`${mainBranch}\` commit hashes into \`${devBranch}\`), and merge-commit \`release: v<version>\` PRs into \`${mainBranch}\`.
-- **Up-to-Date Base Sync & AI Conflict Resolution**: Ensure every work branch is up to date with \`origin/${devBranch}\` before pushing (\`eggy push\` fails closed on conflicts); when conflicts occur, resolve them semantically preserving both \`origin/${devBranch}\` and branch intent, verify all checks/tests pass, and conclude the merge (\`git add <files> && git commit --no-edit\`).${copilotDesignBullet}${reviewerLine}
+- Follow governed GitFlow branch rules (\`eggy/GITFLOW_STRICT.md\`): squash-merge \`<type>: <summary>\` PRs into \`${devBranch}\`, use \`eggy hotfix <slug>\` (\`fix/<slug> -> hotfix -> ${mainBranch}\`) for signed production hotfixes (auto-syncing all \`${mainBranch}\` commit hashes into \`${devBranch}\`), merge-commit \`release: v<version>\` PRs into \`${mainBranch}\`, and never run ad-hoc CLI deployments or push/release without explicit user instruction.
+- **Per-Prompt Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`)**: Every single time you finish executing **any** user prompt that changes files (\`git status --porcelain\` non-empty) and passes 100% of unit tests, security checks, lint, and verifiers, always sync from the task's actual base branch first — \`origin/<baseBranch>\` (falling back to local \`<baseBranch>\` only when offline), e.g. \`origin/${devBranch}\` for ordinary development tasks, while release-fix tasks use their \`${releaseBranch}\` base${hotfixStem ? ` and hotfix tasks their \`${hotfixBranch}\` base` : ''} — resolving any conflicts semantically while preserving both \`origin/<baseBranch>\` and branch intent, re-run fast **non-committing** checks scoped to uncommitted changes (lint, security, typecheck, and targeted unit tests) until 100% pass, and auto-commit locally before ending your reply by running \`eggy commit --check\` **exactly once** with the final message (or \`npx --yes @eggysh/cli commit --check\` if \`eggy\` is not globally installed; following task scope when relevant or omitting unrelated scope, without pushing unless requested).${copilotDesignBullet}${reviewerLine}
 `
 
   const issueTemplate = `---
@@ -1636,23 +1694,63 @@ MANDATORY PULL REQUEST RULES (enforced & auto-filled by eggy-gitops):
 updates:
   - package-ecosystem: github-actions
     directory: /
-    target-branch: ${JSON.stringify(devBranch)}
+    target-branch: ${JSON.stringify(dependabotTargetBranch)}
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+    labels:
+      - "dependencies"
     schedule:
       interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: npm
     directory: /
-    target-branch: ${JSON.stringify(devBranch)}
+    target-branch: ${JSON.stringify(dependabotTargetBranch)}
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+    labels:
+      - "dependencies"
     schedule:
       interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      npm-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
 `
 
   const eggyConfigJson = `${JSON.stringify(
     {
       gitopsMode: mode,
+      dependabotMode: effectiveDependabotMode,
+      ...(dependabotPoolBranch ? { dependabotPoolBranch } : {}),
+      ...(effectiveDependabotMode === 'branch-pool'
+        ? {
+            dependabotPromote: {
+              mode: 'rolling-pr',
+              schedule: 'weekly',
+              day: 'wednesday'
+            }
+          }
+        : {}),
       ...(options.accountType === 'organization'
         ? { accountType: 'organization', devQueueLock: 'ready-only' }
         : {}),
@@ -1673,12 +1771,38 @@ updates:
       ...(validEmail.provider !== 'none' ? { email: validEmail } : {}),
       ...(validMonitoring.provider !== 'none' ? { monitoring: validMonitoring } : {}),
       ...(Object.values(validStack).some((v) => v !== 'none') ? { stack: validStack } : {}),
-      ...(projectPublishesNpmPackage(projectType) ? { publishPackage: true, npmRegistry: 'npmjs' } : {}),
+      ...(projectPublishesNpmPackage(projectType) ||
+      (Boolean(options.customLayers?.publishPackage) &&
+        !projectHasWebFrontend(projectType) &&
+        !projectHasBackend(projectType))
+        ? {
+            publishPackage: true,
+            npmRegistry:
+              options.distribution?.npm?.registryTarget === 'github-packages'
+                ? 'github'
+                : 'npmjs'
+          }
+        : Boolean(options.customLayers?.publishPackage)
+          ? {
+              npmRegistry:
+                options.distribution?.npm?.registryTarget === 'github-packages'
+                  ? 'github'
+                  : 'npmjs'
+            }
+          : projectType !== 'general'
+            ? { publishPackage: false }
+            : {}),
       ...(options.botAssignee?.trim() ? { botAssignee: options.botAssignee.trim().replace(/^@+/, '') } : {}),
       ...(options.domains &&
       (options.domains.production || options.domains.staging || options.domains.development)
         ? { domains: options.domains }
-        : {}),
+        : options.domains === null ||
+            (!projectHasWebFrontend(projectType) &&
+              !projectHasBackend(projectType) &&
+              !projectPublishesGitHubApp(projectType) &&
+              projectType !== 'general')
+          ? { domains: null }
+          : {}),
       ...(options.domainSubdomains ? { domainSubdomains: options.domainSubdomains } : {}),
       ...(options.eggyPresetToken ? { eggyPresetToken: options.eggyPresetToken } : {}),
       ...(options.defaultTheme ? { defaultTheme: options.defaultTheme } : {}),
@@ -1778,7 +1902,7 @@ updates:
 
 on:
   push:
-    branches-ignore: [${JSON.stringify(mainBranch)}]
+    branches-ignore: [${JSON.stringify(mainBranch)}, "chore/dependabot"]
   pull_request:
 
 permissions:
@@ -1889,7 +2013,7 @@ jobs:
               process.exit(0);
             }
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const should = publishOverride === true || (Boolean(pkg.name) && pkg.private !== true);
+            const should = pkg.private !== true && (publishOverride === true || Boolean(pkg.name));
             const targetNpmjs = should && npmRegistry !== "github";
             const targetGh = should && (publishGithubPackages || npmRegistry === "github");
             fs.appendFileSync(
@@ -1914,7 +2038,11 @@ jobs:
           if node -e 'const p=require("./package.json");process.exit(p.scripts&&p.scripts.build?0:1)'; then
             pnpm run build
           fi
-          TARBALL=\$(npm pack --silent | tail -n 1)
+          if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then
+            TARBALL=\$(pnpm pack --out "%s-%v.tgz" | tail -n 1)
+          else
+            TARBALL=\$(npm pack --silent | tail -n 1)
+          fi
           printf 'tarball=%s\\n' "$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest signed SLSA build provenance (Sigstore / GitHub Attestations)
         if: steps.detect.outputs.should_publish == 'true'
@@ -1936,7 +2064,10 @@ jobs:
             *-rc.*)    NPM_DIST_TAG="rc" ;;
             *-*)       NPM_DIST_TAG="next" ;;
           esac
-          if [ -z "\${NODE_AUTH_TOKEN:-}" ]; then
+          HAS_NPM_TOKEN="false"
+          if [ -n "\${NODE_AUTH_TOKEN:-}" ]; then
+            HAS_NPM_TOKEN="true"
+          else
             unset NODE_AUTH_TOKEN
             if [ -n "\${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "$NPM_CONFIG_USERCONFIG" ]; then
               grep -v '_authToken' "$NPM_CONFIG_USERCONFIG" > "\${NPM_CONFIG_USERCONFIG}.tmp" || true
@@ -1944,8 +2075,23 @@ jobs:
             fi
           fi
           if [ "$IS_PRIVATE_REPO" = "false" ]; then
-            npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG"
-          elif [ -n "\${NODE_AUTH_TOKEN:-}" ]; then
+            if [ "$HAS_NPM_TOKEN" = "true" ]; then
+              npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG"
+            else
+              set +e
+              NPM_PUB_OUT="$(npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG" 2>&1)"
+              NPM_PUB_STATUS=$?
+              set -e
+              printf '%s\\n' "$NPM_PUB_OUT"
+              if [ "$NPM_PUB_STATUS" -ne 0 ]; then
+                if printf '%s\\n' "$NPM_PUB_OUT" | grep -Ei '^npm (ERR!|error)' | grep -Eiq 'code E(NEEDAUTH|401)|Unable to authenticate|need auth|requires authentication|Access token expired|trusted publisher|404 Not Found - PUT https://registry\\.npmjs\\.org/'; then
+                  echo "::warning::npmjs.com OIDC Trusted Publishing is not linked yet for this workflow (and NPM_TOKEN is unset). Link Trusted Publisher in npmjs.com Package Settings or configure NPM_TOKEN."
+                else
+                  exit "$NPM_PUB_STATUS"
+                fi
+              fi
+            fi
+          elif [ "$HAS_NPM_TOKEN" = "true" ]; then
             echo "::warning::Sigstore public provenance badge on npmjs.com requires a public GitHub repository; publishing without --provenance."
             npm publish "$TARBALL_PATH" --tag "$NPM_DIST_TAG"
           else
@@ -1957,6 +2103,7 @@ jobs:
           NODE_AUTH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
           TARBALL_PATH: \${{ steps.pack.outputs.tarball }}
           RELEASE_TAG: \${{ github.event.release.tag_name }}
+          GH_OWNER_SCOPE: \${{ github.repository_owner }}
         run: |
           NPM_DIST_TAG="latest"
           case "\${RELEASE_TAG#v}" in
@@ -1965,7 +2112,36 @@ jobs:
             *-rc.*)    NPM_DIST_TAG="rc" ;;
             *-*)       NPM_DIST_TAG="next" ;;
           esac
-          npm publish "$TARBALL_PATH" --registry "https://npm.pkg.github.com" --provenance --tag "$NPM_DIST_TAG"
+          GHPKG_NPMRC="$(mktemp "\${RUNNER_TEMP:-/tmp}/npmrc.ghpkg.XXXXXX")"
+          GHPKG_TMP_DIR=""
+          cleanup_ghpkg() {
+            rm -f "$GHPKG_NPMRC" 2>/dev/null || true
+            if [ -n "$GHPKG_TMP_DIR" ] && [ -d "$GHPKG_TMP_DIR" ]; then
+              rm -rf "$GHPKG_TMP_DIR" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_ghpkg EXIT
+          chmod 600 "$GHPKG_NPMRC"
+          printf '//npm.pkg.github.com/:_%s=%s\\nalways-auth=true\\n' "authToken" "\${NODE_AUTH_TOKEN}" > "$GHPKG_NPMRC"
+          GH_OWNER_LOWER="$(printf '%s' "$GH_OWNER_SCOPE" | tr '[:upper:]' '[:lower:]')"
+          PKG_NAME="$(node -p 'try { String(require("./package.json").name || "").toLowerCase() } catch { "" }')"
+          if [[ "$PKG_NAME" == "@\${GH_OWNER_LOWER}/"* ]]; then
+            NPM_CONFIG_USERCONFIG="$GHPKG_NPMRC" npm publish "$TARBALL_PATH" --registry "https://npm.pkg.github.com" --tag "$NPM_DIST_TAG"
+          else
+            GHPKG_TMP_DIR="$(mktemp -d "\${RUNNER_TEMP:-/tmp}/ghpkg.pkg.XXXXXX")"
+            tar -xzf "$TARBALL_PATH" -C "$GHPKG_TMP_DIR"
+            node -e '
+              const fs = require("node:fs");
+              const p = process.argv[1] + "/package/package.json";
+              const owner = process.argv[2];
+              const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+              const base = String(pkg.name || "pkg").replace(/^@[^/]+\\//, "").replace(/[^a-z0-9._-]/gi, "-").toLowerCase() || "pkg";
+              pkg.name = "@" + owner + "/" + base;
+              pkg.publishConfig = Object.assign({}, pkg.publishConfig, { registry: "https://npm.pkg.github.com" });
+              fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\\n");
+            ' "$GHPKG_TMP_DIR" "$GH_OWNER_LOWER"
+            NPM_CONFIG_USERCONFIG="$GHPKG_NPMRC" npm publish "$GHPKG_TMP_DIR/package" --registry "https://npm.pkg.github.com" --tag "$NPM_DIST_TAG"
+          fi
 `
 
   const codeqlBranches = [...new Set([mainBranch, devBranch])].map((b) => JSON.stringify(b)).join(', ')
@@ -2099,15 +2275,17 @@ ${validateStepBlock}
           github-token: \${{ steps.token.outputs.token }}${branchInputsWithHeader}
 
   close-linked-issue:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    if: github.event_name == 'pull_request_target' && github.event.action == 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
       group: pr-close-\${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
+      checks: write
+      contents: write
       issues: write
-      pull-requests: read
+      pull-requests: write
     steps:
 ${validateStepBlock}
 `
@@ -2158,6 +2336,7 @@ ${ciPresetBlock}
 
   const claudeAndGeminiImports = [
     '@AGENTS.md',
+    '@eggy/GITFLOW_STRICT.md',
     '@eggy/AI_AUTOPILOT.md',
     ...(validShadcn ? ['@eggy/DESIGN_SYSTEM.md'] : []),
     ...(hasNextJs ? ['@eggy/NEXTJS_BEST_PRACTICES.md'] : []),
@@ -2167,6 +2346,8 @@ ${ciPresetBlock}
   ]
   const claudeAndGeminiMd = `${claudeAndGeminiImports.join('\n')}\n`
 
+  const resolvedWorkflowMode: 'app' | 'split-actions' =
+    mode === 'actions' ? 'split-actions' : 'app'
   const blueprintParams = {
     repoName,
     owner,
@@ -2174,6 +2355,8 @@ ${ciPresetBlock}
     devBranch,
     hotfixBranch,
     projectType,
+    workflowMode: resolvedWorkflowMode,
+    hasDedicatedPackageWorkflow: true,
     hasShadcn: Boolean(validShadcn),
     shadcnPresetCode: validShadcn?.presetCode,
     hasNextJs,
@@ -2195,10 +2378,28 @@ ${ciPresetBlock}
     ['SECURITY.md', securityMd],
     ['SUPPORT.md', supportMd],
     ['eggy/README.md', buildEggyDirectoryReadme(blueprintParams)],
+    [
+      'eggy/GITFLOW_STRICT.md',
+      buildEggyGitflowStrictMarkdown({
+        repoName,
+        mainBranch,
+        devBranch,
+        hotfixBranch,
+        releaseBranch,
+        projectType,
+        domains: options.domains ?? null
+      })
+    ],
     ['eggy/AI_AUTOPILOT.md', buildEggyAiAutopilotMarkdown(blueprintParams)],
     [
       'eggy/PRODUCTION_READINESS.md',
-      buildProductionReadinessMarkdown({ repoName, mainBranch, devBranch })
+      buildProductionReadinessMarkdown({
+        repoName,
+        mainBranch,
+        devBranch,
+        dependabotTargetBranch,
+        projectType
+      })
     ],
     ['eggy/THIRD_PARTY_STACK.md', buildThirdPartyStackMarkdown(blueprintParams)],
     [
@@ -2208,7 +2409,11 @@ ${ciPresetBlock}
         auth: validAuth,
         email: validEmail,
         monitoring: validMonitoring,
-        stack: validStack
+        stack: validStack,
+        projectType,
+        workflowMode: resolvedWorkflowMode,
+        hasDedicatedPackageWorkflow: true,
+        domains: options.domains ?? null
       })
     ],
     ['eggy/scaffolding/integrations-blueprint.ts', buildIntegrationsBlueprintTs()],
@@ -2220,11 +2425,21 @@ ${ciPresetBlock}
     [PRE_PUSH_HOOK_PATH, renderPrePushHook(protectedBranches)],
     [
       PRE_MERGE_COMMIT_HOOK_PATH,
-      renderPreMergeCommitHook(devBranch, [mainBranch, hotfixBranch, releaseBranch])
+      renderPreMergeCommitHook(devBranch, [
+        mainBranch,
+        hotfixBranch,
+        releaseBranch,
+        ...(dependabotPoolBranch ? [dependabotPoolBranch] : [])
+      ])
     ],
     [
       REFERENCE_TRANSACTION_HOOK_PATH,
-      renderReferenceTransactionHook(devBranch, [mainBranch, hotfixBranch, releaseBranch])
+      renderReferenceTransactionHook(devBranch, [
+        mainBranch,
+        hotfixBranch,
+        releaseBranch,
+        ...(dependabotPoolBranch ? [dependabotPoolBranch] : [])
+      ])
     ],
     ['.github/CODEOWNERS', codeowners],
     ['.github/ISSUE_TEMPLATE.md', issueTemplate],
@@ -2299,11 +2514,11 @@ ${ciPresetBlock}
       filesToWrite.push(
         [
           'apps/web/AGENTS.md',
-          `${webAgentsImports}\n\n# Web Application UI Rule (\`apps/web\`)\n\nAll pages, layouts, charts, and components in \`apps/web\` MUST strictly follow \`eggy/DESIGN_SYSTEM.md\` (official \`shadcn\` preset \`${validShadcn.presetCode}\`, \`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`)${webAgentsNextClause}\n`
+          `${webAgentsImports}\n\n# Web Application UI Rule (\`apps/web\`)\n\nAll pages, layouts, charts, and components in \`apps/web\` MUST strictly follow \`eggy/DESIGN_SYSTEM.md\` (official \`shadcn\` preset \`${validShadcn.presetCode}\`, \`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`)${webAgentsNextClause} Whenever a completed prompt modifies any file, finish by running \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\`) from the repository root without pushing (\`1 prompt completed = 1 new local commit\`).\n`
         ],
         [
           'packages/ui/AGENTS.md',
-          `@../../AGENTS.md\n@../../eggy/DESIGN_SYSTEM.md\n\n# Shared UI Package Rule (\`packages/ui\`)\n\n\`packages/ui\` is locked to official \`shadcn\` preset \`${validShadcn.presetCode}\` (\`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`). Never drift from \`eggy/DESIGN_SYSTEM.md\` and always verify with \`node scripts/verify-design-system.mjs\`.\n`
+          `@../../AGENTS.md\n@../../eggy/DESIGN_SYSTEM.md\n\n# Shared UI Package Rule (\`packages/ui\`)\n\n\`packages/ui\` is locked to official \`shadcn\` preset \`${validShadcn.presetCode}\` (\`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`). Never drift from \`eggy/DESIGN_SYSTEM.md\`, always verify with \`node scripts/verify-design-system.mjs\`, and finish every prompt that changes files with \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\`) without pushing (\`1 prompt completed = 1 new local commit\`).\n`
         ]
       )
     }
@@ -2334,7 +2549,7 @@ ${ciPresetBlock}
     if (validBackend.monorepo) {
       filesToWrite.push([
         'apps/api/AGENTS.md',
-        `@../../AGENTS.md\n@../../eggy/BACKEND_ARCHITECTURE.md\n\n# NestJS Monorepo Backend Rule (\`apps/api\`)\n\nAll modules, controllers, services, database schemas, and serverless entrypoints in \`apps/api\` MUST strictly follow \`eggy/BACKEND_ARCHITECTURE.md\` (\`${validBackend.framework}\`, \`${validBackend.packageManager}\`, \`${validBackend.database}/${validBackend.orm}/${validBackend.databaseProvider}\`, \`${validBackend.deployment}\`) and pass \`node scripts/verify-backend-architecture.mjs\`.\n`
+        `@../../AGENTS.md\n@../../eggy/BACKEND_ARCHITECTURE.md\n\n# NestJS Monorepo Backend Rule (\`apps/api\`)\n\nAll modules, controllers, services, database schemas, and serverless entrypoints in \`apps/api\` MUST strictly follow \`eggy/BACKEND_ARCHITECTURE.md\` (\`${validBackend.framework}\`, \`${validBackend.packageManager}\`, \`${validBackend.database}/${validBackend.orm}/${validBackend.databaseProvider}\`, \`${validBackend.deployment}\`), pass \`node scripts/verify-backend-architecture.mjs\`, and finish every prompt that changes files with \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\`) without pushing (\`1 prompt completed = 1 new local commit\`).\n`
       ])
     }
     if (validBackend.database !== 'none' && validBackend.orm === 'prisma') {
@@ -2463,7 +2678,7 @@ ${ciPresetBlock}
   if (options.aiPromptConfig && options.aiPromptConfig.prompt.trim()) {
     filesToWrite.push([
       'eggy/INITIAL_AI_PROMPT.md',
-      `# Initial AI Product Prompt — ${repoName}\n\n- **Recommended Model**: \`${options.aiPromptConfig.model}\`\n- **Thinking Level**: \`${options.aiPromptConfig.thinkingLevel}\`\n\n---\n\n${options.aiPromptConfig.prompt.trim()}\n`
+      `# Initial AI Product Prompt — ${repoName}\n\n- **Recommended Model**: \`${options.aiPromptConfig.model}\`\n- **Thinking Level**: \`${options.aiPromptConfig.thinkingLevel}\`\n\n---\n\n${options.aiPromptConfig.prompt.trim()}\n\n---\n\n## Mandatory Completion Rule (\`1 Prompt Completed = 1 Local Commit\`)\n\nObey \`AGENTS.md\`, \`eggy/GITFLOW_STRICT.md\`, and \`eggy/AI_AUTOPILOT.md\`: after completing this prompt (and after every subsequent prompt that modifies any file), ensure 100% of checks pass and run \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\` if \`eggy\` is not globally installed) before ending your reply — producing **1 new local commit per completed prompt** without pushing.\n`
     ])
   }
 

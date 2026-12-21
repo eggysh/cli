@@ -605,10 +605,6 @@ export async function runHotfixWorkflow(
       )
       exec('git', [...credArgs, 'fetch', 'origin', '--prune'], { cwd: repoRoot, env: gitNetEnv })
     }
-    exec('git', ['checkout', '-B', hotfixBranch, '--track', `origin/${hotfixBranch}`], {
-      cwd: repoRoot,
-      env: localGitEnv
-    })
     exec(
       'git',
       ['checkout', '-B', normalized.fixBranch, '--track', `origin/${normalized.fixBranch}`],
@@ -617,6 +613,25 @@ export async function runHotfixWorkflow(
         env: localGitEnv
       }
     )
+
+    // Keep local repository clean: never leave an ephemeral local `hotfix/v*` branch behind
+    try {
+      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${hotfixBranch}`], {
+        cwd: repoRoot,
+        env: localGitEnv
+      })
+      try {
+        exec('git', ['merge-base', '--is-ancestor', hotfixBranch, `origin/${hotfixBranch}`], {
+          cwd: repoRoot,
+          env: localGitEnv
+        })
+        exec('git', ['branch', '-D', '--', hotfixBranch], { cwd: repoRoot, env: localGitEnv })
+      } catch {
+        // Preserve local hotfix branch if it unexpectedly has unpushed local commits
+      }
+    } catch {
+      // No local hotfix branch exists (desired clean state)
+    }
 
     reinforceLocalBranchLocksAndTrustedHooks({
       repoRoot,

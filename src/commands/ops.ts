@@ -11,6 +11,8 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
+import { buildEggyGitflowStrictMarkdown } from '../eggy-blueprint.js'
+import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import {
   CODERABBIT_GITHUB_APP_SLUG,
   CODECOV_GITHUB_APP_SLUG
@@ -23,11 +25,19 @@ import {
   type ExecRunner
 } from '../git.js'
 import {
+  buildDependabotPoolIssueBody,
   checkOnlineAndApiAvailability,
   createGitHubClient,
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
   DEFAULT_EGGY_APP_SLUG,
   encodeRefPath,
+  ensureDependabotPoolLabels,
   listOpenRepositoryIssues,
+  resolveEggyAppSlugForUrl,
+  resolveEnvironmentBypassAppIds,
+  resolveEnvironmentEggyAppId,
+  resolveKnownEggyAppId,
+  setIssuePriorityField,
   type AuthenticatedIdentity,
   type CreatedIssue,
   type GovernanceAccountMode
@@ -46,6 +56,7 @@ import {
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl
 } from './push.js'
+import { isParkedDraftTrustedBotPr } from './commit.js'
 import {
   calculateReleaseVersionPlan,
   findLatestReleaseTag,
@@ -264,7 +275,13 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   if (mainBranch === devBranch) {
     throw new CliError('--main-branch and --dev-branch must be distinct branches.')
   }
-  const eggyAppSlug = validateEggyAppInput(options.eggyApp ?? DEFAULT_EGGY_APP_SLUG)
+  const defaultEnvAppSlug =
+    env.EGGY_GITHUB_APP_SLUG?.trim() ||
+    env.GITHUB_APP_SLUG?.trim() ||
+    (env.EGGY_PLATFORM_URL?.trim()
+      ? resolveEggyAppSlugForUrl(env.EGGY_PLATFORM_URL)
+      : DEFAULT_EGGY_APP_SLUG)
+  const eggyAppSlug = validateEggyAppInput(options.eggyApp ?? defaultEnvAppSlug)
   const ecosystem = detectPolyglotEcosystem(repoRoot)
 
   let originUrl = ''
@@ -298,15 +315,50 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     'codecov.yml',
     '.github/release.yml',
     '.github/workflows/ci.yml',
+    'eggy/GITFLOW_STRICT.md',
+    'eggy/AI_AUTOPILOT.md',
+    'AGENTS.md',
+    'CLAUDE.md',
+    'GEMINI.md',
+    '.github/copilot-instructions.md',
     '.githooks/pre-commit',
+    '.githooks/pre-push',
     '.githooks/pre-merge-commit',
     '.githooks/reference-transaction'
   ]
 
+  // Marker each AI guidance writer checks before appending Eggy guidance to an
+  // existing file. Shared by dry-run and the real writer so previews match init.
+  const aiDocAppendMarkers: Readonly<Record<string, string>> = {
+    'AGENTS.md': 'eggy commit',
+    'CLAUDE.md': 'eggy/GITFLOW_STRICT.md',
+    'GEMINI.md': 'eggy/GITFLOW_STRICT.md',
+    '.github/copilot-instructions.md': 'eggy commit'
+  }
+  const AI_DOC_APPEND_MAX_BYTES = 512 * 1024
+
   if (options.dryRun) {
-    const wouldWrite = plannedGovernanceFiles.filter(
-      (rel) => options.overwrite || !existsSync(join(repoRoot, rel))
-    )
+    const wouldWrite = plannedGovernanceFiles.filter((rel) => {
+      const abs = join(repoRoot, rel)
+      if (options.overwrite || !existsSync(abs)) return true
+      const marker = aiDocAppendMarkers[rel]
+      if (marker) {
+        try {
+          const lst = lstatSync(abs)
+          if (
+            !lst.isSymbolicLink() &&
+            lst.isFile() &&
+            lst.size <= AI_DOC_APPEND_MAX_BYTES
+          ) {
+            const current = readFileSync(abs, 'utf8')
+            return !current.includes(marker)
+          }
+        } catch {
+          return false
+        }
+      }
+      return false
+    })
     return {
       dryRun: true,
       repository: fullRepo,
@@ -343,6 +395,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
 
   const repoMeta = await client.request<{
     id?: unknown
+    node_id?: unknown
     private?: unknown
     owner?: { id?: unknown; type?: unknown }
   }>(repoPath)
@@ -372,13 +425,110 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   })
   warnings.push(...secRes.warnings)
 
+  const isAppMode = eggyAppSlug !== 'none'
+  const selectedKnownAppId = isAppMode ? resolveKnownEggyAppId(eggyAppSlug) : null
+  const envEggyAppId = isAppMode ? resolveEnvironmentEggyAppId(env) : null
+  const resolvedEggyAppId = isAppMode ? (selectedKnownAppId ?? envEggyAppId) : null
+  const resolvedBypassAppIds = isAppMode
+    ? Array.from(
+        new Set(
+          [
+            ...(selectedKnownAppId ? [selectedKnownAppId] : []),
+            ...resolveEnvironmentBypassAppIds(env),
+            ...(envEggyAppId ? [envEggyAppId] : [])
+          ].filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0)
+        )
+      )
+    : []
   const rulesetRes = await client.applyRepositoryRulesets!(parsedRemote.owner, parsedRemote.repo, {
     mode: detectedAccountType,
     mainBranch,
     devBranch,
-    statusCheckIntegrationId: eggyAppSlug === 'none' ? undefined : null
+    dependabotPoolBranch: isAppMode ? 'chore/dependabot' : null,
+    statusCheckIntegrationId: eggyAppSlug === 'none' ? undefined : null,
+    ...(resolvedEggyAppId ? { eggyAppId: resolvedEggyAppId } : {}),
+    ...(resolvedBypassAppIds.length > 0 ? { eggyAppIds: resolvedBypassAppIds } : {})
   })
   warnings.push(...rulesetRes.warnings)
+
+  if (isAppMode) {
+    let poolStep = "looking up the 'chore: dependabot' pool issue"
+    const poolCompletedSteps: string[] = []
+    try {
+      const openIssues = await listOpenRepositoryIssues(client, repoPath, 5)
+      const existingPoolIssue = openIssues.items.find((i) => i.title === 'chore: dependabot')
+      let poolIssueNodeId =
+        typeof (existingPoolIssue as { node_id?: unknown } | undefined)?.node_id === 'string'
+          ? String((existingPoolIssue as { node_id?: string }).node_id)
+          : ''
+
+      if (existingPoolIssue) {
+        poolCompletedSteps.push(`found pool issue #${existingPoolIssue.number}`)
+      }
+      if (!existingPoolIssue && client.createIssue) {
+        poolStep = "creating the 'chore: dependabot' pool issue"
+        await ensureDependabotPoolLabels(client, parsedRemote.owner, parsedRemote.repo).catch(
+          () => undefined
+        )
+        const createdIssue = await client.createIssue(
+          parsedRemote.owner,
+          parsedRemote.repo,
+          'chore: dependabot',
+          buildDependabotPoolIssueBody({
+            owner: parsedRemote.owner,
+            repo: parsedRemote.repo,
+            devBranch,
+            poolBranch: 'chore/dependabot'
+          }),
+          {
+            labels: [...DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS],
+            ...(identity?.login ? { assignees: [identity.login] } : {})
+          }
+        )
+        poolIssueNodeId = createdIssue.nodeId
+        poolCompletedSteps.push(`created pool issue #${createdIssue.number}`)
+        await setIssuePriorityField(client, {
+          owner: parsedRemote.owner,
+          issueNodeId: poolIssueNodeId
+        }).catch(() => false)
+      }
+
+      poolStep = "checking the 'chore/dependabot' pool branch"
+      const poolRef = await client.request(`${repoPath}/git/ref/heads/${encodeRefPath('chore/dependabot')}`)
+      if (!poolRef.ok && poolRef.status !== 404) {
+        throw new CliError(poolRef.errorMessage || `HTTP ${poolRef.status}`)
+      }
+      if (poolRef.status === 404) {
+        poolStep = "creating the 'chore/dependabot' pool branch"
+        const devSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, devBranch)
+        const repoNodeId = typeof repoMeta.data.node_id === 'string' ? repoMeta.data.node_id : ''
+        if (repoNodeId && poolIssueNodeId && client.createLinkedBranch) {
+          await client
+            .createLinkedBranch({
+              owner: parsedRemote.owner,
+              repo: parsedRemote.repo,
+              repositoryNodeId: repoNodeId,
+              issueNodeId: poolIssueNodeId,
+              baseSha: devSha,
+              branchName: 'chore/dependabot'
+            })
+            .catch(() =>
+              client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, 'chore/dependabot', devSha)
+            )
+        } else {
+          await client.createRemoteBranch!(parsedRemote.owner, parsedRemote.repo, 'chore/dependabot', devSha)
+        }
+      }
+    } catch (err) {
+      // Pool initialization stays nonfatal during eggy init, but a partial setup is always reported.
+      const detail = err instanceof Error ? err.message : String(err)
+      const completedNote =
+        poolCompletedSteps.length > 0 ? ` Completed: ${poolCompletedSteps.join(', ')}.` : ''
+      warnings.push(
+        `Dependabot pool setup failed while ${poolStep}: ${detail}.${completedNote} '.github/eggy.json' still selects the 'chore/dependabot' branch pool; fix the error, then re-run 'eggy init' or run 'eggy deps init-pool'.`
+      )
+    }
+  }
 
   if (
     typeof repoMeta.data.id === 'number' &&
@@ -437,16 +587,161 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     writtenFiles.push(relPath)
   }
 
+  const detectedRepoMeta = (() => {
+    const hasAction =
+      existsSync(join(repoRoot, 'action.yml')) || existsSync(join(repoRoot, 'action.yaml'))
+    const hasAppsWeb = existsSync(join(repoRoot, 'apps/web'))
+    const hasAppsApi = existsSync(join(repoRoot, 'apps/api'))
+    const hasVercel = existsSync(join(repoRoot, 'vercel.json'))
+    const hasCoolify = existsSync(join(repoRoot, 'coolify.compose.yaml'))
+    const hasNest = existsSync(join(repoRoot, 'nest-cli.json'))
+    const hasWebFramework =
+      hasAppsWeb ||
+      hasVercel ||
+      existsSync(join(repoRoot, 'next.config.js')) ||
+      existsSync(join(repoRoot, 'next.config.mjs')) ||
+      existsSync(join(repoRoot, 'next.config.ts')) ||
+      existsSync(join(repoRoot, 'vite.config.ts')) ||
+      existsSync(join(repoRoot, 'vite.config.js')) ||
+      existsSync(join(repoRoot, 'astro.config.mjs'))
+    type InitPkgMeta = {
+      name?: unknown
+      private?: unknown
+      bin?: unknown
+      homepage?: unknown
+      publishConfig?: { registry?: unknown } | null
+    }
+    let pkg: InitPkgMeta | null = null
+    const pkgPath = join(repoRoot, 'package.json')
+    if (existsSync(pkgPath)) {
+      try {
+        pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as InitPkgMeta
+      } catch {
+        pkg = null
+      }
+    }
+    const isWebOrBackend = hasWebFramework || hasAppsApi || hasNest || hasCoolify
+    const hasPublishablePackage = Boolean(
+      pkg && typeof pkg.name === 'string' && pkg.name.trim() && pkg.private !== true
+    )
+    const isGitHubPackagesRegistryUrl = (raw: unknown): boolean => {
+      if (typeof raw !== 'string' || !raw.trim()) return false
+      try {
+        const parsed = new URL(raw.trim())
+        return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'npm.pkg.github.com'
+      } catch {
+        return false
+      }
+    }
+    let detectedProjectType: string = 'general'
+    if (hasAppsWeb && hasAppsApi) {
+      detectedProjectType = 'fullstack'
+    } else if (hasWebFramework) {
+      detectedProjectType = 'frontend'
+    } else if (hasAppsApi || hasNest) {
+      detectedProjectType = 'backend'
+    } else if (hasAction) {
+      detectedProjectType = 'github-action'
+    } else if (hasPublishablePackage && pkg?.bin) {
+      detectedProjectType = 'cli'
+    } else if (hasPublishablePackage) {
+      detectedProjectType = 'npm-library'
+    }
+    const detectedPublishPackage = hasPublishablePackage && detectedProjectType !== 'github-action'
+    const detectedNpmRegistry: 'npmjs' | 'github' | undefined = detectedPublishPackage
+      ? isGitHubPackagesRegistryUrl(pkg?.publishConfig?.registry)
+        ? 'github'
+        : 'npmjs'
+      : undefined
+
+    const extractSafeCustomHost = (raw: unknown): string => {
+      if (typeof raw !== 'string' || !raw.trim()) return ''
+      try {
+        const u = new URL(raw.trim())
+        if (u.protocol !== 'https:') return ''
+        const h = u.hostname.toLowerCase().replace(/\.+$/, '')
+        if (
+          !h ||
+          h === 'localhost' ||
+          h === 'github.com' ||
+          h.endsWith('.github.com') ||
+          h === 'npmjs.com' ||
+          h === 'www.npmjs.com' ||
+          h === 'example.com' ||
+          h.endsWith('.example.com') ||
+          h.endsWith('.vercel.app')
+        ) {
+          return ''
+        }
+        return h
+      } catch {
+        return ''
+      }
+    }
+
+    let detectedDomains:
+      | { production: string; staging: string; hotfix: string; development: string }
+      | null
+      | undefined
+    if (!isWebOrBackend && detectedProjectType !== 'general') {
+      detectedDomains = null
+    } else if (isWebOrBackend) {
+      let hostCandidate = ''
+      const prodManifestPath = join(repoRoot, 'github-apps/app-manifest.prod.json')
+      if (existsSync(prodManifestPath)) {
+        try {
+          const m = JSON.parse(readFileSync(prodManifestPath, 'utf8')) as { url?: unknown }
+          hostCandidate = extractSafeCustomHost(m.url)
+        } catch {
+          hostCandidate = ''
+        }
+      }
+      if (!hostCandidate && pkg?.homepage) {
+        hostCandidate = extractSafeCustomHost(pkg.homepage)
+      }
+      const four = hostCandidate ? resolveFourStageCustomDomains(hostCandidate) : null
+      if (four) {
+        detectedDomains = {
+          production: four.production,
+          staging: four.staging,
+          hotfix: four.hotfix,
+          development: four.development
+        }
+      }
+    }
+
+    return {
+      projectType: detectedProjectType,
+      publishPackage: detectedPublishPackage,
+      npmRegistry: detectedNpmRegistry,
+      domains: detectedDomains
+    }
+  })()
+
   writeIfAllowed(
     '.github/eggy.json',
     `${JSON.stringify(
       {
+        ...(detectedRepoMeta.projectType !== 'general'
+          ? { projectType: detectedRepoMeta.projectType }
+          : {}),
+        ...(detectedRepoMeta.publishPackage
+          ? {
+              publishPackage: true,
+              ...(detectedRepoMeta.npmRegistry ? { npmRegistry: detectedRepoMeta.npmRegistry } : {})
+            }
+          : detectedRepoMeta.projectType !== 'general'
+            ? { publishPackage: false }
+            : {}),
+        ...(detectedRepoMeta.domains !== undefined ? { domains: detectedRepoMeta.domains } : {}),
         mainBranch,
         devBranch,
         releaseBranch: 'release/v*',
         hotfixBranch: 'hotfix/v*',
         accountType: detectedAccountType,
         gitopsMode: eggyAppSlug === 'none' ? 'actions' : 'app',
+        dependabotMode: eggyAppSlug === 'none' ? 'draft-pool' : 'branch-pool',
+        ...(eggyAppSlug === 'none' ? {} : { dependabotPoolBranch: 'chore/dependabot' }),
         devQueueLock: detectedAccountType === 'organization' ? 'ready-only' : 'all',
         autoMerge: true,
         syncFloatingTags: true,
@@ -532,6 +827,112 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     true
   )
 
+  const initGitflowStrictMd = buildEggyGitflowStrictMarkdown({
+    repoName: parsedRemote.repo,
+    mainBranch,
+    devBranch,
+    hotfixBranch: 'hotfix/v*'
+  })
+  const initAiAutopilotMd = [
+    `# AI Prompt-to-Production Autopilot Playbook (\`eggy/AI_AUTOPILOT.md\`) — \`${parsedRemote.repo}\``,
+    '',
+    '> **Core Mission:** Every AI coding agent working in this Eggy-governed repository MUST keep branch governance, verification checks, and per-prompt local commits (`1 completed prompt = 1 new local commit whenever files changed`) automatic and friction-free.',
+    '',
+    '## Mandatory Per-Prompt Protocol (`1 Prompt Completed = 1 Local Commit`)',
+    '',
+    `1. **Work Strictly on Governed Branches:** Never commit directly on \`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, or \`hotfix/*\`. If dirty edits exist on a protected branch, move them in one command via \`eggy task feat "<short-task-title>" --carry\` (or \`npx --yes @eggysh/cli task feat "<short-task-title>" --carry\`).`,
+    '2. **Pass 100% Verification Checks:** Run the repository test, security, typecheck, and lint suite and ensure **100% pass**.',
+    `3. **1 Completed Prompt = 1 New Local Commit (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing), run \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`) **before** ending your reply:`,
+    `   - Syncs latest \`origin/<baseBranch>\` first (e.g. \`origin/${devBranch}\` for ordinary development, falling back to local \`<baseBranch>\` when offline).`,
+    '   - If merge conflicts (`<<<<<<< / ======= / >>>>>>>`) occur, resolve every conflict semantically preserving both upstream and branch intent, then re-run `eggy commit --check`.',
+    '   - Runs fast uncommitted checks and creates **1 new local Conventional Commit** without pushing.',
+    '4. **Never Auto-Push, Release, or Deploy:** Never execute `eggy push`, `git push`, `eggy release`, `eggy production`, or ad-hoc deployments unless explicitly requested by the user.',
+    ''
+  ].join('\n')
+
+  writeIfAllowed('eggy/GITFLOW_STRICT.md', initGitflowStrictMd)
+  writeIfAllowed('eggy/AI_AUTOPILOT.md', initAiAutopilotMd)
+
+  const eggyAgentsRuleSection = [
+    '## Eggy GitFlow & Per-Prompt Local Auto-Commit Rule (Non-Negotiable)',
+    '',
+    `- **Strict Eggy GitFlow (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`):** Never commit directly on protected branches (\`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, \`hotfix/*\`), and never push, tag, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.`,
+    `- **Mandatory \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) and **100%** of tests/checks pass: sync \`origin/<baseBranch>\` first (e.g. \`origin/${devBranch}\` for ordinary development, falling back to local \`<baseBranch>\` when offline, and resolving any conflicts semantically), run fast uncommitted checks, and **before ending your reply**, auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`, without pushing).`,
+    ''
+  ].join('\n')
+
+  const defaultInitAgentsMd = [
+    '@eggy/GITFLOW_STRICT.md',
+    '@eggy/AI_AUTOPILOT.md',
+    '',
+    '# AGENTS.md',
+    '',
+    `Instructions for AI coding agents working in **${parsedRemote.repo}** (${ecosystem} repository governed by Eggy GitOps).`,
+    '',
+    eggyAgentsRuleSection
+  ].join('\n')
+
+  const defaultInitClaudeGeminiMd = ['@AGENTS.md', '@eggy/GITFLOW_STRICT.md', '@eggy/AI_AUTOPILOT.md', ''].join('\n')
+
+  const eggyCopilotRuleBullet = `- **Mandatory Per-Prompt Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`):** Obey [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md). Never commit on \`${mainBranch}\`/\`${devBranch}\`/\`release/*\`/\`hotfix/*\` and never push/release/deploy unless requested; whenever a completed prompt changes any file (\`git status --porcelain\` non-empty) and passes 100% of checks, always finish by running \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\` if \`eggy\` is not globally installed) before replying.`
+  const defaultInitCopilotMd = [
+    `# GitHub Copilot Instructions — ${parsedRemote.repo}`,
+    '',
+    'See [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md) for repository governance rules.',
+    '',
+    eggyCopilotRuleBullet,
+    ''
+  ].join('\n')
+
+  const writeOrEnsureAiDoc = (
+    relPath: string,
+    defaultContent: string,
+    appendIfMissingMarker: { marker: string; appendBlock: string }
+  ) => {
+    const abs = join(repoRoot, relPath)
+    let existingLst: ReturnType<typeof lstatSync> | null = null
+    try {
+      existingLst = lstatSync(abs)
+    } catch {
+      existingLst = null
+    }
+    if (existingLst?.isSymbolicLink()) {
+      throw new CliError(`Refusing to overwrite symbolic link '${relPath}' inside '${repoRoot}'.`)
+    }
+    if (!existingLst || options.overwrite) {
+      writeIfAllowed(relPath, defaultContent)
+      return
+    }
+    if (!existingLst.isFile() || existingLst.size > AI_DOC_APPEND_MAX_BYTES) return
+    const existingText = readFileSync(abs, 'utf8')
+    if (existingText.includes(appendIfMissingMarker.marker)) {
+      return
+    }
+    assertSafeRepoWriteTarget(repoRoot, abs, relPath)
+    const mergedContent = `${existingText.trimEnd()}\n\n${appendIfMissingMarker.appendBlock.trimEnd()}\n`
+    const tmpFile = `${abs}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+    writeFileSync(tmpFile, mergedContent, { encoding: 'utf8' })
+    renameSync(tmpFile, abs)
+    writtenFiles.push(relPath)
+  }
+
+  writeOrEnsureAiDoc('AGENTS.md', defaultInitAgentsMd, {
+    marker: aiDocAppendMarkers['AGENTS.md']!,
+    appendBlock: eggyAgentsRuleSection
+  })
+  writeOrEnsureAiDoc('CLAUDE.md', defaultInitClaudeGeminiMd, {
+    marker: aiDocAppendMarkers['CLAUDE.md']!,
+    appendBlock: defaultInitClaudeGeminiMd
+  })
+  writeOrEnsureAiDoc('GEMINI.md', defaultInitClaudeGeminiMd, {
+    marker: aiDocAppendMarkers['GEMINI.md']!,
+    appendBlock: defaultInitClaudeGeminiMd
+  })
+  writeOrEnsureAiDoc('.github/copilot-instructions.md', defaultInitCopilotMd, {
+    marker: aiDocAppendMarkers['.github/copilot-instructions.md']!,
+    appendBlock: eggyCopilotRuleBullet
+  })
+
   if (devBranchCreated && safeOriginUrl) {
     try {
       const credArgs = gitCredentialArgs(safeOriginUrl)
@@ -608,6 +1009,7 @@ export interface StatusWorkflowResult {
   devQueueLocked: boolean
   activeDevPrNumber: number | null
   activeDevPrTitle: string | null
+  parkedDepsPrCount: number
   nextRecommendedCommand: string
 }
 
@@ -753,6 +1155,7 @@ export async function runStatusWorkflow(
   let devQueueLocked = false
   let activeDevPrNumber: number | null = null
   let activeDevPrTitle: string | null = null
+  let parkedDepsPrCount = 0
 
   if (!options.offline && repository) {
     try {
@@ -769,16 +1172,25 @@ export async function runStatusWorkflow(
           number?: unknown
           title?: unknown
           draft?: unknown
+          user?: { login?: unknown; type?: unknown } | null
           head?: { ref?: unknown; label?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
         }>
       >(
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&per_page=20`
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&base=${encodeURIComponent(cfg.devBranch)}&per_page=100`
       )
       if (prs.ok && Array.isArray(prs.data)) {
+        parkedDepsPrCount = prs.data.filter(
+          (p) =>
+            typeof p.number === 'number' &&
+            isSameRepoPullRequestHead(p.head, repository!, owner) &&
+            isParkedDraftTrustedBotPr(p, repository!, cfg.devAllowedBots)
+        ).length
+
         const lockPr = prs.data.find(
           (p) =>
             typeof p.number === 'number' &&
             isSameRepoPullRequestHead(p.head, repository!, owner) &&
+            !isParkedDraftTrustedBotPr(p, repository!, cfg.devAllowedBots) &&
             (cfg.devQueueLock === 'ready-only' ? p.draft === false : true)
         )
         if (lockPr && typeof lockPr.number === 'number') {
@@ -832,6 +1244,7 @@ export async function runStatusWorkflow(
     devQueueLocked,
     activeDevPrNumber,
     activeDevPrTitle,
+    parkedDepsPrCount,
     nextRecommendedCommand
   }
 }
@@ -1140,8 +1553,40 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     env: localGitEnv
   }).trim()
 
+  const isEphemeralStagingOrPoolBranch = (name: string): boolean => {
+    if (
+      name === 'release' ||
+      name.startsWith('release/v') ||
+      name === 'chore/dependabot' ||
+      (cfg.dependabotPoolBranch && name === cfg.dependabotPoolBranch)
+    ) {
+      return true
+    }
+    if (
+      cfg.hotfixBranch &&
+      (name === cfg.hotfixBranch || name.startsWith(`${cfg.hotfixBranch}/`))
+    ) {
+      return true
+    }
+    return false
+  }
+
+  let effectiveCurrentBranch = currentBranch
+  if (
+    effectiveCurrentBranch !== cfg.mainBranch &&
+    effectiveCurrentBranch !== cfg.devBranch &&
+    isEphemeralStagingOrPoolBranch(effectiveCurrentBranch)
+  ) {
+    try {
+      exec('git', ['checkout', cfg.devBranch, '--'], { cwd: repoRoot, env: localGitEnv })
+      effectiveCurrentBranch = cfg.devBranch
+    } catch {
+      // Keep current branch if checkout fails
+    }
+  }
+
   const protectedSet = new Set(
-    [cfg.mainBranch, cfg.devBranch, cfg.hotfixBranch ?? '', currentBranch].filter(Boolean)
+    [cfg.mainBranch, cfg.devBranch, effectiveCurrentBranch].filter(Boolean)
   )
 
   const rawBranches = exec(
@@ -1153,17 +1598,61 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     if (!line.trim()) continue
     const [localName = '', upstream = '', track = ''] = line.split('\t')
     if (!localName || protectedSet.has(localName)) continue
+    const isEphemeralLocal = isEphemeralStagingOrPoolBranch(localName)
     const isGone =
       track.includes('[gone]') || (upstream && !existsRemoteRef(exec, repoRoot, localGitEnv, upstream))
-    if (!isGone) continue
-    try {
-      exec('git', ['merge-base', '--is-ancestor', localName, `origin/${cfg.devBranch}`], {
-        cwd: repoRoot,
-        env: localGitEnv
-      })
-      exec('git', ['branch', '-d', localName], { cwd: repoRoot, env: localGitEnv })
-      deletedLocalBranches.push(localName)
-    } catch {
+    if (!isGone && !isEphemeralLocal) continue
+
+    const cmpBases = [
+      ...(existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${localName}`)
+        ? [`origin/${localName}`]
+        : []),
+      `origin/${cfg.devBranch}`,
+      ...(existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${cfg.mainBranch}`)
+        ? [`origin/${cfg.mainBranch}`]
+        : [])
+    ]
+    let safelyMerged = false
+    for (const cmpBase of cmpBases) {
+      try {
+        exec('git', ['merge-base', '--is-ancestor', localName, cmpBase], {
+          cwd: repoRoot,
+          env: localGitEnv
+        })
+        safelyMerged = true
+        break
+      } catch {
+        try {
+          const localMerges = exec('git', ['rev-list', '--merges', `${cmpBase}..${localName}`], {
+            cwd: repoRoot,
+            env: localGitEnv
+          }).trim()
+          if (localMerges.length === 0) {
+            const cherryOut = exec('git', ['cherry', cmpBase, localName], {
+              cwd: repoRoot,
+              env: localGitEnv
+            }).trim()
+            if (!cherryOut.split(/\r?\n/).some((l) => l.trim().startsWith('+ '))) {
+              safelyMerged = true
+              break
+            }
+          }
+        } catch {
+          // Try next base
+        }
+      }
+    }
+    if (safelyMerged) {
+      try {
+        exec('git', ['branch', '-D', '--', localName], { cwd: repoRoot, env: localGitEnv })
+        deletedLocalBranches.push(localName)
+      } catch {
+        preservedLocalBranches.push({
+          branch: localName,
+          reason: `could not remove local branch '${localName}'`
+        })
+      }
+    } else {
       preservedLocalBranches.push({
         branch: localName,
         reason: `contains unmerged local commits not yet in 'origin/${cfg.devBranch}'`
@@ -1218,7 +1707,7 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
   }
 
   return {
-    currentBranch,
+    currentBranch: effectiveCurrentBranch,
     devBranch: cfg.devBranch,
     devSha,
     stashed,

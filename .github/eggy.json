@@ -1,4 +1,15 @@
 {
+  "projectType": "cli",
+  "publishPackage": true,
+  "npmRegistry": "npmjs",
+  "domains": null,
+  "dependabotMode": "branch-pool",
+  "dependabotPoolBranch": "chore/dependabot",
+  "dependabotPromote": {
+    "mode": "rolling-pr",
+    "schedule": "weekly",
+    "day": "wednesday"
+  },
   "mainBranch": "main",
   "devBranch": "dev",
   "releaseBranch": "release/v*",

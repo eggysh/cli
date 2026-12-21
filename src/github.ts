@@ -1,10 +1,304 @@
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { CliError, formatLoginInstructions } from './auth.js'
+import {
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
+  type DependabotPoolIssueLabel
+} from './enums/gitflow.js'
+
+export {
+  DEFAULT_DEPENDABOT_POOL_ISSUE_LABELS,
+  type DependabotPoolIssueLabel
+}
+
+export interface DependabotPoolLabelSpec {
+  name: DependabotPoolIssueLabel
+  color: string
+  description: string
+}
+
+export const DEFAULT_DEPENDABOT_POOL_PRIORITY = 'Low' as const
+
+export const DEFAULT_DEPENDABOT_POOL_LABEL_SPECS: readonly DependabotPoolLabelSpec[] = [
+  {
+    name: 'dependencies',
+    color: '0366d6',
+    description: 'Pull requests and tracking issues that update a dependency file'
+  },
+  {
+    name: 'do-not-close',
+    color: 'b60205',
+    description: 'Managed automatically by Eggy lifecycle — do not close manually'
+  }
+] as const
+
+function encodeUrlRefPath(ref: string): string {
+  return ref
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/')
+}
+
+export function stripTrailingSlashes(input: string): string {
+  let end = input.length
+  while (end > 0 && input.charCodeAt(end - 1) === 47) end -= 1
+  return input.slice(0, end)
+}
+
+export function buildDependabotPoolIssueBody(options: {
+  owner: string
+  repo: string
+  devBranch?: string
+  poolBranch?: string
+  issueTitle?: string
+  githubBaseUrl?: string
+}): string {
+  const githubBase = stripTrailingSlashes(options.githubBaseUrl || 'https://github.com')
+  const devBranch = options.devBranch?.trim() || 'dev'
+  const poolBranch = options.poolBranch?.trim() || 'chore/dependabot'
+  const issueTitle = options.issueTitle?.trim() || 'chore: dependabot'
+  const repoUrl = `${githubBase}/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.repo)}`
+  const poolTreeUrl = `${repoUrl}/tree/${encodeUrlRefPath(poolBranch)}`
+  const devTreeUrl = `${repoUrl}/tree/${encodeUrlRefPath(devBranch)}`
+  const compareUrl = `${repoUrl}/compare/${encodeUrlRefPath(devBranch)}...${encodeUrlRefPath(poolBranch)}`
+  const dependabotBotUrl = `${githubBase}/dependabot`
+  const depsPromoteDocsUrl = 'https://docs.eggy.sh/cli/deps#promote'
+  const dependabotPromoteDocsUrl = 'https://docs.eggy.sh/cli/dependabot#promote'
+
+  return [
+    `Automated Dependabot pool tracking issue for bot-only branch [\`${poolBranch}\`](${poolTreeUrl}).`,
+    '',
+    `- Only verified GitHub dependency bots ([\`dependabot[bot]\`](${dependabotBotUrl})) may merge into [\`${poolBranch}\`](${poolTreeUrl}): the pool ruleset blocks every update by non-bypass actors, so only the installed Eggy GitHub App merges verified dependency-bot PRs and maintains the branch.`,
+    `- Promote pooled updates into [\`${devBranch}\`](${devTreeUrl}) via [\`eggy deps promote\`](${depsPromoteDocsUrl}) (or [\`eggy dependabot promote\`](${dependabotPromoteDocsUrl})) or a manual PR titled [\`${issueTitle}\`](${compareUrl}) referencing this issue.`,
+    '',
+    '> [!IMPORTANT]',
+    `> **Do not close this issue manually.** This issue is automatically closed and [\`${poolBranch}\`](${poolTreeUrl}) is automatically deleted once pooled updates are squash-merged into [\`${devBranch}\`](${devTreeUrl}) — then Eggy automatically creates a fresh \`${issueTitle}\` issue and linked [\`${poolBranch}\`](${poolTreeUrl}) branch from [\`${devBranch}\`](${devTreeUrl}) for the next cycle.`,
+    '',
+    `<!-- eggy-existing-branch: ${poolBranch} -->`
+  ].join('\n')
+}
+
+export async function setIssuePriorityField(
+  client: Pick<GitHubClient, 'graphql'>,
+  options: {
+    owner: string
+    issueNodeId?: string | null
+    priorityName?: string
+  }
+): Promise<boolean> {
+  if (!client.graphql || !options.owner || !options.issueNodeId) {
+    return false
+  }
+  const targetPriority = (options.priorityName || DEFAULT_DEPENDABOT_POOL_PRIORITY)
+    .trim()
+    .toLowerCase()
+  try {
+    const fieldRes = await client.graphql<{
+      organization?: {
+        issueFields?: {
+          nodes?: Array<{
+            id?: unknown
+            name?: unknown
+            options?: Array<{ id?: unknown; name?: unknown }>
+          }>
+        }
+      }
+    }>(
+      `query($org: String!) {
+        organization(login: $org) {
+          issueFields(first: 20) {
+            nodes {
+              ... on IssueFieldSingleSelect {
+                id
+                name
+                options { id name }
+              }
+            }
+          }
+        }
+      }`,
+      { org: options.owner }
+    )
+    const nodes = fieldRes?.data?.organization?.issueFields?.nodes ?? []
+    const priorityField = nodes.find(
+      (n) => typeof n?.name === 'string' && n.name.trim().toLowerCase() === 'priority'
+    )
+    const priorityOption = priorityField?.options?.find(
+      (o) => typeof o?.name === 'string' && o.name.trim().toLowerCase() === targetPriority
+    )
+    if (
+      typeof priorityField?.id !== 'string' ||
+      typeof priorityOption?.id !== 'string'
+    ) {
+      return false
+    }
+    const setRes = await client.graphql<{
+      setIssueFieldValue?: { issue?: { id?: unknown } | null } | null
+    }>(
+      `mutation($input: SetIssueFieldValueInput!) {
+        setIssueFieldValue(input: $input) {
+          issue { id }
+        }
+      }`,
+      {
+        input: {
+          issueId: options.issueNodeId,
+          issueFields: [
+            {
+              fieldId: priorityField.id,
+              singleSelectOptionId: priorityOption.id
+            }
+          ]
+        }
+      }
+    )
+    return Boolean(setRes?.ok && setRes?.data?.setIssueFieldValue?.issue?.id)
+  } catch {
+    return false
+  }
+}
+
+export async function ensureDependabotPoolLabels(
+  client: Pick<GitHubClient, 'request'>,
+  owner: string,
+  repo: string
+): Promise<void> {
+  const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+  for (const spec of DEFAULT_DEPENDABOT_POOL_LABEL_SPECS) {
+    await client
+      .request(`${repoPath}/labels`, {
+        method: 'POST',
+        body: {
+          name: spec.name,
+          color: spec.color,
+          description: spec.description
+        }
+      })
+      .catch(() => undefined)
+  }
+}
 
 export const USER_AGENT = 'eggy-cli/0'
 export const GITHUB_ACTIONS_INTEGRATION_ID = 15368
+export const DEPENDABOT_POOL_BRANCH = 'chore/dependabot'
+export const DEPENDABOT_POOL_RULESET_NAME = 'Eggy dependabot Pool Protection'
 export const DEFAULT_EGGY_APP_SLUG = 'eggysh'
+
+export const KNOWN_EGGY_GITHUB_APPS = {
+  eggysh: 6149935,
+  'eggysh-hot': 6300616,
+  'eggysh-stg': 6300614,
+  'eggysh-dev': 6151206,
+  'eggysh-local': 6300610
+} as const
+
+export type KnownEggyGitHubAppSlug = keyof typeof KNOWN_EGGY_GITHUB_APPS
+
+export const EGGY_STAGE_ENVIRONMENTS = {
+  prod: {
+    appSlug: 'eggysh' as const,
+    appId: KNOWN_EGGY_GITHUB_APPS.eggysh,
+    webUrl: 'https://eggy.sh',
+    apiUrl: 'https://api.eggy.sh'
+  },
+  hot: {
+    appSlug: 'eggysh-hot' as const,
+    appId: KNOWN_EGGY_GITHUB_APPS['eggysh-hot'],
+    webUrl: 'https://hot.eggy.sh',
+    apiUrl: 'https://api-hot.eggy.sh'
+  },
+  stg: {
+    appSlug: 'eggysh-stg' as const,
+    appId: KNOWN_EGGY_GITHUB_APPS['eggysh-stg'],
+    webUrl: 'https://stg.eggy.sh',
+    apiUrl: 'https://api-stg.eggy.sh'
+  },
+  dev: {
+    appSlug: 'eggysh-dev' as const,
+    appId: KNOWN_EGGY_GITHUB_APPS['eggysh-dev'],
+    webUrl: 'https://dev.eggy.sh',
+    apiUrl: 'https://api-dev.eggy.sh'
+  },
+  local: {
+    appSlug: 'eggysh-local' as const,
+    appId: KNOWN_EGGY_GITHUB_APPS['eggysh-local'],
+    webUrl: 'http://localhost:3000',
+    apiUrl: 'http://localhost:3000'
+  }
+} as const
+
+export type EggyStageEnvironmentKey = keyof typeof EGGY_STAGE_ENVIRONMENTS
+
+export function resolveEggyAppSlugForUrl(rawUrl?: string | null): KnownEggyGitHubAppSlug {
+  const trimmed = String(rawUrl ?? '').trim()
+  if (!trimmed) return 'eggysh'
+  let hostname = ''
+  try {
+    hostname = new URL(trimmed).hostname.toLowerCase()
+  } catch {
+    return 'eggysh'
+  }
+  if (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '[::1]' ||
+    hostname === '::1'
+  ) {
+    return 'eggysh-local'
+  }
+  if (hostname === 'dev.eggy.sh' || hostname === 'api-dev.eggy.sh') {
+    return 'eggysh-dev'
+  }
+  if (hostname === 'stg.eggy.sh' || hostname === 'api-stg.eggy.sh') {
+    return 'eggysh-stg'
+  }
+  if (hostname === 'hot.eggy.sh' || hostname === 'api-hot.eggy.sh') {
+    return 'eggysh-hot'
+  }
+  return 'eggysh'
+}
+
+export function resolveKnownEggyAppId(slug?: string | null): number | null {
+  const normalized = String(slug ?? '').trim().toLowerCase()
+  if (!normalized || !(normalized in KNOWN_EGGY_GITHUB_APPS)) {
+    return null
+  }
+  return KNOWN_EGGY_GITHUB_APPS[normalized as KnownEggyGitHubAppSlug]
+}
+
+export function resolveEnvironmentEggyAppId(
+  envLike: Record<string, string | undefined> | undefined = globalThis.process?.env
+): number | null {
+  for (const raw of [envLike?.GITHUB_APP_ID, envLike?.EGGY_GITHUB_APP_ID]) {
+    const parsed = Number.parseInt(String(raw ?? '').trim(), 10)
+    if (Number.isSafeInteger(parsed) && parsed >= 1) {
+      return parsed
+    }
+  }
+  return resolveKnownEggyAppId(envLike?.GITHUB_APP_SLUG || envLike?.EGGY_GITHUB_APP_SLUG)
+}
+
+export function resolveEnvironmentBypassAppIds(
+  envLike: Record<string, string | undefined> | undefined = globalThis.process?.env
+): number[] {
+  const ids: number[] = []
+  const seen = new Set<number>()
+  const primary = resolveEnvironmentEggyAppId(envLike)
+  if (primary !== null) {
+    seen.add(primary)
+    ids.push(primary)
+  }
+  for (const csv of [envLike?.EGGY_BYPASS_APP_IDS, envLike?.GITHUB_BYPASS_APP_IDS]) {
+    for (const part of String(csv ?? '').split(',')) {
+      const parsed = Number.parseInt(part.trim(), 10)
+      if (Number.isSafeInteger(parsed) && parsed >= 1 && !seen.has(parsed)) {
+        seen.add(parsed)
+        ids.push(parsed)
+      }
+    }
+  }
+  return ids
+}
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
 const WILDCARD_REBIND_DOMAINS = [
   '.sslip.io',
@@ -160,6 +454,7 @@ export interface BranchRulesetOptions {
   devBranch: string
   releaseBranch?: string | null
   hotfixBranch?: string | null
+  dependabotPoolBranch?: string | null
   /** Required status check contexts (default: ['validate'] from eggy-gitops pr.yml). Empty array disables the rule. */
   requiredStatusChecks?: string[]
   /** Pin required status checks to a specific GitHub App integration ID (defaults to 15368 for GitHub Actions on github.com). Set null to omit. */
@@ -170,8 +465,10 @@ export interface BranchRulesetOptions {
   devRequiredApprovalsOverride?: number
   /** Optional temporary override for `main` approving review count during automated repo bootstrap (`release: v0.0.1`). */
   mainRequiredApprovalsOverride?: number
-  /** Optional installed Eggy GitHub App ID granted bypass ONLY on `dev`/`hotfix` for post-release `main -> dev` hash sync (`main` & tags remain 0-bypass). */
+  /** Optional installed Eggy GitHub App ID granted bypass ONLY on `dev`/`hotfix`/`release`/`chore/dependabot` (`main` & tags remain 0-bypass). */
   eggyAppId?: number | null
+  /** Optional additional installed Eggy GitHub App IDs (multi-env installs) granted bypass on `dev`/`hotfix`/`release`/`chore/dependabot`. */
+  eggyAppIds?: number[] | null
 }
 
 export interface CreatedIssue {
@@ -263,6 +560,12 @@ export interface GitHubClient {
     rulesetId: number,
     options: BranchRulesetOptions
   ) => Promise<boolean>
+  updatePoolRulesetAppBypass?: (
+    owner: string,
+    repo: string,
+    rulesetId: number,
+    options: BranchRulesetOptions
+  ) => Promise<boolean>
   updateMainRulesetGovernance?: (
     owner: string,
     repo: string,
@@ -273,7 +576,8 @@ export interface GitHubClient {
     owner: string,
     repo: string,
     title: string,
-    body: string
+    body: string,
+    options?: { labels?: readonly string[]; assignees?: readonly string[] }
   ) => Promise<CreatedIssue>
   createLinkedBranch?: (options: {
     owner: string
@@ -331,7 +635,7 @@ export function normalizeApiUrl(raw = 'https://api.github.com', label = 'GITHUB_
     }
   }
 
-  return url.toString().replace(/\/+$/, '')
+  return stripTrailingSlashes(url.toString())
 }
 
 export function parseTimeoutMs(raw: string | number | undefined, fallback = 15_000): number {
@@ -562,6 +866,19 @@ export async function checkNpmRegistryAvailability(options?: {
   }
 }
 
+export function formatUnsupportedPrivateRepoRulesetsMessage(params: {
+  repository: string
+  mode: GovernanceAccountMode
+  mainBranch: string
+  devBranch: string
+}): string {
+  const owner = params.repository.split('/')[0] || params.repository
+  if (params.mode === 'organization') {
+    return `Repository '${params.repository}' cannot enforce GitHub Branch & Tag Rulesets on '${params.mainBranch}' and '${params.devBranch}' because GitHub Free blocks Rulesets on private organization repositories. Upgrade organization '${owner}' to GitHub Team/Enterprise, or make '${params.repository}' public.`
+  }
+  return `Repository '${params.repository}' cannot enforce GitHub Branch & Tag Rulesets on '${params.mainBranch}' and '${params.devBranch}' because GitHub Free blocks Rulesets on private personal repositories. Upgrade '${owner}' to GitHub Pro, or make '${params.repository}' public.`
+}
+
 export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Record<string, unknown>> {
   const cleanBot = options.botReviewer?.trim().toLowerCase() ?? ''
   const hasBotReviewer = Boolean(cleanBot && cleanBot !== 'none')
@@ -660,18 +977,19 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
   // (only `eggyAppId` Integration can fast-forward/merge `main -> dev` post-release back-sync; 0 human bypasses!)
   const devIncludeRefs = [`refs/heads/${options.devBranch}`]
 
-  const devBypassActors =
-    typeof options.eggyAppId === 'number' &&
-    Number.isSafeInteger(options.eggyAppId) &&
-    options.eggyAppId >= 1
-      ? [
-          {
-            actor_id: options.eggyAppId,
-            actor_type: 'Integration',
-            bypass_mode: 'always'
-          }
-        ]
-      : []
+  const collectedAppIds: number[] = []
+  const seenAppIds = new Set<number>()
+  for (const rawId of [options.eggyAppId, ...(options.eggyAppIds ?? [])]) {
+    if (typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId >= 1 && !seenAppIds.has(rawId)) {
+      seenAppIds.add(rawId)
+      collectedAppIds.push(rawId)
+    }
+  }
+  const devBypassActors = collectedAppIds.map((actor_id) => ({
+    actor_id,
+    actor_type: 'Integration',
+    bypass_mode: 'always'
+  }))
 
   const devApprovals =
     typeof options.devRequiredApprovalsOverride === 'number' &&
@@ -718,21 +1036,23 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
     options.releaseBranch &&
     options.releaseBranch.trim() &&
     options.releaseBranch.trim().toLowerCase() !== 'none'
-      ? options.releaseBranch
-          .trim()
-          .replace(/\/v\*$/, '')
-          .replace(/\/\*$/, '')
-          .replace(/\/+$/, '') || 'release'
+      ? stripTrailingSlashes(
+          options.releaseBranch
+            .trim()
+            .replace(/\/v\*$/, '')
+            .replace(/\/\*$/, '')
+        ) || 'release'
       : 'release'
   const resolvedHotfixStem =
     options.hotfixBranch === undefined
       ? 'hotfix'
       : options.hotfixBranch && options.hotfixBranch.trim().toLowerCase() !== 'none'
-        ? options.hotfixBranch
-            .trim()
-            .replace(/\/v\*$/, '')
-            .replace(/\/\*$/, '')
-            .replace(/\/+$/, '') || 'hotfix'
+        ? stripTrailingSlashes(
+            options.hotfixBranch
+              .trim()
+              .replace(/\/v\*$/, '')
+              .replace(/\/\*$/, '')
+          ) || 'hotfix'
         : null
   const releaseAndHotfixIncludeRefs: string[] = []
   if (
@@ -813,7 +1133,80 @@ export function buildRulesetPayloads(options: BranchRulesetOptions): Array<Recor
     rules: [{ type: 'deletion' }, { type: 'required_signatures' }]
   }
 
-  return [mainRuleset, devRuleset, releaseRuleset, semverTagRuleset, floatingTagRuleset]
+  const baseRulesets = [mainRuleset, devRuleset, releaseRuleset, semverTagRuleset, floatingTagRuleset]
+  const cleanPoolBranch = options.dependabotPoolBranch?.trim()
+  if (
+    cleanPoolBranch &&
+    cleanPoolBranch !== options.mainBranch &&
+    cleanPoolBranch !== options.devBranch
+  ) {
+    // Bot-only pool: the `update` rule blocks every ref update (including PR merges) by
+    // non-bypass actors, so only the installed Eggy App (which verifies dependency-bot authors)
+    // can merge into, reset, or sync the pool. Even when `devBypassActors` is initially empty
+    // (e.g. a custom App slug before App installation), emit the ruleset fail-closed so non-App
+    // writes remain blocked until the installed App ID is attached via `updatePoolRulesetAppBypass`.
+    const dependabotPoolRuleset: Record<string, unknown> = {
+      name: DEPENDABOT_POOL_RULESET_NAME,
+      target: 'branch',
+      enforcement: 'active',
+      bypass_actors: devBypassActors,
+      conditions: {
+        ref_name: {
+          include: [`refs/heads/${cleanPoolBranch}`],
+          exclude: []
+        }
+      },
+      rules: [
+        { type: 'deletion' },
+        { type: 'non_fast_forward' },
+        { type: 'update', parameters: { update_allows_fetch_and_merge: false } },
+        { type: 'required_signatures' },
+        {
+          type: 'pull_request',
+          parameters: {
+            ...sharedPrReviewParams,
+            required_approving_review_count: 0,
+            allowed_merge_methods: ['squash'] satisfies AllowedMergeMethod[]
+          }
+        },
+        ...statusChecksRules
+      ]
+    }
+    return [...baseRulesets, dependabotPoolRuleset]
+  }
+  return baseRulesets
+}
+
+const MAX_API_RESPONSE_BYTES = 10 * 1024 * 1024
+
+async function readBoundedResponseText(res: Response, maxBytes = MAX_API_RESPONSE_BYTES): Promise<string> {
+  if (!res.body) {
+    const text = await res.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new CliError(`GitHub API response exceeded ${maxBytes} bytes limit.`)
+    }
+    return text
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        total += value.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new CliError(`GitHub API response exceeded ${maxBytes} bytes limit.`)
+        }
+        chunks.push(value)
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, total).toString('utf8')
 }
 
 export function createGitHubClient(options: {
@@ -833,6 +1226,9 @@ export function createGitHubClient(options: {
     options.graphqlUrl || `${baseApi}/graphql`,
     'GITHUB_GRAPHQL_URL'
   )
+  if (new URL(baseGraphql).hostname.toLowerCase() !== new URL(baseApi).hostname.toLowerCase()) {
+    throw new CliError('GITHUB_GRAPHQL_URL host must match GITHUB_API_URL host.')
+  }
   const timeoutMs = parseTimeoutMs(options.timeoutMs, 15_000)
 
   async function request<T = unknown>(
@@ -869,7 +1265,7 @@ export function createGitHubClient(options: {
       throw new CliError(`GitHub API request failed (${method} ${path}): ${msg}`)
     }
 
-    const text = await res.text()
+    const text = await readBoundedResponseText(res)
     let data: T | null = null
     try {
       data = text ? (JSON.parse(text) as T) : null
@@ -915,11 +1311,23 @@ export function createGitHubClient(options: {
       throw new CliError(`GitHub GraphQL request failed: ${msg}`)
     }
 
-    const parsed = (await res.json().catch(() => null)) as {
+    const text = await readBoundedResponseText(res)
+    let parsed: {
       data?: T
       errors?: Array<{ message?: unknown; type?: unknown }>
       message?: unknown
-    } | null
+    } | null = null
+    try {
+      parsed = text
+        ? (JSON.parse(text) as {
+            data?: T
+            errors?: Array<{ message?: unknown; type?: unknown }>
+            message?: unknown
+          })
+        : null
+    } catch {
+      parsed = null
+    }
 
     const firstError =
       Array.isArray(parsed?.errors) && parsed.errors.length > 0
@@ -1328,11 +1736,100 @@ export function createGitHubClient(options: {
     })
     const rulesetsPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets`
 
+    const wantsPoolRuleset =
+      Boolean(rulesetOpts.dependabotPoolBranch?.trim()) &&
+      (phase === 'all' || phase === 'branches-only')
+    if (
+      wantsPoolRuleset &&
+      !payloads.some((r) => r.name === DEPENDABOT_POOL_RULESET_NAME)
+    ) {
+      warnings.push(
+        `Skipped '${DEPENDABOT_POOL_RULESET_NAME}' ruleset because no installed Eggy GitHub App bypass actor was configured yet. Install the Eggy GitHub App and run 'eggy deps init-pool' to activate bot-only pool protection.`
+      )
+    }
+
+    const rejectedBypassActorIds = new Set<number>()
+    let acceptedBypassActorIds: number[] | null = null
+    const getBypassActorId = (actor: unknown): number | null => {
+      if (!actor || typeof actor !== 'object') return null
+      const id = (actor as { actor_id?: unknown }).actor_id
+      return typeof id === 'number' && Number.isSafeInteger(id) && id >= 1 ? id : null
+    }
+
     for (const ruleset of payloads) {
+      const isPoolRuleset = ruleset.name === DEPENDABOT_POOL_RULESET_NAME
+      const initialActors = Array.isArray(ruleset.bypass_actors)
+        ? ruleset.bypass_actors.filter((a) => {
+            const actorId = getBypassActorId(a)
+            if (actorId === null) return true
+            if (acceptedBypassActorIds !== null) {
+              return acceptedBypassActorIds.includes(actorId)
+            }
+            return !rejectedBypassActorIds.has(actorId)
+          })
+        : []
+
       let res = await request<{ id?: unknown }>(rulesetsPath, {
         method: 'POST',
-        body: ruleset
+        body: { ...ruleset, bypass_actors: initialActors }
       })
+
+      if (res.status === 422 && initialActors.length > 1) {
+        let currentPath = rulesetsPath
+        let currentMethod: 'POST' | 'PUT' = 'POST'
+        const accepted: unknown[] = []
+        for (const actor of initialActors) {
+          const probeRes = await request<{ id?: unknown }>(currentPath, {
+            method: currentMethod,
+            body: { ...ruleset, bypass_actors: [actor] }
+          })
+          if (probeRes.ok) {
+            accepted.push(actor)
+            if (
+              currentMethod === 'POST' &&
+              typeof probeRes.data?.id === 'number' &&
+              Number.isSafeInteger(probeRes.data.id) &&
+              probeRes.data.id >= 1
+            ) {
+              currentMethod = 'PUT'
+              currentPath = `${rulesetsPath}/${probeRes.data.id}`
+            }
+          } else if (probeRes.status === 422) {
+            const actorId = getBypassActorId(actor)
+            if (actorId !== null) rejectedBypassActorIds.add(actorId)
+          } else {
+            res = probeRes
+            break
+          }
+        }
+        if (accepted.length > 0) {
+          acceptedBypassActorIds = accepted
+            .map(getBypassActorId)
+            .filter((id): id is number => id !== null)
+          res = await request<{ id?: unknown }>(currentPath, {
+            method: currentMethod,
+            body: { ...ruleset, bypass_actors: accepted }
+          })
+          if (res.status === 422 && accepted.length > 1) {
+            const firstId = getBypassActorId(accepted[0])
+            acceptedBypassActorIds = firstId !== null ? [firstId] : []
+            res = await request<{ id?: unknown }>(currentPath, {
+              method: currentMethod,
+              body: { ...ruleset, bypass_actors: [accepted[0]] }
+            })
+          }
+        } else if (res.status === 422) {
+          acceptedBypassActorIds = []
+        }
+      } else if (res.status === 422 && initialActors.length === 1) {
+        const onlyId = getBypassActorId(initialActors[0])
+        if (onlyId !== null) rejectedBypassActorIds.add(onlyId)
+        acceptedBypassActorIds = []
+      } else if (res.ok && initialActors.length > 0 && acceptedBypassActorIds === null) {
+        acceptedBypassActorIds = initialActors
+          .map(getBypassActorId)
+          .filter((id): id is number => id !== null)
+      }
 
       if (
         res.status === 422 &&
@@ -1343,6 +1840,11 @@ export function createGitHubClient(options: {
           method: 'POST',
           body: { ...ruleset, bypass_actors: [] }
         })
+        if (isPoolRuleset && res.ok) {
+          warnings.push(
+            `Applied '${DEPENDABOT_POOL_RULESET_NAME}' in fail-closed mode without bypass actors because no installed Eggy GitHub App was accepted yet (HTTP 422). Install the Eggy GitHub App and run 'eggy deps init-pool' if bypass is not attached automatically.`
+          )
+        }
       }
 
       if (
@@ -1354,59 +1856,14 @@ export function createGitHubClient(options: {
           method: 'PATCH',
           body: { delete_branch_on_merge: false }
         })
-        if (phase !== 'tags-only') {
-          const checkContexts = (
-            rulesetOpts.requiredStatusCheckSpecs
-              ? rulesetOpts.requiredStatusCheckSpecs.map((s) => s.context)
-              : (rulesetOpts.requiredStatusChecks ?? ['validate'])
-          ).filter(Boolean)
-          let classicProtectedCount = 0
-          for (const targetBranch of [rulesetOpts.mainBranch, rulesetOpts.devBranch]) {
-            const approvingCount =
-              targetBranch === rulesetOpts.devBranch &&
-              rulesetOpts.devRequiredApprovalsOverride !== undefined
-                ? rulesetOpts.devRequiredApprovalsOverride
-                : targetBranch === rulesetOpts.mainBranch &&
-                    rulesetOpts.mainRequiredApprovalsOverride !== undefined
-                  ? rulesetOpts.mainRequiredApprovalsOverride
-                  : rulesetOpts.mode === 'organization'
-                    ? 1
-                    : 0
-            const classicRes = await request(
-              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches/${encodeRefPath(targetBranch)}/protection`,
-              {
-                method: 'PUT',
-                body: {
-                  required_status_checks:
-                    checkContexts.length > 0 ? { strict: true, contexts: checkContexts } : null,
-                  enforce_admins: true,
-                  required_pull_request_reviews: {
-                    dismiss_stale_reviews: true,
-                    require_code_owner_reviews: rulesetOpts.mode === 'organization',
-                    required_approving_review_count: approvingCount
-                  },
-                  restrictions: null,
-                  required_linear_history: false,
-                  allow_force_pushes: false,
-                  allow_deletions: false,
-                  required_conversation_resolution: true
-                }
-              }
-            )
-            if (classicRes.ok) {
-              classicProtectedCount += 1
-            }
-          }
-          if (classicProtectedCount > 0) {
-            warnings.push(
-              `Applied Classic Branch Protection fallback on ${classicProtectedCount} branch(es) alongside local '.githooks/pre-push' guard.`
-            )
-          }
-        }
-        warnings.push(
-          `Skipped ruleset '${String(ruleset.name)}': GitHub requires a public repository or GitHub Pro/Team for private repository rulesets. Disabled auto-delete-branch-on-merge to protect '${rulesetOpts.devBranch}' (local '.githooks/pre-push' & Eggy GitHub App remain active).`
+        throw new CliError(
+          formatUnsupportedPrivateRepoRulesetsMessage({
+            repository: `${owner}/${repo}`,
+            mode: rulesetOpts.mode,
+            mainBranch: rulesetOpts.mainBranch,
+            devBranch: rulesetOpts.devBranch
+          })
         )
-        return { applied: false, warnings, rulesetIdsByName }
       }
 
       if (!res.ok) {
@@ -1428,11 +1885,13 @@ export function createGitHubClient(options: {
     return { applied: true, warnings, rulesetIdsByName }
   }
 
-  async function updateDevRulesetAppBypass(
+  async function putRulesetWithAppBypass(
     owner: string,
     repo: string,
     rulesetId: number,
-    rulesetOpts: BranchRulesetOptions
+    rulesetOpts: BranchRulesetOptions,
+    rulesetName: string,
+    allowEmptyBypassFallback: boolean
   ): Promise<boolean> {
     if (!Number.isSafeInteger(rulesetId) || rulesetId < 1) {
       return false
@@ -1444,26 +1903,142 @@ export function createGitHubClient(options: {
     ) {
       return false
     }
+    if (
+      Array.isArray(rulesetOpts.eggyAppIds) &&
+      rulesetOpts.eggyAppIds.some((id) => !Number.isSafeInteger(id) || id < 1)
+    ) {
+      return false
+    }
     const defaultIntegrationId =
       rulesetOpts.statusCheckIntegrationId !== undefined
         ? rulesetOpts.statusCheckIntegrationId
         : baseApi === 'https://api.github.com'
           ? GITHUB_ACTIONS_INTEGRATION_ID
           : null
-    const devRuleset = buildRulesetPayloads({
+    const ruleset = buildRulesetPayloads({
       ...rulesetOpts,
       statusCheckIntegrationId: defaultIntegrationId
-    }).find((r) => r.name === `Eggy ${rulesetOpts.devBranch} Protection`)
-    if (!devRuleset) return false
+    }).find((r) => r.name === rulesetName)
+    if (!ruleset) return false
 
-    const res = await request(
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`,
-      {
-        method: 'PUT',
-        body: devRuleset
+    const rulesetPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/rulesets/${rulesetId}`
+    let res = await request(rulesetPath, { method: 'PUT', body: ruleset })
+    let previousBypassActors: unknown[] | null = null
+    let mutatedLiveRuleset = false
+    if (
+      res.status === 422 &&
+      Array.isArray(ruleset.bypass_actors) &&
+      ruleset.bypass_actors.length > 1
+    ) {
+      const existingRes = await request<Record<string, unknown>>(rulesetPath)
+      if (existingRes.ok && Array.isArray(existingRes.data?.bypass_actors)) {
+        previousBypassActors = existingRes.data.bypass_actors
       }
-    )
+      const extractActorId = (actor: unknown): number | null => {
+        if (!actor || typeof actor !== 'object') return null
+        const id = (actor as { actor_id?: unknown }).actor_id
+        return typeof id === 'number' && Number.isSafeInteger(id) && id >= 1 ? id : null
+      }
+      const mergeUniqueActors = (base: unknown[], extra: unknown[]): unknown[] => {
+        const merged: unknown[] = []
+        const seenIds = new Set<number>()
+        for (const item of [...base, ...extra]) {
+          const id = extractActorId(item)
+          if (id !== null) {
+            if (seenIds.has(id)) continue
+            seenIds.add(id)
+          }
+          merged.push(item)
+        }
+        return merged
+      }
+      const accepted: unknown[] = []
+      for (const actor of ruleset.bypass_actors) {
+        const probeActors =
+          previousBypassActors && previousBypassActors.length > 0
+            ? mergeUniqueActors(previousBypassActors, [actor])
+            : [actor]
+        const probeRes = await request(rulesetPath, {
+          method: 'PUT',
+          body: { ...ruleset, bypass_actors: probeActors }
+        })
+        if (probeRes.ok) {
+          mutatedLiveRuleset = true
+          accepted.push(actor)
+        } else if (probeRes.status !== 422) {
+          res = probeRes
+          break
+        }
+      }
+      if (res.status === 422 && accepted.length > 0) {
+        res = await request(rulesetPath, {
+          method: 'PUT',
+          body: { ...ruleset, bypass_actors: accepted }
+        })
+        if (res.status === 422 && accepted.length > 1) {
+          res = await request(rulesetPath, {
+            method: 'PUT',
+            body: { ...ruleset, bypass_actors: [accepted[0]] }
+          })
+        }
+      }
+    }
+    if (
+      allowEmptyBypassFallback &&
+      res.status === 422 &&
+      Array.isArray(ruleset.bypass_actors) &&
+      ruleset.bypass_actors.length > 0
+    ) {
+      res = await request(rulesetPath, {
+        method: 'PUT',
+        body: { ...ruleset, bypass_actors: [] }
+      })
+    }
+    if (!res.ok && mutatedLiveRuleset && previousBypassActors !== null) {
+      await request(rulesetPath, {
+        method: 'PUT',
+        body: { ...ruleset, bypass_actors: previousBypassActors }
+      }).catch(() => null)
+    }
     return res.ok
+  }
+
+  async function updateDevRulesetAppBypass(
+    owner: string,
+    repo: string,
+    rulesetId: number,
+    rulesetOpts: BranchRulesetOptions
+  ): Promise<boolean> {
+    return putRulesetWithAppBypass(
+      owner,
+      repo,
+      rulesetId,
+      rulesetOpts,
+      `Eggy ${rulesetOpts.devBranch} Protection`,
+      true
+    )
+  }
+
+  /**
+   * Re-applies the `Eggy dependabot Pool Protection` ruleset with the installed Eggy App bypass.
+   * Never falls back to an empty bypass list: the pool only accepts updates from bypass actors, so
+   * an empty list would freeze it. On failure the existing ruleset is left untouched.
+   */
+  async function updatePoolRulesetAppBypass(
+    owner: string,
+    repo: string,
+    rulesetId: number,
+    rulesetOpts: BranchRulesetOptions
+  ): Promise<boolean> {
+    if (!rulesetOpts.dependabotPoolBranch?.trim()) return false
+    return putRulesetWithAppBypass(
+      owner,
+      repo,
+      rulesetId,
+      rulesetOpts,
+      DEPENDABOT_POOL_RULESET_NAME,
+      false
+    )
   }
 
   async function updateMainRulesetGovernance(
@@ -1501,7 +2076,8 @@ export function createGitHubClient(options: {
     owner: string,
     repo: string,
     title: string,
-    body: string
+    body: string,
+    options?: { labels?: readonly string[]; assignees?: readonly string[] }
   ): Promise<CreatedIssue> {
     const res = await request<{
       number?: unknown
@@ -1510,7 +2086,12 @@ export function createGitHubClient(options: {
       html_url?: unknown
     }>(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`, {
       method: 'POST',
-      body: { title, body }
+      body: {
+        title,
+        body,
+        ...(options?.labels?.length ? { labels: [...options.labels] } : {}),
+        ...(options?.assignees?.length ? { assignees: [...options.assignees] } : {})
+      }
     })
 
     if (!res.ok || typeof res.data?.number !== 'number') {
@@ -1849,6 +2430,7 @@ export function createGitHubClient(options: {
     updateRemoteBranch,
     applyRepositoryRulesets,
     updateDevRulesetAppBypass,
+    updatePoolRulesetAppBypass,
     updateMainRulesetGovernance,
     createIssue,
     createLinkedBranch,

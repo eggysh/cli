@@ -14,7 +14,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { runCli } from '../src/cli.js'
+import {
+  buildFeaturesGuideMarkdown,
+  createDefaultAuthFeatureConfiguration,
+  createDefaultEmailFeatureConfiguration,
+  createDefaultMonitoringFeatureConfiguration,
+  createDefaultStackFeatureConfiguration
+} from '../src/features-preset.js'
+import { resolveFourStageCustomDomains } from '../src/presets/preset-catalogs-and-state.js'
 import { createStaticPrompter } from '../src/prompts.js'
+import { writeRunnableProjectFiles } from '../src/scaffolds/runnable-project.js'
+import { writeCommonScaffoldingFiles } from '../src/templates.js'
 
 const TOKEN = 'gho_mockCliToken0123456789abcdef'
 
@@ -660,7 +670,7 @@ test('Full E2E: GitHub-signed initial commit (zero local push), Rulesets (signed
         )
 
         // Verify 5 Rulesets: 2 Tag Rulesets first (`phase: 'tags-only'`), then 3 Branch Rulesets (`main` merge-only + signed, `dev/hotfix` squash-only + signed, `release/*` squash-only + signed)
-        assert.equal(rulesetCalls.length, 5)
+        assert.equal(rulesetCalls.length, 6)
         const semverTagRules = rulesetCalls[0]?.body as {
           target: string
           rules: Array<{ type: string }>
@@ -1589,8 +1599,8 @@ test('Full Governed eggy create E2E: Issue #1 chore: init commit -> Issue #2 fea
         })
         assert.equal(parsed.init_project_pull_request.merged, true)
 
-        // Verify all 4 governed Day-0 Issues: #1 `chore: init commit` (closed), #2 `feat: init scaff` (closed), #3 `release: v0.0.1` (closed), #4 `feat: init feat` (open & assigned to user)
-        assert.equal(createdIssues.length, 4)
+        // Verify all 5 governed Day-0 Issues: #1 `chore: init commit` (closed), #2 `feat: init scaff` (closed), #3 `release: v0.0.1` (closed), #4 `feat: init feat` (open & assigned to user), #5 `chore: dependabot` (open pool issue)
+        assert.equal(createdIssues.length, 5)
         assert.equal(createdIssues[0]?.title, 'chore: init commit')
         assert.equal(createdIssues[0]?.state, 'closed')
         assert.equal(createdIssues[1]?.title, 'feat: init scaff')
@@ -1599,6 +1609,8 @@ test('Full Governed eggy create E2E: Issue #1 chore: init commit -> Issue #2 fea
         assert.equal(createdIssues[2]?.state, 'closed')
         assert.equal(createdIssues[3]?.title, 'feat: init feat')
         assert.equal(createdIssues[3]?.state, 'open')
+        assert.equal(createdIssues[4]?.title, 'chore: dependabot')
+        assert.equal(createdIssues[4]?.state, 'open')
 
         // Verify PR #1 `feat/init-scaff -> dev` was Squash-Merged AND PR #2 `release/v0.0.1 -> main` was Merge-Committed (Option B Day-0 prod + dev live)!
         assert.equal(createdPrs.length, 2)
@@ -2264,5 +2276,171 @@ test('eggy create automatically runs eggy vercel (live provisioned when VERCEL_T
     )
   } finally {
     rmSync(sandboxDir, { recursive: true, force: true })
+  }
+})
+
+test('CLI scaffolding, init, and domain helpers preserve distinct service labels, custom publish layers, and canonical apex SEO', async () => {
+  // 1. 33-char service subdomains remain distinct (no 32-char truncation) and >59-char labels return null
+  const labelA = 'abcdefghijklmnopqrstuvwxyzabcdefx'
+  const labelB = 'abcdefghijklmnopqrstuvwxyzabcdefy'
+  const resA = resolveFourStageCustomDomains(`${labelA}.eggy.sh`)
+  const resB = resolveFourStageCustomDomains(`${labelB}.eggy.sh`)
+  assert.equal(resA?.staging, `${labelA}-stg.eggy.sh`)
+  assert.equal(resB?.staging, `${labelB}-stg.eggy.sh`)
+  assert.notEqual(resA?.staging, resB?.staging)
+  assert.equal(resolveFourStageCustomDomains(`${'a'.repeat(60)}.eggy.sh`), null)
+
+  // 2. Backend workspace with customLayers.publishPackage does not force publishPackage: true on private root
+  const scaffoldDir = mkdtempSync(join(tmpdir(), 'eggy-scaff-pkg-'))
+  try {
+    writeCommonScaffoldingFiles({
+      localPath: scaffoldDir,
+      owner: 'acme',
+      repoName: 'api-pkg',
+      description: 'Backend workspace with custom package layer',
+      accountType: 'personal',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      releaseBranch: 'release/v*',
+      hotfixBranch: 'hotfix/v*',
+      mode: 'app',
+      projectType: 'backend',
+      customLayers: {
+        webFrontend: false,
+        backendApi: true,
+        mobileApp: false,
+        desktopApp: false,
+        publishPackage: true,
+        useShadcn: false,
+        useTailwind: false,
+        webFramework: 'next',
+        useNestJs: true,
+        mobileFramework: 'expo',
+        mobilePlatforms: 'both',
+        desktopFramework: 'tauri',
+        shellMode: 'webview'
+      }
+    })
+    const eggyJson = JSON.parse(
+      readFileSync(join(scaffoldDir, '.github/eggy.json'), 'utf8')
+    ) as Record<string, unknown>
+    assert.equal(eggyJson.publishPackage, undefined)
+    const pkgYml = readFileSync(join(scaffoldDir, '.github/workflows/package.yml'), 'utf8')
+    assert.ok(pkgYml.includes('pkg.private !== true && (publishOverride === true || Boolean(pkg.name))'))
+  } finally {
+    rmSync(scaffoldDir, { recursive: true, force: true })
+  }
+
+  // 3. CLI with explicit stack integration preserves Upstash setup instructions; bare CLI references package.yml
+  const cliWithCache = buildFeaturesGuideMarkdown({
+    repoName: 'cached-cli',
+    auth: createDefaultAuthFeatureConfiguration('cli'),
+    email: createDefaultEmailFeatureConfiguration('cli'),
+    monitoring: createDefaultMonitoringFeatureConfiguration('cli'),
+    stack: { ...createDefaultStackFeatureConfiguration('cli'), cache: 'upstash-redis' },
+    projectType: 'cli'
+  })
+  assert.ok(cliWithCache.includes('Upstash Serverless Redis'))
+
+  const bareCli = buildFeaturesGuideMarkdown({
+    repoName: 'bare-cli',
+    auth: createDefaultAuthFeatureConfiguration('cli'),
+    email: createDefaultEmailFeatureConfiguration('cli'),
+    monitoring: createDefaultMonitoringFeatureConfiguration('cli'),
+    stack: createDefaultStackFeatureConfiguration('cli'),
+    projectType: 'cli'
+  })
+  assert.ok(bareCli.includes('.github/workflows/package.yml'))
+
+  // 4. Runnable scaffold SEO helper uses linear subdomain detection (does not force noindex on company-dev.com)
+  const runnableDir = mkdtempSync(join(tmpdir(), 'eggy-runnable-seo-'))
+  try {
+    const written = writeRunnableProjectFiles({
+      localPath: runnableDir,
+      owner: 'acme',
+      repoName: 'studio-app',
+      description: 'Frontend SEO regression check',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      projectType: 'frontend'
+    })
+    const seoRel = written.find((p) => p.includes('seo'))
+    assert.ok(seoRel, 'expected generated SEO helper file')
+    const seoFile = readFileSync(join(runnableDir, seoRel), 'utf8')
+    assert.ok(seoFile.includes('isHyphenatedStageSubdomain'))
+    assert.ok(!seoFile.includes('/^[a-z0-9-]+-(?:dev|stg|staging|hot|hotfix|preview)'))
+  } finally {
+    rmSync(runnableDir, { recursive: true, force: true })
+  }
+
+  // 5. `eggy init` detects publishPackage independently of web/backend projectType (vite.config.ts + public package.json)
+  const initDir = mkdtempSync(join(tmpdir(), 'eggy-init-pub-'))
+  try {
+    execFileSync('git', ['init', '-b', 'main', initDir], { stdio: 'ignore' })
+    execFileSync(
+      'git',
+      ['remote', 'add', 'origin', 'https://github.com/mnrendra/vite-ui-pkg.git'],
+      { cwd: initDir }
+    )
+    writeFileSync(join(initDir, 'vite.config.ts'), 'export default {}\n', 'utf8')
+    writeFileSync(
+      join(initDir, 'package.json'),
+      JSON.stringify({ name: '@acme/ui', version: '0.1.0', private: false }),
+      'utf8'
+    )
+    await withMockGitHub(
+      (req, res) => {
+        const url = req.url || '/'
+        if (url === '/rate_limit') {
+          return sendJson(res, 200, { resources: {} }, { 'x-oauth-scopes': 'repo, read:org, workflow' })
+        }
+        if (url === '/user') {
+          return sendJson(
+            res,
+            200,
+            { id: 1, login: 'mnrendra', name: 'Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+            { 'x-oauth-scopes': 'repo, read:org, workflow' }
+          )
+        }
+        if (url === '/repos/mnrendra/vite-ui-pkg') {
+          return sendJson(res, 200, { id: 101, private: false, owner: { id: 1, type: 'User' } })
+        }
+        if (
+          url === '/repos/mnrendra/vite-ui-pkg/git/ref/heads/main' ||
+          url === '/repos/mnrendra/vite-ui-pkg/git/ref/heads/dev'
+        ) {
+          return sendJson(res, 200, { object: { sha: '1'.repeat(40) } })
+        }
+        if (url.includes('/rulesets')) {
+          return sendJson(res, 200, [])
+        }
+        return sendJson(res, 200, {})
+      },
+      async (origin) => {
+        const out: string[] = []
+        const err: string[] = []
+        const code = await runCli(['init', '--eggy', 'none', '--json'], {
+          cwd: initDir,
+          stdout: (l) => out.push(l),
+          stderr: (l) => err.push(l),
+          readGhCliToken: () => TOKEN,
+          env: {
+            ...process.env,
+            GITHUB_API_URL: origin,
+            GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+            GITHUB_STATUS_URL: `${origin}/status`
+          }
+        })
+        assert.equal(code, 0, err.join('\n'))
+      }
+    )
+    const initEggy = JSON.parse(
+      readFileSync(join(initDir, '.github/eggy.json'), 'utf8')
+    ) as Record<string, unknown>
+    assert.equal(initEggy.projectType, 'frontend')
+    assert.equal(initEggy.publishPackage, true)
+    assert.equal(initEggy.npmRegistry, 'npmjs')
+  } finally {
+    rmSync(initDir, { recursive: true, force: true })
   }
 })

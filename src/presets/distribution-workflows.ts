@@ -31,6 +31,20 @@ import {
   type EggyCreateNpmDistributionConfig
 } from './preset-catalogs-and-state.js'
 
+function trimTrailingSlashesDist(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1
+  return value.slice(0, end)
+}
+
+function trimEdgeHyphensDist(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && value.charCodeAt(start) === 45) start += 1
+  while (end > start && value.charCodeAt(end - 1) === 45) end -= 1
+  return value.slice(start, end)
+}
+
 const PINNED_WORKFLOW_SHAS = {
   checkout: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
   pnpmSetup: 'pnpm/action-setup@f4079e8872f2957933981920e078fc99c5816564',
@@ -225,7 +239,7 @@ jobs:
           elif [[ "$REF_NAME" == release/* ]]; then
             VER_PART="\${REF_NAME#release/}"
             VER_PART="\${VER_PART#v}"
-            TAG_SUFFIXES+=("rc-\${VER_PART}" "stg")
+            TAG_SUFFIXES+=("stg-\${VER_PART}" "stg")
           elif [[ "$REF_NAME" == hotfix/* ]]; then
             VER_PART="\${REF_NAME#hotfix/}"
             VER_PART="\${VER_PART#v}"
@@ -829,7 +843,7 @@ export function buildDesktopDownloadRouteTsContent(params: {
   stableDownloadUrl: string
   repoUrl: string
 }): string {
-  const cleanRepoUrl = params.repoUrl.replace(/\/+$/, '')
+  const cleanRepoUrl = trimTrailingSlashesDist(params.repoUrl)
   const githubReleasesLatestUrl = `${cleanRepoUrl}/releases/latest`
   return `import { NextResponse } from 'next/server'
 
@@ -1236,15 +1250,62 @@ export function resolveGitHubAppManifestPermissions(
   }
 }
 
+export const GITHUB_APP_ENVIRONMENT_STAGES = [
+  'prod',
+  'hot',
+  'stg',
+  'dev',
+  'local',
+] as const
+
+export type GitHubAppEnvironmentStage =
+  (typeof GITHUB_APP_ENVIRONMENT_STAGES)[number]
+
+export interface GitHubAppStageManifestSpec {
+  stage: GitHubAppEnvironmentStage
+  label: string
+  manifestPath: string
+  envFile: string
+  githubEnvironment: 'prod' | 'hot' | 'stg' | 'dev' | null
+  slug: string
+  name: string
+  isPublic: boolean
+  appUrl: string
+  webhookUrl: string
+  webhookActive: boolean
+  callbackUrl: string
+  setupUrl: string
+  manifestJson: string
+}
+
+function normalizeGitHubAppSlug(raw: string): string {
+  const collapsed = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+  return trimEdgeHyphensDist(collapsed) || 'github-app'
+}
+
 export function buildGitHubAppManifestJson(params: {
   repoName: string
   description?: string
   appUrl: string
   permissionPreset?: EggyCreateGitHubAppPermissionPreset
   webhookEvents?: string
+  isPublic?: boolean
+  webhookActive?: boolean
+  webhookUrl?: string
+  callbackUrl?: string
+  setupUrl?: string
+  redirectUrl?: string
+  exactName?: string
+  permissions?: Record<string, string>
 }): string {
-  const cleanUrl = (params.appUrl || 'https://example.com').replace(/\/+$/, '')
-  const appName = toHumanTitleFromSlug(params.repoName).slice(0, 34)
+  const cleanUrl = trimTrailingSlashesDist(params.appUrl || 'https://example.com')
+  const appName = (
+    params.exactName?.trim() || toHumanTitleFromSlug(params.repoName)
+  ).slice(0, 34)
   const rawDesc = String(params.description ?? '')
     .replace(/[\x00-\x1f\x7f]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -1259,28 +1320,659 @@ export function buildGitHubAppManifestJson(params: {
     )
       ? params.permissionPreset
       : 'checks-and-prs'
-  const events = sanitizeGitHubWebhookEventsCsv(params.webhookEvents)
+  const UNSUPPORTED_MANIFEST_DEFAULT_EVENTS = new Set([
+    'marketplace_purchase',
+    'installation',
+    'installation_repositories',
+  ])
+  const filteredEvents = sanitizeGitHubWebhookEventsCsv(params.webhookEvents)
     .split(',')
-    .filter(Boolean)
+    .filter((ev) => ev && !UNSUPPORTED_MANIFEST_DEFAULT_EVENTS.has(ev))
+  const events = filteredEvents.length > 0 ? filteredEvents : ['pull_request', 'push']
+  const resolvedWebhookUrl =
+    params.webhookUrl?.trim() || `${cleanUrl}/api/github/webhooks`
+  const resolvedCallbackUrl =
+    params.callbackUrl?.trim() || `${cleanUrl}/auth/github/callback`
+  const resolvedSetupUrl =
+    params.setupUrl?.trim() || `${cleanUrl}/api/github/setup`
+  const resolvedRedirectUrl =
+    params.redirectUrl?.trim() || `${cleanUrl}/api/github/manifest/callback`
+  const resolvedPermissions =
+    params.permissions && Object.keys(params.permissions).length > 0
+      ? params.permissions
+      : resolveGitHubAppManifestPermissions(preset)
 
   return `${JSON.stringify(
     {
       name: appName,
       url: cleanUrl,
       hook_attributes: {
-        url: `${cleanUrl}/api/github/webhooks`,
-        active: true,
+        url: resolvedWebhookUrl,
+        active: params.webhookActive ?? true,
       },
-      redirect_url: `${cleanUrl}/api/github/manifest/callback`,
-      setup_url: `${cleanUrl}/api/github/setup`,
+      callback_urls: [resolvedCallbackUrl],
+      redirect_url: resolvedRedirectUrl,
+      setup_url: resolvedSetupUrl,
       description: safeDesc,
-      public: true,
-      default_permissions: resolveGitHubAppManifestPermissions(preset),
+      public: params.isPublic ?? true,
+      default_permissions: resolvedPermissions,
       default_events: events,
     },
     null,
     2
   )}\n`
+}
+
+export function buildFiveStageGitHubAppManifests(params: {
+  repoName: string
+  description?: string
+  stageUrls: {
+    prod: string
+    hot: string
+    stg: string
+    dev: string
+    local?: string
+  }
+  apiStageUrls?: {
+    prod?: string
+    hot?: string
+    stg?: string
+    dev?: string
+    local?: string
+  }
+  permissionPreset?: EggyCreateGitHubAppPermissionPreset
+  webhookEvents?: string
+  permissions?: Record<string, string>
+  webhookPath?: string
+  callbackPath?: string
+  setupPath?: string
+  exactBaseSlug?: string
+}): GitHubAppStageManifestSpec[] {
+  const cleanWebhookPath = params.webhookPath?.trim() || '/api/github/webhooks'
+  const cleanCallbackPath = params.callbackPath?.trim() || '/auth/github/callback'
+  const cleanSetupPath = params.setupPath?.trim() || '/api/github/setup'
+  const exactBase = params.exactBaseSlug ? normalizeGitHubAppSlug(params.exactBaseSlug) : null
+  const baseSlug = exactBase || normalizeGitHubAppSlug(params.repoName)
+  const baseTitle = toHumanTitleFromSlug(params.repoName)
+
+  const prodOrigin = trimTrailingSlashesDist(params.stageUrls.prod || 'https://example.com')
+  const devOrigin = trimTrailingSlashesDist(params.stageUrls.dev || prodOrigin)
+  const localOrigin = trimTrailingSlashesDist(params.stageUrls.local || 'http://localhost:3000')
+  const localWebhookFallbackBase = trimTrailingSlashesDist(
+    params.apiStageUrls?.dev || devOrigin || params.apiStageUrls?.prod || prodOrigin
+  )
+
+  const stageMeta: Array<{
+    stage: GitHubAppEnvironmentStage
+    label: string
+    titleSuffix: string
+    isPublic: boolean
+    webhookActive: boolean
+    envFile: string
+    githubEnvironment: 'prod' | 'hot' | 'stg' | 'dev' | null
+    appUrl: string
+    apiUrl: string
+  }> = [
+    {
+      stage: 'prod',
+      label: 'Production',
+      titleSuffix: '',
+      isPublic: true,
+      webhookActive: true,
+      envFile: '.env.prod',
+      githubEnvironment: 'prod',
+      appUrl: prodOrigin,
+      apiUrl: trimTrailingSlashesDist(params.apiStageUrls?.prod || prodOrigin),
+    },
+    {
+      stage: 'hot',
+      label: 'Hotfix',
+      titleSuffix: ' Hot',
+      isPublic: false,
+      webhookActive: true,
+      envFile: '.env.hot',
+      githubEnvironment: 'hot',
+      appUrl: trimTrailingSlashesDist(params.stageUrls.hot || prodOrigin),
+      apiUrl: trimTrailingSlashesDist(params.apiStageUrls?.hot || params.stageUrls.hot || prodOrigin),
+    },
+    {
+      stage: 'stg',
+      label: 'Release Staging',
+      titleSuffix: ' Stg',
+      isPublic: false,
+      webhookActive: true,
+      envFile: '.env.stg',
+      githubEnvironment: 'stg',
+      appUrl: trimTrailingSlashesDist(params.stageUrls.stg || prodOrigin),
+      apiUrl: trimTrailingSlashesDist(params.apiStageUrls?.stg || params.stageUrls.stg || prodOrigin),
+    },
+    {
+      stage: 'dev',
+      label: 'Development',
+      titleSuffix: ' Dev',
+      isPublic: false,
+      webhookActive: true,
+      envFile: '.env.dev',
+      githubEnvironment: 'dev',
+      appUrl: devOrigin,
+      apiUrl: trimTrailingSlashesDist(params.apiStageUrls?.dev || devOrigin),
+    },
+    {
+      stage: 'local',
+      label: 'Local Development',
+      titleSuffix: ' Local',
+      isPublic: false,
+      webhookActive: false,
+      envFile: '.env',
+      githubEnvironment: null,
+      appUrl: localOrigin,
+      apiUrl: localWebhookFallbackBase,
+    },
+  ]
+
+  return stageMeta.map((entry) => {
+    const slug =
+      entry.stage === 'prod'
+        ? baseSlug.slice(0, 34)
+        : `${baseSlug.slice(0, Math.max(1, 34 - entry.stage.length - 1))}-${entry.stage}`
+    const name = exactBase
+      ? slug
+      : entry.stage === 'prod'
+        ? baseTitle.slice(0, 34)
+        : `${baseTitle.slice(0, Math.max(1, 34 - entry.titleSuffix.length))}${entry.titleSuffix}`
+    const webhookUrl = `${entry.apiUrl}${cleanWebhookPath}`
+    const callbackUrl = `${entry.appUrl}${cleanCallbackPath}`
+    const setupUrl = `${entry.appUrl}${cleanSetupPath}`
+    const redirectUrl = `${entry.appUrl}/api/github/manifest/callback`
+    const stageDesc =
+      entry.stage === 'prod'
+        ? params.description
+        : `[${entry.label}] ${(params.description || `GitHub App for ${baseTitle}`).trim()}`
+
+    return {
+      stage: entry.stage,
+      label: entry.label,
+      manifestPath: `github-apps/app-manifest.${entry.stage}.json`,
+      envFile: entry.envFile,
+      githubEnvironment: entry.githubEnvironment,
+      slug,
+      name,
+      isPublic: entry.isPublic,
+      appUrl: entry.appUrl,
+      webhookUrl,
+      webhookActive: entry.webhookActive,
+      callbackUrl,
+      setupUrl,
+      manifestJson: buildGitHubAppManifestJson({
+        repoName: params.repoName,
+        exactName: name,
+        description: stageDesc,
+        appUrl: entry.appUrl,
+        permissionPreset: params.permissionPreset,
+        webhookEvents: params.webhookEvents,
+        permissions: params.permissions,
+        isPublic: entry.isPublic,
+        webhookActive: entry.webhookActive,
+        webhookUrl,
+        callbackUrl,
+        setupUrl,
+        redirectUrl,
+      }),
+    }
+  })
+}
+
+export function buildGitHubAppProvisionScriptMjs(params: {
+  defaultOrg?: string
+  defaultRepoName?: string
+} = {}): string {
+  const defaultOrgLiteral = JSON.stringify((params.defaultOrg || '').trim())
+  const defaultRepoLiteral = JSON.stringify((params.defaultRepoName || 'github-app').trim())
+  return `#!/usr/bin/env node
+/**
+ * Zero-dependency 5-Stage GitHub App Manifest Auto-Provisioner (Node 24+).
+ *
+ * Uses GitHub's official GitHub App Manifest Flow to create isolated GitHub Apps
+ * across 5 environments (1 Public prod + 4 Private hot/stg/dev/local) and
+ * automatically populates GITHUB_APP_ID, GITHUB_APP_SLUG, GITHUB_APP_PRIVATE_KEY_BASE64,
+ * GITHUB_WEBHOOK_SECRET, GITHUB_CLIENT_ID, and GITHUB_CLIENT_SECRET into each .env file.
+ *
+ * With --sync-gh-secrets, credentials are also stored as GitHub Environment secrets.
+ * GitHub forbids secret names starting with GITHUB_, so they use these names and
+ * must be mapped back to the runtime env vars in workflows/deploy targets:
+ *   GITHUB_APP_ID                 <- secrets.APP_ID
+ *   GITHUB_APP_SLUG               <- secrets.APP_SLUG
+ *   GITHUB_APP_PRIVATE_KEY_BASE64 <- secrets.APP_PRIVATE_KEY_BASE64
+ *   GITHUB_WEBHOOK_SECRET         <- secrets.APP_WEBHOOK_SECRET
+ *   GITHUB_CLIENT_ID              <- secrets.APP_CLIENT_ID
+ *   GITHUB_CLIENT_SECRET          <- secrets.APP_CLIENT_SECRET
+ *
+ * Usage:
+ *   node scripts/provision-github-apps.mjs
+ *   node scripts/provision-github-apps.mjs --stages=local,stg,hot --org=my-org
+ *   node scripts/provision-github-apps.mjs --personal --dry-run
+ */
+import { execFileSync, spawn } from 'node:child_process'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { resolve } from 'node:path'
+
+const STAGES = [
+  { id: 'prod', label: 'Production', envFile: '.env.prod', githubEnv: 'prod', defaultPublic: true },
+  { id: 'hot', label: 'Hotfix', envFile: '.env.hot', githubEnv: 'hot', defaultPublic: false },
+  { id: 'stg', label: 'Release Staging', envFile: '.env.stg', githubEnv: 'stg', defaultPublic: false },
+  { id: 'dev', label: 'Development', envFile: '.env.dev', githubEnv: 'dev', defaultPublic: false },
+  { id: 'local', label: 'Local Development', envFile: '.env', githubEnv: null, defaultPublic: false },
+]
+const STAGE_BY_ID = new Map(STAGES.map((s) => [s.id, s]))
+
+function parseCliArgs(argv) {
+  const opts = {
+    stages: STAGES.map((s) => s.id),
+    org: ${defaultOrgLiteral},
+    personal: false,
+    port: 0,
+    localWebhookUrl: '',
+    publicStages: new Set(),
+    syncGhSecrets: false,
+    dryRun: false,
+    help: false,
+  }
+  for (const arg of argv) {
+    if (arg === '--help' || arg === '-h') opts.help = true
+    else if (arg === '--personal') {
+      opts.personal = true
+      opts.org = ''
+    } else if (arg === '--sync-gh-secrets') opts.syncGhSecrets = true
+    else if (arg === '--dry-run') opts.dryRun = true
+    else if (arg.startsWith('--org=')) {
+      opts.org = arg.slice(6).trim().replace(/^@/, '')
+      opts.personal = false
+    } else if (arg.startsWith('--stages=')) {
+      const requested = arg
+        .slice(9)
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
+      const invalid = requested.filter((s) => !STAGE_BY_ID.has(s))
+      if (invalid.length > 0) {
+        throw new Error(\`Unknown stage(s): \${invalid.join(', ')}. Allowed: prod,hot,stg,dev,local\`)
+      }
+      if (requested.length > 0) opts.stages = [...new Set(requested)]
+    } else if (arg.startsWith('--public-stages=')) {
+      for (const s of arg.slice(16).split(',').map((x) => x.trim().toLowerCase()).filter(Boolean)) {
+        if (STAGE_BY_ID.has(s)) opts.publicStages.add(s)
+      }
+    } else if (arg.startsWith('--port=')) {
+      const n = Number(arg.slice(7))
+      if (!Number.isInteger(n) || n < 0 || n > 65535) {
+        throw new Error('Invalid --port value (must be 0..65535).')
+      }
+      opts.port = n
+    } else if (arg.startsWith('--local-webhook-url=')) {
+      const u = arg.slice(20).trim()
+      if (u && !u.startsWith('https://')) {
+        throw new Error('--local-webhook-url must start with https://')
+      }
+      opts.localWebhookUrl = u
+    }
+  }
+  return opts
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+function safeTimingEqual(a, b) {
+  const bufA = Buffer.from(String(a ?? ''), 'utf8')
+  const bufB = Buffer.from(String(b ?? ''), 'utf8')
+  if (bufA.length !== bufB.length || bufA.length === 0) return false
+  return timingSafeEqual(bufA, bufB)
+}
+
+function loadStageManifest(stageId, opts) {
+  const path = resolve(process.cwd(), \`github-apps/app-manifest.\${stageId}.json\`)
+  if (!existsSync(path)) {
+    throw new Error(\`Missing manifest file: github-apps/app-manifest.\${stageId}.json\`)
+  }
+  const manifest = JSON.parse(readFileSync(path, 'utf8'))
+  if (opts.publicStages.has(stageId)) {
+    manifest.public = true
+  }
+  if (stageId === 'local' && opts.localWebhookUrl) {
+    manifest.hook_attributes = {
+      ...(manifest.hook_attributes || {}),
+      url: opts.localWebhookUrl,
+      active: true,
+    }
+  }
+  return { path, manifest }
+}
+
+function upsertEnvKeys(envFilePath, updates) {
+  const existing = existsSync(envFilePath) ? readFileSync(envFilePath, 'utf8') : ''
+  const lines = existing ? existing.split(/\\r?\\n/) : []
+  const remaining = new Map(Object.entries(updates))
+  const nextLines = lines.map((line) => {
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(line)
+    if (!match) return line
+    const key = match[1]
+    if (!remaining.has(key)) return line
+    const val = String(remaining.get(key) ?? '')
+    remaining.delete(key)
+    return \`\${key}=\${val}\`
+  })
+  for (const [key, val] of remaining.entries()) {
+    nextLines.push(\`\${key}=\${val}\`)
+  }
+  const out = \`\${nextLines.join('\\n').replace(/\\n+$/, '')}\\n\`
+  writeFileSync(envFilePath, out, { encoding: 'utf8', mode: 0o600 })
+  try {
+    chmodSync(envFilePath, 0o600)
+  } catch {
+    // Best-effort permission lock on platforms without POSIX chmod
+  }
+}
+
+// GitHub Actions secret names must not start with the reserved GITHUB_ prefix,
+// so runtime env keys are stored under permitted secret names. Map them back in
+// workflows with e.g. "GITHUB_APP_ID: \${{ secrets.APP_ID }}".
+const RUNTIME_ENV_TO_SECRET_NAME = [
+  ['GITHUB_APP_ID', 'APP_ID'],
+  ['GITHUB_APP_SLUG', 'APP_SLUG'],
+  ['GITHUB_APP_PRIVATE_KEY_BASE64', 'APP_PRIVATE_KEY_BASE64'],
+  ['GITHUB_WEBHOOK_SECRET', 'APP_WEBHOOK_SECRET'],
+  ['GITHUB_CLIENT_ID', 'APP_CLIENT_ID'],
+  ['GITHUB_CLIENT_SECRET', 'APP_CLIENT_SECRET'],
+]
+
+function syncSecretsToGitHubEnv(githubEnv, updates) {
+  if (!githubEnv) return { synced: false, reason: 'local stage does not use GitHub Environment secrets' }
+  for (const [runtimeKey, secretName] of RUNTIME_ENV_TO_SECRET_NAME) {
+    const val = updates[runtimeKey]
+    if (!val) continue
+    try {
+      execFileSync('gh', ['secret', 'set', secretName, '--env', githubEnv], {
+        input: String(val),
+        stdio: ['pipe', 'ignore', 'pipe'],
+      })
+    } catch (err) {
+      const status = err && typeof err === 'object' && 'status' in err ? \` (exit \${err.status})\` : ''
+      throw new Error(\`gh secret set \${secretName} --env \${githubEnv} failed\${status}\`)
+    }
+  }
+  return { synced: true }
+}
+
+function readEnvKeys(envFilePath, keys) {
+  const out = {}
+  if (!existsSync(envFilePath)) return out
+  const wanted = new Set(keys)
+  for (const line of readFileSync(envFilePath, 'utf8').split(/\\r?\\n/)) {
+    const eq = line.indexOf('=')
+    if (eq <= 0) continue
+    const key = line.slice(0, eq)
+    if (wanted.has(key)) out[key] = line.slice(eq + 1)
+  }
+  return out
+}
+
+function openBrowser(url) {
+  const opener =
+    process.platform === 'darwin'
+      ? ['open', [url]]
+      : process.platform === 'win32'
+        ? ['cmd', ['/c', 'start', '', url]]
+        : ['xdg-open', [url]]
+  try {
+    const child = spawn(opener[0], opener[1], { detached: true, stdio: 'ignore' })
+    // A missing launcher emits 'error' asynchronously after spawn() returns.
+    child.on('error', () => {
+      process.stdout.write('[github-apps:provision] Could not open a browser automatically; open the wizard URL above manually.\\n')
+    })
+    child.unref()
+  } catch {
+    // Fallback: URL is always printed to stdout
+  }
+}
+
+async function main() {
+  const opts = parseCliArgs(process.argv.slice(2))
+  if (opts.help) {
+    process.stdout.write(
+      [
+        \`Usage: node scripts/provision-github-apps.mjs [options]\`,
+        \`  --stages=prod,hot,stg,dev,local   Select stages to provision\`,
+        \`  --org=<github-org>                Create apps under GitHub Organization\`,
+        \`  --personal                        Create apps under personal GitHub account\`,
+        \`  --public-stages=<csv>             Optional override to mark non-prod stages public\`,
+        \`  --local-webhook-url=<https://..>  Optional HTTPS tunnel webhook URL for local stage\`,
+        \`  --sync-gh-secrets                 Also push credentials via gh secret set --env <stage>\`,
+        \`                                    (stored as APP_ID, APP_SLUG, APP_PRIVATE_KEY_BASE64, APP_WEBHOOK_SECRET,\`,
+        \`                                    APP_CLIENT_ID, APP_CLIENT_SECRET because GitHub reserves the GITHUB_ prefix;\`,
+        \`                                    map them back, e.g. GITHUB_APP_ID: \\\${{ secrets.APP_ID }})\`,
+        \`  --dry-run                         Validate manifests and print plan without creating apps\`,
+        '',
+      ].join('\\n')
+    )
+    return
+  }
+
+  const loadedStages = opts.stages.map((stageId) => {
+    const meta = STAGE_BY_ID.get(stageId)
+    const { path, manifest } = loadStageManifest(stageId, opts)
+    return { ...meta, manifestPath: path, manifest }
+  })
+
+  if (opts.dryRun) {
+    process.stdout.write(\`[github-apps:provision] Dry-run validated \${loadedStages.length} manifest(s) for \${${defaultRepoLiteral}}:\\n\`)
+    for (const s of loadedStages) {
+      const visibility = s.manifest.public ? 'Public' : 'Private'
+      process.stdout.write(
+        \`  - \${s.id.padEnd(5)} | \${s.manifest.name.padEnd(20)} | \${visibility.padEnd(7)} | \${s.envFile.padEnd(9)} | \${s.manifest.url}\\n\`
+      )
+    }
+    return
+  }
+
+  const actionUrl = opts.org
+    ? \`https://github.com/organizations/\${encodeURIComponent(opts.org)}/settings/apps/new\`
+    : 'https://github.com/settings/apps/new'
+  const stateByStage = new Map(
+    loadedStages.map((s) => [s.id, randomBytes(24).toString('hex')])
+  )
+  const provisioned = new Map()
+
+  function runSecretSync(stageEntry, entry, credentials) {
+    try {
+      syncSecretsToGitHubEnv(stageEntry.githubEnv, credentials)
+      entry.secretSync = 'synced'
+      entry.secretSyncError = ''
+      process.stdout.write(\`[github-apps:provision] Synced \${stageEntry.id} secrets to GitHub Environment '\${stageEntry.githubEnv}'.\\n\`)
+    } catch (err) {
+      entry.secretSync = 'failed'
+      entry.secretSyncError = err instanceof Error ? err.message : String(err)
+      process.stderr.write(
+        \`[github-apps:provision] Secret sync failed for \${stageEntry.id}: \${entry.secretSyncError}. Credentials are saved in \${stageEntry.envFile}; use "Retry secret sync" in the wizard.\\n\`
+      )
+    }
+  }
+
+  const server = createServer(async (req, res) => {
+    const parsed = new URL(req.url || '/', 'http://127.0.0.1')
+    const addr = server.address()
+    const baseUrl = \`http://127.0.0.1:\${addr.port}\`
+
+    const cbMatch = /^\\/callback\\/([a-z]+)$/.exec(parsed.pathname)
+    if (req.method === 'GET' && cbMatch) {
+      const stageId = cbMatch[1]
+      const state = parsed.searchParams.get('state') || ''
+      const code = (parsed.searchParams.get('code') || '').trim()
+      const expectedState = stateByStage.get(stageId)
+      const stageEntry = loadedStages.find((s) => s.id === stageId)
+
+      if (!stageEntry || !expectedState || !safeTimingEqual(state, expectedState) || !code) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end('Invalid or expired manifest callback state/code.')
+        return
+      }
+
+      try {
+        const apiRes = await fetch(
+          \`https://api.github.com/app-manifests/\${encodeURIComponent(code)}/conversions\`,
+          {
+            method: 'POST',
+            headers: {
+              Accept: 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'eggy-github-app-provisioner/1.0',
+            },
+            redirect: 'error',
+            signal: AbortSignal.timeout(15_000),
+          }
+        )
+        if (!apiRes.ok) {
+          throw new Error(\`GitHub manifest conversion returned HTTP \${apiRes.status}\`)
+        }
+        const data = await apiRes.json()
+        const pemBase64 = data.pem
+          ? Buffer.from(String(data.pem), 'utf8').toString('base64')
+          : ''
+        const updates = {
+          GITHUB_APP_ID: String(data.id ?? ''),
+          GITHUB_APP_SLUG: String(data.slug ?? ''),
+          GITHUB_APP_PRIVATE_KEY_BASE64: pemBase64,
+          GITHUB_WEBHOOK_SECRET: String(data.webhook_secret ?? ''),
+          GITHUB_CLIENT_ID: String(data.client_id ?? ''),
+          GITHUB_CLIENT_SECRET: String(data.client_secret ?? ''),
+        }
+        const targetEnvPath = resolve(process.cwd(), stageEntry.envFile)
+        upsertEnvKeys(targetEnvPath, updates)
+        // Record the created app before the optional secret sync so a sync failure
+        // never re-offers "Create" for an app that already exists.
+        const entry = {
+          slug: updates.GITHUB_APP_SLUG,
+          appId: updates.GITHUB_APP_ID,
+          envFile: stageEntry.envFile,
+          htmlUrl: String(data.html_url || \`https://github.com/apps/\${updates.GITHUB_APP_SLUG}\`),
+          secretSync: 'skipped',
+          secretSyncError: '',
+        }
+        provisioned.set(stageId, entry)
+        process.stdout.write(
+          \`[github-apps:provision] Provisioned \${stageId} (\${updates.GITHUB_APP_SLUG}, ID \${updates.GITHUB_APP_ID}) -> \${stageEntry.envFile}\\n\`
+        )
+        if (opts.syncGhSecrets && stageEntry.githubEnv) {
+          runSecretSync(stageEntry, entry, updates)
+        }
+        res.writeHead(302, { Location: \`\${baseUrl}/?done=\${encodeURIComponent(stageId)}\`, 'Cache-Control': 'no-store' })
+        res.end()
+        return
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end(\`Manifest conversion failed: \${err instanceof Error ? err.message : String(err)}\`)
+        return
+      }
+    }
+
+    const syncMatch = /^\\/sync\\/([a-z]+)$/.exec(parsed.pathname)
+    if (req.method === 'POST' && syncMatch) {
+      const stageId = syncMatch[1]
+      const state = parsed.searchParams.get('state') || ''
+      const expectedState = stateByStage.get(stageId)
+      const stageEntry = loadedStages.find((s) => s.id === stageId)
+      const entry = provisioned.get(stageId)
+      req.resume()
+      if (!stageEntry || !stageEntry.githubEnv || !entry || !expectedState || !safeTimingEqual(state, expectedState)) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end('Invalid or expired secret sync request.')
+        return
+      }
+      // Retry reuses the credentials already saved to the env file; the manifest
+      // code is single-use, so conversion is never repeated.
+      const requiredKeys = RUNTIME_ENV_TO_SECRET_NAME.map(([runtimeKey]) => runtimeKey)
+      const saved = readEnvKeys(resolve(process.cwd(), stageEntry.envFile), requiredKeys)
+      const missingKeys = requiredKeys.filter((k) => !saved[k])
+      if (missingKeys.length > 0) {
+        entry.secretSync = 'failed'
+        entry.secretSyncError = \`Missing saved credentials in \${stageEntry.envFile}: \${missingKeys.join(', ')}\`
+      } else {
+        runSecretSync(stageEntry, entry, saved)
+      }
+      res.writeHead(303, { Location: \`\${baseUrl}/?sync=\${encodeURIComponent(stageId)}\`, 'Cache-Control': 'no-store' })
+      res.end()
+      return
+    }
+
+    if (req.method === 'GET' && parsed.pathname === '/') {
+      const cards = loadedStages
+        .map((s) => {
+          const done = provisioned.get(s.id)
+          const stageState = stateByStage.get(s.id)
+          const manifestForBrowser = {
+            ...s.manifest,
+            redirect_url: \`\${baseUrl}/callback/\${encodeURIComponent(s.id)}\`,
+          }
+          const formActionWithState = \`\${actionUrl}?state=\${encodeURIComponent(stageState)}\`
+          const manifestEscaped = escapeHtml(JSON.stringify(manifestForBrowser))
+          const visLabel = s.manifest.public ? 'Public' : 'Private'
+          const syncAction = \`/sync/\${encodeURIComponent(s.id)}?state=\${encodeURIComponent(stageState)}\`
+          const syncHtml = !done || done.secretSync === 'skipped'
+            ? ''
+            : done.secretSync === 'synced'
+              ? \`<div style="font-size:12px;color:#1a7f37;margin-top:6px">Secrets synced to GitHub Environment <code>\${escapeHtml(s.githubEnv)}</code></div>\`
+              : \`<div style="font-size:12px;color:#cf222e;margin-top:6px">Secret sync failed: \${escapeHtml(done.secretSyncError)} (credentials are saved in <code>\${escapeHtml(s.envFile)}</code>)<form action="\${escapeHtml(syncAction)}" method="post" style="margin:6px 0 0"><button type="submit" style="padding:6px 12px;border-radius:8px;border:0;background:#cf222e;color:#fff;cursor:pointer;font-weight:600">Retry secret sync</button></form></div>\`
+          return \`<div style="border:1px solid #d0d7de;border-radius:12px;padding:16px;margin-bottom:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <div><strong>\${escapeHtml(s.label)} (\${escapeHtml(s.id)})</strong> · <code>\${escapeHtml(s.manifest.name)}</code> · <span>\${visLabel}</span></div>
+              <div>\${done ? \`<span style="color:#1a7f37;font-weight:600">Provisioned (\${escapeHtml(done.slug)} → \${escapeHtml(done.envFile)})</span>\` : \`<form action="\${escapeHtml(formActionWithState)}" method="post" style="margin:0"><input type="hidden" name="manifest" value="\${manifestEscaped}"><button type="submit" style="padding:8px 14px;border-radius:8px;border:0;background:#111;color:#fff;cursor:pointer;font-weight:600">Create \${escapeHtml(s.id)} GitHub App</button></form>\`}</div>
+            </div>
+            <div style="font-size:12px;color:#57606a;margin-top:6px">App URL: <code>\${escapeHtml(s.manifest.url)}</code> · Env File: <code>\${escapeHtml(s.envFile)}</code></div>
+            \${syncHtml}
+          </div>\`
+        })
+        .join('')
+
+      const allDone = provisioned.size === loadedStages.length
+      const html = \`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Eggy 5-Stage GitHub App Provisioner</title></head><body style="font-family:system-ui,-apple-system,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.5">
+        <h1>5-Stage GitHub App Auto-Provisioner</h1>
+        <p>Target GitHub Owner: <strong>\${escapeHtml(opts.org ? '@' + opts.org : 'Personal Account')}</strong> · Pattern: <strong>1 Public (prod) + 4 Private (hot, stg, dev, local)</strong></p>
+        \${allDone ? '<p style="padding:12px;border-radius:8px;background:#dafbe1;color:#116329"><strong>All selected GitHub Apps are provisioned!</strong> You may close this tab and press Ctrl+C in the terminal.</p>' : ''}
+        \${cards}
+      </body></html>\`
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://github.com; frame-ancestors 'none'",
+        'X-Content-Type-Options': 'nosniff',
+      })
+      res.end(html)
+      return
+    }
+
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+    res.end('Not Found')
+  })
+
+  await new Promise((resolveListen) => server.listen(opts.port, '127.0.0.1', resolveListen))
+  const addr = server.address()
+  const wizardUrl = \`http://127.0.0.1:\${addr.port}/\`
+  process.stdout.write(\`[github-apps:provision] Wizard ready at: \${wizardUrl}\\n\`)
+  process.stdout.write(\`[github-apps:provision] Target owner: \${opts.org ? '@' + opts.org : 'Personal Account'} | Stages: \${opts.stages.join(', ')}\\n\`)
+  openBrowser(wizardUrl)
+}
+
+main().catch((err) => {
+  process.stderr.write(\`[github-apps:provision] ERROR: \${err instanceof Error ? err.message : String(err)}\\n\`)
+  process.exit(1)
+})
+`
 }
 
 export function buildGitHubAppStarterServerMjs(params: {
@@ -1416,8 +2108,16 @@ function readBoundedBody(req, maxBytes = MAX_WEBHOOK_BODY_BYTES) {
   })
 }
 
-function loadAppManifestJson() {
+const ALLOWED_APP_MANIFEST_STAGES = new Set(['prod', 'hot', 'stg', 'dev', 'local'])
+
+function loadAppManifestJson(stage) {
   const here = dirname(fileURLToPath(import.meta.url))
+  if (stage && ALLOWED_APP_MANIFEST_STAGES.has(stage)) {
+    const stageCandidate = join(here, '..', 'github-apps', \`app-manifest.\${stage}.json\`)
+    if (existsSync(stageCandidate)) {
+      return readFileSync(stageCandidate, 'utf8')
+    }
+  }
   const candidate = join(here, '..', 'app-manifest.json')
   if (existsSync(candidate)) {
     return readFileSync(candidate, 'utf8')
@@ -1425,7 +2125,7 @@ function loadAppManifestJson() {
   return JSON.stringify({
     name: ${JSON.stringify(safeRepo.slice(0, 34))},
     url: 'https://example.com',
-    public: true,
+    public: stage ? stage === 'prod' : true,
   })
 }
 
@@ -1472,15 +2172,28 @@ export function createGitHubAppHandler(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/api/github/manifest') {
-      const manifestRaw = loadAppManifestJson()
+      const requestedStage = (parsedUrl.searchParams.get('env') || '').trim().toLowerCase()
+      if (requestedStage && !ALLOWED_APP_MANIFEST_STAGES.has(requestedStage)) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid env stage parameter.' })
+      }
+      const manifestRaw = loadAppManifestJson(requestedStage || null)
       const accept = String(req.headers.accept || '')
       if (parsedUrl.searchParams.get('format') === 'html' || accept.includes('text/html')) {
-        const escapedManifest = manifestRaw
-          .replace(/&/g, '&amp;')
-          .replace(/"/g, '&quot;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;')
-        const html = \`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Register ${safeRepo} on GitHub</title></head><body><h1>Register ${safeRepo} GitHub App</h1><form action="https://github.com/settings/apps/new" method="post"><input type="hidden" name="manifest" value="\${escapedManifest}"><button type="submit">Register GitHub App on GitHub</button></form></body></html>\`
+        const escapeAttr = (v) =>
+          String(v)
+            .replace(/&/g, '&amp;')
+            .replace(/"/g, '&quot;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+        const stagesToRender = requestedStage ? [requestedStage] : ['prod', 'hot', 'stg', 'dev', 'local']
+        const formsHtml = stagesToRender
+          .map((st) => {
+            const raw = loadAppManifestJson(st)
+            const visibility = st === 'prod' ? 'Public' : 'Private'
+            return \`<div style="margin-bottom:12px"><form action="https://github.com/settings/apps/new" method="post"><input type="hidden" name="manifest" value="\${escapeAttr(raw)}"><button type="submit">Register \${st} GitHub App (\${visibility})</button></form></div>\`
+          })
+          .join('')
+        const html = \`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Register ${safeRepo} on GitHub</title></head><body><h1>Register ${safeRepo} GitHub App (5-Stage Lifecycle)</h1>\${formsHtml}</body></html>\`
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
@@ -1643,6 +2356,14 @@ test('${safeRepo}: serves /api/health, /api/github/manifest, and enforces webhoo
     const manifest = await manifestRes.json()
     assert.equal(typeof manifest.name, 'string')
 
+    const localManifestRes = await fetch(\`\${base}/api/github/manifest?env=local\`)
+    assert.equal(localManifestRes.status, 200)
+    const localManifest = await localManifestRes.json()
+    assert.equal(localManifest.public, false)
+
+    const badEnvRes = await fetch(\`\${base}/api/github/manifest?env=../package\`)
+    assert.equal(badEnvRes.status, 400)
+
     const bodyStr = JSON.stringify({
       action: 'purchased',
       marketplace_purchase: { account: { login: 'octo-org' }, plan: { name: 'Pro' } },
@@ -1733,7 +2454,7 @@ This **${kindLabel}** repository was scaffolded by **Eggy** so every production 
 | **Primary Marketplace Category** | **${primaryLabel}** (\`${cfg.primaryCategory}\`) |
 | **Secondary Marketplace Category** | **${secondaryLabel}** (\`${cfg.secondaryCategory}\`) |
 | **Marketplace Icon / Logo Asset** | \`${iconPath}\` (Committed & XSS/dimension-verified) |
-${params.hasGitHubAction ? `| **Action \`action.yml\` Branding** | \`icon: "${cfg.actionBrandingIcon}"\`, \`color: "${cfg.actionBrandingColor}"\` |\n| **Floating Major/Minor Signed Tags** | \`${cfg.syncFloatingMajorMinorTags ? 'Enabled (v1 & v1.0 Verified annotated tags)' : 'Exact SemVer tags only'}\` |` : ''}${params.hasGitHubApp ? `\n| **App Manifest & 1-Click Registration** | \`app-manifest.json\` (\`${params.appUrl ? `${params.appUrl.replace(/\/+$/, '')}/api/github/manifest?format=html` : '/api/github/manifest?format=html'}\`) |\n| **App Permission Preset** | \`${cfg.appPermissionPreset}\` (\`events: ${cfg.appWebhookEvents}\`) |` : ''}
+${params.hasGitHubAction ? `| **Action \`action.yml\` Branding** | \`icon: "${cfg.actionBrandingIcon}"\`, \`color: "${cfg.actionBrandingColor}"\` |\n| **Floating Major/Minor Signed Tags** | \`${cfg.syncFloatingMajorMinorTags ? 'Enabled (v1 & v1.0 Verified annotated tags)' : 'Exact SemVer tags only'}\` |` : ''}${params.hasGitHubApp ? `\n| **5-Stage GitHub App Matrix** | \`github-apps/app-manifest.{prod,hot,stg,dev,local}.json\` (**1 Public \`prod\` + 4 Private \`hot/stg/dev/local\`**) |\n| **1-Click Auto-Provisioner** | \`pnpm github-apps:provision\` (\`${params.appUrl ? `${trimTrailingSlashesDist(params.appUrl)}/api/github/manifest?format=html` : '/api/github/manifest?format=html'}\`) |\n| **App Permission Preset** | \`${cfg.appPermissionPreset}\` (\`events: ${cfg.appWebhookEvents}\`) |` : ''}
 
 ## 2. Cryptographically Verified Tag, Release, & Release Package
 
@@ -1760,10 +2481,10 @@ ${params.hasGitHubAction ? `### GitHub Action Marketplace Publish (1-Click on Re
 1. Run \`npm test\` (automatically runs \`node scripts/verify-marketplace-readiness.mjs\`).
 2. Promote your release via \`eggy release\` -> \`eggy production\` (or Eggy Studio **Releases**).
 3. Open \`https://github.com/${safeOwner}/${safeRepo}/releases/latest\`, click **Edit release**, check **Publish this Action to the GitHub Marketplace**, select Primary Category **${primaryLabel}**${cfg.secondaryCategory !== 'none' ? ` and Secondary Category **${secondaryLabel}**` : ''}, and click **Update release**.
-` : ''}${params.hasGitHubApp ? `### GitHub App Registration & Marketplace Listing
-1. Open \`${params.appUrl ? `${params.appUrl.replace(/\/+$/, '')}/api/github/manifest?format=html` : 'https://<your-app-domain>/api/github/manifest?format=html'}\` to register the GitHub App on GitHub in 1 click from \`app-manifest.json\`.
-2. In your GitHub App settings -> **General -> Display information**, upload \`${iconPath}\` as your Marketplace square badge logo.
-3. Open \`https://github.com/marketplace/new\`, select your GitHub App, choose Primary Category **${primaryLabel}**${cfg.secondaryCategory !== 'none' ? ` and Secondary Category **${secondaryLabel}**` : ''}, and submit/publish your listing!
+` : ''}${params.hasGitHubApp ? `### GitHub App 5-Stage Registration & Marketplace Listing
+1. Run \`pnpm github-apps:provision\` locally to register all **5 GitHub Apps** (\`prod\` **Public** + \`hot\`, \`stg\`, \`dev\`, \`local\` **Private**) from \`github-apps/app-manifest.*.json\` and auto-populate \`.env*\` credentials in 1 click (or open \`${params.appUrl ? `${trimTrailingSlashesDist(params.appUrl)}/api/github/manifest?format=html` : 'https://<your-app-domain>/api/github/manifest?format=html'}\`).
+2. In your production GitHub App settings -> **General -> Display information**, upload \`${iconPath}\` as your Marketplace square badge logo.
+3. Open \`https://github.com/marketplace/new\`, select your production GitHub App, choose Primary Category **${primaryLabel}**${cfg.secondaryCategory !== 'none' ? ` and Secondary Category **${secondaryLabel}**` : ''}, and submit/publish your listing!
 ` : ''}`
 }
 
@@ -1922,6 +2643,46 @@ if (REQUIRE_APP) {
       }
     } catch (err) {
       errors.push(\`app-manifest.json is not valid JSON: \${err instanceof Error ? err.message : String(err)}\`)
+    }
+  }
+
+  // 4b. Verify 5-stage GitHub App manifests (1 Public prod + 4 Private hot/stg/dev/local) when present
+  const githubAppsDir = resolve(process.cwd(), 'github-apps')
+  if (existsSync(githubAppsDir)) {
+    const stageExpectations = [
+      ['prod', true],
+      ['hot', false],
+      ['stg', false],
+      ['dev', false],
+      ['local', false],
+    ]
+    for (const [stage, expectedPublic] of stageExpectations) {
+      const stageRel = \`github-apps/app-manifest.\${stage}.json\`
+      const stagePath = resolve(process.cwd(), stageRel)
+      if (!existsSync(stagePath)) {
+        errors.push(\`Missing \${stageRel} for 5-stage GitHub App lifecycle.\`)
+        continue
+      }
+      try {
+        const stageManifest = JSON.parse(readFileSync(stagePath, 'utf8'))
+        if (!stageManifest.name || String(stageManifest.name).length > 34) {
+          errors.push(\`\${stageRel} "name" must be 1..34 characters.\`)
+        }
+        if (Boolean(stageManifest.public) !== expectedPublic) {
+          errors.push(\`\${stageRel} "public" must be \${expectedPublic} (1 Public prod + 4 Private non-prod).\`)
+        }
+        if (!stageManifest?.hook_attributes?.url || !String(stageManifest.hook_attributes.url).startsWith('https://')) {
+          errors.push(\`\${stageRel} "hook_attributes.url" must be an https:// webhook endpoint.\`)
+        }
+        if (!stageManifest.default_permissions || Object.keys(stageManifest.default_permissions).length === 0) {
+          errors.push(\`\${stageRel} "default_permissions" must declare least-privilege permissions.\`)
+        }
+        if (!Array.isArray(stageManifest.default_events) || stageManifest.default_events.length === 0) {
+          errors.push(\`\${stageRel} "default_events" must subscribe to at least one event.\`)
+        }
+      } catch (err) {
+        errors.push(\`\${stageRel} is not valid JSON: \${err instanceof Error ? err.message : String(err)}\`)
+      }
     }
   }
 }

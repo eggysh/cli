@@ -998,13 +998,14 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
     // Verify Steps #2..#10 outcomes!
     assert.equal(taskResult.stashed, true, 'Step #2 must auto-stash dirty working tree')
     assert.equal(taskResult.issueLinkedToBranch, true, 'Step #6 must strictly link Issue to created branch')
-    const stashList = execFileSync('git', ['stash', 'list'], {
-      cwd: localRepo,
-      env: gitEnv,
-      encoding: 'utf8'
-    })
-    assert.match(stashList, /eggy: auto-stash before feat\/auth\/init-aut/)
-    assert.equal(existsSync(join(localRepo, 'scratch-notes.txt')), false)
+    assert.equal(
+      existsSync(join(localRepo, 'scratch-notes.txt')),
+      true,
+      'Step #10 must automatically apply stashed uncommitted edits onto the newly checked-out remote task branch by default'
+    )
+    // Remove auto-carried scratch files so the subsequent push step commits only auth-login.ts
+    rmSync(join(localRepo, 'scratch-notes.txt'), { force: true })
+    execFileSync('git', ['checkout', '--', 'README.md'], { cwd: localRepo, env: gitEnv })
 
     // Step #4 & #5: Issue created with `feat(auth): init aut` + external file description + assigned to `mnrendra`
     assert.equal(createdIssues.length, 1)
@@ -1177,7 +1178,7 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
     assert.equal(pushResult.issueAutoCreated, false)
     assert.equal(pushResult.issue.number, 1)
 
-    // 4) Verify `--breaking` + `--carry` brings uncommitted WIP edits straight onto `feat-breaking/auth/drop-v1`!
+    // 4) Verify `--breaking` carries uncommitted WIP edits onto `feat-breaking/auth/drop-v1` and `--no-carry` keeps stash in `git stash list`!
     writeFileSync(join(localRepo, 'carried-wip.txt'), 'carried onto new branch!\n', 'utf8')
     const carryOut: string[] = []
     const carryCode = await runCli(
@@ -1214,6 +1215,42 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
     assert.equal(carryRes.stashed, true)
     assert.equal(carryRes.stashCarried, true)
     assert.equal(existsSync(join(localRepo, 'carried-wip.txt')), true)
+
+    // Verify `--no-carry` stashes dirty changes without popping them onto the new branch
+    const noCarryOut: string[] = []
+    const noCarryCode = await runCli(
+      [
+        'task',
+        'docs',
+        'document no carry',
+        '--no-carry',
+        '--repo',
+        'mnrendra/task-demo',
+        '--json'
+      ],
+      {
+        cwd: localRepo,
+        env: taskEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: (l) => noCarryOut.push(l),
+        stderr: () => {}
+      }
+    )
+    assert.equal(noCarryCode, 0)
+    const noCarryRes = JSON.parse(noCarryOut.join('\n')) as {
+      stashed: boolean
+      stashCarried: boolean
+    }
+    assert.equal(noCarryRes.stashed, true)
+    assert.equal(noCarryRes.stashCarried, false)
+    assert.equal(existsSync(join(localRepo, 'carried-wip.txt')), false)
+    const stashListNoCarry = execFileSync('git', ['stash', 'list'], {
+      cwd: localRepo,
+      env: gitEnv,
+      encoding: 'utf8'
+    })
+    assert.match(stashListNoCarry, /eggy: auto-stash before docs\/document-no-carry/)
 
     // 5) Verify `eggy task chore "<title>" --desc "<desc>"` branches `chore/*` from `dev`
     const choreOut: string[] = []

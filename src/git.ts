@@ -10,18 +10,76 @@ export type HashAlgorithm = 'sha-1' | 'sha-256'
 export type ExecRunner = (
   file: string,
   args: string[],
-  options?: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; timeoutMs?: number }
+  options?: {
+    cwd?: string
+    env?: NodeJS.ProcessEnv
+    input?: string
+    timeoutMs?: number
+    maxBuffer?: number
+  }
 ) => string
+
+function resolveAllowedExecBinary(file: string): string {
+  switch (file) {
+    case 'git':
+      return 'git'
+    case 'gh':
+      return 'gh'
+    case 'npm':
+      return 'npm'
+    case 'pnpm':
+      return 'pnpm'
+    case 'node':
+      return 'node'
+    case 'bash':
+      return 'bash'
+    case 'ssh':
+      return 'ssh'
+    case 'ssh-keygen':
+      return 'ssh-keygen'
+    case 'ssh-keyscan':
+      return 'ssh-keyscan'
+    case 'ps':
+      return 'ps'
+    case 'open':
+      return 'open'
+    case 'xdg-open':
+      return 'xdg-open'
+    case 'rundll32':
+      return 'rundll32'
+    default:
+      if (file === process.execPath) {
+        return process.execPath
+      }
+      throw new CliError(`Blocked execution of unrecognized binary '${file}'.`)
+  }
+}
 
 export function defaultExecRunner(
   file: string,
   args: string[],
-  options?: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; timeoutMs?: number }
+  options?: {
+    cwd?: string
+    env?: NodeJS.ProcessEnv
+    input?: string
+    timeoutMs?: number
+    maxBuffer?: number
+  }
 ): string {
-  return execFileSync(file, args, {
+  const safeBinary = resolveAllowedExecBinary(file)
+  const safeArgs = args.map((arg) => {
+    const str = String(arg)
+    if (str.includes('\0')) {
+      throw new CliError('Blocked command argument containing NUL byte.')
+    }
+    return str
+  })
+  return execFileSync(safeBinary, safeArgs, {
     cwd: options?.cwd,
     env: options?.env ?? process.env,
+    shell: false,
     encoding: 'utf8',
+    maxBuffer: options?.maxBuffer ?? 64 * 1024 * 1024,
     ...(options?.input !== undefined
       ? { input: options.input, stdio: ['pipe', 'pipe', 'pipe'] as const }
       : { stdio: ['ignore', 'pipe', 'pipe'] as const }),
@@ -637,6 +695,47 @@ export function listRepositoryBranches(options: {
   return { localBranches, remoteBranches, currentBranch }
 }
 
+function readLocalGitConfig(
+  exec: ExecRunner,
+  cwd: string,
+  key: string,
+  env?: NodeJS.ProcessEnv
+): string {
+  try {
+    return exec('git', ['config', '--local', '--get', key], { cwd, env }).trim()
+  } catch {
+    return readGitConfig(exec, cwd, key, env)
+  }
+}
+
+export function isRepositoryTrustedLocally(options: {
+  repoRoot: string
+  repoOwner?: string
+  actorLogin?: string
+  explicitTrust?: boolean
+  exec?: ExecRunner
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  const exec = options.exec ?? defaultExecRunner
+  const { repoRoot, env } = options
+  const hooksTrustedFlag = readLocalGitConfig(exec, repoRoot, 'eggy.hooksTrusted', env).toLowerCase()
+  if (hooksTrustedFlag === 'false') {
+    return false
+  }
+  if (options.explicitTrust) {
+    return true
+  }
+  const currentHooksPath = readLocalGitConfig(exec, repoRoot, 'core.hooksPath', env)
+  if (
+    hooksTrustedFlag === 'true' ||
+    currentHooksPath === '.githooks' ||
+    currentHooksPath === './.githooks'
+  ) {
+    return true
+  }
+  return false
+}
+
 /**
  * Safely reinforce local integration-branch merge locks (`branch.<locked>.mergeOptions = --no-ff`
  * and `rebase = true`) and ONLY auto-enable `core.hooksPath = .githooks` when the repository is
@@ -647,6 +746,7 @@ export function reinforceLocalBranchLocksAndTrustedHooks(options: {
   repoRoot: string
   repoOwner: string
   actorLogin: string
+  explicitTrust?: boolean
   devBranch: string
   hotfixBranch?: string | null
   exec?: ExecRunner
@@ -684,20 +784,19 @@ export function reinforceLocalBranchLocksAndTrustedHooks(options: {
     return { hooksActivated: false, untrustedHooksWarning: null }
   }
 
-  const currentHooksPath = readGitConfig(exec, repoRoot, 'core.hooksPath', env)
-  const hooksTrustedFlag = readGitConfig(exec, repoRoot, 'eggy.hooksTrusted', env).toLowerCase()
-  const isOwnerMatch =
-    Boolean(options.repoOwner.trim()) &&
-    options.repoOwner.trim().toLowerCase() === options.actorLogin.trim().toLowerCase()
+  const trusted = isRepositoryTrustedLocally({
+    repoRoot,
+    repoOwner: options.repoOwner,
+    actorLogin: options.actorLogin,
+    explicitTrust: options.explicitTrust,
+    exec,
+    env
+  })
 
-  if (
-    currentHooksPath === '.githooks' ||
-    currentHooksPath === './.githooks' ||
-    hooksTrustedFlag === 'true' ||
-    isOwnerMatch
-  ) {
+  if (trusted) {
     try {
       exec('git', ['config', 'core.hooksPath', '.githooks'], { cwd: repoRoot, env })
+      exec('git', ['config', 'eggy.hooksTrusted', 'true'], { cwd: repoRoot, env })
       hooksActivated = true
     } catch {
       hooksActivated = false

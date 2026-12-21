@@ -1,4 +1,5 @@
 import { CliError } from '../auth.js'
+import { getPublicSuffixLabelCount, normalizeHostToAscii } from './public-suffix-list.js'
 import type {
   BackendDatabase,
   BackendDatabaseProvider,
@@ -1573,36 +1574,165 @@ export interface ResolvedCustomDomainSubdomains {
   allHosts: string[]
 }
 
+export function deriveRegistrableRootDomain(rawHost: string): string {
+  const clean = normalizeHostToAscii(rawHost)
+  if (!clean) return ''
+  const parts = clean.split('.').filter(Boolean)
+  if (parts.length <= 2) return parts.join('.')
+  const suffixLabels = getPublicSuffixLabelCount(parts)
+  const rootLabels = suffixLabels + 1
+  return parts.length >= rootLabels ? parts.slice(-rootLabels).join('.') : clean
+}
+
+function normalizeServiceSubdomainLabel(raw: string): string {
+  const lower = String(raw ?? '').toLowerCase()
+  let out = ''
+  let prevNonAlnumSep = false
+  for (let i = 0; i < lower.length; i += 1) {
+    const code = lower.charCodeAt(i)
+    const isAlnum = (code >= 97 && code <= 122) || (code >= 48 && code <= 57)
+    if (isAlnum) {
+      out += lower[i]!
+      prevNonAlnumSep = false
+    } else if (code === 45) {
+      if (out.length > 0) {
+        out += '-'
+      }
+      prevNonAlnumSep = false
+    } else if (out.length > 0 && !prevNonAlnumSep && !out.endsWith('-')) {
+      out += '-'
+      prevNonAlnumSep = true
+    }
+  }
+  let start = 0
+  let end = out.length
+  while (start < end && out.charCodeAt(start) === 45) start += 1
+  while (end > start && out.charCodeAt(end - 1) === 45) end -= 1
+  return out.slice(start, end)
+}
+
+export interface FourStageCustomDomains {
+  root: string
+  production: string
+  staging: string
+  hotfix: string
+  development: string
+}
+
+const STRICT_CUSTOM_FQDN_RE =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
+
+export function resolveFourStageCustomDomains(
+  rawInput?: string | null
+): FourStageCustomDomains | null {
+  let s = String(rawInput ?? '')
+    .trim()
+    .toLowerCase()
+  if (!s) return null
+  if (s.startsWith('https://')) s = s.slice(8)
+  else if (s.startsWith('http://')) s = s.slice(7)
+  const slashIdx = s.indexOf('/')
+  if (slashIdx !== -1) s = s.slice(0, slashIdx)
+  const colonIdx = s.indexOf(':')
+  if (colonIdx !== -1) s = s.slice(0, colonIdx)
+  const hostOnly = s.trim()
+  let hostEnd = hostOnly.length
+  while (hostEnd > 0 && hostOnly.charCodeAt(hostEnd - 1) === 46) hostEnd -= 1
+  const clean = hostOnly.slice(0, hostEnd)
+  if (!clean || !STRICT_CUSTOM_FQDN_RE.test(clean)) {
+    return null
+  }
+  const root = deriveRegistrableRootDomain(clean)
+  if (!root) return null
+
+  if (clean === root) {
+    return {
+      root,
+      production: root,
+      staging: `stg.${root}`,
+      hotfix: `hot.${root}`,
+      development: `dev.${root}`
+    }
+  }
+
+  const suffix = `.${root}`
+  const prefix = clean.endsWith(suffix) ? clean.slice(0, -suffix.length) : ''
+  if (!prefix) {
+    return {
+      root,
+      production: clean,
+      staging: `stg.${root}`,
+      hotfix: `hot.${root}`,
+      development: `dev.${root}`
+    }
+  }
+
+  if (prefix === 'www' || prefix === 'app') {
+    return {
+      root,
+      production: clean,
+      staging: `stg.${root}`,
+      hotfix: `hot.${root}`,
+      development: `dev.${root}`
+    }
+  }
+
+  if (prefix === 'stg' || prefix === 'hot' || prefix === 'dev') {
+    return {
+      root,
+      production: root,
+      staging: `stg.${root}`,
+      hotfix: `hot.${root}`,
+      development: `dev.${root}`
+    }
+  }
+
+  const strippedStagePrefix =
+    prefix.endsWith('-stg') || prefix.endsWith('-hot') || prefix.endsWith('-dev')
+      ? prefix.slice(0, -4)
+      : prefix
+  const candidateLabel = normalizeServiceSubdomainLabel(strippedStagePrefix || prefix)
+  if (!candidateLabel) {
+    return {
+      root,
+      production: clean,
+      staging: `stg.${root}`,
+      hotfix: `hot.${root}`,
+      development: `dev.${root}`
+    }
+  }
+  // DNS labels are capped at 63 characters; appending `-stg`/`-hot`/`-dev` (4 chars) requires <= 59 chars.
+  // Reject longer service labels rather than truncating and colliding distinct services.
+  if (candidateLabel.length > 59) {
+    return null
+  }
+  const prodHost =
+    prefix === strippedStagePrefix ? clean : `${candidateLabel}.${root}`
+  return {
+    root,
+    production: prodHost,
+    staging: `${candidateLabel}-stg.${root}`,
+    hotfix: `${candidateLabel}-hot.${root}`,
+    development: `${candidateLabel}-dev.${root}`
+  }
+}
+
 export function resolveMultiStageDomainPreview(rawDomain: string): {
   root: string
   prod: string
   stg: string
   dev: string
 } | null {
-  const withoutProto = String(rawDomain ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, '')
-  const slashIdx = withoutProto.indexOf('/')
-  const hostOnly = slashIdx === -1 ? withoutProto : withoutProto.slice(0, slashIdx)
-  let hostEnd = hostOnly.length
-  while (hostEnd > 0 && hostOnly.charCodeAt(hostEnd - 1) === 46) hostEnd -= 1
-  const clean = hostOnly
-    .slice(0, hostEnd)
-    .replace(/^(?:www|app|stg|dev)\.(?=[a-z0-9.-]+\.[a-z]{2,}$)/, '')
-  if (
-    !clean ||
-    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
-      clean
-    )
-  ) {
-    return null
-  }
+  const four = resolveFourStageCustomDomains(rawDomain)
+  if (!four) return null
+  const isApexAlias =
+    four.production === `www.${four.root}` || four.production === `app.${four.root}`
+  const prodHost = isApexAlias ? four.root : four.production
   return {
-    root: clean,
-    prod: `https://${clean}`,
-    stg: `https://stg.${clean}`,
-    dev: `https://dev.${clean}`
+    root: four.root,
+    prod: `https://${prodHost}`,
+    stg: `https://${four.staging}`,
+    dev: `https://${four.development}`
   }
 }
 
@@ -1610,10 +1740,18 @@ export function resolveCustomDomainSubdomainsPreview(
   input: Partial<EggyCreateDomainSubdomainConfig>,
   options: { hasBackend?: boolean; isCoolify?: boolean } = {}
 ): ResolvedCustomDomainSubdomains | null {
-  const base = resolveMultiStageDomainPreview(input.rootDomain ?? '')
-  if (!base) return null
-  const root = base.root
+  const four = resolveFourStageCustomDomains(input.rootDomain ?? '')
+  if (!four) return null
+  const root = four.root
   const prodMode = input.prodSubdomainMode ?? 'root'
+  const inputHasServicePrefix =
+    four.production !== root &&
+    four.production !== `www.${root}` &&
+    four.production !== `app.${root}` &&
+    four.production.endsWith(`.${root}`)
+  const inputServiceLabel = inputHasServicePrefix
+    ? four.production.slice(0, -(root.length + 1))
+    : ''
   const prodPrefix =
     prodMode === 'app'
       ? 'app'
@@ -1621,16 +1759,45 @@ export function resolveCustomDomainSubdomainsPreview(
         ? 'www'
         : prodMode === 'custom'
           ? sanitizeSubdomainLabel(input.prodCustomSubdomain, 'app')
-          : ''
+          : inputServiceLabel
   const prodHost = prodPrefix ? `${prodPrefix}.${root}` : root
+
+  const useFourStageDefaults = prodMode === 'root' && inputHasServicePrefix
+  const rawStageServicePrefix =
+    prodMode === 'custom' && prodPrefix && prodPrefix !== 'app' && prodPrefix !== 'www'
+      ? prodPrefix
+      : ''
+  const stageServicePrefix = rawStageServicePrefix.length <= 59 ? rawStageServicePrefix : ''
+  const defaultStgPrefix = useFourStageDefaults
+    ? four.staging.slice(0, -(root.length + 1))
+    : stageServicePrefix
+      ? `${stageServicePrefix}-stg`
+      : 'stg'
+  const defaultHotPrefix = useFourStageDefaults
+    ? four.hotfix.slice(0, -(root.length + 1))
+    : stageServicePrefix
+      ? `${stageServicePrefix}-hot`
+      : 'hot'
+  const defaultDevPrefix = useFourStageDefaults
+    ? four.development.slice(0, -(root.length + 1))
+    : stageServicePrefix
+      ? `${stageServicePrefix}-dev`
+      : 'dev'
+
   const enableStaging = input.enableStaging ?? true
-  const stgPrefix = sanitizeSubdomainLabel(input.stagingSubdomain, 'stg')
+  const rawStgOverride =
+    inputHasServicePrefix && input.stagingSubdomain === 'stg' ? undefined : input.stagingSubdomain
+  const stgPrefix = sanitizeSubdomainLabel(rawStgOverride, defaultStgPrefix)
   const stgHost = enableStaging ? `${stgPrefix}.${root}` : null
   const enableHotfix = input.enableHotfix ?? true
-  const hotfixPrefix = sanitizeSubdomainLabel(input.hotfixSubdomain, 'hot')
+  const rawHotOverride =
+    inputHasServicePrefix && input.hotfixSubdomain === 'hot' ? undefined : input.hotfixSubdomain
+  const hotfixPrefix = sanitizeSubdomainLabel(rawHotOverride, defaultHotPrefix)
   const hotfixHost = enableHotfix ? `${hotfixPrefix}.${root}` : null
   const enableDev = input.enableDev ?? true
-  const devPrefix = sanitizeSubdomainLabel(input.devSubdomain, 'dev')
+  const rawDevOverride =
+    inputHasServicePrefix && input.devSubdomain === 'dev' ? undefined : input.devSubdomain
+  const devPrefix = sanitizeSubdomainLabel(rawDevOverride, defaultDevPrefix)
   const devHost = enableDev ? `${devPrefix}.${root}` : null
 
   const enableApi =

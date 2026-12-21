@@ -19,11 +19,13 @@ import {
   assertPublicDnsResolution,
   checkOnlineAndApiAvailability,
   createGitHubClient,
+  formatUnsupportedPrivateRepoRulesetsMessage,
   isPrivateOrReservedIpAddress,
   listOpenRepositoryIssues,
   type AuthenticatedIdentity,
   type CreatedIssue
 } from '../github.js'
+import { selfHealDisabledEggyRulesets } from './ops.js'
 
 export { assertPublicDnsResolution, isPrivateOrReservedIpAddress }
 import type { Prompter } from '../prompts.js'
@@ -34,6 +36,7 @@ import {
   resolveMultiEnvDomains,
   validateBranchNameInput
 } from './create.js'
+import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import {
   buildStandardEggyPrDescription,
   detectInProgressGitOperation,
@@ -1739,7 +1742,56 @@ export function buildFallbackConventionalReleaseNotes(options: {
   return lines.join('\n')
 }
 
-function resolveRepoReleaseEnvironmentUrls(options: {
+function extractCustomNonHostingDomain(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  let host = ''
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol !== 'https:') return ''
+      host = parsed.hostname.toLowerCase().replace(/\.+$/, '')
+    } catch {
+      return ''
+    }
+  } else {
+    host = sanitizeStrictFqdn(trimmed)
+  }
+  if (!host || !STRICT_FQDN_RE.test(host)) return ''
+  if (
+    host === 'localhost' ||
+    host === 'github.com' ||
+    host.endsWith('.github.com') ||
+    host === 'npmjs.com' ||
+    host === 'www.npmjs.com' ||
+    host === 'registry.npmjs.org' ||
+    host === 'example.com' ||
+    host.endsWith('.example.com') ||
+    host === 'example.org' ||
+    host.endsWith('.example.org') ||
+    host === 'example.net' ||
+    host.endsWith('.example.net') ||
+    host.endsWith('.vercel.app') ||
+    host.endsWith('.sslip.io') ||
+    host.endsWith('.nip.io')
+  ) {
+    return ''
+  }
+  return host
+}
+
+function readGitHubAppManifestHost(filePath: string): string {
+  if (!existsSync(filePath)) return ''
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { url?: unknown }
+    return extractCustomNonHostingDomain(parsed?.url)
+  } catch {
+    return ''
+  }
+}
+
+export function resolveRepoReleaseEnvironmentUrls(options: {
   repoRoot: string
   repoName: string
   fullRepo?: string
@@ -1755,10 +1807,13 @@ function resolveRepoReleaseEnvironmentUrls(options: {
   let savedProd = ''
   let savedStg = ''
   let savedDev = ''
+  let savedDeploymentCustomDomain = ''
+  let savedDeploymentVercelSlug = ''
+  let domainsExplicitlyNull = false
   let configuredProjectType: string | null = null
   let hasShadcnOrBackendCfg = false
   let publishPackageFlag: boolean | null = null
-  let npmRegistry = 'npmjs'
+  let npmRegistry = ''
 
   const eggyJsonPath = join(options.repoRoot, '.github/eggy.json')
   if (existsSync(eggyJsonPath)) {
@@ -1769,16 +1824,45 @@ function resolveRepoReleaseEnvironmentUrls(options: {
         backend?: unknown
         publishPackage?: unknown
         npmRegistry?: unknown
-        domains?: { production?: unknown; staging?: unknown; development?: unknown }
+        domains?:
+          | null
+          | { production?: unknown; staging?: unknown; hotfix?: unknown; development?: unknown }
+        deployment?: { domain?: unknown; productionUrl?: unknown } | null
+        vercel?: { appDomain?: unknown; userDomain?: unknown } | null
+        coolify?: { appDomain?: unknown; userDomain?: unknown } | null
       }
-      if (typeof parsed.domains?.production === 'string') {
-        savedProd = sanitizeStrictFqdn(parsed.domains.production)
+      if (parsed.domains === null) {
+        domainsExplicitlyNull = true
+      } else if (parsed.domains && typeof parsed.domains === 'object') {
+        if (typeof parsed.domains.production === 'string') {
+          savedProd = sanitizeStrictFqdn(parsed.domains.production)
+        }
+        if (typeof parsed.domains.staging === 'string') {
+          savedStg = sanitizeStrictFqdn(parsed.domains.staging)
+        }
+        if (typeof parsed.domains.development === 'string') {
+          savedDev = sanitizeStrictFqdn(parsed.domains.development)
+        }
       }
-      if (typeof parsed.domains?.staging === 'string') {
-        savedStg = sanitizeStrictFqdn(parsed.domains.staging)
-      }
-      if (typeof parsed.domains?.development === 'string') {
-        savedDev = sanitizeStrictFqdn(parsed.domains.development)
+      const rawDeployDom =
+        (typeof parsed.deployment?.domain === 'string' && parsed.deployment.domain.trim()) ||
+        (typeof parsed.deployment?.productionUrl === 'string' &&
+          parsed.deployment.productionUrl.trim()) ||
+        (typeof parsed.vercel?.appDomain === 'string' && parsed.vercel.appDomain.trim()) ||
+        (typeof parsed.vercel?.userDomain === 'string' && parsed.vercel.userDomain.trim()) ||
+        (typeof parsed.coolify?.appDomain === 'string' && parsed.coolify.appDomain.trim()) ||
+        (typeof parsed.coolify?.userDomain === 'string' && parsed.coolify.userDomain.trim()) ||
+        ''
+      if (rawDeployDom) {
+        const customFromDeploy = extractCustomNonHostingDomain(rawDeployDom)
+        if (customFromDeploy) {
+          savedDeploymentCustomDomain = customFromDeploy
+        } else {
+          const cleanHost = sanitizeStrictFqdn(rawDeployDom)
+          if (cleanHost.endsWith('.vercel.app')) {
+            savedDeploymentVercelSlug = cleanHost.slice(0, -'.vercel.app'.length)
+          }
+        }
       }
       if (typeof parsed.projectType === 'string' && parsed.projectType.trim()) {
         try {
@@ -1804,21 +1888,9 @@ function resolveRepoReleaseEnvironmentUrls(options: {
     }
   }
 
-  const resolvedFromExplicit = options.explicitDomain
-    ? resolveMultiEnvDomains(options.explicitDomain)
-    : savedProd
-      ? resolveMultiEnvDomains(savedProd)
-      : null
-
-  if (resolvedFromExplicit) {
-    return {
-      productionUrl: `https://${resolvedFromExplicit.production}`,
-      stagingUrl: `https://${savedStg || resolvedFromExplicit.staging}`,
-      developmentUrl: `https://${savedDev || resolvedFromExplicit.development}`,
-      hasCustomDomain: true,
-      hasWebDeployment: true
-    }
-  }
+  const hasActionManifest =
+    existsSync(join(options.repoRoot, 'action.yml')) ||
+    existsSync(join(options.repoRoot, 'action.yaml'))
 
   const hasWebOrBackendFiles =
     hasShadcnOrBackendCfg ||
@@ -1826,35 +1898,154 @@ function resolveRepoReleaseEnvironmentUrls(options: {
     existsSync(join(options.repoRoot, 'apps/web')) ||
     existsSync(join(options.repoRoot, 'apps/api')) ||
     existsSync(join(options.repoRoot, 'coolify.compose.yaml')) ||
-    existsSync(join(options.repoRoot, 'mau.json'))
+    existsSync(join(options.repoRoot, 'mau.json')) ||
+    existsSync(join(options.repoRoot, 'nest-cli.json')) ||
+    existsSync(join(options.repoRoot, 'next.config.js')) ||
+    existsSync(join(options.repoRoot, 'next.config.mjs')) ||
+    existsSync(join(options.repoRoot, 'next.config.ts')) ||
+    existsSync(join(options.repoRoot, 'nuxt.config.js')) ||
+    existsSync(join(options.repoRoot, 'nuxt.config.ts')) ||
+    existsSync(join(options.repoRoot, 'vite.config.js')) ||
+    existsSync(join(options.repoRoot, 'vite.config.mjs')) ||
+    existsSync(join(options.repoRoot, 'vite.config.ts')) ||
+    existsSync(join(options.repoRoot, 'svelte.config.js')) ||
+    existsSync(join(options.repoRoot, 'astro.config.mjs')) ||
+    existsSync(join(options.repoRoot, 'app-manifest.json')) ||
+    existsSync(join(options.repoRoot, 'github-apps/app-manifest.prod.json'))
+
+  let pkgName = ''
+  let pkgPrivate = false
+  let hasBin = false
+  let hasPublishConfig = false
+  let pkgHomepageDomain = ''
+  const pkgPath = join(options.repoRoot, 'package.json')
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+        name?: unknown
+        private?: unknown
+        bin?: unknown
+        homepage?: unknown
+        publishConfig?: { registry?: unknown } | null
+      }
+      pkgPrivate = pkg.private === true
+      if (typeof pkg.name === 'string' && pkg.name.trim() && !pkgPrivate) {
+        pkgName = pkg.name.trim()
+      }
+      hasBin = Boolean(pkg.bin)
+      if (pkg.publishConfig && typeof pkg.publishConfig === 'object') {
+        hasPublishConfig = true
+        if (!npmRegistry && typeof pkg.publishConfig.registry === 'string' && pkg.publishConfig.registry.trim()) {
+          try {
+            const parsedRegistry = new URL(pkg.publishConfig.registry.trim())
+            if (
+              parsedRegistry.protocol === 'https:' &&
+              parsedRegistry.hostname.toLowerCase() === 'npm.pkg.github.com'
+            ) {
+              npmRegistry = 'github'
+            }
+          } catch {
+            // Ignore malformed publishConfig.registry URL
+          }
+        }
+      }
+      pkgHomepageDomain = extractCustomNonHostingDomain(pkg.homepage)
+    } catch {
+      pkgName = ''
+    }
+  }
+  if (!npmRegistry) {
+    npmRegistry = 'npmjs'
+  }
+
+  const manifestProdDomain =
+    readGitHubAppManifestHost(join(options.repoRoot, 'github-apps/app-manifest.prod.json')) ||
+    readGitHubAppManifestHost(join(options.repoRoot, 'app-manifest.json'))
+  const manifestStgDomain = readGitHubAppManifestHost(
+    join(options.repoRoot, 'github-apps/app-manifest.stg.json')
+  )
+  const manifestDevDomain = readGitHubAppManifestHost(
+    join(options.repoRoot, 'github-apps/app-manifest.dev.json')
+  )
+
+  const isExplicitWebOrBackendProject =
+    configuredProjectType !== null &&
+    configuredProjectType !== 'general' &&
+    (projectHasWebFrontend(configuredProjectType as Parameters<typeof projectHasWebFrontend>[0]) ||
+      projectHasBackend(configuredProjectType as Parameters<typeof projectHasBackend>[0]) ||
+      configuredProjectType === 'github-app')
 
   const isExplicitNonWebProject =
     configuredProjectType !== null &&
-    !projectHasWebFrontend(configuredProjectType as Parameters<typeof projectHasWebFrontend>[0]) &&
-    !projectHasBackend(configuredProjectType as Parameters<typeof projectHasBackend>[0]) &&
-    configuredProjectType !== 'general'
+    configuredProjectType !== 'general' &&
+    !isExplicitWebOrBackendProject
 
-  if ((isExplicitNonWebProject || publishPackageFlag === true) && !hasWebOrBackendFiles) {
+  // 1. Explicit CLI `--domain` or saved/detected custom domain on web/backend repos
+  const effectiveCustomDomain =
+    options.explicitDomain ||
+    savedProd ||
+    (!domainsExplicitlyNull && !isExplicitNonWebProject ? savedDeploymentCustomDomain : '') ||
+    (!domainsExplicitlyNull && !isExplicitNonWebProject ? manifestProdDomain : '') ||
+    (!domainsExplicitlyNull &&
+    !isExplicitNonWebProject &&
+    (hasWebOrBackendFiles || isExplicitWebOrBackendProject)
+      ? pkgHomepageDomain
+      : '')
+
+  const resolvedFromCustom = effectiveCustomDomain
+    ? options.explicitDomain
+      ? resolveMultiEnvDomains(options.explicitDomain)
+      : resolveFourStageCustomDomains(effectiveCustomDomain)
+    : null
+
+  if (resolvedFromCustom) {
+    return {
+      productionUrl: `https://${resolvedFromCustom.production}`,
+      stagingUrl: `https://${savedStg || (!options.explicitDomain && manifestStgDomain) || resolvedFromCustom.staging}`,
+      developmentUrl: `https://${savedDev || (!options.explicitDomain && manifestDevDomain) || resolvedFromCustom.development}`,
+      hasCustomDomain: true,
+      hasWebDeployment: true
+    }
+  }
+
+  // 2. Non-web repositories (NPM libraries, CLIs, GitHub Actions, polyglot libraries, mobile/desktop/docker)
+  const pkgStatus = detectRepoPackagePublishSetting(options.repoRoot)
+  const hasPolyglotLibraryManifest =
+    existsSync(join(options.repoRoot, 'Cargo.toml')) ||
+    existsSync(join(options.repoRoot, 'pyproject.toml')) ||
+    existsSync(join(options.repoRoot, 'go.mod'))
+
+  const isInferredNonWebRepo =
+    domainsExplicitlyNull ||
+    isExplicitNonWebProject ||
+    (!isExplicitWebOrBackendProject &&
+      !hasWebOrBackendFiles &&
+      (publishPackageFlag === true ||
+        hasActionManifest ||
+        hasBin ||
+        hasPublishConfig ||
+        pkgStatus.packageWorkflowPresent ||
+        Boolean(pkgName) ||
+        hasPolyglotLibraryManifest))
+
+  if (isInferredNonWebRepo) {
     const webOrigin = (options.repoWebOrigin || 'https://github.com').replace(/\/+$/, '')
     const repoWebUrl = options.fullRepo
       ? `${webOrigin}/${options.fullRepo}`
       : `${webOrigin}/${options.repoName}`
-    let pkgName = ''
-    const pkgPath = join(options.repoRoot, 'package.json')
-    if (existsSync(pkgPath)) {
-      try {
-        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: unknown; private?: unknown }
-        if (typeof pkg.name === 'string' && pkg.name.trim() && pkg.private !== true) {
-          pkgName = pkg.name.trim()
-        }
-      } catch {
-        pkgName = ''
-      }
-    }
+    const isGitHubActionOnly =
+      (configuredProjectType === 'github-action' || hasActionManifest) &&
+      publishPackageFlag !== true &&
+      configuredProjectType !== 'cli' &&
+      configuredProjectType !== 'npm-library'
     const isNpmType =
-      configuredProjectType === 'cli' ||
-      configuredProjectType === 'npm-library' ||
-      publishPackageFlag === true
+      !isGitHubActionOnly &&
+      (configuredProjectType === 'cli' ||
+        configuredProjectType === 'npm-library' ||
+        publishPackageFlag === true ||
+        hasBin ||
+        hasPublishConfig ||
+        pkgStatus.packageWorkflowPresent)
     const productionTarget =
       isNpmType && pkgName
         ? npmRegistry === 'github'
@@ -1870,12 +2061,15 @@ function resolveRepoReleaseEnvironmentUrls(options: {
     }
   }
 
+  // 3. Zero-domain web fallback (`<slug>.vercel.app`, `<slug>-stg.vercel.app`, `<slug>-dev.vercel.app`)
   const cleanSlug =
+    savedDeploymentVercelSlug ||
     options.repoName
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'app'
+      .replace(/^-+|-+$/g, '') ||
+    'app'
   return {
     productionUrl: `https://${cleanSlug}.vercel.app`,
     stagingUrl: `https://${cleanSlug}-stg.vercel.app`,
@@ -1903,12 +2097,19 @@ function detectRepoPackagePublishSetting(repoRoot: string): {
   const packageWorkflowPresent =
     existsSync(join(repoRoot, '.github/workflows/package.yml')) || releaseWorkflowAttestsPackage
   let publishOverride: boolean | null = null
+  let configuredProjectType = ''
   const eggyJsonPath = join(repoRoot, '.github/eggy.json')
   if (existsSync(eggyJsonPath)) {
     try {
-      const parsed = JSON.parse(readFileSync(eggyJsonPath, 'utf8')) as { publishPackage?: unknown }
+      const parsed = JSON.parse(readFileSync(eggyJsonPath, 'utf8')) as {
+        publishPackage?: unknown
+        projectType?: unknown
+      }
       if (typeof parsed?.publishPackage === 'boolean') {
         publishOverride = parsed.publishPackage
+      }
+      if (typeof parsed?.projectType === 'string') {
+        configuredProjectType = parsed.projectType.trim().toLowerCase()
       }
     } catch {
       // Ignore malformed config
@@ -1919,6 +2120,13 @@ function detectRepoPackagePublishSetting(repoRoot: string): {
   }
   if (publishOverride === true) {
     return { packagePublishConfigured: true, packageWorkflowPresent }
+  }
+  if (
+    configuredProjectType === 'github-action' ||
+    ((existsSync(join(repoRoot, 'action.yml')) || existsSync(join(repoRoot, 'action.yaml'))) &&
+      !packageWorkflowPresent)
+  ) {
+    return { packagePublishConfigured: false, packageWorkflowPresent }
   }
 
   const pkgPath = join(repoRoot, 'package.json')
@@ -1936,13 +2144,62 @@ function detectRepoPackagePublishSetting(repoRoot: string): {
   }
 }
 
-interface CheckRunSummary {
+export interface RawReleaseCheckRun {
+  id?: unknown
+  name?: unknown
+  status?: unknown
+  conclusion?: unknown
+  html_url?: unknown
+  details_url?: unknown
+  app?: { slug?: unknown } | null
+  output?: { title?: unknown; summary?: unknown } | null
+}
+
+export interface CheckRunSummary {
+  id?: number
   name: string
   status: string
   conclusion: string | null
   appSlug: string
   detailsUrl: string
   summary: string
+}
+
+export function selectLatestReleaseCheckRuns(
+  allCheckRuns: readonly RawReleaseCheckRun[]
+): CheckRunSummary[] {
+  const latestByKey = new Map<string, CheckRunSummary>()
+  for (const raw of allCheckRuns) {
+    const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+    if (!name) continue
+    const appSlug = typeof raw.app?.slug === 'string' ? raw.app.slug : ''
+    const key = `${appSlug.toLowerCase()}::${name.toLowerCase()}`
+    const candidateId = typeof raw.id === 'number' ? raw.id : undefined
+    const existing = latestByKey.get(key)
+    if (existing) {
+      if (existing.id !== undefined && candidateId !== undefined) {
+        if (candidateId <= existing.id) continue
+      } else {
+        continue
+      }
+    }
+    latestByKey.set(key, {
+      id: candidateId,
+      name,
+      status: typeof raw.status === 'string' ? raw.status : 'queued',
+      conclusion: typeof raw.conclusion === 'string' ? raw.conclusion : null,
+      appSlug,
+      detailsUrl:
+        (typeof raw.details_url === 'string' && raw.details_url) ||
+        (typeof raw.html_url === 'string' && raw.html_url) ||
+        '',
+      summary:
+        (typeof raw.output?.title === 'string' && raw.output.title) ||
+        (typeof raw.output?.summary === 'string' && raw.output.summary.slice(0, 240)) ||
+        ''
+    })
+  }
+  return [...latestByKey.values()]
 }
 
 function isCodeRabbitCheck(check: { name: string; appSlug: string }): boolean {
@@ -1956,6 +2213,72 @@ function isFailingConclusion(conclusion: string | null): boolean {
   return ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(
     conclusion.toLowerCase()
   )
+}
+
+async function assertRemoteProtectedBranchesEnforced(options: {
+  client: ReturnType<typeof createGitHubClient>
+  repoPath: string
+  fullRepo: string
+  accountType: 'personal' | 'organization'
+  mainBranch: string
+  devBranch: string
+  actionLabel: 'release' | 'production'
+}): Promise<void> {
+  const { client, repoPath, fullRepo, accountType, mainBranch, devBranch, actionLabel } = options
+  await selfHealDisabledEggyRulesets({
+    client,
+    repoPath,
+    mainBranch,
+    devBranch
+  }).catch(() => [])
+
+  const rulesetsCheck = await client.request<
+    Array<{ name?: unknown; target?: unknown; enforcement?: unknown }>
+  >(`${repoPath}/rulesets?per_page=100`)
+
+  if (
+    rulesetsCheck.status === 403 &&
+    /upgrade to github pro|make this repository public/i.test(rulesetsCheck.errorMessage)
+  ) {
+    throw new CliError(
+      formatUnsupportedPrivateRepoRulesetsMessage({
+        repository: fullRepo,
+        mode: accountType,
+        mainBranch,
+        devBranch
+      })
+    )
+  }
+
+  if (!rulesetsCheck.ok) {
+    throw new CliError(
+      `Could not verify GitHub Branch & Tag Rulesets on '${fullRepo}' before ${actionLabel} (${rulesetsCheck.errorMessage || `HTTP ${rulesetsCheck.status}`}).`
+    )
+  }
+
+  // Verify effective branch protection directly for every required branch (`main` and `dev`).
+  // GitHub reports `protected: true` whenever an active Ruleset targets the branch OR classic
+  // branch protection is enabled, preventing a misconfigured ruleset name from bypassing the gate.
+  const unprotectedBranches: string[] = []
+  for (const requiredBranch of Array.from(new Set([mainBranch, devBranch]))) {
+    const brRes = await client.request<{ protected?: unknown }>(
+      `${repoPath}/branches/${encodeRefPath(requiredBranch)}`
+    )
+    if (!brRes.ok && brRes.status !== 404) {
+      throw new CliError(
+        `Could not verify branch protection for '${requiredBranch}' on '${fullRepo}' before ${actionLabel} (${brRes.errorMessage || `HTTP ${brRes.status}`}).`
+      )
+    }
+    if (brRes.status === 404 || brRes.data?.protected !== true) {
+      unprotectedBranches.push(requiredBranch)
+    }
+  }
+
+  if (unprotectedBranches.length > 0) {
+    throw new CliError(
+      `Refusing to run ${actionLabel} on '${fullRepo}' because required branch(es) (${unprotectedBranches.map((b) => `'${b}'`).join(', ')}) are NOT protected on GitHub. Run 'eggy init --overwrite' (or '/eggy setup') to enforce Eggy Branch & Tag Rulesets first.`
+    )
+  }
 }
 
 export async function runReleaseWorkflow(
@@ -2126,6 +2449,19 @@ export async function runReleaseWorkflow(
     warnings.push(hooksSetup.untrustedHooksWarning)
   }
 
+  // Fail-closed remote branch protection & ruleset verification (gates both `eggy release` & `eggy production`)
+  if (!options.dryRun) {
+    await assertRemoteProtectedBranchesEnforced({
+      client,
+      repoPath,
+      fullRepo,
+      accountType: repoCfg.accountType === 'organization' ? 'organization' : 'personal',
+      mainBranch,
+      devBranch,
+      actionLabel: options.calledFromProduction ? 'production' : 'release'
+    })
+  }
+
   async function fetchPaginatedArray<T>(
     basePathWithPerPage: string,
     maxPages = 10
@@ -2166,21 +2502,12 @@ export async function runReleaseWorkflow(
     codeRabbitCheckSeen: boolean
     codeRabbitCheckDone: boolean
   }> {
-    type RawCheckRun = {
-      name?: unknown
-      status?: unknown
-      conclusion?: unknown
-      html_url?: unknown
-      details_url?: unknown
-      app?: { slug?: unknown } | null
-      output?: { title?: unknown; summary?: unknown } | null
-    }
-    const fetchAllCheckRuns = async (): Promise<RawCheckRun[]> => {
-      const allRuns: RawCheckRun[] = []
-      const basePath = `${repoPath}/commits/${encodeURIComponent(targetSha)}/check-runs?per_page=100`
+    const fetchAllCheckRuns = async (): Promise<RawReleaseCheckRun[]> => {
+      const allRuns: RawReleaseCheckRun[] = []
+      const basePath = `${repoPath}/commits/${encodeURIComponent(targetSha)}/check-runs?per_page=100&filter=latest`
       for (let page = 1; page <= 10; page += 1) {
         const pagePath = page === 1 ? basePath : `${basePath}&page=${page}`
-        const res = await client.request<{ check_runs?: RawCheckRun[] }>(pagePath)
+        const res = await client.request<{ check_runs?: RawReleaseCheckRun[] }>(pagePath)
         if (!res.ok || !Array.isArray(res.data?.check_runs)) break
         allRuns.push(...res.data.check_runs)
         if (res.data.check_runs.length < 100) break
@@ -2200,25 +2527,7 @@ export async function runReleaseWorkflow(
       }>(`${repoPath}/commits/${encodeURIComponent(targetSha)}/status`)
     ])
 
-    const latestByName = new Map<string, CheckRunSummary>()
-    for (const raw of allCheckRuns) {
-      const name = typeof raw.name === 'string' ? raw.name.trim() : ''
-      if (!name) continue
-      latestByName.set(name, {
-        name,
-        status: typeof raw.status === 'string' ? raw.status : 'queued',
-        conclusion: typeof raw.conclusion === 'string' ? raw.conclusion : null,
-        appSlug: typeof raw.app?.slug === 'string' ? raw.app.slug : '',
-        detailsUrl:
-          (typeof raw.details_url === 'string' && raw.details_url) ||
-          (typeof raw.html_url === 'string' && raw.html_url) ||
-          '',
-        summary:
-          (typeof raw.output?.title === 'string' && raw.output.title) ||
-          (typeof raw.output?.summary === 'string' && raw.output.summary.slice(0, 240)) ||
-          ''
-      })
-    }
+    const latestCheckRuns = selectLatestReleaseCheckRuns(allCheckRuns)
 
     const seenLowerNames = new Set<string>()
     const pending: string[] = []
@@ -2226,7 +2535,7 @@ export async function runReleaseWorkflow(
     let codeRabbitCheckSeen = false
     let codeRabbitCheckDone = true
 
-    for (const check of latestByName.values()) {
+    for (const check of latestCheckRuns) {
       seenLowerNames.add(check.name.toLowerCase())
       const isCr = isCodeRabbitCheck(check)
       if (isCr) {
@@ -2280,7 +2589,7 @@ export async function runReleaseWorkflow(
     return {
       pending,
       failures,
-      totalSeen: latestByName.size + latestStatusByCtx.size,
+      totalSeen: latestCheckRuns.length + latestStatusByCtx.size,
       seenLowerNames,
       codeRabbitCheckSeen,
       codeRabbitCheckDone
@@ -4929,10 +5238,51 @@ export async function runReleaseWorkflow(
           cwd: repoRoot,
           env: gitLocalEnv
         })
-        exec('git', ['branch', '-D', releaseBranch], { cwd: repoRoot, env: gitLocalEnv })
+        exec('git', ['branch', '-D', '--', releaseBranch], { cwd: repoRoot, env: gitLocalEnv })
         deletedLocalBranches.push(releaseBranch)
       } catch {
         // Local ephemeral release/hotfix branch wasn't checked out locally
+      }
+    }
+
+    // Keep local repository clean: prune any remaining clean ephemeral (`release/v*`, `hotfix/v*`, `chore/dependabot`) or remote-deleted local branches
+    const standingPostProd = new Set([mainBranch, devBranch, activeLocalBranch].filter(Boolean))
+    const postProdLocalRefs = exec(
+      'git',
+      ['for-each-ref', '--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)', 'refs/heads'],
+      { cwd: repoRoot, env: gitLocalEnv }
+    )
+    for (const rawLine of postProdLocalRefs.split(/\r?\n/)) {
+      if (!rawLine.trim()) continue
+      const [localName = '', upstream = '', track = ''] = rawLine.split('\t')
+      if (!localName || standingPostProd.has(localName)) continue
+      const isEphemeral =
+        localName.startsWith('release/v') ||
+        localName === 'chore/dependabot' ||
+        (repoCfg.hotfixBranch &&
+          (localName === repoCfg.hotfixBranch || localName.startsWith(`${repoCfg.hotfixBranch}/`)))
+      const isGone = track.includes('[gone]') || (upstream.startsWith('origin/') && track.includes('gone'))
+      if (!isEphemeral && !isGone) continue
+      let safeToDelete = false
+      for (const cmpBase of [`refs/remotes/origin/${devBranch}`, `refs/remotes/origin/${mainBranch}`]) {
+        try {
+          exec('git', ['merge-base', '--is-ancestor', localName, cmpBase], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+          safeToDelete = true
+          break
+        } catch {
+          // Try next standing base
+        }
+      }
+      if (safeToDelete) {
+        try {
+          exec('git', ['branch', '-D', '--', localName], { cwd: repoRoot, env: gitLocalEnv })
+          deletedLocalBranches.push(localName)
+        } catch {
+          // Best-effort post-production prune
+        }
       }
     }
   } catch {
@@ -5099,6 +5449,18 @@ export async function runProductionWorkflow(
     graphqlUrl: env.GITHUB_GRAPHQL_URL,
     timeoutMs: options.timeoutMs
   })
+
+  if (!options.dryRun) {
+    await assertRemoteProtectedBranchesEnforced({
+      client,
+      repoPath,
+      fullRepo,
+      accountType: repoCfg.accountType === 'organization' ? 'organization' : 'personal',
+      mainBranch,
+      devBranch: repoCfg.devBranch,
+      actionLabel: 'production'
+    })
+  }
 
   type RawOpenMainPr = {
     number?: unknown
