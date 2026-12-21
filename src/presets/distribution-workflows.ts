@@ -1537,6 +1537,16 @@ export function buildGitHubAppProvisionScriptMjs(params: {
  * automatically populates GITHUB_APP_ID, GITHUB_APP_SLUG, GITHUB_APP_PRIVATE_KEY_BASE64,
  * GITHUB_WEBHOOK_SECRET, GITHUB_CLIENT_ID, and GITHUB_CLIENT_SECRET into each .env file.
  *
+ * With --sync-gh-secrets, credentials are also stored as GitHub Environment secrets.
+ * GitHub forbids secret names starting with GITHUB_, so they use these names and
+ * must be mapped back to the runtime env vars in workflows/deploy targets:
+ *   GITHUB_APP_ID                 <- secrets.APP_ID
+ *   GITHUB_APP_SLUG               <- secrets.APP_SLUG
+ *   GITHUB_APP_PRIVATE_KEY_BASE64 <- secrets.APP_PRIVATE_KEY_BASE64
+ *   GITHUB_WEBHOOK_SECRET         <- secrets.APP_WEBHOOK_SECRET
+ *   GITHUB_CLIENT_ID              <- secrets.APP_CLIENT_ID
+ *   GITHUB_CLIENT_SECRET          <- secrets.APP_CLIENT_SECRET
+ *
  * Usage:
  *   node scripts/provision-github-apps.mjs
  *   node scripts/provision-github-apps.mjs --stages=local,stg,hot --org=my-org
@@ -1670,36 +1680,63 @@ function upsertEnvKeys(envFilePath, updates) {
   }
 }
 
+// GitHub Actions secret names must not start with the reserved GITHUB_ prefix,
+// so runtime env keys are stored under permitted secret names. Map them back in
+// workflows with e.g. "GITHUB_APP_ID: \${{ secrets.APP_ID }}".
+const RUNTIME_ENV_TO_SECRET_NAME = [
+  ['GITHUB_APP_ID', 'APP_ID'],
+  ['GITHUB_APP_SLUG', 'APP_SLUG'],
+  ['GITHUB_APP_PRIVATE_KEY_BASE64', 'APP_PRIVATE_KEY_BASE64'],
+  ['GITHUB_WEBHOOK_SECRET', 'APP_WEBHOOK_SECRET'],
+  ['GITHUB_CLIENT_ID', 'APP_CLIENT_ID'],
+  ['GITHUB_CLIENT_SECRET', 'APP_CLIENT_SECRET'],
+]
+
 function syncSecretsToGitHubEnv(githubEnv, updates) {
   if (!githubEnv) return { synced: false, reason: 'local stage does not use GitHub Environment secrets' }
-  const secretKeys = [
-    'GITHUB_APP_ID',
-    'GITHUB_APP_SLUG',
-    'GITHUB_APP_PRIVATE_KEY_BASE64',
-    'GITHUB_WEBHOOK_SECRET',
-    'GITHUB_CLIENT_ID',
-    'GITHUB_CLIENT_SECRET',
-  ]
-  for (const key of secretKeys) {
-    const val = updates[key]
+  for (const [runtimeKey, secretName] of RUNTIME_ENV_TO_SECRET_NAME) {
+    const val = updates[runtimeKey]
     if (!val) continue
-    execFileSync('gh', ['secret', 'set', key, '--env', githubEnv], {
-      input: String(val),
-      stdio: ['pipe', 'ignore', 'pipe'],
-    })
+    try {
+      execFileSync('gh', ['secret', 'set', secretName, '--env', githubEnv], {
+        input: String(val),
+        stdio: ['pipe', 'ignore', 'pipe'],
+      })
+    } catch (err) {
+      const status = err && typeof err === 'object' && 'status' in err ? \` (exit \${err.status})\` : ''
+      throw new Error(\`gh secret set \${secretName} --env \${githubEnv} failed\${status}\`)
+    }
   }
   return { synced: true }
 }
 
+function readEnvKeys(envFilePath, keys) {
+  const out = {}
+  if (!existsSync(envFilePath)) return out
+  const wanted = new Set(keys)
+  for (const line of readFileSync(envFilePath, 'utf8').split(/\\r?\\n/)) {
+    const eq = line.indexOf('=')
+    if (eq <= 0) continue
+    const key = line.slice(0, eq)
+    if (wanted.has(key)) out[key] = line.slice(eq + 1)
+  }
+  return out
+}
+
 function openBrowser(url) {
+  const opener =
+    process.platform === 'darwin'
+      ? ['open', [url]]
+      : process.platform === 'win32'
+        ? ['cmd', ['/c', 'start', '', url]]
+        : ['xdg-open', [url]]
   try {
-    if (process.platform === 'darwin') {
-      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref()
-    } else if (process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref()
-    } else {
-      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref()
-    }
+    const child = spawn(opener[0], opener[1], { detached: true, stdio: 'ignore' })
+    // A missing launcher emits 'error' asynchronously after spawn() returns.
+    child.on('error', () => {
+      process.stdout.write('[github-apps:provision] Could not open a browser automatically; open the wizard URL above manually.\\n')
+    })
+    child.unref()
   } catch {
     // Fallback: URL is always printed to stdout
   }
@@ -1717,6 +1754,9 @@ async function main() {
         \`  --public-stages=<csv>             Optional override to mark non-prod stages public\`,
         \`  --local-webhook-url=<https://..>  Optional HTTPS tunnel webhook URL for local stage\`,
         \`  --sync-gh-secrets                 Also push credentials via gh secret set --env <stage>\`,
+        \`                                    (stored as APP_ID, APP_SLUG, APP_PRIVATE_KEY_BASE64, APP_WEBHOOK_SECRET,\`,
+        \`                                    APP_CLIENT_ID, APP_CLIENT_SECRET because GitHub reserves the GITHUB_ prefix;\`,
+        \`                                    map them back, e.g. GITHUB_APP_ID: \\\${{ secrets.APP_ID }})\`,
         \`  --dry-run                         Validate manifests and print plan without creating apps\`,
         '',
       ].join('\\n')
@@ -1748,6 +1788,21 @@ async function main() {
     loadedStages.map((s) => [s.id, randomBytes(24).toString('hex')])
   )
   const provisioned = new Map()
+
+  function runSecretSync(stageEntry, entry, credentials) {
+    try {
+      syncSecretsToGitHubEnv(stageEntry.githubEnv, credentials)
+      entry.secretSync = 'synced'
+      entry.secretSyncError = ''
+      process.stdout.write(\`[github-apps:provision] Synced \${stageEntry.id} secrets to GitHub Environment '\${stageEntry.githubEnv}'.\\n\`)
+    } catch (err) {
+      entry.secretSync = 'failed'
+      entry.secretSyncError = err instanceof Error ? err.message : String(err)
+      process.stderr.write(
+        \`[github-apps:provision] Secret sync failed for \${stageEntry.id}: \${entry.secretSyncError}. Credentials are saved in \${stageEntry.envFile}; use "Retry secret sync" in the wizard.\\n\`
+      )
+    }
+  }
 
   const server = createServer(async (req, res) => {
     const parsed = new URL(req.url || '/', 'http://127.0.0.1')
@@ -1799,18 +1854,23 @@ async function main() {
         }
         const targetEnvPath = resolve(process.cwd(), stageEntry.envFile)
         upsertEnvKeys(targetEnvPath, updates)
-        if (opts.syncGhSecrets && stageEntry.githubEnv) {
-          syncSecretsToGitHubEnv(stageEntry.githubEnv, updates)
-        }
-        provisioned.set(stageId, {
+        // Record the created app before the optional secret sync so a sync failure
+        // never re-offers "Create" for an app that already exists.
+        const entry = {
           slug: updates.GITHUB_APP_SLUG,
           appId: updates.GITHUB_APP_ID,
           envFile: stageEntry.envFile,
           htmlUrl: String(data.html_url || \`https://github.com/apps/\${updates.GITHUB_APP_SLUG}\`),
-        })
+          secretSync: 'skipped',
+          secretSyncError: '',
+        }
+        provisioned.set(stageId, entry)
         process.stdout.write(
           \`[github-apps:provision] Provisioned \${stageId} (\${updates.GITHUB_APP_SLUG}, ID \${updates.GITHUB_APP_ID}) -> \${stageEntry.envFile}\\n\`
         )
+        if (opts.syncGhSecrets && stageEntry.githubEnv) {
+          runSecretSync(stageEntry, entry, updates)
+        }
         res.writeHead(302, { Location: \`\${baseUrl}/?done=\${encodeURIComponent(stageId)}\`, 'Cache-Control': 'no-store' })
         res.end()
         return
@@ -1819,6 +1879,31 @@ async function main() {
         res.end(\`Manifest conversion failed: \${err instanceof Error ? err.message : String(err)}\`)
         return
       }
+    }
+
+    const syncMatch = /^\\/sync\\/([a-z]+)$/.exec(parsed.pathname)
+    if (req.method === 'POST' && syncMatch) {
+      const stageId = syncMatch[1]
+      const state = parsed.searchParams.get('state') || ''
+      const expectedState = stateByStage.get(stageId)
+      const stageEntry = loadedStages.find((s) => s.id === stageId)
+      const entry = provisioned.get(stageId)
+      req.resume()
+      if (!stageEntry || !stageEntry.githubEnv || !entry || !expectedState || !safeTimingEqual(state, expectedState)) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end('Invalid or expired secret sync request.')
+        return
+      }
+      // Retry reuses the credentials already saved to the env file; the manifest
+      // code is single-use, so conversion is never repeated.
+      const saved = readEnvKeys(
+        resolve(process.cwd(), stageEntry.envFile),
+        RUNTIME_ENV_TO_SECRET_NAME.map(([runtimeKey]) => runtimeKey)
+      )
+      runSecretSync(stageEntry, entry, saved)
+      res.writeHead(303, { Location: \`\${baseUrl}/?sync=\${encodeURIComponent(stageId)}\`, 'Cache-Control': 'no-store' })
+      res.end()
+      return
     }
 
     if (req.method === 'GET' && parsed.pathname === '/') {
@@ -1833,12 +1918,19 @@ async function main() {
           const formActionWithState = \`\${actionUrl}?state=\${encodeURIComponent(stageState)}\`
           const manifestEscaped = escapeHtml(JSON.stringify(manifestForBrowser))
           const visLabel = s.manifest.public ? 'Public' : 'Private'
+          const syncAction = \`/sync/\${encodeURIComponent(s.id)}?state=\${encodeURIComponent(stageState)}\`
+          const syncHtml = !done || done.secretSync === 'skipped'
+            ? ''
+            : done.secretSync === 'synced'
+              ? \`<div style="font-size:12px;color:#1a7f37;margin-top:6px">Secrets synced to GitHub Environment <code>\${escapeHtml(s.githubEnv)}</code></div>\`
+              : \`<div style="font-size:12px;color:#cf222e;margin-top:6px">Secret sync failed: \${escapeHtml(done.secretSyncError)} (credentials are saved in <code>\${escapeHtml(s.envFile)}</code>)<form action="\${escapeHtml(syncAction)}" method="post" style="margin:6px 0 0"><button type="submit" style="padding:6px 12px;border-radius:8px;border:0;background:#cf222e;color:#fff;cursor:pointer;font-weight:600">Retry secret sync</button></form></div>\`
           return \`<div style="border:1px solid #d0d7de;border-radius:12px;padding:16px;margin-bottom:12px">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
               <div><strong>\${escapeHtml(s.label)} (\${escapeHtml(s.id)})</strong> · <code>\${escapeHtml(s.manifest.name)}</code> · <span>\${visLabel}</span></div>
               <div>\${done ? \`<span style="color:#1a7f37;font-weight:600">Provisioned (\${escapeHtml(done.slug)} → \${escapeHtml(done.envFile)})</span>\` : \`<form action="\${escapeHtml(formActionWithState)}" method="post" style="margin:0"><input type="hidden" name="manifest" value="\${manifestEscaped}"><button type="submit" style="padding:8px 14px;border-radius:8px;border:0;background:#111;color:#fff;cursor:pointer;font-weight:600">Create \${escapeHtml(s.id)} GitHub App</button></form>\`}</div>
             </div>
             <div style="font-size:12px;color:#57606a;margin-top:6px">App URL: <code>\${escapeHtml(s.manifest.url)}</code> · Env File: <code>\${escapeHtml(s.envFile)}</code></div>
+            \${syncHtml}
           </div>\`
         })
         .join('')
@@ -1853,7 +1945,7 @@ async function main() {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
-        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action https://github.com; frame-ancestors 'none'",
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://github.com; frame-ancestors 'none'",
         'X-Content-Type-Options': 'nosniff',
       })
       res.end(html)

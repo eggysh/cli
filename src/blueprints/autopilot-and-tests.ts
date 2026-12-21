@@ -201,22 +201,36 @@ export function formatGitflowHotfixPattern(raw: string | null | undefined): stri
   return stem ? `${stem}/v*` : null
 }
 
+/**
+ * Dependency-free release pattern formatter for generated GitFlow docs (same reason as
+ * `formatGitflowHotfixPattern`). Release branches are always enabled, so empty, `none`,
+ * or stem-less input falls back to the default `release/v*`.
+ */
+export function formatGitflowReleasePattern(raw: string | null | undefined): string {
+  const stem = String(raw ?? '').trim()
+  if (!stem || stem.toLowerCase() === 'none') return 'release/v*'
+  return formatGitflowHotfixPattern(stem) ?? 'release/v*'
+}
+
 export function buildEggyGitflowStrictMarkdown(params: {
   repoName: string
   mainBranch: string
   devBranch: string
   hotfixBranch?: string | null
+  releaseBranch?: string | null
 }): string {
   const hotfixPattern = formatGitflowHotfixPattern(params.hotfixBranch)
+  const releasePattern = formatGitflowReleasePattern(params.releaseBranch)
+  const releaseProtected = `${releasePattern.slice(0, -3)}/*`
   const taskBaseBranches = hotfixPattern
-    ? `\`${params.devBranch}\`, \`${hotfixPattern}\`, or \`release/v*\``
-    : `\`${params.devBranch}\` or \`release/v*\``
+    ? `\`${params.devBranch}\`, \`${hotfixPattern}\`, or \`${releasePattern}\``
+    : `\`${params.devBranch}\` or \`${releasePattern}\``
   const hotfixStagingRow = hotfixPattern
     ? `     - **Hotfix Staging (\`fix/<slug> -> ${hotfixPattern}\` -> \`hot.<domain>\`):** Cut **exclusively** from \`${params.mainBranch}\` (\`eggy hotfix\`), squash-merged from \`fix/<slug>\` into \`${hotfixPattern}\`, verified on \`hot\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.\n`
     : ''
   const productionSources = hotfixPattern
-    ? `\`release/v*\` or \`${hotfixPattern}\``
-    : `\`release/v*\``
+    ? `\`${releasePattern}\` or \`${hotfixPattern}\``
+    : `\`${releasePattern}\``
   return `# Strict Eggy GitFlow & Deployment Discipline (Non-Negotiable, Zero-Exception)
 
 This specification defines the **immutable, zero-exception Eggy GitFlow, Branch Governance, Release, and Deployment rule** for **${params.repoName}**. Every AI coding agent and contributor **MUST** obey every rule below without exception. Violating any rule below — especially deploying unmerged local code before a governed PR merge & release — is strictly forbidden.
@@ -229,12 +243,12 @@ This specification defines the **immutable, zero-exception Eggy GitFlow, Branch 
    - **Strict Per-Prompt Rule:** Every single time an AI coding agent finishes executing **any** user prompt (whether an initial feature build, bugfix, UI/UX adjustment, refactor, config/docs update, or follow-up revision), check \`git status --porcelain\` **before** ending the response to the user:
      - If **zero** files changed (pure read-only Q&A, audit, or explanation), no commit is created.
      - **Whenever 1 or more files were added, modified, renamed, or deleted (\`1 completed prompt = 1 new local commit if files changed\`)**:
-       0. **Ensure an Active Governed Work Branch:** Confirm work is on a governed task branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`, branched from ${taskBaseBranches}). Never commit directly on protected branches (\`${params.mainBranch}\`, \`${params.devBranch}\`, \`release/*\`, \`hotfix/*\`); if dirty edits exist on a protected branch, move them in one command via \`eggy task feat "<short-task-title>" --carry\` (or \`npx --yes @eggysh/cli task feat "<short-task-title>" --carry\`).
+       0. **Ensure an Active Governed Work Branch:** Confirm work is on a governed task branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`, branched from ${taskBaseBranches}). Never commit directly on protected branches (\`${params.mainBranch}\`, \`${params.devBranch}\`, \`${releaseProtected}\`, \`hotfix/*\`); if dirty edits exist on a protected branch, move them in one command via \`eggy task feat "<short-task-title>" --carry\` (or \`npx --yes @eggysh/cli task feat "<short-task-title>" --carry\`).
        1. **Pass 100% Verification Gates:** Ensure **100% of unit tests, security checks, lint, typechecks, and governance verifiers have passed**.
        2. **Always Sync from Base Branch First (Remote-First Priority):** Fetch and sync/pull from the remote base branch first (\`origin/<baseBranch>\`, e.g. \`origin/${params.devBranch}\`), falling back to local \`<baseBranch>\` only when offline (handled automatically inside \`eggy commit\`).
        3. **Immediate Semantic Conflict Resolution:** If syncing from \`<baseBranch>\` encounters any conflict markers (\`<<<<<<< / ======= / >>>>>>>\`), immediately resolve every conflict semantically (preserving **both** upstream \`<baseBranch>\` changes and the task branch's intent — never blindly drop changes with \`--ours\`/\`--theirs\`).
-       4. **Fast Incremental Re-Check of Uncommitted Changes (100% Pass Required):** After base-branch sync (and after any conflict resolution), re-run checks scoped strictly to **only the uncommitted / newly affected changes** (\`eggy commit --check\`, targeted unit tests, security checks, lint, typecheck, and governance verifiers) so verification stays fast while guaranteeing **100% pass** across all checks.
-       5. **Automatic Local Task-Branch Commit (\`eggy commit\`):** Immediately auto-commit locally on the active task branch via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`eggy commit --check\`; if \`eggy\` is not installed globally in \`PATH\`, run \`npx --yes @eggysh/cli commit --check ...\`). Follow the task's scope (\`<type>(<scope>): <summary>\`) when the task was created with a scope and the modified code pertains to that scope; omit the scope (\`<type>: <summary>\`) when the task has no scope or when the committed changes are unrelated to the task's scope. Producing **1 clean local commit per completed prompt** keeps full undo/checkpoint safety locally and squashes cleanly into a single verified commit upon PR merge into \`${params.devBranch}\`.
+       4. **Fast Incremental Re-Check of Uncommitted Changes (100% Pass Required):** After base-branch sync (and after any conflict resolution), re-run **non-committing** checks scoped strictly to **only the uncommitted / newly affected changes** (targeted unit tests, security checks, lint, typecheck, and governance verifiers) so verification stays fast while guaranteeing **100% pass** across all checks. Do **not** use \`eggy commit --check\` as a check-only step: it stages and commits the changes once its checks pass.
+       5. **Automatic Local Task-Branch Commit (\`eggy commit\`):** Immediately auto-commit locally on the active task branch by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message (it re-runs the checks before committing; if \`eggy\` is not installed globally in \`PATH\`, run \`npx --yes @eggysh/cli commit --check ...\`). Follow the task's scope (\`<type>(<scope>): <summary>\`) when the task was created with a scope and the modified code pertains to that scope; omit the scope (\`<type>: <summary>\`) when the task has no scope or when the committed changes are unrelated to the task's scope. Producing **1 clean local commit per completed prompt** keeps full undo/checkpoint safety locally and squashes cleanly into a single verified commit upon PR merge into \`${params.devBranch}\`.
 2. **Never Push, Tag, Merge Into Protected Branches, Release, or Deploy Without Explicit User Instruction:**
    - Local auto-commit applies **only** to \`eggy commit\` on active task branches (\`<type>/<slug>\`).
    - Unless the user **explicitly** requests that exact action in the current prompt, you **MUST NEVER** execute:
@@ -252,7 +266,7 @@ This specification defines the **immutable, zero-exception Eggy GitFlow, Branch 
    - Every deployment environment is strictly bound to its governed Eggy GitFlow branch and stage:
      - **Work / Topic Branches (\`<type>/<slug>\` branched from \`${params.devBranch}\`):** Linked to a GitHub Issue (\`eggy task\`). Merged into \`${params.devBranch}\` (\`<type>: <summary> (#PR)\`) via Squash Merge **only** after CI, Codecov, and CodeRabbit gates pass.
      - **Development (\`${params.devBranch}\` -> \`dev.<domain>\`):** Updated **exclusively** by governed Squash Merges from \`<type>/<slug>\` PRs or zero-diff back-sync from \`${params.mainBranch}\`.
-     - **Release Staging (\`release/v*\` -> \`stg.<domain>\`):** Cut **exclusively** from \`${params.devBranch}\` (\`eggy release\`), verified on \`stg\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.
+     - **Release Staging (\`${releasePattern}\` -> \`stg.<domain>\`):** Cut **exclusively** from \`${params.devBranch}\` (\`eggy release\`), verified on \`stg\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.
 ${hotfixStagingRow}     - **Production (\`${params.mainBranch}\` -> \`<domain>\`, signed \`vX.Y.Z\` tag, GitHub Release, & package/container/store publish):** Updated **exclusively** by merging a verified ${productionSources} Pull Request into \`${params.mainBranch}\` (\`release: v<version> (#PR)\`) via GitHub-Verified Merge Commit, followed by signed annotated SemVer tag publication and 3-Tier Zero-Sync-Commit \`${params.mainBranch} -> ${params.devBranch}\` hash alignment.
 
 ---
@@ -260,7 +274,7 @@ ${hotfixStagingRow}     - **Production (\`${params.mainBranch}\` -> \`<domain>\`
 ## 3. Protected Branch, Hook, & Signature Integrity
 
 1. **Never Commit Directly on Protected Branches:**
-   - Direct local commits and local merges on \`${params.mainBranch}\`, \`${params.devBranch}\`, \`release/*\`, and \`hotfix/*\` are strictly forbidden.
+   - Direct local commits and local merges on \`${params.mainBranch}\`, \`${params.devBranch}\`, \`${releaseProtected}\`, and \`hotfix/*\` are strictly forbidden.
 2. **Never Bypass Git Hooks or Branch Protections:**
    - \`--no-verify\`, \`--force\`, \`--force-with-lease\` on shared/protected refs, disabling \`.githooks/*\`, or weakening \`.github/eggy.json\` / GitHub Rulesets to bypass checks are strictly forbidden.
 `
@@ -306,8 +320,8 @@ ${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
      - **If 1 or more files changed (\`1 completed prompt = 1 new local commit\`)** and **100% pass** is achieved across unit tests, security checks, lint, typechecks, and verifiers, ALWAYS execute this sequence before finishing:
        1. **Sync from Base Branch (Prioritize Remote \`origin/<baseBranch>\` First):** Fetch and merge/sync latest \`origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`), falling back to local \`<baseBranch>\` only when offline.
        2. **Immediate Semantic Conflict Resolution:** \`eggy commit\` and \`eggy push\` intentionally fail closed (exit code \`1\`) if \`git merge origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`) encounters conflicts. Whenever conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) appear, immediately resolve every conflict semantically preserving **both** upstream \`origin/<baseBranch>\` changes and the active branch's feature intent (never blindly drop code with \`--ours\`/\`--theirs\`).
-       3. **Fast Re-Check of Uncommitted Changes Only (100% Pass):** Re-run checks scoped to **only the uncommitted / newly affected files** (\`eggy commit --check\` + incremental lint, security, typecheck, and targeted unit tests) so re-verification runs fast and passes **100%**.
-       4. **Auto-Commit Locally via \`eggy commit\` (Never Auto-Push):** Commit locally on the task branch with \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` when \`eggy\` is not globally in \`PATH\`; inheriting the task's \`(<scope>)\` when the edited code belongs to that scope, or omitting scope when unscoped or unrelated — all per-prompt commits squash cleanly when the PR merges into \`${params.devBranch}\`). Do **not** run \`eggy push\` unless the user explicitly asks to push.
+       3. **Fast Re-Check of Uncommitted Changes Only (100% Pass):** Re-run **non-committing** checks scoped to **only the uncommitted / newly affected files** (incremental lint, security, typecheck, and targeted unit tests) so re-verification runs fast and passes **100%**. Do **not** run \`eggy commit --check\` here: it stages and commits the changes once its checks pass.
+       4. **Auto-Commit Locally via \`eggy commit\` (Never Auto-Push):** Commit locally on the task branch by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message, which re-runs the checks before committing (or \`npx --yes @eggysh/cli commit --check ...\` when \`eggy\` is not globally in \`PATH\`; inheriting the task's \`(<scope>)\` when the edited code belongs to that scope, or omitting scope when unscoped or unrelated — all per-prompt commits squash cleanly when the PR merges into \`${params.devBranch}\`). Do **not** run \`eggy push\` unless the user explicitly asks to push.
 `
 }
 

@@ -1964,6 +1964,15 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
     return null
   }
 
+  // The inline layout has no slot for the Coolify region. Nondefault regions
+  // must take the canonical payload path, which preserves them via `ext.crg`.
+  const cleanCoolifyRegion = String(state.deployment.coolifyRegion ?? '')
+    .trim()
+    .slice(0, 48)
+  if (cleanCoolifyRegion && cleanCoolifyRegion !== 'us-west1') {
+    return null
+  }
+
   const defGov = createDefaultGovernanceSelection()
   const effGov: EggyCreateGovernanceSelection = {
     ...defGov,
@@ -4017,54 +4026,77 @@ export function decodeEggyCreatePresetToken(rawToken: string): EggyCreatePresetS
   }
 
   if (trimmed.length === EGGY_PRESET_TOKEN_LENGTH) {
-    const permuted = base62ToBigInt(trimmed.slice(1))
-    const raw = v6FeistelUnpermute48(permuted)
-    if (raw < V6_MAX_INLINE_PAYLOAD * 32n) {
-      const checksum5 = Number(raw & 0x1fn)
-      const inlinePayload = raw >> 5n
-      if (
-        checksum5 !==
-        (computeFnv1a8(`e6a:${inlinePayload.toString(36)}`) & 0x1f)
-      ) {
-        throw new CliError(
-          'Invalid Eggy preset token checksum. The token appears truncated or modified.'
-        )
-      }
-      const decodedV6 = decodeEggyV6InlinePayload(inlinePayload)
-      decodedV6.paymentGateways = (decodedV6.paymentGateways ?? []).slice(
-        0,
-        MAX_PAYMENT_GATEWAYS
-      )
+    const decodedV6 = tryDecodeEggyV6FixedToken(trimmed)
+    if (decodedV6 !== null) {
       return decodedV6
     }
-
-    if (raw >= V6_SUBSPACE_A_LIMIT) {
-      const offsetB = raw - V6_SUBSPACE_A_LIMIT
-      const checksum5 = Number(offsetB & 0x1fn)
-      const digest38 = offsetB >> 5n
-      if (
-        checksum5 !==
-        (computeFnv1a8(`e6b:${digest38.toString(36)}`) & 0x1f)
-      ) {
-        throw new CliError(
-          'Invalid Eggy preset token checksum. The token appears truncated or modified.'
-        )
-      }
-      const registeredPayload = getRegisteredEggyPresetTokenPayload(trimmed)
-      if (!registeredPayload) {
-        throw new CliError(
-          'Invalid or unrecognized Eggy preset token checksum. The token appears truncated, modified, or not yet synced.'
-        )
-      }
-      return decodeNonV6EggyPresetToken(registeredPayload)
+    // Legacy V2-V5 tokens can also be nine characters long. Token length alone
+    // is not a version discriminator, so a token that fails every V6 checksum
+    // still gets a chance to decode through the legacy grouped payload path.
+    try {
+      return decodeNonV6EggyPresetToken(trimmed)
+    } catch {
+      throw new CliError(
+        'Invalid Eggy preset token checksum. The token appears truncated or modified.'
+      )
     }
-
-    throw new CliError(
-      'Invalid Eggy preset token checksum. The token appears truncated or modified.'
-    )
   }
 
   return decodeNonV6EggyPresetToken(trimmed)
+}
+
+/**
+ * Decodes a fixed nine-character V6 token. Returns `null` when the token does
+ * not pass any V6 checksum (so callers can try legacy decoders), and throws
+ * when the token is a checksum-valid V6 registry reference without a payload.
+ */
+function tryDecodeEggyV6FixedToken(
+  trimmed: string
+): EggyCreatePresetState | null {
+  const permuted = base62ToBigInt(trimmed.slice(1))
+  const raw = v6FeistelUnpermute48(permuted)
+  if (raw < V6_MAX_INLINE_PAYLOAD * 32n) {
+    const checksum5 = Number(raw & 0x1fn)
+    const inlinePayload = raw >> 5n
+    if (
+      checksum5 !==
+      (computeFnv1a8(`e6a:${inlinePayload.toString(36)}`) & 0x1f)
+    ) {
+      return null
+    }
+    let decodedV6: EggyCreatePresetState
+    try {
+      decodedV6 = decodeEggyV6InlinePayload(inlinePayload)
+    } catch {
+      return null
+    }
+    decodedV6.paymentGateways = (decodedV6.paymentGateways ?? []).slice(
+      0,
+      MAX_PAYMENT_GATEWAYS
+    )
+    return decodedV6
+  }
+
+  if (raw >= V6_SUBSPACE_A_LIMIT) {
+    const offsetB = raw - V6_SUBSPACE_A_LIMIT
+    const checksum5 = Number(offsetB & 0x1fn)
+    const digest38 = offsetB >> 5n
+    if (
+      checksum5 !==
+      (computeFnv1a8(`e6b:${digest38.toString(36)}`) & 0x1f)
+    ) {
+      return null
+    }
+    const registeredPayload = getRegisteredEggyPresetTokenPayload(trimmed)
+    if (!registeredPayload) {
+      throw new CliError(
+        'Invalid or unrecognized Eggy preset token checksum. The token appears truncated, modified, or not yet synced.'
+      )
+    }
+    return decodeNonV6EggyPresetToken(registeredPayload)
+  }
+
+  return null
 }
 
 function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {

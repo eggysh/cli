@@ -315,14 +315,112 @@ function isFailingConclusion(conclusion: string | null): boolean {
   )
 }
 
+const NOISE_DETAILS_SUMMARY_MARKERS = ['prompt for ai agents', 'tools', 'fingerprint']
+
+/**
+ * Returns a cached forward-only `indexOf` finder. Queries with non-decreasing `from` values reuse the
+ * previous hit, so a full left-to-right scan stays linear in the input length.
+ */
+function createForwardFinder(haystack: string, needle: string): (from: number) => number {
+  let lastFrom = -1
+  let lastHit = -1
+  return (from: number): number => {
+    if (lastFrom !== -1 && from >= lastFrom && (lastHit === -1 || lastHit >= from)) {
+      return lastHit
+    }
+    lastFrom = from
+    lastHit = haystack.indexOf(needle, from)
+    return lastHit
+  }
+}
+
+function isWhitespaceOnly(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d && code !== 0x0c) return false
+  }
+  return true
+}
+
+/**
+ * Removes CodeRabbit AI-agent prompt / tools / fingerprint `<details>` blocks using a linear string scan.
+ * A block is removed only when the marker appears inside that block's own leading `<summary>`, and the
+ * removal spans exactly that block (including nested `<details>`), never an earlier sibling block.
+ */
+function stripNoiseDetailsBlocks(text: string): string {
+  const lower = text.toLowerCase()
+  const findOpenRaw = createForwardFinder(lower, '<details')
+  const findClose = createForwardFinder(lower, '</details>')
+  const findSummaryClose = createForwardFinder(lower, '</summary>')
+  const findTagEnd = createForwardFinder(lower, '>')
+  const findSummaryOpen = createForwardFinder(lower, '<summary')
+  const findOpen = (from: number): number => {
+    let pos = from
+    while (true) {
+      const idx = findOpenRaw(pos)
+      if (idx === -1) return -1
+      const next = lower.charAt(idx + 8)
+      if (next === '>' || next === ' ' || next === '\t' || next === '\n' || next === '\r' || next === '/') {
+        return idx
+      }
+      pos = idx + 1
+    }
+  }
+
+  const pieces: string[] = []
+  let emittedUpTo = 0
+  let cursor = 0
+  while (cursor < lower.length) {
+    const openIdx = findOpen(cursor)
+    if (openIdx === -1) break
+    const openTagEnd = findTagEnd(openIdx)
+    if (openTagEnd === -1) break
+    const contentStart = openTagEnd + 1
+    cursor = contentStart
+
+    const summaryIdx = findSummaryOpen(contentStart)
+    if (summaryIdx === -1 || !isWhitespaceOnly(lower, contentStart, summaryIdx)) continue
+    const summaryClose = findSummaryClose(summaryIdx)
+    const blockClose = findClose(contentStart)
+    if (summaryClose === -1 || blockClose === -1 || summaryClose > blockClose) continue
+    const nestedOpen = findOpen(summaryIdx + 1)
+    if (nestedOpen !== -1 && nestedOpen < summaryClose) continue
+    const summaryText = lower.slice(summaryIdx, summaryClose)
+    if (!NOISE_DETAILS_SUMMARY_MARKERS.some((marker) => summaryText.includes(marker))) continue
+
+    // Find the matching `</details>` for this block, honoring nested `<details>` children.
+    let depth = 1
+    let pos = summaryClose
+    let blockEnd = -1
+    while (depth > 0) {
+      const close = findClose(pos)
+      if (close === -1) break
+      const open = findOpen(pos)
+      if (open !== -1 && open < close) {
+        depth += 1
+        pos = open + 1
+      } else {
+        depth -= 1
+        pos = close + '</details>'.length
+        if (depth === 0) blockEnd = pos
+      }
+    }
+    if (blockEnd === -1) break
+    pieces.push(text.slice(emittedUpTo, openIdx), ' ')
+    emittedUpTo = blockEnd
+    cursor = blockEnd
+  }
+  if (emittedUpTo === 0) return text
+  pieces.push(text.slice(emittedUpTo))
+  return pieces.join('')
+}
+
 export function cleanGitHubMarkdownForTerminal(raw: unknown, maxLen = 500): string {
   const input = String(raw ?? '')
   if (!input.trim()) return ''
-  let text = input
-    // Strip HTML comments (e.g. <!-- coderabbit-ai-generated:v1 -->)
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    // Strip CodeRabbit AI-agent prompt and tools collapsible blocks
-    .replace(/<details>\s*<summary>[\s\S]*?(?:Prompt for AI Agents|Tools|fingerprint)[\s\S]*?<\/details>/gi, ' ')
+  // Strip HTML comments (e.g. <!-- coderabbit-ai-generated:v1 -->), then CodeRabbit AI-agent prompt and
+  // tools collapsible blocks (scoped to each block's own summary).
+  let text = stripNoiseDetailsBlocks(input.replace(/<!--[\s\S]*?-->/g, ' '))
     // Replace informative <img alt="..."> with [alt] before stripping HTML tags
     .replace(/<img[^>]*alt=["']([^"']+)["'][^>]*>/gi, ' [$1] ')
     // Strip remaining HTML tags
@@ -377,7 +475,15 @@ export async function runPushWorkflow(
   const gitNetworkTimeoutMs =
     Number.isFinite(parsedTimeoutOpt) && parsedTimeoutOpt > 0 ? parsedTimeoutOpt : 120_000
   const warnings: string[] = []
-  const workflowDeadlineAt = Date.now() + waitTimeoutMs
+  // The shared check/review wait budget (`--wait-timeout-ms`) starts when the first check/review gate
+  // begins waiting, so preflight, auth, sync, local checks, commit, and push never consume it.
+  let workflowDeadlineAt = Number.POSITIVE_INFINITY
+  let waitBudgetStarted = false
+  const startWaitBudget = (): void => {
+    if (waitBudgetStarted) return
+    waitBudgetStarted = true
+    workflowDeadlineAt = Date.now() + waitTimeoutMs
+  }
 
   if (
     [options.draftOnly, options.readyOnly, options.asyncMode, options.dryRun].filter(Boolean)
@@ -1445,6 +1551,7 @@ export async function runPushWorkflow(
       `Waiting for CI${repoCfg.tester.provider === 'codecov' ? ' & Codecov' : ''} checks on ${stageLabel} PR #${prNumber} — watch live at ${checksUrl} ...`
     )
     const waitStart = Date.now()
+    startWaitBudget()
     let lastHeartbeatAt = waitStart
     let lastPendingSig = ''
     let pollCount = 0
@@ -1836,11 +1943,12 @@ export async function runPushWorkflow(
     }
 
     const codeRabbitCommentsAfterTrigger = allComments.filter((c, idx) => {
-      if (triggerIdx >= 0 && idx <= triggerIdx) return false
+      // Without a trusted trigger for the current head, no CodeRabbit comment can be attributed to it
+      // (a previous head's "Review skipped" reply must not satisfy the current head's review gate).
+      if (triggerIdx < 0 || idx <= triggerIdx) return false
       return isVerifiedCodeRabbitBotUser(c.user)
     })
-    const codeRabbitCommented =
-      triggerIdx >= 0 ? codeRabbitCommentsAfterTrigger.length > 0 : false
+    const codeRabbitCommented = codeRabbitCommentsAfterTrigger.length > 0
     let codeRabbitSkippedReason: string | null = null
     for (const c of codeRabbitCommentsAfterTrigger) {
       const cleanedBody = cleanGitHubMarkdownForTerminal(c.body, 300)
@@ -1907,6 +2015,7 @@ export async function runPushWorkflow(
     | { outcome: 'checks-failed'; failures: PushCheckFailure[]; findings: PushReviewFinding[] }
     | { outcome: 'changes-requested'; findings: PushReviewFinding[] }
   > {
+    startWaitBudget()
     if (repoCfg.reviewer.provider !== 'coderabbit') {
       const postReadyCi = await waitForCiChecksGate('Open')
       if (postReadyCi.outcome === 'already-merged') {
@@ -2588,18 +2697,31 @@ export async function runPushWorkflow(
         const orphanRefRes = await client.request<{ object?: { sha?: unknown } }>(
           `${repoPath}/git/ref/heads/${encodeRefPath(orphanBranch)}`
         )
-        if (orphanRefRes.ok && typeof orphanRefRes.data?.object?.sha === 'string') {
+        const orphanSha = orphanRefRes.ok ? orphanRefRes.data?.object?.sha : undefined
+        if (typeof orphanSha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(orphanSha)) {
+          // Compare against the exact inspected SHA (not the moving branch name) so the emptiness check
+          // and the lease-guarded deletion below refer to the same commit.
           const cmpRes = await client.request<{ ahead_by?: unknown }>(
-            `${repoPath}/compare/${encodeURIComponent(targetBaseBranch)}...${encodeURIComponent(orphanBranch)}`
+            `${repoPath}/compare/${encodeURIComponent(targetBaseBranch)}...${encodeURIComponent(orphanSha)}`
           )
           if (cmpRes.ok && cmpRes.data?.ahead_by === 0) {
-            await client.request(`${repoPath}/git/refs/heads/${encodeRefPath(orphanBranch)}`, {
-              method: 'DELETE'
-            })
+            // Delete only if the remote ref still points at the inspected SHA. If another writer advanced
+            // it meanwhile, the lease fails and the branch is intentionally left intact (no fallback DELETE).
+            exec(
+              'git',
+              [
+                ...credArgs,
+                'push',
+                `--force-with-lease=refs/heads/${orphanBranch}:${orphanSha}`,
+                'origin',
+                `:refs/heads/${orphanBranch}`
+              ],
+              { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+            )
           }
         }
       } catch {
-        // Best-effort non-fatal orphan branch cleanup
+        // Best-effort non-fatal orphan branch cleanup (a failed lease leaves the branch intact)
       }
     }
   }

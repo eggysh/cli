@@ -127,7 +127,10 @@ import {
   decodeEggyCreatePresetToken,
   DESKTOP_ONLY_CLI_WARNING_TEXT,
   encodeEggyCreatePresetToken,
+  getRegisteredEggyPresetTokenPayload,
+  isRegistryBackedEggyPresetToken,
   resolveEggyCreatePresetTokenAsync,
+  syncEggyPresetTokenToRegistryAsync,
   isValidAppleTeamId,
   isValidDockerImageNamespace,
   isValidIosAppStoreNumericId,
@@ -1108,7 +1111,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             brokerUrl:
               typeof values['broker-url'] === 'string'
                 ? values['broker-url']
-                : process.env.EGGY_PLATFORM_URL,
+                : env.EGGY_PLATFORM_URL,
+            fetchImpl: io?.fetchImpl,
           })
         : null
 
@@ -2186,10 +2190,46 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
               ? 'vercel'
               : 'none')
         const token = computeCliEggyPresetToken(previewProjType, previewDeploy)
+        // Registry-backed short tokens only reference a payload stored locally.
+        // Publish them before presenting them as portable, and keep the
+        // self-contained payload available when publication fails.
+        let registryPublished: boolean | null = null
+        let fallbackPayload: string | null = null
+        if (isRegistryBackedEggyPresetToken(token)) {
+          registryPublished = await syncEggyPresetTokenToRegistryAsync(token, {
+            brokerUrl:
+              typeof values['broker-url'] === 'string'
+                ? values['broker-url']
+                : env.EGGY_PLATFORM_URL,
+            fetchImpl: io?.fetchImpl
+          })
+          if (!registryPublished) {
+            fallbackPayload = getRegisteredEggyPresetTokenPayload(token)
+            stderr(
+              `Warning: Eggy preset token ${token} could not be published to the Eggy Preset Registry, so it resolves only on this machine. ` +
+                'Re-run with network access (or a reachable EGGY_PLATFORM_URL) to publish it' +
+                (fallbackPayload
+                  ? `, or share the self-contained preset payload instead: ${fallbackPayload}`
+                  : '.')
+            )
+          }
+        }
         if (values.json) {
-          stdout(JSON.stringify({ eggy_preset_token: token }, null, 2))
+          stdout(
+            JSON.stringify(
+              {
+                eggy_preset_token: token,
+                ...(registryPublished !== null
+                  ? { registry_published: registryPublished }
+                  : {}),
+                ...(fallbackPayload ? { eggy_preset_payload: fallbackPayload } : {})
+              },
+              null,
+              2
+            )
+          )
         } else {
-          stdout(token)
+          stdout(registryPublished === false && fallbackPayload ? fallbackPayload : token)
         }
         return 0
       }
@@ -2331,10 +2371,16 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
                 )
               : null
         const dryEggyPresetToken = computeCliEggyPresetToken(dryProjectType, dryDeployment)
+        const dryFallbackPresetPayload = isRegistryBackedEggyPresetToken(dryEggyPresetToken)
+          ? getRegisteredEggyPresetTokenPayload(dryEggyPresetToken)
+          : null
         const dryPlan = {
           project_type: dryProjectType,
           architecture: parsedArchitecture ?? dryProjectType,
           eggy_preset_token: dryEggyPresetToken,
+          ...(dryFallbackPresetPayload
+            ? { eggy_preset_payload: dryFallbackPresetPayload }
+            : {}),
           default_theme: parsedDefaultTheme ?? decodedEggyPreset?.defaultTheme ?? 'dark',
           deployment: dryDeployment,
           main_branch: dryMainBranch,
@@ -2686,7 +2732,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       }
     }
 
-    if (argv[0] === 'commit') {
+    if (argv[0] === 'commit' || argv[0] === 'ci-local' || argv[0] === 'checkpoint') {
       const rest = argv.slice(1)
       if (rest.includes('-h') || rest.includes('--help')) {
         stdout(COMMIT_HELP.trimEnd())

@@ -411,7 +411,7 @@ export function formatDiagnosticExecError(err: unknown, maxChars = 4000): string
     .trim()
 }
 
-function runCommandSyncWithDiagnosticCapture(
+export function runCommandSyncWithDiagnosticCapture(
   file: string,
   args: string[],
   options: {
@@ -421,6 +421,8 @@ function runCommandSyncWithDiagnosticCapture(
     maxBuffer?: number
     label?: string
     log?: (line: string) => void
+    /** Grace period after SIGTERM before SIGKILL, and again before force-settling (default 5000 ms). */
+    killGraceMs?: number
   }
 ): Promise<string> {
   const startMs = Date.now()
@@ -435,10 +437,31 @@ function runCommandSyncWithDiagnosticCapture(
     let stdout = ''
     let stderr = ''
     let timedOut = false
+    let settled = false
+    let killHandle: ReturnType<typeof setTimeout> | null = null
+    let forceSettleHandle: ReturnType<typeof setTimeout> | null = null
     const maxBuf = options.maxBuffer ?? 16 * 1024 * 1024
+    const killGraceMs = Math.max(0, options.killGraceMs ?? 5000)
+    const isChildAlive = (): boolean => child.exitCode === null && child.signalCode === null
+    const clearAllTimers = (): void => {
+      clearTimeout(timeoutHandle)
+      if (killHandle) clearTimeout(killHandle)
+      if (forceSettleHandle) clearTimeout(forceSettleHandle)
+      if (timer) clearInterval(timer)
+    }
     const timeoutHandle = setTimeout(() => {
       timedOut = true
-      child.kill('SIGTERM')
+      if (isChildAlive()) child.kill('SIGTERM')
+      // Escalate to SIGKILL when the child ignores SIGTERM within the grace period
+      killHandle = setTimeout(() => {
+        if (isChildAlive()) child.kill('SIGKILL')
+      }, killGraceMs)
+      // Bounded settle: descendants may keep stdout/stderr pipes open (so 'close' never fires)
+      forceSettleHandle = setTimeout(() => {
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        finish(child.exitCode, child.signalCode)
+      }, killGraceMs * 2)
     }, options.timeoutMs)
     if (options.log && options.label) {
       timer = setInterval(() => {
@@ -453,16 +476,18 @@ function runCommandSyncWithDiagnosticCapture(
       if (stderr.length < maxBuf) stderr += chunk.toString('utf8')
     })
     child.on('error', (err) => {
-      clearTimeout(timeoutHandle)
-      if (timer) clearInterval(timer)
+      if (settled) return
+      settled = true
+      clearAllTimers()
       const enriched = err as Error & { stdout?: string; stderr?: string }
       enriched.stdout = stdout
       enriched.stderr = stderr
       rejectPromise(enriched)
     })
-    child.on('close', (code, signal) => {
-      clearTimeout(timeoutHandle)
-      if (timer) clearInterval(timer)
+    const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (settled) return
+      settled = true
+      clearAllTimers()
       if (!timedOut && code === 0) {
         resolvePromise(stdout)
       } else {
@@ -479,6 +504,9 @@ function runCommandSyncWithDiagnosticCapture(
         err.stderr = stderr
         rejectPromise(err)
       }
+    }
+    child.on('close', (code, signal) => {
+      finish(code, signal)
     })
   })
 }
@@ -1600,17 +1628,30 @@ export function assertSafeStagedFilesBeforeCommit(options: {
           )
           scanUnifiedDiffOutput(singleDiff, relPath)
         } catch {
-          const absFile = join(repoRoot, relPath)
+          // Scan the exact staged index blob with explicit bounds; the working copy may differ
+          // from the index and can never establish that the staged content is safe.
+          const indexSpec = `:0:${relPath}`
           try {
-            if (existsSync(absFile)) {
-              const st = lstatSync(absFile)
-              if (st.isFile() && st.size <= MAX_STAGED_FILE_BYTES) {
-                const buf = readFileSync(absFile)
-                if (!buf.includes(0)) {
-                  for (const line of buf.toString('utf8').split(/\r?\n/)) {
-                    inspectAddedLine(relPath, line)
-                  }
-                }
+            const sizeRaw = exec('git', ['cat-file', '-s', indexSpec], { cwd: repoRoot, env }).trim()
+            const blobSize = Number(sizeRaw)
+            if (!/^\d{1,16}$/.test(sizeRaw) || !Number.isSafeInteger(blobSize)) {
+              throw new Error('invalid staged blob size')
+            }
+            if (blobSize > MAX_STAGED_FILE_BYTES) {
+              recordViolation(
+                relPath,
+                `staged blob of ${(blobSize / (1024 * 1024)).toFixed(1)} MiB exceeds the 50 MiB scan limit and cannot be verified (fail-closed)`
+              )
+              continue
+            }
+            const blob = exec('git', ['cat-file', 'blob', indexSpec], {
+              cwd: repoRoot,
+              env,
+              maxBuffer: blobSize + 64 * 1024
+            })
+            if (!blob.includes('\0')) {
+              for (const line of blob.split(/\r?\n/)) {
+                inspectAddedLine(relPath, line)
               }
             }
           } catch {
@@ -2363,11 +2404,196 @@ function hasEslintFlatConfigInDir(dirAbs: string): boolean {
  * Fast incremental verification scoped strictly to uncommitted / modified files so post-sync
  * and pre-commit re-checks run in milliseconds while catching syntax, JSON, lint, and targeted test regressions.
  */
+const MAX_INDEX_SYNTAX_CHECK_BYTES = 10 * 1024 * 1024
+
+/** Read a stage-0 index blob as UTF-8 text with an explicit size bound (null when absent or oversized). */
+function readStagedIndexBlobText(
+  repoRoot: string,
+  relPath: string,
+  env: NodeJS.ProcessEnv,
+  exec: ExecRunner,
+  maxBytes: number
+): string | null {
+  const indexSpec = `:0:${relPath}`
+  let sizeRaw: string
+  try {
+    sizeRaw = exec('git', ['cat-file', '-s', indexSpec], { cwd: repoRoot, env }).trim()
+  } catch {
+    return null
+  }
+  const blobSize = Number(sizeRaw)
+  if (!/^\d{1,16}$/.test(sizeRaw) || !Number.isSafeInteger(blobSize) || blobSize > maxBytes) {
+    return null
+  }
+  return exec('git', ['cat-file', 'blob', indexSpec], {
+    cwd: repoRoot,
+    env,
+    maxBuffer: blobSize + 64 * 1024
+  })
+}
+
+/**
+ * `--staged` commits the index snapshot, so JSON/JavaScript syntax checks must validate the exact
+ * staged blobs (never unstaged working-copy repairs). JavaScript is parsed via `node --check` on
+ * stdin with an explicit `--input-type` (never executes user code).
+ */
+export function runStagedIndexSyntaxChecks(options: {
+  repoRoot: string
+  candidateRelPaths: readonly string[]
+  env?: NodeJS.ProcessEnv
+  exec?: ExecRunner
+  log?: (line: string) => void
+}): void {
+  const { repoRoot, candidateRelPaths, exec = defaultExecRunner, log = () => {} } = options
+  const gitEnv = options.env ?? process.env
+  const isJsExt = (ext: string): boolean => ext === '.js' || ext === '.mjs' || ext === '.cjs'
+  const targets = candidateRelPaths.filter((relPath) => {
+    if (!relPath) return false
+    const normalized = relPath.replace(/\\/g, '/')
+    if (FORBIDDEN_NODE_MODULES_RE.test(normalized)) return false
+    const ext = extname(normalized.toLowerCase())
+    return (ext === '.json' && !STRICT_JSON_EXCLUDE_RE.test(normalized)) || isJsExt(ext)
+  })
+  if (targets.length === 0) return
+
+  // Only regular (non-symlink, non-gitlink) stage-0 index entries carry checkable file content
+  const regularIndexFiles = new Set<string>()
+  for (const batch of chunkArray(targets, 500)) {
+    const raw = exec('git', ['--literal-pathspecs', 'ls-files', '--stage', '-z', '--', ...batch], {
+      cwd: repoRoot,
+      env: gitEnv
+    })
+    for (const rec of raw.split('\0')) {
+      const tabIdx = rec.indexOf('\t')
+      if (tabIdx < 0) continue
+      const [mode, , stage] = rec.slice(0, tabIdx).split(' ')
+      if ((mode === '100644' || mode === '100755') && stage === '0') {
+        regularIndexFiles.add(rec.slice(tabIdx + 1))
+      }
+    }
+  }
+
+  const packageTypeCache = new Map<string, 'module' | 'commonjs' | null>()
+  const resolveStagedPackageType = (relPath: string): 'module' | 'commonjs' | null => {
+    let dirRel = dirname(relPath.replace(/\\/g, '/'))
+    while (true) {
+      const dirKey = dirRel === '' ? '.' : dirRel
+      const cached = packageTypeCache.get(dirKey)
+      if (cached !== undefined) return cached
+      const pkgRel = dirKey === '.' ? 'package.json' : `${dirKey}/package.json`
+      let pkgText: string | null = null
+      try {
+        pkgText = readStagedIndexBlobText(repoRoot, pkgRel, gitEnv, exec, 1024 * 1024)
+      } catch {
+        pkgText = null
+      }
+      if (pkgText !== null) {
+        let resolved: 'module' | 'commonjs' | null = null
+        try {
+          const parsed = JSON.parse(pkgText) as { type?: unknown }
+          resolved = parsed.type === 'module' ? 'module' : parsed.type === 'commonjs' ? 'commonjs' : null
+        } catch {
+          resolved = null
+        }
+        packageTypeCache.set(dirKey, resolved)
+        return resolved
+      }
+      if (dirKey === '.') {
+        packageTypeCache.set(dirKey, null)
+        return null
+      }
+      const parent = dirname(dirKey)
+      dirRel = parent === dirKey ? '.' : parent
+    }
+  }
+
+  const safeSubprocessEnv = buildSafeLocalSubprocessEnv(gitEnv)
+  const checkJsSource = (source: string, inputType: 'module' | 'commonjs'): void => {
+    exec(process.execPath, ['--check', `--input-type=${inputType}`, '-'], {
+      cwd: repoRoot,
+      env: safeSubprocessEnv,
+      input: source,
+      timeoutMs: 15_000,
+      maxBuffer: 4 * 1024 * 1024
+    })
+  }
+
+  const jsCount = targets.filter((p) => isJsExt(extname(p.toLowerCase()))).length
+  if (jsCount > 5) {
+    log(`Checking staged syntax on ${jsCount} JavaScript file(s)...`)
+  }
+
+  for (const relPath of targets) {
+    if (!regularIndexFiles.has(relPath)) continue
+    let content: string | null
+    try {
+      content = readStagedIndexBlobText(repoRoot, relPath, gitEnv, exec, MAX_INDEX_SYNTAX_CHECK_BYTES)
+    } catch (err) {
+      throw new CliError(
+        `Unable to read staged content of '${relPath}' for syntax checks: ${formatGitExecError(err)}`
+      )
+    }
+    if (content === null) continue
+    const ext = extname(relPath.toLowerCase())
+    if (ext === '.json') {
+      try {
+        JSON.parse(content)
+      } catch (err) {
+        throw new CliError(
+          `Staged JSON syntax check failed in '${relPath}': ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+      continue
+    }
+    const declaredType =
+      ext === '.mjs' ? 'module' : ext === '.cjs' ? 'commonjs' : resolveStagedPackageType(relPath)
+    try {
+      if (declaredType) {
+        checkJsSource(content, declaredType)
+      } else {
+        // No explicit package type: mirror Node's syntax detection (CommonJS first, then ES module)
+        try {
+          checkJsSource(content, 'commonjs')
+        } catch (cjsErr) {
+          try {
+            checkJsSource(content, 'module')
+          } catch {
+            throw cjsErr
+          }
+        }
+      }
+    } catch (err) {
+      const errText = formatDiagnosticExecError(err)
+      throw new CliError(`Staged syntax check failed in '${relPath}':\n${errText}`)
+    }
+  }
+}
+
+/**
+ * Pick the `git rebase --onto <upstream> <lowerBound>` exclusive lower bound from oldest-first
+ * `git cherry` output. Only the last commit of the LEADING run of patch-equivalent (`-`) commits may
+ * serve as the boundary; once a unique (`+`) commit appears, any later `-` commit must not be used,
+ * otherwise the preceding unique commits would be dropped. Returns '' when no safe bound exists
+ * (plain `git rebase <upstream>` then replays every unique commit and skips equivalents itself).
+ */
+export function selectCherryRebaseLowerBound(
+  cherryEntries: ReadonlyArray<{ sign: '+' | '-'; sha: string }>
+): string {
+  let bound = ''
+  for (const entry of cherryEntries) {
+    if (entry.sign !== '-') break
+    bound = entry.sha
+  }
+  return bound
+}
+
 export async function runFastUncommittedFileChecks(options: {
   repoRoot: string
   candidateRelPaths: readonly string[]
   runDeepChecks?: boolean
   repoTrusted?: boolean
+  /** Syntax-check the staged index snapshot (`--staged`) instead of the working copy. */
+  stagedIndex?: boolean
   warnings?: string[]
   env?: NodeJS.ProcessEnv
   log?: (line: string) => void
@@ -2377,6 +2603,7 @@ export async function runFastUncommittedFileChecks(options: {
     candidateRelPaths,
     runDeepChecks,
     repoTrusted = true,
+    stagedIndex = false,
     warnings,
     env,
     log = () => {}
@@ -2407,6 +2634,10 @@ export async function runFastUncommittedFileChecks(options: {
     }
   }
 
+  if (stagedIndex) {
+    runStagedIndexSyntaxChecks({ repoRoot, candidateRelPaths, env, log })
+  }
+
   if (safeExistingFiles.length === 0) return
 
   const safeSubprocessEnv = buildSafeLocalSubprocessEnv(env ?? process.env)
@@ -2414,10 +2645,12 @@ export async function runFastUncommittedFileChecks(options: {
   const directTestFiles = new Set<string>()
   let hasUncommittedTypeScript = false
 
-  const jsSyntaxTargets = safeExistingFiles.filter((relPath) => {
-    const ext = extname(relPath.toLowerCase())
-    return ext === '.js' || ext === '.mjs' || ext === '.cjs'
-  })
+  const jsSyntaxTargets = stagedIndex
+    ? []
+    : safeExistingFiles.filter((relPath) => {
+        const ext = extname(relPath.toLowerCase())
+        return ext === '.js' || ext === '.mjs' || ext === '.cjs'
+      })
   if (jsSyntaxTargets.length > 5) {
     log(`Checking syntax on ${jsSyntaxTargets.length} JavaScript file(s)...`)
   }
@@ -2432,7 +2665,7 @@ export async function runFastUncommittedFileChecks(options: {
     }
 
     // 1. Fast strict JSON syntax check on changed `.json` files (excluding JSONC tsconfig/.vscode)
-    if (ext === '.json' && !STRICT_JSON_EXCLUDE_RE.test(relPath.replace(/\\/g, '/'))) {
+    if (!stagedIndex && ext === '.json' && !STRICT_JSON_EXCLUDE_RE.test(relPath.replace(/\\/g, '/'))) {
       try {
         JSON.parse(readFileSync(absPath, 'utf8'))
       } catch (err) {
@@ -2443,7 +2676,7 @@ export async function runFastUncommittedFileChecks(options: {
     }
 
     // 2. Fast Node 24 AST syntax check on changed pure JavaScript files (`.js` / `.mjs` / `.cjs` — never executes user code!)
-    if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+    if (!stagedIndex && (ext === '.js' || ext === '.mjs' || ext === '.cjs')) {
       try {
         execFileSync(process.execPath, ['--check', absPath], {
           cwd: repoRoot,
@@ -3053,6 +3286,26 @@ export async function runCommitWorkflow(
         `Pull Requests targeting '${targetBaseBranch}' must originate from a 'fix/...' branch without breaking changes (got '${currentBranch}'). Run '${fixCmdHint}' to create a valid fix branch.`
       )
     }
+    if (options.breaking) {
+      throw new CliError(
+        `Breaking changes are not allowed on '${currentBranch}' targeting staging branch '${targetBaseBranch}'. Remove '--breaking' (release/hotfix fixes must stay backward compatible), or ship the breaking change through '${repoCfg.devBranch}'.`
+      )
+    }
+  }
+  const assertNoBreakingChangeOnStagingTarget = (
+    commitTitle: string | undefined,
+    commitDescription: string | undefined
+  ): void => {
+    if (!isHotfixOrReleaseStagingTarget) return
+    const headerBreaking = commitTitle
+      ? Boolean(parseConventionalCommitHeader(commitTitle)?.breaking)
+      : false
+    const footerBreaking = commitDescription ? /^BREAKING[ -]CHANGE:/m.test(commitDescription) : false
+    if (headerBreaking || footerBreaking) {
+      throw new CliError(
+        `Breaking changes are not allowed on '${currentBranch}' targeting staging branch '${targetBaseBranch}' (resolved message '${commitTitle ?? ''}' is breaking). Remove the '!' / 'BREAKING CHANGE:' marker, or ship the breaking change through '${repoCfg.devBranch}'.`
+      )
+    }
   }
 
   if (
@@ -3165,6 +3418,7 @@ export async function runCommitWorkflow(
       }
     )
   }
+  assertNoBreakingChangeOnStagingTarget(validatedExplicitTitle, options.description)
 
   let resolvedAuth = options.preResolvedAuth ?? null
   if (!resolvedAuth && !options.dryRun && !options.noSync && hasOriginRemote) {
@@ -3236,6 +3490,7 @@ export async function runCommitWorkflow(
       env,
       warnings
     })
+    assertNoBreakingChangeOnStagingTarget(msgPlan.commitTitle, msgPlan.commitDescription)
     let dryHeadSha = ''
     try {
       dryHeadSha = exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv }).trim()
@@ -3320,6 +3575,35 @@ export async function runCommitWorkflow(
     exec,
     env: gitLocalEnv
   })
+
+  // Untrusted repositories run commit/merge/rebase with `core.hooksPath=/dev/null` so no repository
+  // code executes. Never let that override silently disable hooks the user explicitly configured
+  // (e.g. `core.hooksPath=.husky/_`): require explicit approval via `--skip-verify` or repo trust.
+  if (!repoTrusted && !options.skipVerify) {
+    let configuredHooksPath = ''
+    try {
+      configuredHooksPath = exec('git', ['config', '--get', 'core.hooksPath'], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      }).trim()
+    } catch {
+      configuredHooksPath = ''
+    }
+    const isEggyDefaultOrDisabledHooksPath =
+      !configuredHooksPath ||
+      configuredHooksPath === '.githooks' ||
+      configuredHooksPath === './.githooks' ||
+      configuredHooksPath === '/dev/null'
+    if (!isEggyDefaultOrDisabledHooksPath) {
+      throw new CliError(
+        [
+          `Refusing to silently disable the Git hooks configured at core.hooksPath='${configuredHooksPath.replace(/[\r\n]+/g, ' ').slice(0, 200)}': this repository is not trusted by Eggy, so its hook scripts will not be executed.`,
+          `  - After auditing the hooks, trust the repository: git config --local eggy.hooksTrusted true`,
+          `  - Or explicitly commit without these hooks: ${commandName} --skip-verify`
+        ].join('\n')
+      )
+    }
+  }
 
   // Step 1: Fail-closed preflight check for unresolved conflicts or unfinished merge/rebase
   log('Checking local workspace for unresolved merge conflicts...')
@@ -3448,6 +3732,7 @@ export async function runCommitWorkflow(
       candidateRelPaths: preCommitCandidateFiles,
       runDeepChecks: Boolean(options.runUncommittedChecks),
       repoTrusted,
+      stagedIndex: Boolean(options.stagedOnly),
       warnings,
       env: gitLocalEnv,
       log
@@ -3616,6 +3901,7 @@ export async function runCommitWorkflow(
 
     resolvedCommitTitle = msgPlan.commitTitle
     resolvedCommitDescription = msgPlan.commitDescription
+    assertNoBreakingChangeOnStagingTarget(resolvedCommitTitle, resolvedCommitDescription)
     canonicalTaskTitle = msgPlan.canonicalTaskTitle
     taskScope = msgPlan.taskScope
     effectiveScope = msgPlan.effectiveScope
@@ -3951,14 +4237,7 @@ export async function runCommitWorkflow(
           log(
             `'origin/${currentBranch}' was cascade-replayed onto 'origin/${targetBaseBranch}'; rebasing ${plusEntries.length} unique local commit(s) onto 'origin/${currentBranch}'...`
           )
-          let lastMinusIdx = -1
-          for (let i = cherryEntries.length - 1; i >= 0; i -= 1) {
-            if (cherryEntries[i]?.sign === '-') {
-              lastMinusIdx = i
-              break
-            }
-          }
-          const lastMinusSha = lastMinusIdx >= 0 ? cherryEntries[lastMinusIdx]!.sha : ''
+          const lastMinusSha = selectCherryRebaseLowerBound(cherryEntries)
           const untrustedHookArgs = !repoTrusted ? ['-c', 'core.hooksPath=/dev/null'] : []
           const rebaseArgs = lastMinusSha
             ? [...untrustedHookArgs, 'rebase', '--onto', `origin/${currentBranch}`, lastMinusSha]

@@ -2009,11 +2009,14 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
   } = await import('../src/eggy-preset-token.js')
 
   // 1. --hotfix-subdomain and --no-hotfix-subdomain encode cleanly in --print-preset
+  // Registry-backed tokens are published by --print-preset; stub the registry offline.
+  const registryFetch = (async () =>
+    new Response(JSON.stringify({ ok: true }), { status: 201 })) as unknown as typeof fetch
   const hotCustomOut: string[] = []
   assert.equal(
     await runCli(
       ['create', '--hotfix-subdomain', 'emergency', '--print-preset'],
-      { stdout: (l) => hotCustomOut.push(l), stderr: () => {} }
+      { stdout: (l) => hotCustomOut.push(l), stderr: () => {}, fetchImpl: registryFetch }
     ),
     0
   )
@@ -2025,7 +2028,7 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
   assert.equal(
     await runCli(
       ['create', '--no-hotfix-subdomain', '--print-preset'],
-      { stdout: (l) => noHotOut.push(l), stderr: () => {} }
+      { stdout: (l) => noHotOut.push(l), stderr: () => {}, fetchImpl: registryFetch }
     ),
     0
   )
@@ -2037,7 +2040,7 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
   assert.notEqual(
     await runCli(
       ['create', '--hotfix-subdomain', 'hot2', '--no-hotfix-subdomain', '--print-preset'],
-      { stdout: () => {}, stderr: (l) => conflictErr.push(l) }
+      { stdout: () => {}, stderr: (l) => conflictErr.push(l), fetchImpl: registryFetch }
     ),
     0
   )
