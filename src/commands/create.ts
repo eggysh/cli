@@ -2509,8 +2509,9 @@ export async function runFullCreateWorkflow(
   // Pre-flight GitHub plan check for private repositories so GitHub Free accounts/orgs
   // fail closed BEFORE creating an unprotected empty repository on GitHub.
   if (visibility === 'private') {
+    const planOwnerMode: GovernanceAccountMode = availability.ownerType
     const planPath =
-      accountType === 'organization' ? `/orgs/${encodeURIComponent(canonicalOwner)}` : '/user'
+      planOwnerMode === 'organization' ? `/orgs/${encodeURIComponent(canonicalOwner)}` : '/user'
     const planRes = await client.request<{ plan?: { name?: unknown } | null }>(planPath)
     const planName =
       planRes.ok && typeof planRes.data?.plan?.name === 'string'
@@ -2520,7 +2521,7 @@ export async function runFullCreateWorkflow(
       throw new CliError(
         formatUnsupportedPrivateRepoRulesetsMessage({
           repository: `${canonicalOwner}/${repoName}`,
-          mode: accountType,
+          mode: planOwnerMode,
           mainBranch,
           devBranch
         })
@@ -2909,6 +2910,10 @@ export async function runFullCreateWorkflow(
             `Could not apply the installed Eggy App bypass to the '${DEPENDABOT_POOL_RULESET_NAME}' ruleset. Add the App (ID ${resolvedBypassAppId}) as a bypass actor in the repository ruleset settings so it can maintain '${DEPENDABOT_POOL_BRANCH}'.`
           )
         }
+      } else if (gitopsMode === 'app' && createdPoolRulesetId !== null && !resolvedBypassAppId) {
+        warnings.push(
+          `'${DEPENDABOT_POOL_RULESET_NAME}' is active in fail-closed mode without an installed Eggy App bypass actor. Install the Eggy GitHub App on '${canonicalOwner}/${repoName}' and run 'eggy deps init-pool' to grant it bypass access on '${DEPENDABOT_POOL_BRANCH}'.`
+        )
       }
       if (
         accountType === 'organization' &&

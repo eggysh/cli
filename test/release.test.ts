@@ -372,6 +372,13 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
         { id: 3, name: 'Eggy release Protection', target: 'branch', enforcement: 'active' }
       ])
     }
+    if (
+      (url === '/repos/mnrendra/rel-demo/branches/main' ||
+        url === '/repos/mnrendra/rel-demo/branches/dev') &&
+      method === 'GET'
+    ) {
+      return sendJson(res, 200, { name: url.endsWith('/main') ? 'main' : 'dev', protected: true })
+    }
 
     if (url.startsWith('/repos/mnrendra/rel-demo/tags') && method === 'GET') {
       return sendJson(
@@ -1427,6 +1434,13 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
         { id: 3, name: 'Eggy release Protection', target: 'branch', enforcement: 'active' }
       ])
     }
+    if (
+      (url === '/repos/mnrendra/cli-tool/branches/main' ||
+        url === '/repos/mnrendra/cli-tool/branches/dev') &&
+      method === 'GET'
+    ) {
+      return sendJson(res, 200, { name: url.endsWith('/main') ? 'main' : 'dev', protected: true })
+    }
 
     if (url.startsWith('/repos/mnrendra/cli-tool/tags') && method === 'GET') {
       return sendJson(
@@ -2226,6 +2240,13 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
         { id: 2, name: 'Eggy dev Protection', target: 'branch', enforcement: 'active' },
         { id: 3, name: 'Eggy release Protection', target: 'branch', enforcement: 'active' }
       ])
+    }
+    if (
+      (url === '/repos/mnrendra/prod-app/branches/main' ||
+        url === '/repos/mnrendra/prod-app/branches/dev') &&
+      method === 'GET'
+    ) {
+      return sendJson(res, 200, { name: url.endsWith('/main') ? 'main' : 'dev', protected: true })
     }
 
     if (url.startsWith('/repos/mnrendra/prod-app/tags') && method === 'GET') {
@@ -3693,7 +3714,7 @@ test('eggy release & production fail closed when remote protected branches lack 
     GIT_COMMITTER_NAME: 'Rendra',
     GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh'
   }
-  let rulesetMode: 'empty' | '403' = 'empty'
+  let rulesetMode: 'empty' | '403' | 'misconfigured-name' = 'empty'
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const method = (req.method || 'GET').toUpperCase()
     const url = req.url || '/'
@@ -3707,6 +3728,12 @@ test('eggy release & production fail closed when remote protected branches lack 
         return sendJson(res, 403, {
           message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.'
         })
+      }
+      if (rulesetMode === 'misconfigured-name') {
+        return sendJson(res, 200, [
+          { id: 1, name: 'Eggy main Protection', target: 'branch', enforcement: 'active' },
+          { id: 2, name: 'Eggy dev Protection', target: 'branch', enforcement: 'active' }
+        ])
       }
       return sendJson(res, 200, [])
     }
@@ -3751,6 +3778,21 @@ test('eggy release & production fail closed when remote protected branches lack 
       }
     )
     assert.notEqual(codeUnprotected, 0)
+    assert.match(errLogs.join('\n'), /NOT protected on GitHub/i)
+
+    // Matching ruleset names alone must NOT bypass per-branch effective protection check
+    errLogs.length = 0
+    rulesetMode = 'misconfigured-name'
+    const codeMisconfigured = await runCli(
+      ['release', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'],
+      {
+        cwd: root,
+        env: runEnv,
+        stdout: () => undefined,
+        stderr: (s: string) => errLogs.push(s)
+      }
+    )
+    assert.notEqual(codeMisconfigured, 0)
     assert.match(errLogs.join('\n'), /NOT protected on GitHub/i)
 
     errLogs.length = 0

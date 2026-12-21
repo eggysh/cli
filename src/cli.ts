@@ -4784,6 +4784,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         stdout('')
         stdout("  Run 'eggy deps promote <pr>' or 'eggy deps promote --all' to promote & merge.")
       }
+      if (Array.isArray(result.warnings) && result.warnings.length > 0) {
+        stdout('')
+        for (const warning of result.warnings) {
+          stdout(`  ⚠ ${stripControlChars(warning)}`)
+        }
+      }
       return 0
     }
 

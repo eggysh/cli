@@ -2895,13 +2895,14 @@ export async function runPushWorkflow(
           env: gitNetEnv,
           timeoutMs: gitNetworkTimeoutMs
         })
-      } catch {
+      } catch (pullErr) {
         // Align linearly replayed standing branch when zero local merge commits and zero unpushed patches exist
         const localMerges = exec(
           'git',
           ['rev-list', '--merges', `origin/${postMergeCheckoutBranch}..${postMergeCheckoutBranch}`],
           { cwd: repoRoot, env: gitLocalEnv }
         ).trim()
+        let resetAligned = false
         if (localMerges.length === 0) {
           const cherryOut = exec(
             'git',
@@ -2914,7 +2915,11 @@ export async function runPushWorkflow(
               cwd: repoRoot,
               env: gitLocalEnv
             })
+            resetAligned = true
           }
+        }
+        if (!resetAligned) {
+          throw pullErr
         }
       }
     }

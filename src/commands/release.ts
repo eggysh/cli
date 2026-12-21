@@ -2250,32 +2250,26 @@ async function assertRemoteProtectedBranchesEnforced(options: {
     )
   }
 
-  const activeBranchRulesetNames = new Set<string>()
-  if (rulesetsCheck.ok && Array.isArray(rulesetsCheck.data)) {
-    for (const rs of rulesetsCheck.data) {
-      if (
-        rs &&
-        rs.target === 'branch' &&
-        rs.enforcement === 'active' &&
-        typeof rs.name === 'string' &&
-        rs.name.trim()
-      ) {
-        activeBranchRulesetNames.add(rs.name.trim())
-      }
-    }
+  if (!rulesetsCheck.ok) {
+    throw new CliError(
+      `Could not verify GitHub Branch & Tag Rulesets on '${fullRepo}' before ${actionLabel} (${rulesetsCheck.errorMessage || `HTTP ${rulesetsCheck.status}`}).`
+    )
   }
 
-  const hasActiveRulesetForBranch = (branchName: string): boolean =>
-    activeBranchRulesetNames.has(`Eggy ${branchName} Protection`) ||
-    activeBranchRulesetNames.has(`eggy-${branchName}-governance`)
-
+  // Verify effective branch protection directly for every required branch (`main` and `dev`).
+  // GitHub reports `protected: true` whenever an active Ruleset targets the branch OR classic
+  // branch protection is enabled, preventing a misconfigured ruleset name from bypassing the gate.
   const unprotectedBranches: string[] = []
   for (const requiredBranch of Array.from(new Set([mainBranch, devBranch]))) {
-    if (hasActiveRulesetForBranch(requiredBranch)) continue
     const brRes = await client.request<{ protected?: unknown }>(
       `${repoPath}/branches/${encodeRefPath(requiredBranch)}`
     )
-    if (!brRes.ok || brRes.data?.protected !== true) {
+    if (!brRes.ok && brRes.status !== 404) {
+      throw new CliError(
+        `Could not verify branch protection for '${requiredBranch}' on '${fullRepo}' before ${actionLabel} (${brRes.errorMessage || `HTTP ${brRes.status}`}).`
+      )
+    }
+    if (brRes.status === 404 || brRes.data?.protected !== true) {
       unprotectedBranches.push(requiredBranch)
     }
   }

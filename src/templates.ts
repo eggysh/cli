@@ -2304,6 +2304,7 @@ ${ciPresetBlock}
     hotfixBranch,
     projectType,
     workflowMode: resolvedWorkflowMode,
+    hasDedicatedPackageWorkflow: true,
     hasShadcn: Boolean(validShadcn),
     shadcnPresetCode: validShadcn?.presetCode,
     hasNextJs,
@@ -2359,6 +2360,7 @@ ${ciPresetBlock}
         stack: validStack,
         projectType,
         workflowMode: resolvedWorkflowMode,
+        hasDedicatedPackageWorkflow: true,
         domains: options.domains ?? null
       })
     ],
