@@ -1626,6 +1626,48 @@ const HOSTING_MULTI_LABEL_SUFFIXES = new Set([
   'github.io'
 ])
 
+const COMMON_CCTLD_SECOND_LEVEL_LABELS = new Set([
+  'com',
+  'co',
+  'net',
+  'org',
+  'gov',
+  'gob',
+  'govt',
+  'edu',
+  'ac',
+  'mil',
+  'sch',
+  'web',
+  'biz',
+  'info',
+  'nom',
+  'or',
+  'ne',
+  'go',
+  'ed',
+  'gr',
+  'lg',
+  'ad',
+  're',
+  'pe',
+  'asn',
+  'id',
+  'ltd',
+  'plc',
+  'me',
+  'nhs',
+  'police',
+  'gen',
+  'firm',
+  'ind',
+  'res',
+  'inf',
+  'desa',
+  'ponpes',
+  'school'
+])
+
 export function deriveRegistrableRootDomain(rawHost: string): string {
   let s = String(rawHost ?? '')
     .trim()
@@ -1643,7 +1685,15 @@ export function deriveRegistrableRootDomain(rawHost: string): string {
   const parts = clean.split('.').filter(Boolean)
   if (parts.length <= 2) return parts.join('.')
   const lastTwo = parts.slice(-2).join('.')
-  if (REGISTRABLE_MULTI_LABEL_TLDS.has(lastTwo) || HOSTING_MULTI_LABEL_SUFFIXES.has(lastTwo)) {
+  const tld = parts[parts.length - 1] ?? ''
+  const sld = parts[parts.length - 2] ?? ''
+  const isGenericCcTldSecondLevel =
+    tld.length === 2 && /^[a-z]{2}$/.test(tld) && COMMON_CCTLD_SECOND_LEVEL_LABELS.has(sld)
+  if (
+    REGISTRABLE_MULTI_LABEL_TLDS.has(lastTwo) ||
+    HOSTING_MULTI_LABEL_SUFFIXES.has(lastTwo) ||
+    isGenericCcTldSecondLevel
+  ) {
     return parts.length >= 3 ? parts.slice(-3).join('.') : clean
   }
   return lastTwo
