@@ -506,6 +506,12 @@ test('cli#19 hardening: fail-closed pool ruleset without App ID, non-destructive
   assert.equal(resolveFourStageCustomDomains('example.com.pk')?.staging, 'stg.example.com.pk')
   assert.equal(resolveFourStageCustomDomains('example.co.ae')?.staging, 'stg.example.co.ae')
   assert.equal(resolveFourStageCustomDomains('api.com.ae')?.staging, 'api-stg.com.ae')
+  const { deriveRegistrableRootDomain } = await import('../src/presets/preset-catalogs-and-state.js')
+  assert.equal(deriveRegistrableRootDomain('example.co.rs'), 'example.co.rs')
+  assert.equal(resolveFourStageCustomDomains('example.co.rs')?.staging, 'stg.example.co.rs')
+  assert.equal(deriveRegistrableRootDomain('foo.bar.ck'), 'foo.bar.ck')
+  assert.equal(deriveRegistrableRootDomain('sub.www.ck'), 'www.ck')
+  assert.equal(deriveRegistrableRootDomain('sub.city.kawasaki.jp'), 'city.kawasaki.jp')
 
   // 4. Bare CLI actions-mode scaffolding documents package.yml for npm publishing
   const { writeCommonScaffoldingFiles } = await import('../src/templates.js')
