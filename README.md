@@ -1,6 +1,8 @@
 # Eggy CLI (`@eggysh/cli`)
 
-Zero-runtime-dependency, 100% deterministic **Node 24** CLI (`eggy`) for creating, hardening, adopting, governing, provisioning, and shipping GitHub repositories with strict GitOps automation ([`eggy.sh`](https://eggy.sh) · [`docs.eggy.sh`](https://docs.eggy.sh)).
+Eggy CLI to create, manage, and release projects effortlessly.
+
+*Zero-runtime-dependency, 100% deterministic Node 24 command-line tool (`eggy`) for creating, hardening, adopting, governing, provisioning, and shipping GitHub repositories with strict GitOps automation ([`eggy.sh`](https://eggy.sh) · [`docs.eggy.sh`](https://docs.eggy.sh)).*
 
 ## Requirements
 
