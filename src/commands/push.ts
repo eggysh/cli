@@ -38,6 +38,17 @@ import {
   type PushRepoConfig
 } from './commit.js'
 import { validateBranchNameInput } from './create.js'
+import {
+  encodeTier3SyncMetaComment,
+  extractIssueNumbersFromPrBody,
+  isSystemMainToDevSyncBranch,
+  parseTier3SyncMetaComment,
+  promoteSyncBranchLinearlyOntoDevCli
+} from '../sync-linear.js'
+import {
+  cascadeReplayOpenWorkBranchesOntoBase,
+  syncBranchOntoBaseZeroCommit
+} from './release.js'
 
 export {
   DEFAULT_PUSH_ALLOWED_TYPES,
@@ -748,11 +759,16 @@ export async function runPushWorkflow(
           item.headRepoFullName.toLowerCase() === fullRepo.toLowerCase())
     )
 
+    const isCurrentSystemSync = isSystemMainToDevSyncBranch(currentBranch, repoCfg.mainBranch)
     const prioritySyncPr = parsedPrs.find(
       (item) =>
         (!ownPr || item.number !== ownPr.number) &&
+        !item.draft &&
         (item.headRef === repoCfg.mainBranch || item.headRef.startsWith('chore/sync-'))
     )
+    if (isCurrentSystemSync && !prioritySyncPr) {
+      return
+    }
     if (!prioritySyncPr) {
       if (repoCfg.devQueueLock === 'off') {
         return
@@ -763,7 +779,12 @@ export async function runPushWorkflow(
     }
 
     const nonBotParkedPool = parsedPrs.filter(
-      (item) => !item.isParkedBotDraft || (ownPr && item.number === ownPr.number)
+      (item) =>
+        !(
+          item.draft &&
+          (item.headRef === repoCfg.mainBranch || item.headRef.startsWith('chore/sync-'))
+        ) &&
+        (!item.isParkedBotDraft || (ownPr && item.number === ownPr.number))
     )
     const candidatePool =
       repoCfg.devQueueLock === 'ready-only'
@@ -941,10 +962,30 @@ export async function runPushWorkflow(
   }
 
   // Step 6: Re-verify remote `<targetBaseBranch>` lock, find/auto-create matching Issue, then open Draft PR & assign committer
+  const isSystemSyncBranch = isSystemMainToDevSyncBranch(currentBranch, repoCfg.mainBranch)
   await assertRemoteTargetBranchUnlocked(
     undefined,
     options.draftOnly || options.asyncMode ? 'draft' : 'ready-or-merge'
   )
+
+  const existingPrsRes = await client.request<
+    Array<{
+      number?: unknown
+      node_id?: unknown
+      title?: unknown
+      body?: unknown
+      html_url?: unknown
+      draft?: unknown
+    }>
+  >(
+    `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${currentBranch}`)}&base=${encodeURIComponent(targetBaseBranch)}`
+  )
+  const existingPr =
+    existingPrsRes.ok && Array.isArray(existingPrsRes.data) ? existingPrsRes.data[0] : undefined
+  const preservedSyncMeta = isSystemSyncBranch
+    ? parseTier3SyncMetaComment(existingPr?.body)
+    : null
+
   const issuesRes = await listOpenRepositoryIssues(client, repoPath)
 
   let configuredEggyIssueNumber = 0
@@ -965,7 +1006,44 @@ export async function runPushWorkflow(
   let matchedIssue: CreatedIssue | null = null
   let issueAutoCreated = false
 
-  if (issuesRes.ok) {
+  if (isSystemSyncBranch && existingPr && typeof existingPr.title === 'string' && existingPr.title.trim()) {
+    const existingPrTitle = existingPr.title.trim()
+    const prLinkedNums = extractIssueNumbersFromPrBody(existingPr.body)
+    if (issuesRes.ok && prLinkedNums.length > 0) {
+      const linkedOpen = issuesRes.items.find(
+        (it) => typeof it.number === 'number' && prLinkedNums.includes(it.number)
+      )
+      if (linkedOpen && typeof linkedOpen.number === 'number') {
+        matchedIssue = {
+          number: linkedOpen.number,
+          nodeId: typeof linkedOpen.node_id === 'string' ? linkedOpen.node_id : '',
+          title:
+            typeof linkedOpen.title === 'string' && linkedOpen.title.trim()
+              ? linkedOpen.title.trim()
+              : existingPrTitle,
+          htmlUrl: typeof linkedOpen.html_url === 'string' ? linkedOpen.html_url : ''
+        }
+      }
+    }
+    if (!matchedIssue && issuesRes.ok) {
+      const titleMatch = issuesRes.items.find(
+        (it) =>
+          typeof it.number === 'number' &&
+          typeof it.title === 'string' &&
+          it.title.trim().toLowerCase() === existingPrTitle.toLowerCase()
+      )
+      if (titleMatch && typeof titleMatch.number === 'number') {
+        matchedIssue = {
+          number: titleMatch.number,
+          nodeId: typeof titleMatch.node_id === 'string' ? titleMatch.node_id : '',
+          title: String(titleMatch.title).trim(),
+          htmlUrl: typeof titleMatch.html_url === 'string' ? titleMatch.html_url : ''
+        }
+      }
+    }
+  }
+
+  if (issuesRes.ok && !matchedIssue) {
     const configuredOpenMatch =
       configuredEggyIssueNumber >= 1
         ? issuesRes.items.find(
@@ -1095,9 +1173,16 @@ export async function runPushWorkflow(
     }
   }
 
-  const prTitle = matchedIssue ? matchedIssue.title : firstCommitTitle
+  const prTitle =
+    matchedIssue?.title ||
+    (isSystemSyncBranch && typeof existingPr?.title === 'string' && existingPr.title.trim()
+      ? existingPr.title.trim()
+      : firstCommitTitle)
   const branchCommitsForPr: Array<{ sha: string; subject: string; body: string }> = []
   try {
+    const commitRangeSpec = isSystemSyncBranch
+      ? `origin/${repoCfg.mainBranch}..HEAD`
+      : `origin/${targetBaseBranch}...HEAD`
     const rawLog = exec(
       'git',
       [
@@ -1107,7 +1192,7 @@ export async function runPushWorkflow(
         '--cherry-pick',
         '--right-only',
         '--format=%H%x1f%s%x1f%b%x1e',
-        `origin/${targetBaseBranch}...HEAD`
+        commitRangeSpec
       ],
       { cwd: repoRoot, env: gitLocalEnv }
     )
@@ -1135,27 +1220,17 @@ export async function runPushWorkflow(
     commits: branchCommitsForPr,
     prTitle
   })
-
-  const existingPrsRes = await client.request<
-    Array<{
-      number?: unknown
-      node_id?: unknown
-      title?: unknown
-      body?: unknown
-      html_url?: unknown
-      draft?: unknown
-    }>
-  >(
-    `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${currentBranch}`)}&base=${encodeURIComponent(targetBaseBranch)}`
-  )
+  if (isSystemSyncBranch && preservedSyncMeta) {
+    const encodedMeta = encodeTier3SyncMetaComment(preservedSyncMeta)
+    if (encodedMeta && !prBody.includes('eggy-sync-meta:')) {
+      prBody = `${prBody}\n\n${encodedMeta}`
+    }
+  }
 
   let prNumber = 0
   let prNodeId = ''
   let prHtmlUrl = ''
   let prIsDraft = true
-
-  const existingPr =
-    existingPrsRes.ok && Array.isArray(existingPrsRes.data) ? existingPrsRes.data[0] : undefined
 
   if (existingPr && typeof existingPr.number === 'number') {
     prNumber = existingPr.number
@@ -2403,7 +2478,55 @@ export async function runPushWorkflow(
     }
   }
 
-  // Re-verify remote `<targetBaseBranch>` lock, then Auto-Squash Merge PR into `<targetBaseBranch>` (with 1x auto-sync retry on non-conflicting base drift & graceful Org peer-review handoff!)
+  // Re-verify remote `<targetBaseBranch>` lock, then Auto-Promote Sync PR linearly OR Auto-Squash Merge regular work PR into `<targetBaseBranch>`
+  if (!alreadyMerged && isSystemSyncBranch) {
+    await assertRemoteTargetBranchUnlocked(prNumber, 'ready-or-merge')
+    log(
+      `All checks and reviews passed! Promoting Tier-3 sync branch '${currentBranch}' linearly onto '${targetBaseBranch}' with zero synthetic 'chore: sync' commits...`
+    )
+    const promoted = await promoteSyncBranchLinearlyOntoDevCli({
+      client,
+      repoPath,
+      mainBranch: repoCfg.mainBranch,
+      devBranch: targetBaseBranch,
+      prNumber,
+      prBody,
+      headRef: currentBranch,
+      headSha,
+      pollIntervalMs: Math.min(pollIntervalMs, 500),
+      log
+    })
+    if (promoted.status === 'promoted' || promoted.status === 'delegated-sync-dev') {
+      mergedSha = promoted.devSha ?? headSha
+      alreadyMerged = true
+      if (promoted.status === 'promoted' && mergedSha) {
+        await cascadeReplayOpenWorkBranchesOntoBase({
+          client,
+          repoPath,
+          repositoryFullName: fullRepo,
+          devBranch: targetBaseBranch,
+          newDevSha: mergedSha,
+          protectedMainBranch: repoCfg.mainBranch
+        }).catch(() => [])
+        if (repoCfg.dependabotMode === 'branch-pool' && repoCfg.dependabotPoolBranch) {
+          await syncBranchOntoBaseZeroCommit({
+            client,
+            repoPath,
+            baseBranch: targetBaseBranch,
+            baseSha: mergedSha,
+            targetBranch: repoCfg.dependabotPoolBranch,
+            protectedMainBranch: repoCfg.mainBranch,
+            allowScopedRulesetWindow: true
+          }).catch(() => undefined)
+        }
+      }
+    } else {
+      throw new CliError(
+        `Failed to linearly promote Tier-3 sync PR #${prNumber} ('${currentBranch}') into '${targetBaseBranch}': ${promoted.reason || promoted.status} — ${prHtmlUrl}.`
+      )
+    }
+  }
+
   for (let mergeAttempt = 0; !alreadyMerged && mergeAttempt < 2; mergeAttempt += 1) {
     await assertRemoteTargetBranchUnlocked(prNumber, 'ready-or-merge')
     log(
@@ -3019,7 +3142,7 @@ export async function runPushWorkflow(
             { cwd: repoRoot, env: gitLocalEnv }
           )
           const hasUnpushed = cherryOut.split(/\r?\n/).some((line) => line.trim().startsWith('+'))
-          if (!hasUnpushed) {
+          if (!hasUnpushed || isSystemSyncBranch) {
             exec('git', ['reset', '--hard', `origin/${postMergeCheckoutBranch}`], {
               cwd: repoRoot,
               env: gitLocalEnv

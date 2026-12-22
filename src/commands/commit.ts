@@ -36,6 +36,10 @@ import {
   parseRepoTarget,
   validateBranchNameInput
 } from './create.js'
+import {
+  isSystemMainToDevSyncBranch,
+  sanitizeReplayedCommitBody
+} from '../sync-linear.js'
 
 const CONFLICT_MARKER_RE = /^(?:<{7}(?:\s|$)|={7}\s*$|>{7}(?:\s|$))/m
 const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024 // 50 MiB hard guard before git commit
@@ -1378,14 +1382,18 @@ export function assertNoLocalConflictsOrInProgressGitOp(options: {
   stageLabel: string
   commandName?: 'eggy commit' | 'eggy push'
   allowCleanMergeHead?: boolean
+  allowCleanCherryPickHead?: boolean
   localChangesAlreadyCommitted?: boolean
 }): void {
   const commandName = options.commandName ?? 'eggy push'
   const activeOp = detectInProgressGitOperation(options)
   const allowCleanMerge = Boolean(options.allowCleanMergeHead && activeOp === 'merge')
+  const allowCleanCherryPick = Boolean(
+    options.allowCleanCherryPickHead && activeOp === 'cherry-pick'
+  )
   const conflicts = detectLocalConflicts({
     ...options,
-    ignoreIndexUnmergedIfMarkersClean: allowCleanMerge
+    ignoreIndexUnmergedIfMarkersClean: allowCleanMerge || allowCleanCherryPick
   })
   const safeCommitNote = options.localChangesAlreadyCommitted
     ? [
@@ -1405,7 +1413,7 @@ export function assertNoLocalConflictsOrInProgressGitOp(options: {
     )
   }
 
-  if (activeOp && !allowCleanMerge) {
+  if (activeOp && !allowCleanMerge && !allowCleanCherryPick) {
     const resumeTip =
       activeOp === 'merge'
         ? `Conclude it first (e.g. 'eggy commit' or 'git add -A && git commit --no-edit'), then run '${commandName}' again.`
@@ -3429,7 +3437,9 @@ export async function runCommitWorkflow(
     )
   }
 
-  const branchSpec = currentBranch.startsWith('chore/sync-')
+  const isSystemSyncBranch = isSystemMainToDevSyncBranch(currentBranch, repoCfg.mainBranch)
+  const effectiveEnforceBranchPrefix = isSystemSyncBranch ? false : enforceBranchPrefixOnExplicitTitle
+  const branchSpec = isSystemSyncBranch
     ? { baseType: 'chore', breaking: false }
     : validateWorkBranchForPush(currentBranch, repoCfg.allowedTypes)
 
@@ -3525,7 +3535,7 @@ export async function runCommitWorkflow(
       {
         defaultScope: earlyDefaultScope,
         defaultBreaking: Boolean(options.breaking) || branchSpec.breaking,
-        enforceBranchPrefixMatch: enforceBranchPrefixOnExplicitTitle
+        enforceBranchPrefixMatch: effectiveEnforceBranchPrefix
       }
     )
   }
@@ -3562,7 +3572,8 @@ export async function runCommitWorkflow(
       devBranch: targetBaseBranch,
       stageLabel: 'dry-run preflight',
       commandName,
-      allowCleanMergeHead: concludeActiveMergeIfClean
+      allowCleanMergeHead: concludeActiveMergeIfClean,
+      allowCleanCherryPickHead: isSystemSyncBranch
     })
     const candidatePaths = listUncommittedCandidatePaths({
       repoRoot,
@@ -3726,10 +3737,13 @@ export async function runCommitWorkflow(
     devBranch: targetBaseBranch,
     stageLabel: 'pre-sync workspace check',
     commandName,
-    allowCleanMergeHead: concludeActiveMergeIfClean
+    allowCleanMergeHead: concludeActiveMergeIfClean,
+    allowCleanCherryPickHead: isSystemSyncBranch
   })
 
-  // Step 2: Sync base branch — prioritizing remote `origin/<targetBaseBranch>` first, with graceful local fallback when offline
+  // Step 2: Sync base branch — prioritizing remote `origin/<syncUpstreamBranch>` first, with graceful local fallback when offline
+  // On `chore/sync-<main>-*` Tier-3 branches, upstream ancestry is strictly `mainBranch` (never reverse-sync `old_dev` back in!).
+  const syncUpstreamBranch = isSystemSyncBranch ? repoCfg.mainBranch : targetBaseBranch
   let baseSyncRef = ''
   let baseSyncSource: 'remote' | 'local-fallback' | 'local' | 'skipped' = 'skipped'
   let baseSynced = false
@@ -3748,7 +3762,7 @@ export async function runCommitWorkflow(
 
   if (!options.noSync) {
     if (hasOriginRemote) {
-      log(`Fetching latest refs from 'origin' and checking 'origin/${targetBaseBranch}'...`)
+      log(`Fetching latest refs from 'origin' and checking 'origin/${syncUpstreamBranch}'...`)
       let fetchedRemoteOk = false
       try {
         exec('git', [...credArgs, 'fetch', '--prune', 'origin'], {
@@ -3766,39 +3780,39 @@ export async function runCommitWorkflow(
         )
       }
 
-      const hasRemoteBaseRef = refExistsLocally(`refs/remotes/origin/${targetBaseBranch}`)
-      const hasLocalBaseRef = refExistsLocally(`refs/heads/${targetBaseBranch}`)
+      const hasRemoteBaseRef = refExistsLocally(`refs/remotes/origin/${syncUpstreamBranch}`)
+      const hasLocalBaseRef = refExistsLocally(`refs/heads/${syncUpstreamBranch}`)
 
       if (fetchedRemoteOk) {
         if (!hasRemoteBaseRef) {
           if (requireRemoteBaseSync) {
             throw new CliError(
-              `Base branch 'origin/${targetBaseBranch}' does not exist on remote 'origin'. Ensure '${targetBaseBranch}' is pushed before running '${commandName}'.`
+              `Base branch 'origin/${syncUpstreamBranch}' does not exist on remote 'origin'. Ensure '${syncUpstreamBranch}' is pushed before running '${commandName}'.`
             )
           }
           if (hasLocalBaseRef) {
-            baseSyncRef = targetBaseBranch
+            baseSyncRef = syncUpstreamBranch
             baseSyncSource = 'local-fallback'
           }
         } else {
-          baseSyncRef = `origin/${targetBaseBranch}`
+          baseSyncRef = `origin/${syncUpstreamBranch}`
           baseSyncSource = 'remote'
         }
       } else if (hasRemoteBaseRef) {
-        baseSyncRef = `origin/${targetBaseBranch}`
+        baseSyncRef = `origin/${syncUpstreamBranch}`
         baseSyncSource = 'local-fallback'
       } else if (hasLocalBaseRef) {
-        baseSyncRef = targetBaseBranch
+        baseSyncRef = syncUpstreamBranch
         baseSyncSource = 'local-fallback'
       }
-    } else if (refExistsLocally(`refs/heads/${targetBaseBranch}`)) {
-      baseSyncRef = targetBaseBranch
+    } else if (refExistsLocally(`refs/heads/${syncUpstreamBranch}`)) {
+      baseSyncRef = syncUpstreamBranch
       baseSyncSource = 'local'
     }
-  } else if (refExistsLocally(`refs/remotes/origin/${targetBaseBranch}`)) {
-    baseSyncRef = `origin/${targetBaseBranch}`
-  } else if (refExistsLocally(`refs/heads/${targetBaseBranch}`)) {
-    baseSyncRef = targetBaseBranch
+  } else if (refExistsLocally(`refs/remotes/origin/${syncUpstreamBranch}`)) {
+    baseSyncRef = `origin/${syncUpstreamBranch}`
+  } else if (refExistsLocally(`refs/heads/${syncUpstreamBranch}`)) {
+    baseSyncRef = syncUpstreamBranch
   }
 
   const countCommitsBehindBase = (): number => {
@@ -3951,7 +3965,12 @@ export async function runCommitWorkflow(
       scopedPaths: scopedCommitPaths
     })
 
-    if (modeLabel !== 'empty' && stagedEntries.length === 0 && activeMergeBeforeCommit !== 'merge') {
+    if (
+      modeLabel !== 'empty' &&
+      stagedEntries.length === 0 &&
+      activeMergeBeforeCommit !== 'merge' &&
+      !(isSystemSyncBranch && activeMergeBeforeCommit === 'cherry-pick')
+    ) {
       return
     }
 
@@ -3991,41 +4010,71 @@ export async function runCommitWorkflow(
       }
     }
 
-    if (options.ai) {
-      log('Generating Conventional Commit title & description via AI...')
+    if (isSystemSyncBranch && activeMergeBeforeCommit === 'cherry-pick' && !validatedExplicitTitle) {
+      try {
+        const mergeMsgPath = exec('git', ['rev-parse', '--git-path', 'MERGE_MSG'], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        }).trim()
+        const resolvedMsgPath = isAbsolute(mergeMsgPath) ? mergeMsgPath : join(repoRoot, mergeMsgPath)
+        if (existsSync(resolvedMsgPath)) {
+          const rawMergeMsg = readFileSync(resolvedMsgPath, 'utf8')
+            .split(/\r?\n/)
+            .filter((line) => !line.startsWith('#'))
+            .join('\n')
+            .trim()
+          if (rawMergeMsg) {
+            const sanitizedCherry = sanitizeReplayedCommitBody(rawMergeMsg)
+            const [cpSubject = '', ...cpRest] = sanitizedCherry.split('\n')
+            if (cpSubject.trim()) {
+              resolvedCommitTitle = cpSubject.trim()
+              resolvedCommitDescription = cpRest.join('\n').trim()
+              canonicalTaskTitle = resolvedCommitTitle
+            }
+          }
+        }
+      } catch {
+        // Fall through to standard title resolution below
+      }
     }
-    const msgPlan = await resolveAutoCommitTitleAndDescription({
-      currentBranch,
-      branchBaseType: branchSpec.baseType,
-      branchBreaking: branchSpec.breaking,
-      configuredEggyTitle,
-      configuredEggyScope,
-      explicitTitle: validatedExplicitTitle,
-      explicitDescription: options.description,
-      explicitScope: options.scope,
-      noScope: options.noScope,
-      explicitBreaking: options.breaking,
-      forgivePlainExplicitTitle: true,
-      existingBranchCommitSubjects,
-      ai: options.ai,
-      entries: stagedEntries,
-      diffSnippet,
-      allowedTypes: repoCfg.allowedTypes,
-      enforceBranchPrefixOnExplicitTitle,
-      requireExplicitTaskTitleBranchMatch: options.requireExplicitTaskTitleBranchMatch,
-      preserveCanonicalTaskScope: commandName === 'eggy push',
-      env,
-      fetchImpl: options.fetchImpl,
-      warnings
-    })
 
-    resolvedCommitTitle = msgPlan.commitTitle
-    resolvedCommitDescription = msgPlan.commitDescription
-    assertNoBreakingChangeOnStagingTarget(resolvedCommitTitle, resolvedCommitDescription)
-    canonicalTaskTitle = msgPlan.canonicalTaskTitle
-    taskScope = msgPlan.taskScope
-    effectiveScope = msgPlan.effectiveScope
-    scopeOmittedAsUnrelated = msgPlan.scopeOmittedAsUnrelated
+    if (!resolvedCommitTitle) {
+      if (options.ai) {
+        log('Generating Conventional Commit title & description via AI...')
+      }
+      const msgPlan = await resolveAutoCommitTitleAndDescription({
+        currentBranch,
+        branchBaseType: branchSpec.baseType,
+        branchBreaking: branchSpec.breaking,
+        configuredEggyTitle,
+        configuredEggyScope,
+        explicitTitle: validatedExplicitTitle,
+        explicitDescription: options.description,
+        explicitScope: options.scope,
+        noScope: options.noScope,
+        explicitBreaking: options.breaking,
+        forgivePlainExplicitTitle: true,
+        existingBranchCommitSubjects,
+        ai: options.ai,
+        entries: stagedEntries,
+        diffSnippet,
+        allowedTypes: repoCfg.allowedTypes,
+        enforceBranchPrefixOnExplicitTitle: effectiveEnforceBranchPrefix,
+        requireExplicitTaskTitleBranchMatch: options.requireExplicitTaskTitleBranchMatch,
+        preserveCanonicalTaskScope: commandName === 'eggy push',
+        env,
+        fetchImpl: options.fetchImpl,
+        warnings
+      })
+
+      resolvedCommitTitle = msgPlan.commitTitle
+      resolvedCommitDescription = msgPlan.commitDescription
+      assertNoBreakingChangeOnStagingTarget(resolvedCommitTitle, resolvedCommitDescription)
+      canonicalTaskTitle = msgPlan.canonicalTaskTitle
+      taskScope = msgPlan.taskScope
+      effectiveScope = msgPlan.effectiveScope
+      scopeOmittedAsUnrelated = msgPlan.scopeOmittedAsUnrelated
+    }
 
     if (modeLabel === 'staged') {
       log(
@@ -4115,7 +4164,8 @@ export async function runCommitWorkflow(
     }
   } else if (
     porcelainBeforeCommit.length > 0 ||
-    (concludeActiveMergeIfClean && activeMergeBeforeCommit === 'merge')
+    (concludeActiveMergeIfClean && activeMergeBeforeCommit === 'merge') ||
+    (isSystemSyncBranch && activeMergeBeforeCommit === 'cherry-pick')
   ) {
     await executeStagedCommit('all')
   } else if (options.allowEmpty) {
@@ -4275,7 +4325,7 @@ export async function runCommitWorkflow(
         [
           'merge-base',
           '--is-ancestor',
-          `refs/remotes/origin/${targetBaseBranch}`,
+          `refs/remotes/origin/${syncUpstreamBranch}`,
           `refs/remotes/origin/${currentBranch}`
         ],
         { cwd: repoRoot, env: gitLocalEnv }
@@ -4548,7 +4598,7 @@ export async function runCommitWorkflow(
   const remainingBehindBase = countCommitsBehindBase()
   if (requireRemoteBaseSync && remainingBehindBase > 0) {
     throw new CliError(
-      `Refusing to push '${currentBranch}': branch is still behind 'origin/${targetBaseBranch}' by ${remainingBehindBase} commit(s).`
+      `Refusing to push '${currentBranch}': branch is still behind 'origin/${syncUpstreamBranch}' by ${remainingBehindBase} commit(s).`
     )
   }
 
@@ -4568,6 +4618,19 @@ export async function runCommitWorkflow(
     }
   } else {
     aheadOfBase = commitCreated ? 1 : 0
+  }
+  if (isSystemSyncBranch && aheadOfBase === 0) {
+    try {
+      const originDevSha = exec('git', ['rev-parse', `refs/remotes/origin/${targetBaseBranch}`], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      }).trim()
+      if (originDevSha && finalSha && originDevSha !== finalSha) {
+        aheadOfBase = 1
+      }
+    } catch {
+      // Leave aheadOfBase unchanged if origin/<dev> is unavailable
+    }
   }
 
   if (!commitCreated && !baseSynced && !allowZeroChangesIfAheadOfBase && aheadOfBase === 0) {

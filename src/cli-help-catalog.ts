@@ -1039,6 +1039,7 @@ Options:
   --carry                Auto-stash and re-apply uncommitted changes (default: true)
   --no-carry             Keep uncommitted changes stashed without re-applying
   --clean                Also prune never-pushed local branches with 0 unmerged changes
+  --resolve              Check out active Tier-3 chore/sync-<main>-* branch and linearly cherry-pick remaining dev commits (--empty=drop)
   --prune-remote         Prune stale merged/orphan remote branches on origin (default: true when online)
   --no-prune-remote      Skip remote garbage-branch pruning on origin
   --dry-run              Preview local branch & uncommitted stash plan without fetching or mutating refs
@@ -1048,6 +1049,7 @@ Options:
 Examples:
   eggy sync
   eggy sync --clean
+  eggy sync --resolve
   eggy sync --no-carry
   eggy sync --no-prune-remote
   eggy sync --dry-run
