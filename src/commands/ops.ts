@@ -963,6 +963,12 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     env: localGitEnv
   })
 
+  if (detectedRepoMeta.publishPackage && detectedRepoMeta.npmRegistry !== 'github') {
+    warnings.push(
+      "Package publishing detected: run 'eggy npm trust' once to enable 100% hands-free npmjs.com OIDC publishing forever (zero manual browser /access setup)."
+    )
+  }
+
   return {
     repository: fullRepo,
     ecosystem,

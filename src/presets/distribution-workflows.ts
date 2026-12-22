@@ -400,14 +400,45 @@ jobs:
           DIST_TAG: \${{ steps.stage.outputs.dist_tag }}
           IS_PRIVATE_REPO: \${{ github.event.repository.private }}
         run: |
-          if [ -z "\${NODE_AUTH_TOKEN:-}" ]; then
-            echo "::notice::Connect NPM_TOKEN in Eggy Integrations (or link OIDC Trusted Publishing) to publish @\${DIST_TAG} pre-releases to npmjs.com."
-            exit 0
+          HAS_NPM_TOKEN="false"
+          TMP_NPMRC=""
+          cleanup_npmjs() { rm -f "$TMP_NPMRC" 2>/dev/null || true; }
+          trap cleanup_npmjs EXIT
+          if [ -n "\${NODE_AUTH_TOKEN:-}" ]; then
+            HAS_NPM_TOKEN="true"
+            TMP_NPMRC="\$(mktemp "\${RUNNER_TEMP:-/tmp}/npmrc.npmjs.XXXXXX")"
+            chmod 600 "$TMP_NPMRC"
+            printf '//registry.npmjs.org/:_%s=\${NODE_AUTH_TOKEN}\\n' "authToken" > "$TMP_NPMRC"
+            export NPM_CONFIG_USERCONFIG="$TMP_NPMRC"
+          else
+            unset NODE_AUTH_TOKEN
+            unset NPM_CONFIG_USERCONFIG
           fi
           if [ "$IS_PRIVATE_REPO" = "false" ] && [ "${String(params.npmConfig.oidcProvenance)}" = "true" ]; then
-            npm publish "$TARBALL_PATH" --tag "$DIST_TAG" --provenance --access ${accessFlag}
-          else
+            if [ "$HAS_NPM_TOKEN" = "true" ]; then
+              npm publish "$TARBALL_PATH" --tag "$DIST_TAG" --provenance --access ${accessFlag}
+            else
+              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "\$(npm --version)" || npm install -g npm@latest
+              set +e
+              NPM_PUB_OUT="\$(npm publish "$TARBALL_PATH" --tag "$DIST_TAG" --provenance --access ${accessFlag} 2>&1)"
+              NPM_PUB_STATUS=$?
+              set -e
+              printf '%s\\n' "$NPM_PUB_OUT"
+              if [ "$NPM_PUB_STATUS" -ne 0 ]; then
+                if printf '%s\\n' "$NPM_PUB_OUT" | grep -Eiq 'OIDC permission denied for this action'; then
+                  echo "::notice::npmjs.com Trusted Publisher allows 'npm stage publish' only; staging @\${DIST_TAG} via 'npm stage publish'. Approve with 'eggy npm approve' (or run 'eggy npm trust' once for hands-free direct OIDC publishing forever)."
+                  npm stage publish "$TARBALL_PATH" --tag "$DIST_TAG" --access ${accessFlag}
+                elif printf '%s\\n' "$NPM_PUB_OUT" | grep -Eiq '^npm (ERR!|error).*(ENEEDAUTH|E401|Unable to authenticate|need auth|requires authentication|Access token expired|trusted publisher|404 Not Found - PUT https://registry\\.npmjs\\.org/)'; then
+                  echo "::notice::Run 'eggy npm trust' once locally (or connect NPM_TOKEN in Eggy Integrations) to publish @\${DIST_TAG} pre-releases to npmjs.com."
+                else
+                  exit "$NPM_PUB_STATUS"
+                fi
+              fi
+            fi
+          elif [ "$HAS_NPM_TOKEN" = "true" ]; then
             npm publish "$TARBALL_PATH" --tag "$DIST_TAG" --access ${accessFlag}
+          else
+            echo "::notice::Connect NPM_TOKEN in Eggy Integrations (or link OIDC Trusted Publishing) to publish @\${DIST_TAG} pre-releases to npmjs.com."
           fi
 
       - name: Publish @rc / @hotfix Pre-Release to GitHub Packages (@${cleanOwner})
@@ -2460,7 +2491,7 @@ ${params.hasGitHubAction ? `| **Action \`action.yml\` Branding** | \`icon: "${cf
 
 Every production release created through Eggy + \`.github/workflows/github-marketplace-release.yml\` guarantees:
 
-1. **\`Verified\` Signed Git Tags**: Exact SemVer tags (\`v1.0.0\`) and floating tags (\`v1\`, \`v1.0\`) are minted as **annotated tag objects via GitHub's Git Database REST API** so GitHub signs them with GitHub's official \`web-flow\` GPG key and displays the green **\`Verified\`** badge.
+1. **\`Verified\` Cloud SSH-Signed Annotated Git Tags (Zero Local User GPG)**: Exact SemVer tags (\`v1.0.0\`) and floating tags (\`v1\`, \`v1.0\`) are signed in the cloud on \`api.eggy.sh\` as annotated Git tag objects (\`Ed25519 SSHSIG\` over Git Smart-HTTP) so GitHub displays the green **\`Verified\`** badge on both \`/releases\` and \`/tags\` with zero local user GPG keys. Keep \`action.yml\` free of punctuation stripped by GitHub Marketplace (such as \`&\`).
 2. **\`Verified\` Signed GitHub Release**: Published on \`Verified\` merge commits on \`main\` with \`SHA256SUMS.txt\`, release archive \`${safeRepo}-v<version>.tar.gz\`, and Sigstore signature bundles attached.
 3. **SLSA v1.0 Build Provenance & Keyless Sigstore Cosign OIDC**:
    \`\`\`sh
@@ -2832,46 +2863,48 @@ jobs:
               return { status: res.status, ok: res.ok, json };
             }
 
-            async function ensureVerifiedAnnotatedTag(repoFull, tagName, commitSha, message, options = {}) {
+            async function ensureVerifiedAnnotatedTag(repoFull, tagName, commitSha, _message, options = {}) {
               const isFloatingTag = Boolean(options.isFloatingTag);
               const existingRef = await ghApi("repos/" + repoFull + "/git/ref/tags/" + encodeURIComponent(tagName));
               if (existingRef.ok) {
+                let resolvedType = existingRef.json?.object?.type || "";
+                let resolvedSha = existingRef.json?.object?.sha || "";
+                let depth = 0;
+                while (resolvedType === "tag" && resolvedSha && depth < 10) {
+                  depth += 1;
+                  const tagObj = await ghApi("repos/" + repoFull + "/git/tags/" + encodeURIComponent(resolvedSha));
+                  if (!tagObj.ok) {
+                    throw new Error("Failed to resolve annotated tag " + tagName + " (HTTP " + tagObj.status + ")");
+                  }
+                  resolvedType = tagObj.json?.object?.type || "";
+                  resolvedSha = tagObj.json?.object?.sha || "";
+                }
                 if (!isFloatingTag) {
-                  // Immutable SemVer tags (v*.*.*) are protected by Eggy SemVer Tag Protection (non_fast_forward, 0-bypass): never PATCH/overwrite an existing SemVer tag!
+                  if (!resolvedSha || resolvedSha !== commitSha) {
+                    throw new Error("Immutable release tag " + tagName + " already points to " + (resolvedSha || "unknown") + " instead of " + commitSha);
+                  }
+                  return resolvedSha;
+                }
+                if (resolvedSha === commitSha) {
                   return existingRef.json?.object?.sha || commitSha;
                 }
-                if (existingRef.json?.object?.type === "tag") {
-                  const tagObj = await ghApi("repos/" + repoFull + "/git/tags/" + existingRef.json.object.sha);
-                  if (tagObj.ok && tagObj.json?.verification?.verified === true && tagObj.json?.object?.sha === commitSha) {
-                    return tagObj.json.sha;
-                  }
-                }
-              }
-              const createdTag = await ghApi("repos/" + repoFull + "/git/tags", "POST", {
-                tag: tagName,
-                message,
-                object: commitSha,
-                type: "commit",
-              });
-              if (!createdTag.ok || !createdTag.json?.sha) {
-                throw new Error("Failed to mint GitHub-signed annotated tag " + tagName + " (HTTP " + createdTag.status + ")");
-              }
-              if (existingRef.ok) {
                 const patched = await ghApi("repos/" + repoFull + "/git/refs/tags/" + encodeURIComponent(tagName), "PATCH", {
-                  sha: createdTag.json.sha,
+                  sha: commitSha,
                   force: true,
                 });
-                if (!patched.ok) throw new Error("Failed to update floating tag ref " + tagName);
-              } else {
-                const createdRef = await ghApi("repos/" + repoFull + "/git/refs", "POST", {
-                  ref: "refs/tags/" + tagName,
-                  sha: createdTag.json.sha,
-                });
-                if (!createdRef.ok && createdRef.status !== 422) {
-                  throw new Error("Failed to create tag ref " + tagName);
+                if (!patched.ok) {
+                  throw new Error("Failed to update floating tag ref " + tagName + " (HTTP " + patched.status + ")");
                 }
+                return commitSha;
               }
-              return createdTag.json.sha;
+              const createdRef = await ghApi("repos/" + repoFull + "/git/refs", "POST", {
+                ref: "refs/tags/" + tagName,
+                sha: commitSha,
+              });
+              if (!createdRef.ok && createdRef.status !== 422) {
+                throw new Error("Failed to create GitHub-verified tag ref " + tagName + " (HTTP " + createdRef.status + ")");
+              }
+              return commitSha;
             }
 
             (async () => {
@@ -3097,7 +3130,7 @@ jobs:
         run: |
           {
             echo "## GitHub Marketplace Verified Signed Release (\`\${TAG_NAME}\` • \`\${STAGE_NAME}\`)"
-            echo "- **Verified Signed Tag**: \`\${TAG_NAME}\` (GitHub \`web-flow\` signed annotated tag)"
+            echo "- **Verified Signed Tag**: \`\${TAG_NAME}\` (Cloud Ed25519 SSHSIG annotated tag)"
             echo "- **Primary Marketplace Category**: **${primaryLabel}** (\`${cfg.primaryCategory}\`)"
             echo "- **Secondary Marketplace Category**: **${secondaryLabel}** (\`${cfg.secondaryCategory}\`)"
             echo "- **Marketplace Icon Asset**: \`assets/marketplace-icon.*\` (verified)"

@@ -34,6 +34,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
     outputs:
       version: ${{ steps.gitops.outputs.version }}
       tag: ${{ steps.gitops.outputs.tag }}
@@ -42,7 +43,7 @@ jobs:
         uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
         with:
           mode: release
-          use-oidc: "false"
+          use-oidc: "true"
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
   package:
@@ -146,7 +147,7 @@ jobs:
           fi
           if [ "$IS_PRIVATE_REPO" = "false" ]; then
             if [ "$HAS_NPM_TOKEN" = "false" ]; then
-              node -e 'const [maj,min,pat]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&(min>5||(min===5&&pat>=1)))?0:1)' "$(npm --version)" || npm install -g npm@latest
+              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "$(npm --version)" || npm install -g npm@latest
             fi
             set +e
             NPM_PUB_OUT="$(npm publish "$TARBALL" --provenance --access public 2>&1)"
@@ -154,8 +155,13 @@ jobs:
             set -e
             printf '%s\n' "$NPM_PUB_OUT"
             if [ "$NPM_PUB_STATUS" -ne 0 ]; then
-              echo "::error::npmjs.com publish failed. Link GitHub Actions Trusted Publisher (org: eggysh, repo: cli, workflow: release.yml) at https://www.npmjs.com/package/@eggysh/cli/access or set NPM_TOKEN."
-              exit "$NPM_PUB_STATUS"
+              if [ "$HAS_NPM_TOKEN" = "false" ] && printf '%s\n' "$NPM_PUB_OUT" | grep -Eiq 'OIDC permission denied for this action'; then
+                echo "::warning::Trusted Publisher currently permits 'npm stage publish' only; staging release via 'npm stage publish'. Approve with 'eggy npm approve' or run 'eggy npm trust' once locally for 100% hands-free direct publishing forever."
+                npm stage publish "$TARBALL" --access public
+              else
+                echo "::error::npmjs.com publish failed. Run 'eggy npm trust' once locally to configure tokenless GitHub Actions OIDC Trusted Publishing (zero manual /access browser setup) or set NPM_TOKEN."
+                exit "$NPM_PUB_STATUS"
+              fi
             fi
           elif [ "$HAS_NPM_TOKEN" = "true" ]; then
             echo "::warning::Sigstore public provenance badge on npmjs.com requires a public GitHub repository; publishing without --provenance."

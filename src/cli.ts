@@ -216,6 +216,12 @@ import {
   runSyncWorkflow
 } from './commands/ops.js'
 import { runDepsWorkflow, type DepsSubaction } from './commands/deps.js'
+import {
+  runNpmApproveWorkflow,
+  runNpmStatusWorkflow,
+  runNpmTrustWorkflow,
+  type InteractiveExecRunner
+} from './commands/npm.js'
 import { parseConventionalCommitHeader, runCommitWorkflow } from './commands/commit.js'
 import { loadRepoEggyPushConfig, runPushWorkflow } from './commands/push.js'
 import {
@@ -303,6 +309,7 @@ export interface CliIo {
   allowNestedGit?: boolean
   sshDir?: string
   exec?: ExecRunner
+  interactiveExec?: InteractiveExecRunner
   prompter?: Prompter
   isInteractiveTty?: boolean
   readGhCliToken?: (hostname: string) => string | null
@@ -392,6 +399,13 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           if (!['start', 'stop', 'status', 'list', 'workspaces', 'register', 'unregister', 'run'].includes(sub)) {
             throw new CliError(
               `Unknown 'eggy daemon' action '${stripControlChars(pos[1]!).slice(0, 80)}'. Supported actions: start, stop, status, list, register, unregister, run.`
+            )
+          }
+        } else if (primaryCanonical === 'npm') {
+          const sub = stripControlChars(pos[1]!).trim().toLowerCase()
+          if (!['trust', 'setup', 'status', 'approve'].includes(sub)) {
+            throw new CliError(
+              `Unknown 'eggy npm' action '${stripControlChars(pos[1]!).slice(0, 80)}'. Supported actions: trust, status, approve.`
             )
           }
         } else if (
@@ -4665,6 +4679,171 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         `Next Release : ${stripControlChars(result.nextCalculatedTag)} (latest: ${stripControlChars(result.latestTag || 'none')}, bump: ${stripControlChars(result.bumpType)}, ${result.commitsSinceLatestTag} commit(s))`
       )
       stdout(`Next Step    : ${stripControlChars(result.nextRecommendedCommand)}`)
+      return 0
+    }
+
+    if (argv[0] === 'npm' || argv[0] === 'npmjs') {
+      const rest = argv.slice(1)
+      if (rest.includes('-h') || rest.includes('--help')) {
+        stdout(getTopicHelp('npm'))
+        return 0
+      }
+      let parsed: ReturnType<typeof parseArgs>
+      try {
+        parsed = parseArgs({
+          args: rest,
+          allowPositionals: true,
+          strict: true,
+          options: {
+            package: { type: 'string' },
+            repo: { type: 'string' },
+            file: { type: 'string' },
+            environment: { type: 'string' },
+            env: { type: 'string' },
+            registry: { type: 'string' },
+            'staged-only': { type: 'boolean' },
+            'no-bootstrap': { type: 'boolean' },
+            'dry-run': { type: 'boolean' },
+            json: { type: 'boolean' },
+            help: { type: 'boolean', short: 'h' }
+          }
+        })
+      } catch (err) {
+        throw new CliError(err instanceof Error ? err.message : String(err))
+      }
+
+      const pos0 = (parsed.positionals[0] || 'trust').trim().toLowerCase()
+      const subaction = pos0 === 'setup' ? 'trust' : pos0
+      if (!['trust', 'status', 'approve'].includes(subaction)) {
+        throw new CliError(
+          `Unknown 'eggy npm' subcommand '${stripControlChars(parsed.positionals[0] || '')}'. Expected: trust, status, or approve.`
+        )
+      }
+
+      const envName =
+        (parsed.values.environment as string | undefined) ??
+        (parsed.values.env as string | undefined)
+
+      if (subaction === 'status') {
+        const result = await runNpmStatusWorkflow({
+          cwd: io?.cwd,
+          packageName: parsed.values.package as string | undefined,
+          registry: parsed.values.registry as string | undefined,
+          env,
+          exec: io?.exec,
+          fetchImpl: io?.fetchImpl
+        })
+        if (parsed.values.json) {
+          stdout(JSON.stringify(result, null, 2))
+          return 0
+        }
+        stdout(`📦 npmjs.com OIDC Status — ${stripControlChars(result.packageName)}`)
+        stdout(`  Local Version    : ${result.localVersion ?? 'unknown'}`)
+        stdout(
+          `  Registry Latest  : ${result.packageExistsOnRegistry ? (result.latestPublishedVersion ?? 'published') : 'not published yet (404)'}`
+        )
+        stdout(
+          `  Local npm CLI    : ${result.npmVersion ?? 'missing'}${result.npmTrustSupported ? ' (npm trust supported)' : ' (upgrade to >= 11.15.0)'}`
+        )
+        stdout(`  npm Account      : ${result.npmUser ? `@${stripControlChars(result.npmUser)}` : 'not logged in (run npm login)'}`)
+        stdout(
+          `  OIDC Direct Pub  : ${result.directPublishEnabled ? '✅ enabled (100% hands-free forever)' : '⚠ not enabled yet — run: eggy npm trust'}`
+        )
+        if (result.trustConfigs.length > 0) {
+          for (const cfg of result.trustConfigs) {
+            stdout(
+              `  Trusted Policy   : ${cfg.type} ${cfg.repository ?? '?'} / ${cfg.file ?? '?'}${cfg.environment ? ` [env: ${cfg.environment}]` : ''} (${cfg.permissions.join(', ') || 'none'})`
+            )
+          }
+        }
+        if (result.stagedEntries.length > 0) {
+          stdout(`  Pending Staged   : ${result.stagedEntries.length} release(s) — run 'eggy npm approve'`)
+        }
+        return 0
+      }
+
+      if (subaction === 'approve') {
+        const result = await runNpmApproveWorkflow({
+          cwd: io?.cwd,
+          packageName: parsed.values.package as string | undefined,
+          stageId: parsed.positionals[1],
+          registry: parsed.values.registry as string | undefined,
+          dryRun: Boolean(parsed.values['dry-run']),
+          env,
+          exec: io?.exec,
+          interactiveExec: io?.interactiveExec,
+          log: parsed.values.json ? () => {} : (msg) => stderr(`→ ${msg}`)
+        })
+        if (parsed.values.json) {
+          stdout(JSON.stringify(result, null, 2))
+          return 0
+        }
+        if (result.status === 'none-pending') {
+          stdout(`✅ No pending staged npm releases found for ${stripControlChars(result.packageName)}.`)
+        } else if (result.status === 'dry-run') {
+          stdout(
+            `🔍 npm Approve Dry-Run — would approve ${result.approvedStageIds.length} staged release(s): ${result.approvedStageIds.join(', ')}`
+          )
+        } else {
+          stdout(
+            `✅ Approved ${result.approvedStageIds.length} staged npm release(s) for ${stripControlChars(result.packageName)}: ${result.approvedStageIds.join(', ')}`
+          )
+        }
+        return 0
+      }
+
+      const result = await runNpmTrustWorkflow({
+        cwd: io?.cwd,
+        packageName: parsed.values.package as string | undefined,
+        repo: parsed.values.repo as string | undefined,
+        workflowFile: parsed.values.file as string | undefined,
+        environment: envName,
+        registry: parsed.values.registry as string | undefined,
+        stagedOnly: Boolean(parsed.values['staged-only']),
+        bootstrap: !parsed.values['no-bootstrap'],
+        dryRun: Boolean(parsed.values['dry-run']),
+        isInteractiveTty: io?.isInteractiveTty,
+        env,
+        exec: io?.exec,
+        interactiveExec: io?.interactiveExec,
+        fetchImpl: io?.fetchImpl,
+        log: parsed.values.json ? () => {} : (msg) => stderr(`→ ${msg}`)
+      })
+      if (parsed.values.json) {
+        stdout(JSON.stringify(result, null, 2))
+        return 0
+      }
+      if (result.status === 'dry-run') {
+        stdout(
+          `🔍 npm OIDC Trust Dry-Run — ${stripControlChars(result.packageName)} <-> ${stripControlChars(result.repository)} (${stripControlChars(result.workflowFile)})`
+        )
+        if (result.bootstrappedInitialPublish) {
+          stdout('  Bootstrap Publish: would run 1-time initial `npm publish --access public` (package is currently 404)')
+        }
+        if (result.revokedTrustIds.length > 0) {
+          stdout(`  Revoke Stale IDs : ${result.revokedTrustIds.join(', ')}`)
+        }
+        stdout(`  Command          : npm ${result.plannedTrustArgs.join(' ')}`)
+        return 0
+      }
+      if (result.status === 'already-trusted') {
+        stdout(
+          `✅ ${stripControlChars(result.packageName)} is already configured for tokenless GitHub Actions OIDC publishing (${stripControlChars(result.repository)} / ${stripControlChars(result.workflowFile)}).`
+        )
+        return 0
+      }
+      stdout(
+        `✅ Linked ${stripControlChars(result.packageName)} <-> ${stripControlChars(result.repository)} (${stripControlChars(result.workflowFile)}) for ${result.allowPublish ? '100% hands-free direct OIDC publishing forever' : 'staged OIDC publishing'}!`
+      )
+      if (result.bootstrappedInitialPublish) {
+        stdout('  Bootstrap        : Published initial baseline tarball so npmjs.com could attach OIDC trust.')
+      }
+      if (result.revokedTrustIds.length > 0) {
+        stdout(`  Upgraded Policy  : Replaced previous trust config (${result.revokedTrustIds.join(', ')}).`)
+      }
+      stdout(
+        '  Next Releases    : Every `eggy production` release will publish automatically with the green Sigstore Provenance badge (zero NPM_TOKEN, zero manual /access clicks).'
+      )
       return 0
     }
 

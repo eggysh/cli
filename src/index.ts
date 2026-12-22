@@ -703,4 +703,27 @@ export {
   type DepsWorkflowOptions,
   type DepsWorkflowResult
 } from './commands/deps.js'
+export {
+  DEFAULT_NPM_REGISTRY,
+  MIN_NPM_TRUST_VERSION,
+  defaultInteractiveExecRunner,
+  detectNpmPublishWorkflowFile,
+  isNpmTrustSupportedVersion,
+  normalizeNpmRegistryUrl,
+  parseNpmStageListJson,
+  parseNpmTrustListJson,
+  runNpmApproveWorkflow,
+  runNpmStatusWorkflow,
+  runNpmTrustWorkflow,
+  validateWorkflowFilename,
+  type InteractiveExecRunner,
+  type NpmApproveWorkflowOptions,
+  type NpmApproveWorkflowResult,
+  type NpmStageEntry,
+  type NpmStatusWorkflowOptions,
+  type NpmStatusWorkflowResult,
+  type NpmTrustRelationship,
+  type NpmTrustWorkflowOptions,
+  type NpmTrustWorkflowResult
+} from './commands/npm.js'
 export { readPackageVersion, runCli, type CliIo } from './cli.js'

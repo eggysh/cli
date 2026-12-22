@@ -192,6 +192,7 @@ import {
   type LicenseKind
 } from '../templates.js'
 import { runCoolifyWorkflow } from './coolify.js'
+import { runNpmTrustWorkflow } from './npm.js'
 import { isVerifiedCodeRabbitBotUser } from './push.js'
 import { runVercelWorkflow } from './vercel.js'
 
@@ -4298,6 +4299,40 @@ export async function runFullCreateWorkflow(
                 })
                 .catch(() => undefined)
               completedStages.push('published-baseline-v0.0.1')
+
+              // 9b. For public npmjs.com packages on real github.com, automatically configure 1-time tokenless OIDC Trusted Publishing
+              // so future releases publish 100% hands-free forever with zero manual browser `/access` visits!
+              const npmRegistryTarget = resolvedDistribution?.npm?.registryTarget ?? 'npmjs-and-github'
+              const publishesToNpmjs =
+                (projectType === 'npm-library' ||
+                  projectType === 'cli' ||
+                  Boolean(mergedCustomLayers.publishPackage)) &&
+                npmRegistryTarget !== 'github-packages'
+              if (publishesToNpmjs && visibility === 'public' && isRealGitHubCom && !options.exec) {
+                try {
+                  const npmTrustRes = await runNpmTrustWorkflow({
+                    cwd: localPath,
+                    repo: `${canonicalOwner}/${repoName}`,
+                    isInteractiveTty: Boolean(
+                      !options.yes &&
+                        (options.isInteractiveTty ?? (process.stdin.isTTY && process.stdout.isTTY))
+                    ),
+                    env,
+                    log
+                  })
+                  if (
+                    npmTrustRes.status === 'configured' ||
+                    npmTrustRes.status === 'upgraded' ||
+                    npmTrustRes.status === 'already-trusted'
+                  ) {
+                    completedStages.push('npm-oidc-trusted-publisher')
+                  }
+                } catch {
+                  warnings.push(
+                    "Run 'eggy npm trust' once inside this repo to link 100% hands-free npmjs.com OIDC publishing forever (no manual browser /access setup needed)."
+                  )
+                }
+              }
             }
           }
         }
