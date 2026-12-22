@@ -67,9 +67,9 @@ Validates repository naming (1\-100 chars across Git, GitHub, and OS directory r
 .IP 3. 4
 Creates an empty GitHub repository (\fBauto_init: false\fR), immediately hardens repository security settings and tag rulesets, then commits \fBREADME.md\fR via GitHub's Contents API (\fBchore: init commit\fR, \fBVerified\fR).
 .IP 4. 4
-Creates \fBdev\fR from \fBmain\fR (or custom e.g. \fBmaster\fR) and applies Branch Rulesets enforcing mandatory signed commits (\fBrequired_signatures\fR), \fBmerge-commit-only\fR on \fBmain\fR, and \fBsquash-only\fR + linear history on \fBdev\fR/\fBhotfix\fR/\fBrelease\fR.
+Creates \fBdev\fR from \fBmain\fR (or custom e.g. \fBmaster\fR) and applies Branch Rulesets enforcing mandatory signed commits (\fBrequired_signatures\fR), \fBmerge-commit-only\fR on \fBmain\fR, and \fBsquash-only\fR + linear history on \fBdev\fR/\fBhotfix/v*\fR/\fBrelease/v*\fR.
 .IP 5. 4
-Auto-installs or attaches the Eggy GitHub App (\fBeggy\fR by default), CodeRabbit (\fBcoderabbitai\fR, Free plan), Codecov (\fBcodecov\fR, Free plan), and optional Mergify (\fBmergify\fR) onto the newly secured repository via GitHub's Installations API (or opens/prints a pre-filled installation link if first-time browser approval is needed).
+Auto-installs or attaches the Eggy GitHub App (\fBeggysh\fR by default), CodeRabbit (\fBcoderabbitai\fR, Free plan), Codecov (\fBcodecov\fR, Free plan), and optional Mergify (\fBmergify\fR) onto the newly secured repository via GitHub's Installations API (or opens/prints a pre-filled installation link if first-time browser approval is needed).
 .IP 6. 4
 Creates Issue \fBfeat: init feat\fR, links branch \fBfeat/init-feat\fR from \fBdev\fR, initializes local Git, runs \fBgit fetch \-\-all \-\-prune\fR, checks out \fBdev\fR then \fBfeat/init-feat\fR, activates \fB.githooks/pre-commit\fR, and populates \fB.gitignore\fR, \fBLICENSE\fR (\fBMIT\fR default), \fB.coderabbit.yaml\fR, \fBcodecov.yml\fR, \fB.editorconfig\fR, \fB.gitattributes\fR, \fB.github/*\fR, and Eggy GitOps scaffolding files.
 .SH COMMANDS
@@ -81,7 +81,7 @@ Run the interactive (or flag-driven) end-to-end repository creation, hardening, 
 Clone an Eggy-governed repository created via Web Dashboard (\fB/create\fR) or \fBeggy create\fR, automatically track \fBdev\fR, check out active feature branch \fBfeat/init-feat\fR, enable trusted \fB.githooks/*\fR, and bootstrap a \fB0600\fR \fB.env\fR file ready for immediate coding.
 .TP
 .B task \fR[\fIcommit-convention\fR] [\fI"<task-title>"\fR] [\fB\-\-scope\fR \fI<scope-name>\fR] [\fB\-\-desc\fR \fI<description|file|@file>\fR] [\fB\-\-breaking\fR|\fB\-b\fR] [\fB\-\-hotfix\fR|\fB\-\-release\fR [\fIvX.Y.Z\fR]] [\fB\-\-carry\fR|\fB\-\-pop\-stash\fR]
-Run interactively with \fBeggy task\fR (prompting to pick \fBfeat\fR, \fBfix\fR, \fBfix \-\-hotfix\fR, \fBfix \-\-release\fR, \fBchore\fR, etc.) or non-interactively with \fBeggy task <type> "<task-title>"\fR. Checks for local conflicts, auto-stashes dirty changes, checks out \fBdev\fR (or \fBhotfix\fR / active \fBrelease/v*\fR when \fBeggy task fix\fR is invoked with \fB\-\-hotfix\fR or \fB\-\-release\fR), creates (or idempotently reuses) and self-assigns GitHub Issue \fB<type>(<scope>): <task-title>\fR (or \fB<type>(<scope>)!: <task-title>\fR with \fB\-\-breaking\fR; reading \fB\-\-desc\fR inline or from a symlink/secret-guarded external file), creates strictly linked branch \fB<type>/<scope>/<task-slug>\fR (always \fBfix/...\fR on \fB\-\-hotfix\fR and \fB\-\-release\fR), runs \fBgit fetch \-\-all \-\-prune\fR and \fBgit pull \-\-all \-\-prune\fR, prunes remote-deleted local branches, checks out the created branch, and optionally pops auto-stashed WIP changes onto it when \fB\-\-carry\fR is passed.
+Run interactively with \fBeggy task\fR (prompting to pick \fBfeat\fR, \fBfix\fR, \fBfix \-\-hotfix\fR, \fBfix \-\-release\fR, \fBchore\fR, etc.) or non-interactively with \fBeggy task <type> "<task-title>"\fR (or shorthand \fBeggy task "<type>[(scope)][!]: <task-title>"\fR). \fBrelease/v*\fR and \fBhotfix/v*\fR strictly accept non-breaking \fBfix/*\fR branches only, while all non-\fBfix\fR tasks automatically route onto \fBdev\fR. Checks for local conflicts, auto-stashes dirty changes, creates (or idempotently reuses) and self-assigns GitHub Issue \fB<type>(<scope>): <task-title>\fR, creates-or-checkouts strictly linked branch \fB<type>/[<scope>/]<task-slug>\fR, prunes ephemeral/merged local branches so only standing \fBmain\fR and \fBdev\fR plus the active task remain locally, and optionally pops auto-stashed WIP changes onto it when \fB\-\-carry\fR is active.
 .TP
 .B commit \fR[\fIoptions\fR]
 Sync \fBorigin/dev\fR (or local base branch when offline), run fast uncommitted syntax/governance verifiers (\fB\-\-check\fR), stage and scan files against secret/BiDi/symlink leaks, and commit locally with an Eggy Conventional Commit header (\fB<type>[(<scope>)]: <summary>\fR, inheriting task scope when relevant or omitting unrelated scope) plus an auto-generated code-change description without pushing.
@@ -93,10 +93,13 @@ Run \fBeggy commit\fR first, push, open/update a Draft PR linked to a matching I
 Calculate the next monotonic SemVer 2.0 tag from commits ahead of \fBmain\fR (\fB\-\-breaking\fR/\fB!\fR \-> Major, \fBfeat:\fR \-> Minor, any other commit including \fBfix:\fR/\fBchore:\fR/\fBdocs:\fR \-> Patch), display a complete release preview, require re-typing \fB<owner>/<repo> v<version>\fR (or one-line \fB\-\-confirm <owner>/<repo>@v<version>\fR), create Issue \fBrelease: v<version>\fR, create temporary branch \fBrelease/v<version>\fR from \fBdev\fR (deploying Staging \fBstg\fR), open a Draft PR targeting \fBmain\fR, and gate Codecov/CI & CodeRabbit ready for \fBeggy production\fR (or merge immediately with \fB\-\-merge\fR).
 .TP
 .B production \fR[\fIoptions\fR]
-Promote an active staged \fBrelease/v<version>\fR PR (or \fBhotfix\fR) into \fBmain\fR strictly via Signed Merge Commit, automatically delete ephemeral \fBrelease/v<version>\fR / \fBhotfix\fR, verify Signed Annotated Tag + Signed GitHub Release + SLSA package workflow, optionally wait for deployment (\fB\-\-wait\-deploy\fR) and verify live anti-SSRF HTTPS health (\fB\-\-health\-check\fR), and sync 100% of \fBmain\fR commit hashes back into \fBdev\fR.
+Promote an active staged \fBrelease/v<version>\fR PR (or \fBhotfix/v<version>\fR) into \fBmain\fR strictly via Signed Merge Commit, automatically delete ephemeral \fBrelease/v<version>\fR / \fBhotfix/v<version>\fR, verify Cloud-Signed Annotated Tag + Signed GitHub Release + SLSA package workflow, optionally wait for deployment (\fB\-\-wait\-deploy\fR) and verify live anti-SSRF HTTPS health (\fB\-\-health\-check\fR), and sync 100% of \fBmain\fR commit hashes back into \fBdev\fR.
 .TP
 .B hotfix \fI<slug>\fR [\fIoptions\fR]
-Create or fast-forward remote \fBhotfix\fR from \fBmain\fR, find/create Issue \fBfix: <summary>\fR, create & check out linked branch \fBfix/<slug>\fR, and configure \fBeggy push\fR to squash-merge into \fBhotfix\fR (producing a GitHub-signed \fBVerified\fR commit even when local commits are unsigned).
+Create or fast-forward remote \fBhotfix/v*\fR from \fBmain\fR, find/create Issue \fBfix: <summary>\fR, create & check out linked branch \fBfix/<slug>\fR, and configure \fBeggy push\fR to squash-merge into \fBhotfix/v*\fR (producing a GitHub-signed \fBVerified\fR commit even when local commits are unsigned).
+.TP
+.B npm \fI<trust|status|approve>\fR [\fIoptions\fR]
+Configure 1-time tokenless \fBnpmjs.com\fR OIDC Trusted Publishing with Sigstore Provenance (zero \fBNPM_TOKEN\fR, zero manual browser \fB/access\fR steps), inspect trust status, or approve staged package publishes.
 .TP
 .B vercel \fR[\fIoptions\fR]
 Link or create a non-self-hosted Vercel project, verify & wire Serverless PostgreSQL (Supabase Management API / Neon API v2 / MongoDB Atlas), Official NestJS Devtools/Observe/Mau, Upstash, Resend, Sentry+OTel, Better Stack, Turnstile, Cloudflare R2 & DNS, encrypt & sync Vercel env vars + GitHub Actions secrets, and auto-open the live HTTPS deployment URL.
@@ -154,7 +157,7 @@ Ruleset governance preset (defaults to the authenticated/target GitHub account t
 Optional GitHub App bot reviewer name (e.g. \fBcoderabbit\fR).
 .TP
 .B \-\-eggy \fI<slug|none>\fR
-Eggy GitHub App slug to auto-install/attach after securing the repository (default: \fBeggy\fR; pass \fBnone\fR to skip).
+Eggy GitHub App slug to auto-install/attach after securing the repository (default: \fBeggysh\fR; pass \fBnone\fR to skip).
 .TP
 .B \-\-reviewer \fI<coderabbit|none>\fR, \fB\-\-reviewer\-plan \fI<free|pro>\fR, \fB\-\-[no\-]reviewer\-drafts\fR
 Configure automated CodeRabbit PR reviews and \fB.coderabbit.yaml\fR scaffolding (defaults: \fBprovider=coderabbit\fR, \fBplan=free\fR, \fBdrafts=false\fR).
@@ -279,7 +282,7 @@ Fetch and prune remotes/tags, fast-forward local \fBmain\fR and \fBdev\fR, prune
 List, initialize (\fBchore/dependabot\fR), retarget (\fBmain\fR \(-> \fBdev\fR), rebase, and promote trusted dependency bot PRs (\fBdependabot[bot]\fR) onto \fBdev\fR (alias: \fBeggy dependabot\fR).
 .TP
 .B eggy rollback \fR[\fIvX.Y.Z\fR]
-Prepare an immutable, signed monotonic patch revert branch (\fBfix/rollback\-<tag>\fR) and linked Issue without force-pushing or deleting tags.
+Prepare an immutable, signed monotonic patch revert branch (\fBfix/rollback\-to\-<tag>\fR) and linked Issue without force-pushing or deleting tags.
 .TP
 .B eggy login\fR, \fBeggy whoami\fR, \fBeggy logout \fR[\fB\-\-offline\fR]
 Authenticate your workstation with Eggy SaaS Cloud (\fBhttps://eggy.sh\fR) via OAuth Device Authorization Flow (\fB0600\fR symlink-guarded credentials storage and online session revocation).

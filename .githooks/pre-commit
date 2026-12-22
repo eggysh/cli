@@ -3,20 +3,38 @@
 set -eu
 
 branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
+case "$branch" in
+  release|release/*)
+    echo "eggy: direct commits to '$branch' are blocked. '$branch' strictly accepts non-breaking 'fix/*' bug-fix tasks only ('eggy task fix \"<title>\" --release'); for any non-fix task, run 'eggy task <type> \"<title>\"' to create an Issue and branch from 'dev'." >&2
+    exit 1
+    ;;
+  hotfix|hotfix/*)
+    echo "eggy: direct commits to '$branch' are blocked. '$branch' strictly accepts non-breaking 'fix/*' bug-fix tasks only ('eggy task fix \"<title>\" --hotfix'); for any non-fix task, run 'eggy task <type> \"<title>\"' to create an Issue and branch from 'dev'." >&2
+    exit 1
+    ;;
+esac
 for protected in main dev hotfix release; do
   case "$branch" in
-    "$protected"|"$protected"/v*)
-      echo "eggy: direct commits to '$branch' are blocked. Work on a micro branch (<type>/<slug>) and open a Pull Request." >&2
+    "$protected"|"$protected"/*)
+      echo "eggy: direct commits to '$branch' are blocked. Run 'eggy task <type> \"<title>\"' to create a linked GitHub Issue and work branch from 'dev'." >&2
       exit 1
       ;;
   esac
 done
-case "$branch" in
-  release/*)
-    echo "eggy: direct commits to '$branch' are blocked. Run 'eggy task fix \"<title>\" --release' to create a 'fix/...' branch targeting '$branch'." >&2
-    exit 1
-    ;;
-esac
+if [ -n "$branch" ]; then
+  eggy_base=$(git config --get "branch.$branch.eggyBase" 2>/dev/null || echo "")
+  case "$eggy_base" in
+    release|release/*|hotfix|hotfix/*)
+      case "$branch" in
+        fix/?*) ;;
+        *)
+          echo "eggy: branch '$branch' targets '$eggy_base', which strictly accepts non-breaking 'fix/*' branches only. Run 'eggy task <type> \"<title>\" --carry' to create a linked Issue and branch from 'dev'." >&2
+          exit 1
+          ;;
+      esac
+      ;;
+  esac
+fi
 
 added_lines=$(git -c core.quotePath=false diff --cached --no-ext-diff --no-color -U0 --diff-filter=ACMRT | awk '/^@@ /{h=1;next} /^diff --git /{h=0} h && /^\+/{print substr($0,2)}' || true)
 

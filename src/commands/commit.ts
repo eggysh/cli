@@ -3232,6 +3232,7 @@ export async function runCommitWorkflow(
 
   const repoCfg = loadRepoEggyPushConfig(repoRoot, options.devBranch)
   const releaseStem = repoCfg.releaseBranch || 'release'
+  const hotfixStem = repoCfg.hotfixBranch || 'hotfix'
   const protectedBranches = new Set(
     [repoCfg.mainBranch, repoCfg.devBranch, repoCfg.hotfixBranch ?? '', releaseStem].filter(Boolean)
   )
@@ -3250,14 +3251,17 @@ export async function runCommitWorkflow(
       `Refusing to run '${commandName}' directly on protected branch '${currentBranch}'. Switch to a feature/fix branch ('<type>/<slug>') first.${rescueHint}`
     )
   }
-  if (currentBranch.startsWith(`${releaseStem}/`)) {
+  if (currentBranch.startsWith('release/') || currentBranch.startsWith(`${releaseStem}/`)) {
     throw new CliError(
-      `Refusing to run '${commandName}' directly on release branch '${currentBranch}'. Run 'eggy release' to ship '${currentBranch}' into '${repoCfg.mainBranch}', or run 'eggy task fix "<title>" --release' to create a 'fix/...' branch targeting '${currentBranch}'.`
+      `Refusing to run '${commandName}' directly on release branch '${currentBranch}'. Run 'eggy release' / 'eggy production' to ship '${currentBranch}' into '${repoCfg.mainBranch}', run 'eggy task fix "<title>" --release' for a staging bug fix, or run 'eggy task <type> "<summary>" --carry' to create an Issue and branch non-fix work from '${repoCfg.devBranch}'.`
     )
   }
-  if (repoCfg.hotfixBranch && currentBranch.startsWith(`${repoCfg.hotfixBranch}/`)) {
+  if (
+    currentBranch.startsWith('hotfix/') ||
+    (repoCfg.hotfixBranch && currentBranch.startsWith(`${repoCfg.hotfixBranch}/`))
+  ) {
     throw new CliError(
-      `Refusing to run '${commandName}' directly on hotfix branch '${currentBranch}'. Run 'eggy production --hotfix' to ship '${currentBranch}' into '${repoCfg.mainBranch}', or run 'eggy task fix "<title>" --hotfix' to create a 'fix/...' branch targeting '${currentBranch}'.`
+      `Refusing to run '${commandName}' directly on hotfix branch '${currentBranch}'. Run 'eggy production --hotfix' to ship '${currentBranch}' into '${repoCfg.mainBranch}', run 'eggy task fix "<title>" --hotfix' for a hotfix bug fix, or run 'eggy task <type> "<summary>" --carry' to create an Issue and branch non-fix work from '${repoCfg.devBranch}'.`
     )
   }
 
@@ -3325,27 +3329,66 @@ export async function runCommitWorkflow(
     )
   }
 
-  const isHotfixOrReleaseStagingTarget =
-    Boolean(
-      repoCfg.hotfixBranch &&
-        (targetBaseBranch === repoCfg.hotfixBranch ||
-          targetBaseBranch.startsWith(`${repoCfg.hotfixBranch}/v`))
-    ) || /^release\/v\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$/.test(targetBaseBranch)
+  const escapedReleaseStem = releaseStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const escapedHotfixStem = hotfixStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const semverBranchSuffixSource =
+    'v(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-(alpha|beta|rc)\\.(0|[1-9]\\d*))?'
+  const validVersionedReleaseTargetRe = new RegExp(
+    `^(?:release|${escapedReleaseStem})/${semverBranchSuffixSource}$`
+  )
+  const validVersionedHotfixTargetRe = new RegExp(
+    `^(?:hotfix|${escapedHotfixStem})/${semverBranchSuffixSource}$`
+  )
+  const isReleaseFamilyTarget =
+    targetBaseBranch === 'release' ||
+    targetBaseBranch.startsWith('release/') ||
+    targetBaseBranch === releaseStem ||
+    targetBaseBranch.startsWith(`${releaseStem}/`)
+  const isHotfixFamilyTarget =
+    targetBaseBranch === 'hotfix' ||
+    targetBaseBranch.startsWith('hotfix/') ||
+    targetBaseBranch === hotfixStem ||
+    targetBaseBranch.startsWith(`${hotfixStem}/`)
+  const isHotfixOrReleaseStagingTarget = isReleaseFamilyTarget || isHotfixFamilyTarget
+
+  if (isHotfixFamilyTarget && !repoCfg.hotfixBranch) {
+    throw new CliError(
+      `Hotfix branch is disabled ('hotfixBranch: null' in .github/eggy.json); cannot target '${targetBaseBranch}'.`
+    )
+  }
+  if (isReleaseFamilyTarget && !validVersionedReleaseTargetRe.test(targetBaseBranch)) {
+    throw new CliError(
+      `Invalid release staging target branch '${targetBaseBranch}'. Release staging branches must use strict 'v<major>.<minor>.<patch>' SemVer naming (e.g. '${releaseStem}/v0.2.0').`
+    )
+  }
+  if (isHotfixFamilyTarget && !validVersionedHotfixTargetRe.test(targetBaseBranch)) {
+    throw new CliError(
+      `Invalid hotfix target branch '${targetBaseBranch}'. Hotfix branches must use strict 'v<major>.<minor>.<patch>' SemVer naming (e.g. '${hotfixStem}/v0.2.1').`
+    )
+  }
 
   if (isHotfixOrReleaseStagingTarget) {
     const isFixWorkBranch =
       currentBranch.startsWith('fix/') && currentBranch.length > 'fix/'.length
     if (!isFixWorkBranch) {
-      const fixCmdHint = targetBaseBranch.startsWith('release/')
+      const fixCmdHint = isReleaseFamilyTarget
         ? 'eggy task fix "<title>" --release'
         : 'eggy task fix "<title>" --hotfix'
+      const nonFixTypeCandidate = (() => {
+        const slashIdx = currentBranch.indexOf('/')
+        const rawPrefix =
+          slashIdx > 0
+            ? currentBranch.slice(0, slashIdx).replace(/-breaking$/, '')
+            : 'feat'
+        return repoCfg.allowedTypes.includes(rawPrefix) ? rawPrefix : 'feat'
+      })()
       throw new CliError(
-        `Pull Requests targeting '${targetBaseBranch}' must originate from a 'fix/...' branch without breaking changes (got '${currentBranch}'). Run '${fixCmdHint}' to create a valid fix branch.`
+        `Pull Requests targeting '${targetBaseBranch}' must originate from a 'fix/...' branch without breaking changes (got '${currentBranch}'). Run '${fixCmdHint}' for a bug fix, or run 'eggy task ${nonFixTypeCandidate} "<summary>" --carry' to create an Issue and branch from '${repoCfg.devBranch}'.`
       )
     }
     if (options.breaking) {
       throw new CliError(
-        `Breaking changes are not allowed on '${currentBranch}' targeting staging branch '${targetBaseBranch}'. Remove '--breaking' (release/hotfix fixes must stay backward compatible), or ship the breaking change through '${repoCfg.devBranch}'.`
+        `Breaking changes are not allowed on '${currentBranch}' targeting staging branch '${targetBaseBranch}'. Remove '--breaking' (release/hotfix fixes must stay backward compatible), or run 'eggy task fix "<summary>" --breaking --carry' to ship the breaking change through '${repoCfg.devBranch}'.`
       )
     }
   }
@@ -3354,14 +3397,25 @@ export async function runCommitWorkflow(
     commitDescription: string | undefined
   ): void => {
     if (!isHotfixOrReleaseStagingTarget) return
-    const headerBreaking = commitTitle
-      ? Boolean(parseConventionalCommitHeader(commitTitle)?.breaking)
-      : false
+    const parsedHeader = commitTitle ? parseConventionalCommitHeader(commitTitle) : null
+    const headerBreaking = Boolean(parsedHeader?.breaking)
     const footerBreaking = commitDescription ? /^BREAKING[ -]CHANGE:/m.test(commitDescription) : false
     if (headerBreaking || footerBreaking) {
       throw new CliError(
         `Breaking changes are not allowed on '${currentBranch}' targeting staging branch '${targetBaseBranch}' (resolved message '${commitTitle ?? ''}' is breaking). Remove the '!' / 'BREAKING CHANGE:' marker, or ship the breaking change through '${repoCfg.devBranch}'.`
       )
+    }
+    if (commitTitle !== undefined && commitTitle.trim()) {
+      if (!parsedHeader || parsedHeader.type !== 'fix') {
+        const redirectType =
+          parsedHeader?.type && repoCfg.allowedTypes.includes(parsedHeader.type)
+            ? parsedHeader.type
+            : 'feat'
+        const redirectSummary = parsedHeader?.summary || '<summary>'
+        throw new CliError(
+          `Non-fix commit '${commitTitle}' (type '${parsedHeader?.type ?? 'unknown'}') is not allowed on '${currentBranch}' targeting '${targetBaseBranch}' — '${targetBaseBranch}' strictly accepts non-breaking 'fix' commits only. Run 'eggy task ${redirectType} "${redirectSummary}" --carry' to create an Issue and branch from '${repoCfg.devBranch}'.`
+        )
+      }
     }
   }
 

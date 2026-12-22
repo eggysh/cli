@@ -497,6 +497,7 @@ Options:
       --hotfix                 ('eggy task fix' only) Create 'fix/*' branch from <hotfix-branch> instead of <dev-branch>
       --release [vX.Y.Z]       ('eggy task fix' only) Create 'fix/*' branch from active 'release/v*' branch instead of <dev-branch>
       --release-branch <name>  ('eggy task fix' only) Explicit 'release/v<semver>' branch target
+      --cherry-pick <shas>     [NOT RECOMMENDED] ('eggy task fix --release|--hotfix' only) Backport specific non-breaking 'fix' commit SHA(s) via governed 'fix/*' PR
       --carry                  Automatically re-apply stashed local changes onto the newly checked-out branch ('git stash pop')
       --pop-stash              Alias for --carry
   -d, --desc <text|file|@file> Optional Issue description text or path to an external Markdown/text file
@@ -540,7 +541,8 @@ Options:
   -y, --yes                    Auto-confirm calculated SemVer release version (CI/non-interactive parity)
       --domain <fqdn>          Optional custom root domain for Staging/Production URL display
       --hotfix                 Prepare release from <hotfix-branch> -> <main-branch> instead of <dev-branch>
-      --sync-dev               Sync newer <dev-branch> commits into an active staged 'release/v*' branch
+      --resume                 Advance an already-staged frozen 'release/v*' PR through CI/CodeRabbit without pulling newer <dev-branch> commits
+      --sync-dev               [NOT RECOMMENDED] Sync newer non-breaking 'fix' commits from <dev-branch> into active 'release/v*' (breaks release freeze; forbidden on --hotfix; re-runs CI & CodeRabbit)
       --sync-main              Merge <main-branch> server-side into candidate branch when behind <main-branch>
       --allow-failing-source   Allow cutting a release branch even if <dev-branch> HEAD has a failing CI check
       --merge                  Immediately Merge Commit into <main-branch> after checks & review pass
