@@ -1546,7 +1546,7 @@ Thank you for contributing to **${repoName}**! Please follow our [Code of Conduc
 ${contributingDesignSection}
 ## GitOps Workflow (Mandatory)
 
-This repository enforces automated GitFlow governance via ${mode === 'app' ? 'the Eggy GitHub App' : '[`mnrendra/eggy-gitops`](https://github.com/mnrendra/eggy-gitops)'}.
+This repository enforces automated GitFlow governance via ${mode === 'app' ? 'the Eggy GitHub App' : '[`eggysh/gitops`](https://github.com/eggysh/gitops)'}.
 
 Before committing locally, enable the repository pre-commit guard (blocks direct commits on protected branches and staged secrets):
 
@@ -1557,12 +1557,12 @@ git config core.hooksPath .githooks
 Steps:
 
 1. **Open an Issue** ([.github/ISSUE_TEMPLATE.md](./.github/ISSUE_TEMPLATE.md)):
-   - Work task: \`<type>: <summary>\` (e.g., \`feat: init feat\`, \`fix: handle edge case\`, \`chore: update docs\`) — automatically provisions \`<type>/<slug>\` from \`${devBranch}\`.
-   - Release task: \`release: v<major>.<minor>.<patch>\` (strictly higher than the latest existing release).
+   - Work task: \`<type>: <summary>\` (e.g., \`feat: init feat\`, \`fix: handle edge case\`, \`chore: update docs\`) — automatically provisions \`<type>/<slug>\` from \`${devBranch}\` via \`eggy task\`.
+   - Release task: \`release: v<major>.<minor>.<patch>\` (strictly higher than the latest existing release, cut onto \`release/v<version>\` via \`eggy release\`).
 2. **Open a Pull Request** ([.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md)):
-   - **1 PR = 1 Issue** with an identical title (\`issues:\` and \`commits:\` are populated automatically, and merging closes the linked Issue).
-   - **Work branch → \`${devBranch}\`**: Squash & Merge.
-   - **\`${devBranch}\` → \`${mainBranch}\`**: Open a Release PR titled \`release: v<version>\` with concise release notes (include \`BREAKING CHANGE:\` when bumping major version), then comment \`/release\` once CI passes.
+   - **1 Issue = 1 Branch = 1 PR** with an identical title (individual commits inside a work branch may use distinct Conventional Commit messages via \`eggy commit\`; \`issues:\` and \`commits:\` are populated automatically, and merging closes the linked Issue and deletes the branch).
+   - **Work branch → \`${devBranch}\`**: Squash & Merge (\`eggy push\`).
+   - **\`${devBranch}\` → \`release/v<version>\` → \`${mainBranch}\`**: Stage on \`release/v<version>\` via \`eggy release\` with concise release notes (include \`BREAKING CHANGE:\` when bumping major version), then promote via \`eggy production\` (or \`/production\` / \`/release\`) once CI passes.
 
 ## Maintainer
 
@@ -1680,13 +1680,13 @@ MANDATORY ISSUE RULES:
 `
 
   const prTemplate = `<!--
-MANDATORY PULL REQUEST RULES (enforced & auto-filled by eggy-gitops):
+MANDATORY PULL REQUEST RULES (enforced & auto-filled by eggysh/gitops):
 1. Branch Topology:
-   - Target \`${mainBranch}\`: ONLY accepts PRs from \`${devBranch}\`, \`hotfix\`, or \`release\` (Create a Merge Commit).
-   - Target \`hotfix\`: ONLY accepts PRs from \`fix/*\` branches.
-   - Target \`${devBranch}\`: ONLY accepts PRs from \`<type>/*\` branches (Squash & Merge), \`${mainBranch}\` back-merges, and trusted bots.
-2. 1 Pull Request = 1 Issue with identical title (\`issues:\` and \`commits:\` are populated automatically).
-3. Release PRs targeting \`${mainBranch}\` (\`release: v<version>\`): include concise release notes (and \`BREAKING CHANGE:\` for major bumps), then comment \`/release\` once checks pass.
+   - Target \`${mainBranch}\`: ONLY accepts PRs from \`release/v*\` or \`hotfix/v*\` (Create a Merge Commit).
+   - Target \`hotfix/v*\` / \`release/v*\`: ONLY accepts PRs from \`fix/*\` branches (Squash & Merge).
+   - Target \`${devBranch}\`: ONLY accepts PRs from \`<type>/*\` branches (Squash & Merge) and trusted bots.
+2. 1 Issue = 1 Branch = 1 Pull Request with identical title (individual commits inside a work branch may use distinct Conventional Commit messages; \`issues:\` and \`commits:\` are populated automatically).
+3. Release PRs targeting \`${mainBranch}\` (\`release: v<version>\`): include concise release notes (and \`BREAKING CHANGE:\` for major bumps), then promote via \`eggy production\` (or \`/production\` / \`/release\`) once checks pass.
 -->
 `
 
@@ -2081,15 +2081,20 @@ jobs:
             if [ "$HAS_NPM_TOKEN" = "true" ]; then
               npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG"
             else
-              node -e 'const [maj,min,pat]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&(min>5||(min===5&&pat>=1)))?0:1)' "$(npm --version)" || npm install -g npm@latest
+              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "$(npm --version)" || npm install -g npm@latest
               set +e
               NPM_PUB_OUT="$(npm publish "$TARBALL_PATH" --provenance --access public --tag "$NPM_DIST_TAG" 2>&1)"
               NPM_PUB_STATUS=$?
               set -e
               printf '%s\\n' "$NPM_PUB_OUT"
               if [ "$NPM_PUB_STATUS" -ne 0 ]; then
-                echo "::error::npmjs.com publish failed. Link Trusted Publisher for this workflow or configure NPM_TOKEN."
-                exit "$NPM_PUB_STATUS"
+                if printf '%s\\n' "$NPM_PUB_OUT" | grep -Eiq 'OIDC permission denied for this action'; then
+                  echo "::warning::npmjs.com Trusted Publisher allows 'npm stage publish' only; staging release via 'npm stage publish'. Approve with 'npm stage approve' or enable 'Allow npm publish' (Direct publishing) in npmjs.com Package Settings."
+                  npm stage publish "$TARBALL_PATH" --access public --tag "$NPM_DIST_TAG"
+                else
+                  echo "::error::npmjs.com publish failed. Link Trusted Publisher for this workflow (Allowed actions: Allow npm publish) or configure NPM_TOKEN."
+                  exit "$NPM_PUB_STATUS"
+                fi
               fi
             fi
           elif [ "$HAS_NPM_TOKEN" = "true" ]; then
