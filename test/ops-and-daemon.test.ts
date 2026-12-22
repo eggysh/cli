@@ -1175,12 +1175,12 @@ test('branch-hygiene prunes multi-commit squash-merged branches, unlocks clean s
   }
 })
 
-test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 0-diff, drift, non-Admin 403 /sync-dev delegation) & eggy sync --resolve + commit', async () => {
+test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 0-diff, seed guard, parent-anchored drift, atomic updateRefs CAS, CWE-459 ruleset restore, /sync-dev pending) & eggy sync --resolve + commit', async () => {
   const {
     encodeTier3SyncMetaComment,
     promoteSyncBranchLinearlyOntoDevCli
   } = await import('../src/sync-linear.js')
-  const { runCommitWorkflow } = await import('../src/commands/commit.js')
+  const { detectLocalConflicts, runCommitWorkflow } = await import('../src/commands/commit.js')
   const { runSyncWorkflow } = await import('../src/commands/ops.js')
   const { defaultExecRunner } = await import('../src/git.js')
 
@@ -1193,29 +1193,68 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
   const MINTED_1 = '5'.repeat(40)
   const MINTED_DRIFT = '6'.repeat(40)
   const DRIFT_TREE = 'c'.repeat(40)
+  const ANCHOR_SHA = '8'.repeat(40)
 
-  const makeMockClient = (mode: 'cli-1p-drift' | 'webui-2p' | 'zero-diff' | 'non-admin-403') => {
+  type MockMode =
+    | 'cli-1p-drift'
+    | 'webui-2p'
+    | 'zero-diff'
+    | 'untouched-seed'
+    | 'non-admin-403'
+    | 'non-admin-403-pending'
+    | 'gql-cas-conflict'
+    | 'ruleset-restore-fail'
+
+  const makeMockClient = (mode: MockMode) => {
     const patchOrder: string[] = []
     const mintedMsgs: string[] = []
+    const anchorParents: string[][] = []
     const commentsPosted: string[] = []
     const closedIssues: number[] = []
+    const gqlUpdates: Array<Record<string, unknown>> = []
     let devSha = mode === 'cli-1p-drift' ? DRIFT_DEV_SHA : BASE_DEV_SHA
-    let prHead = HEAD_SHA
+    let prHead = mode === 'untouched-seed' ? MAIN_SHA : HEAD_SHA
     let delegatedDone = false
+    let rulesetDisabled = false
 
-    const client = {
+    const client: Record<string, unknown> = {
       request: async <T = unknown>(
         path: string,
         init?: { method?: string; body?: unknown }
       ): Promise<{ ok: boolean; status: number; data: T | null; errorMessage: string }> => {
         const m = init?.method ?? 'GET'
+        if (m === 'GET' && path === '/repos/eggysh/demo') {
+          return { ok: true, status: 200, data: { node_id: 'R_kgDO_demo' } as T, errorMessage: '' }
+        }
         if (m === 'GET' && path.endsWith('/git/ref/heads/main')) {
           return { ok: true, status: 200, data: { object: { sha: MAIN_SHA } } as T, errorMessage: '' }
         }
         if (m === 'GET' && path.endsWith('/git/ref/heads/dev')) {
           return { ok: true, status: 200, data: { object: { sha: devSha } } as T, errorMessage: '' }
         }
-        if (m === 'GET' && path.includes(`/compare/${MAIN_SHA}...${HEAD_SHA}`)) {
+        if (m === 'GET' && path.includes(`/compare/${BASE_DEV_SHA}...${HEAD_SHA}`)) {
+          return { ok: true, status: 200, data: { behind_by: 0, commits: [] } as T, errorMessage: '' }
+        }
+        if (m === 'GET' && path.includes(`/compare/${MAIN_SHA}...`)) {
+          if (path.endsWith(`...${BASE_DEV_SHA}`)) {
+            return {
+              ok: true,
+              status: 200,
+              data: {
+                commits: [
+                  {
+                    sha: BASE_DEV_SHA,
+                    parents: [{}],
+                    commit: { message: 'feat: docs ui (#95)\n\nCloses #90' }
+                  }
+                ]
+              } as T,
+              errorMessage: ''
+            }
+          }
+          if (path.endsWith(`...${MAIN_SHA}`)) {
+            return { ok: true, status: 200, data: { behind_by: 0, commits: [] } as T, errorMessage: '' }
+          }
           return {
             ok: true,
             status: 200,
@@ -1230,33 +1269,29 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
                         commit: { message: "Merge branch 'dev'", tree: { sha: HEAD_TREE } }
                       }
                     ]
-                  : [
-                      {
-                        sha: HEAD_SHA,
-                        parents: [{ sha: MAIN_SHA }],
-                        commit: {
-                          message: 'feat: docs ui (#95)\n\nCloses #90',
-                          tree: { sha: mode === 'zero-diff' ? MAIN_TREE : HEAD_TREE },
-                          author: { name: 'Rendra', email: 'rendra@eggy.sh' }
+                  : mode === 'zero-diff'
+                    ? [
+                        {
+                          sha: HEAD_SHA,
+                          parents: [{ sha: MAIN_SHA }],
+                          commit: {
+                            message: `chore: confirm sync replay completion\n\nEggy-Sync-Resolved-Zero-Diff: true\nEggy-Replayed-Commit: ${BASE_DEV_SHA}`,
+                            tree: { sha: MAIN_TREE },
+                            author: { name: 'Rendra', email: 'rendra@eggy.sh' }
+                          }
                         }
-                      }
-                    ]
-            } as T,
-            errorMessage: ''
-          }
-        }
-        if (m === 'GET' && path.includes(`/compare/${MAIN_SHA}...${BASE_DEV_SHA}`)) {
-          return {
-            ok: true,
-            status: 200,
-            data: {
-              commits: [
-                {
-                  sha: BASE_DEV_SHA,
-                  parents: [{}],
-                  commit: { message: 'feat: docs ui (#95)\n\nCloses #90' }
-                }
-              ]
+                      ]
+                    : [
+                        {
+                          sha: HEAD_SHA,
+                          parents: [{ sha: MAIN_SHA }],
+                          commit: {
+                            message: `feat: docs ui (#95)\n\nCloses #90\n\nEggy-Replayed-Commit: ${BASE_DEV_SHA}`,
+                            tree: { sha: HEAD_TREE },
+                            author: { name: 'Rendra', email: 'rendra@eggy.sh' }
+                          }
+                        }
+                      ]
             } as T,
             errorMessage: ''
           }
@@ -1304,7 +1339,11 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
           }
         }
         if (m === 'POST' && path.endsWith('/git/commits')) {
-          const b = init?.body as { message: string; tree: string }
+          const b = init?.body as { message: string; tree: string; parents?: string[] }
+          if (b.message === 'eggy: ephemeral drift cherry-pick anchor') {
+            anchorParents.push(b.parents ?? [])
+            return { ok: true, status: 201, data: { sha: ANCHOR_SHA } as T, errorMessage: '' }
+          }
           mintedMsgs.push(b.message)
           return {
             ok: true,
@@ -1313,18 +1352,50 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
             errorMessage: ''
           }
         }
-        if (m === 'GET' && path.includes('/rulesets')) {
-          if (mode === 'non-admin-403') {
+        if (m === 'GET' && path.includes('/rulesets?')) {
+          if (mode === 'non-admin-403' || mode === 'non-admin-403-pending') {
             return { ok: false, status: 403, data: null, errorMessage: 'Must have admin rights to Repository.' }
+          }
+          if (mode === 'ruleset-restore-fail') {
+            return {
+              ok: true,
+              status: 200,
+              data: [{ id: 901, name: 'Eggy dev Protection', target: 'branch' }] as T,
+              errorMessage: ''
+            }
           }
           return { ok: true, status: 200, data: [] as T, errorMessage: '' }
         }
+        if (m === 'GET' && path.endsWith('/rulesets/901')) {
+          return {
+            ok: true,
+            status: 200,
+            data: { id: 901, name: 'Eggy dev Protection', target: 'branch', enforcement: 'active', rules: [] } as T,
+            errorMessage: ''
+          }
+        }
+        if (m === 'PUT' && path.endsWith('/rulesets/901')) {
+          const b = init?.body as { enforcement?: string }
+          if (b?.enforcement === 'disabled') {
+            rulesetDisabled = true
+            return { ok: true, status: 200, data: {} as T, errorMessage: '' }
+          }
+          return { ok: false, status: 500, data: null, errorMessage: 'Transient GitHub 500 on restore' }
+        }
         if (m === 'PATCH' && path.includes('/git/refs/heads/')) {
           const b = init?.body as { sha: string }
-          if (mode === 'non-admin-403' && path.endsWith('/dev')) {
+          if (
+            (mode === 'non-admin-403' || mode === 'non-admin-403-pending') &&
+            path.endsWith('/dev')
+          ) {
             return { ok: false, status: 403, data: null, errorMessage: 'Protected branch ruleset violation' }
           }
-          patchOrder.push(path)
+          if (mode === 'ruleset-restore-fail' && path.endsWith('/dev') && !rulesetDisabled) {
+            return { ok: false, status: 422, data: null, errorMessage: 'Repository rule violations found' }
+          }
+          if (!path.includes('__eggy-sync-tmp-')) {
+            patchOrder.push(path)
+          }
           if (path.endsWith('/chore/sync-main-v0-2-0')) prHead = b.sha
           if (path.endsWith('/dev')) devSha = b.sha
           return { ok: true, status: 200, data: {} as T, errorMessage: '' }
@@ -1332,14 +1403,19 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
         if (m === 'POST' && path.endsWith('/issues/50/comments')) {
           const b = init?.body as { body: string }
           commentsPosted.push(b.body)
-          delegatedDone = true
-          devSha = MINTED_1
+          if (mode === 'non-admin-403') {
+            delegatedDone = true
+            devSha = MINTED_1
+          }
           return { ok: true, status: 201, data: {} as T, errorMessage: '' }
         }
         if (m === 'GET' && path.endsWith('/pulls/50')) {
           const merged =
             delegatedDone ||
-            (mode !== 'zero-diff' && devSha !== BASE_DEV_SHA && devSha !== DRIFT_DEV_SHA)
+            (mode !== 'zero-diff' &&
+              mode !== 'non-admin-403-pending' &&
+              devSha !== BASE_DEV_SHA &&
+              devSha !== DRIFT_DEV_SHA)
           return {
             ok: true,
             status: 200,
@@ -1354,12 +1430,37 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
         return { ok: true, status: 200, data: {} as T, errorMessage: '' }
       }
     }
-    return { client: client as never, patchOrder, mintedMsgs, commentsPosted, closedIssues }
+
+    if (mode === 'gql-cas-conflict') {
+      client.graphql = async (
+        _query: string,
+        variables?: { input?: { refUpdates?: Array<Record<string, unknown>> } }
+      ) => {
+        const upd = variables?.input?.refUpdates?.[0]
+        if (upd) gqlUpdates.push(upd)
+        return {
+          ok: false,
+          status: 200,
+          data: null,
+          errorMessage: 'cannot lock ref refs/heads/dev: beforeOid mismatch (expected 2222...)'
+        }
+      }
+    }
+
+    return {
+      client: client as never,
+      patchOrder,
+      mintedMsgs,
+      anchorParents,
+      commentsPosted,
+      closedIssues,
+      gqlUpdates
+    }
   }
 
-  const metaBody = `issues:\n- chore: sync main v0.2.0 (#40)\n\n${encodeTier3SyncMetaComment({ mainSha: MAIN_SHA, baseDevSha: BASE_DEV_SHA, tag: 'v0.2.0' })}`
+  const metaBody = `issues:\n- chore: sync main v0.2.0 (#40)\n\n${encodeTier3SyncMetaComment({ mainSha: MAIN_SHA, baseDevSha: BASE_DEV_SHA, conflictCommitSha: BASE_DEV_SHA, remainingCommits: [BASE_DEV_SHA], tag: 'v0.2.0' })}`
 
-  // 1. 1-parent CLI replay + concurrent dev drift + head-first purple Merged order + Issue close
+  // 1. 1-parent CLI replay + parent-anchored concurrent dev drift + head-first purple Merged order + Issue close
   const m1 = makeMockClient('cli-1p-drift')
   const r1 = await promoteSyncBranchLinearlyOntoDevCli({
     client: m1.client,
@@ -1376,8 +1477,9 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
   assert.equal(r1.devSha, MINTED_DRIFT)
   assert.equal(m1.patchOrder[0]?.endsWith('/chore/sync-main-v0-2-0'), true)
   assert.equal(m1.patchOrder[1]?.endsWith('/dev'), true)
+  assert.deepEqual(m1.anchorParents, [[BASE_DEV_SHA]])
   assert.deepEqual(m1.closedIssues, [40])
-  assert.doesNotMatch(m1.mintedMsgs.join('\n'), /Closes #90|Closes #103/)
+  assert.doesNotMatch(m1.mintedMsgs.join('\n'), /Closes #90|Closes #103|Eggy-Replayed-Commit/)
 
   // 2. Web UI 2-parent merge resolution
   const m2 = makeMockClient('webui-2p')
@@ -1395,7 +1497,7 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
   assert.equal(r2.status, 'promoted')
   assert.ok(m2.mintedMsgs[0]?.startsWith('feat: docs ui (#95)'))
 
-  // 3. 0-diff aligns SHA(dev) === SHA(main) with 0 commits
+  // 3. Intentional 0-diff resolution aligns SHA(dev) === SHA(main) with 0 commits, while untouched seed is blocked
   const m3 = makeMockClient('zero-diff')
   const r3 = await promoteSyncBranchLinearlyOntoDevCli({
     client: m3.client,
@@ -1412,7 +1514,22 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
   assert.equal(r3.devSha, MAIN_SHA)
   assert.equal(m3.mintedMsgs.length, 0)
 
-  // 4. Non-Admin Org member 403 delegates to `/sync-dev` comment
+  const mSeed = makeMockClient('untouched-seed')
+  const rSeed = await promoteSyncBranchLinearlyOntoDevCli({
+    client: mSeed.client,
+    repoPath: '/repos/eggysh/demo',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    prNumber: 50,
+    prBody: metaBody,
+    headRef: 'chore/sync-main-v0-2-0',
+    headSha: MAIN_SHA,
+    pollIntervalMs: 0
+  })
+  assert.equal(rSeed.status, 'blocked')
+  assert.match(rSeed.reason ?? '', /unresolved seed/i)
+
+  // 4. Non-Admin Org member 403 delegates to `/sync-dev` (confirmed -> delegated-sync-dev; timeout -> delegated-pending)
   const m4 = makeMockClient('non-admin-403')
   const r4 = await promoteSyncBranchLinearlyOntoDevCli({
     client: m4.client,
@@ -1428,7 +1545,56 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
   assert.equal(r4.status, 'delegated-sync-dev')
   assert.deepEqual(m4.commentsPosted, ['/sync-dev'])
 
-  // 5. Real local Git test: `eggy sync --resolve` + `eggy commit` on `chore/sync-main-v0-2-0` preserves `feat:` header and NEVER reverse-merges `origin/dev`
+  const m4p = makeMockClient('non-admin-403-pending')
+  const r4p = await promoteSyncBranchLinearlyOntoDevCli({
+    client: m4p.client,
+    repoPath: '/repos/eggysh/demo',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    prNumber: 50,
+    prBody: metaBody,
+    headRef: 'chore/sync-main-v0-2-0',
+    headSha: HEAD_SHA,
+    pollIntervalMs: 0
+  })
+  assert.equal(r4p.status, 'delegated-pending')
+  assert.deepEqual(m4p.closedIssues, [])
+
+  // 4b. Atomic GraphQL `updateRefs` beforeOid CAS mismatch fails closed without overwriting concurrent dev commits
+  const mCas = makeMockClient('gql-cas-conflict')
+  const rCas = await promoteSyncBranchLinearlyOntoDevCli({
+    client: mCas.client,
+    repoPath: '/repos/eggysh/demo',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    prNumber: 50,
+    prBody: metaBody,
+    headRef: 'chore/sync-main-v0-2-0',
+    headSha: HEAD_SHA,
+    pollIntervalMs: 0
+  })
+  assert.equal(rCas.status, 'failed')
+  assert.match(rCas.reason ?? '', /atomic CAS/i)
+  assert.equal(mCas.gqlUpdates.length, 2)
+  assert.equal(mCas.gqlUpdates[0]?.beforeOid, BASE_DEV_SHA)
+
+  // 4c. CWE-459: Exhausted ruleset restoration retries fail closed & report unrestored ruleset IDs
+  const mRs = makeMockClient('ruleset-restore-fail')
+  const rRs = await promoteSyncBranchLinearlyOntoDevCli({
+    client: mRs.client,
+    repoPath: '/repos/eggysh/demo',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    prNumber: 50,
+    prBody: metaBody,
+    headRef: 'chore/sync-main-v0-2-0',
+    headSha: HEAD_SHA,
+    pollIntervalMs: 0
+  })
+  assert.equal(rRs.status, 'failed')
+  assert.match(rRs.reason ?? '', /901/)
+
+  // 5. Real local Git test: semantic conflict resolution + durable replay ledger + empty cherry-pick + binary conflict guard
   const sandbox = mkdtempSync(join(tmpdir(), 'eggy-tier3-sync-'))
   try {
     const bareRemote = join(sandbox, 'origin.git')
@@ -1445,18 +1611,37 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
     defaultExecRunner('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, env: gitEnv })
     defaultExecRunner('git', ['config', 'user.email', 'test@eggy.sh'], { cwd: repoDir, env: gitEnv })
     defaultExecRunner('git', ['remote', 'add', 'origin', bareRemote], { cwd: repoDir, env: gitEnv })
-    writeFileSync(join(repoDir, 'README.md'), 'line 1\n', 'utf8')
+    writeFileSync(join(repoDir, 'conflict.txt'), 'base\n', 'utf8')
+    writeFileSync(join(repoDir, 'zero.txt'), 'base\n', 'utf8')
+    writeFileSync(join(repoDir, 'bin.dat'), Buffer.from([0, 1, 2, 3]))
     defaultExecRunner('git', ['add', '-A'], { cwd: repoDir, env: gitEnv })
     defaultExecRunner('git', ['commit', '-m', 'chore: init'], { cwd: repoDir, env: gitEnv })
+
+    // `dev` has 3 commits: (a) semantic conflict on conflict.txt, (b) empty-when-resolved on zero.txt, (c) clean feature.txt
     defaultExecRunner('git', ['checkout', '-b', 'dev'], { cwd: repoDir, env: gitEnv })
-    writeFileSync(join(repoDir, 'feature.txt'), 'new feature\n', 'utf8')
+    writeFileSync(join(repoDir, 'conflict.txt'), 'dev\n', 'utf8')
     defaultExecRunner('git', ['add', '-A'], { cwd: repoDir, env: gitEnv })
-    defaultExecRunner('git', ['commit', '-m', 'feat: add feature widget\n\nCloses #12'], {
+    defaultExecRunner('git', ['commit', '-m', 'feat: update conflict file\n\nCloses #12'], {
       cwd: repoDir,
       env: gitEnv
     })
+    writeFileSync(join(repoDir, 'zero.txt'), 'dev-version\n', 'utf8')
+    defaultExecRunner('git', ['add', '-A'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['commit', '-m', 'fix: adjust zero file'], {
+      cwd: repoDir,
+      env: gitEnv
+    })
+    writeFileSync(join(repoDir, 'feature.txt'), 'new feature\n', 'utf8')
+    defaultExecRunner('git', ['add', '-A'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['commit', '-m', 'feat: add feature widget'], {
+      cwd: repoDir,
+      env: gitEnv
+    })
+
+    // `main` modifies conflict.txt & zero.txt, and bin.dat for a separate binary conflict check
     defaultExecRunner('git', ['checkout', 'main'], { cwd: repoDir, env: gitEnv })
-    writeFileSync(join(repoDir, 'hotfix.txt'), 'prod patch\n', 'utf8')
+    writeFileSync(join(repoDir, 'conflict.txt'), 'prod\n', 'utf8')
+    writeFileSync(join(repoDir, 'zero.txt'), 'prod-version\n', 'utf8')
     defaultExecRunner('git', ['add', '-A'], { cwd: repoDir, env: gitEnv })
     defaultExecRunner('git', ['commit', '-m', 'release: v0.2.0 (#1)'], { cwd: repoDir, env: gitEnv })
     defaultExecRunner('git', ['checkout', '-b', 'chore/sync-main-v0-2-0'], { cwd: repoDir, env: gitEnv })
@@ -1466,30 +1651,67 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
     })
     defaultExecRunner('git', ['checkout', 'dev'], { cwd: repoDir, env: gitEnv })
 
-    const syncRes = await runSyncWorkflow({
-      cwd: repoDir,
-      resolve: true,
-      pruneRemote: false,
-      env: gitEnv
-    })
-    assert.equal(syncRes.currentBranch, 'chore/sync-main-v0-2-0')
-    assert.equal(syncRes.resolvedSyncBranch, 'chore/sync-main-v0-2-0')
-    assert.equal(syncRes.replayedCommits?.length, 1)
+    // 5a. First `eggy sync --resolve` stops on conflict.txt
+    await assert.rejects(
+      () => runSyncWorkflow({ cwd: repoDir, resolve: true, pruneRemote: false, env: gitEnv }),
+      /Line-level conflict while replaying commit/
+    )
+    // Resolve semantically (`prod and dev`) and conclude with `eggy commit`
+    writeFileSync(join(repoDir, 'conflict.txt'), 'prod and dev\n', 'utf8')
+    const c1 = await runCommitWorkflow({ cwd: repoDir, skipVerify: true, env: gitEnv })
+    assert.equal(c1.commitTitle, 'feat: update conflict file')
 
-    // Subsequent `eggy commit` on `chore/sync-main-v0-2-0` must NOT merge/rebase `origin/dev` backwards
-    writeFileSync(join(repoDir, 'feature.txt'), 'new feature v2\n', 'utf8')
-    const commitRes = await runCommitWorkflow({
-      cwd: repoDir,
-      title: 'feat: refine feature widget',
-      skipVerify: true,
-      env: gitEnv
-    })
-    assert.equal(commitRes.commitTitle, 'feat: refine feature widget')
+    // 5b. Re-running `eggy sync --resolve` skips already-resolved conflict.txt commit (despite different patch!) and hits zero.txt conflict
+    await assert.rejects(
+      () => runSyncWorkflow({ cwd: repoDir, resolve: true, pruneRemote: false, env: gitEnv }),
+      /zero\.txt/
+    )
+    // Resolve zero.txt identically to production (`prod-version\n`) -> 0 staged delta -> `eggy commit` handles empty cherry-pick cleanly!
+    writeFileSync(join(repoDir, 'zero.txt'), 'prod-version\n', 'utf8')
+    const c2 = await runCommitWorkflow({ cwd: repoDir, skipVerify: true, env: gitEnv })
+    assert.equal(c2.commitTitle, 'fix: adjust zero file')
+    assert.equal(
+      defaultExecRunner('git', ['log', '-1', '--format=%B'], { cwd: repoDir, env: gitEnv }).includes(
+        'Eggy-Sync-Resolved-Zero-Diff: true'
+      ),
+      true
+    )
+
+    // 5c. Third `eggy sync --resolve` finishes cleanly with remaining feature.txt commit (and 1-parent linearity preserved!)
+    const syncDone = await runSyncWorkflow({ cwd: repoDir, resolve: true, pruneRemote: false, env: gitEnv })
+    assert.equal(syncDone.currentBranch, 'chore/sync-main-v0-2-0')
+    assert.equal(syncDone.replayedCommits?.length, 1)
     const parentsRaw = defaultExecRunner('git', ['show', '-s', '--format=%P', 'HEAD'], {
       cwd: repoDir,
       env: gitEnv
     }).trim()
     assert.equal(parentsRaw.split(/\s+/).length, 1, 'HEAD must stay 1-parent linear (never reverse-merge origin/dev)')
+
+    // 5d. Unresolved binary conflict during active cherry-pick MUST stay blocked even when ignoreIndexUnmergedIfMarkersClean=true
+    defaultExecRunner('git', ['checkout', '-b', 'feat/bin-branch', 'main'], { cwd: repoDir, env: gitEnv })
+    writeFileSync(join(repoDir, 'bin.dat'), Buffer.from([0, 9, 9, 9]))
+    defaultExecRunner('git', ['add', 'bin.dat'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['commit', '-m', 'feat: change bin on branch'], { cwd: repoDir, env: gitEnv })
+    const binCommitSha = defaultExecRunner('git', ['rev-parse', 'HEAD'], { cwd: repoDir, env: gitEnv }).trim()
+    defaultExecRunner('git', ['checkout', 'chore/sync-main-v0-2-0'], { cwd: repoDir, env: gitEnv })
+    writeFileSync(join(repoDir, 'bin.dat'), Buffer.from([0, 5, 5, 5]))
+    defaultExecRunner('git', ['add', 'bin.dat'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['commit', '-m', 'fix: prod bin'], { cwd: repoDir, env: gitEnv })
+    assert.throws(() =>
+      defaultExecRunner('git', ['cherry-pick', binCommitSha], { cwd: repoDir, env: gitEnv })
+    )
+    const binConflicts = detectLocalConflicts({
+      repoRoot: repoDir,
+      exec: defaultExecRunner,
+      env: gitEnv,
+      ignoreIndexUnmergedIfMarkersClean: true
+    })
+    assert.deepEqual(binConflicts, ['bin.dat'])
+    await assert.rejects(
+      () => runCommitWorkflow({ cwd: repoDir, dryRun: true, skipVerify: true, env: gitEnv }),
+      /bin\.dat/
+    )
+    defaultExecRunner('git', ['cherry-pick', '--abort'], { cwd: repoDir, env: gitEnv })
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }
