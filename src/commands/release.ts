@@ -1059,6 +1059,7 @@ export interface ResolvedRemoteHotfixTarget {
   existingSha: string | null
   aheadOfMain: number
   behindMain: number
+  compareFailed?: boolean
   staleBranchesToPrune: string[]
 }
 
@@ -1287,6 +1288,7 @@ export async function resolveRemoteHotfixBranchTarget(options: {
           existingSha: sha,
           aheadOfMain: 0,
           behindMain: 0,
+          compareFailed: true,
           staleBranchesToPrune
         }
       }
@@ -2815,8 +2817,13 @@ export async function runReleaseWorkflow(
         exec,
         localGitEnv: gitLocalEnv,
         knownTagNames: allTags
-      }).catch(() => null)
-      if (hfProbe && hfProbe.existsOnRemote && hfProbe.aheadOfMain > 0) {
+      })
+      if (hfProbe.compareFailed) {
+        throw new CliError(
+          `Unable to verify active hotfix comparison for '${hfProbe.branchName}' against '${mainBranch}'; refusing to bypass hotfix priority lock.`
+        )
+      }
+      if (hfProbe.existsOnRemote && hfProbe.aheadOfMain > 0) {
         blockingHotfixRef = hfProbe.branchName
       }
     }
@@ -2873,7 +2880,12 @@ export async function runReleaseWorkflow(
     baseBranch: string,
     headBranch: string,
     baseKnownSha: string
-  ): Promise<{ aheadBy: number; behindBy: number; commits: ReleaseCommitEntry[] }> {
+  ): Promise<{
+    aheadBy: number
+    behindBy: number
+    commits: ReleaseCommitEntry[]
+    allRawCommits: Array<ReleaseCommitEntry & { parentCount: number }>
+  }> {
     const cmp = await client.request<{
       ahead_by?: unknown
       behind_by?: unknown
@@ -2942,20 +2954,24 @@ export async function runReleaseWorkflow(
     }
 
     const parsedCommits: ReleaseCommitEntry[] = []
+    const allRawCommits: Array<ReleaseCommitEntry & { parentCount: number }> = []
     for (const raw of rawCommitItems) {
       const sha = typeof raw?.sha === 'string' ? raw.sha.trim() : ''
       const message = typeof raw?.commit?.message === 'string' ? raw.commit.message.trim() : ''
       const parentCount = Array.isArray(raw?.parents) ? raw.parents.length : 1
-      if (!sha || parentCount > 1) continue
+      if (!sha) continue
       const [firstLine = '', ...rest] = message.split(/\r?\n/)
       const subject = firstLine.trim()
-      if (/^chore:\s+sync\s+/i.test(subject) || /^release:\s+v/i.test(subject)) continue
-      parsedCommits.push({
+      const entry = {
         sha,
         subject: subject || 'commit',
         body: rest.join('\n').trim(),
         message
-      })
+      }
+      allRawCommits.push({ ...entry, parentCount })
+      if (parentCount > 1) continue
+      if (/^chore:\s+sync\s+/i.test(subject) || /^release:\s+v/i.test(subject)) continue
+      parsedCommits.push(entry)
     }
 
     if (parsedCommits.length === 0 && rawCommitItems.length > 0) {
@@ -2973,7 +2989,7 @@ export async function runReleaseWorkflow(
       }
     }
 
-    return { aheadBy: ahead, behindBy: behind, commits: parsedCommits }
+    return { aheadBy: ahead, behindBy: behind, commits: parsedCommits, allRawCommits }
   }
 
   // Guard 1: Check open child fix PRs targeting `<sourceBranch>` (`release/vX.Y.Z` OR `hotfix`!)
@@ -3067,13 +3083,20 @@ export async function runReleaseWorkflow(
               `Refusing '--sync-dev': unresolved '${mainBranch} -> ${devBranch}' sync conflict PR #${unresolvedSyncPr.number} ('${String(unresolvedSyncPr.head?.ref ?? '')}') is still open on '${devBranch}'. Resolve and merge it via 'eggy push' first.`
             )
           }
+          const pinnedDevSha = await client.getBranchSha!(owner, repo, devBranch)
           const stagedToDevDelta = await parseAndGatherReleaseCommits(
             existingStagedPr.headRef,
-            devBranch,
+            pinnedDevSha,
             sourceBranchSha
           )
-          const offendingDeltaCommit = stagedToDevDelta.commits.find(
+          if (stagedToDevDelta.aheadBy > 0 && stagedToDevDelta.allRawCommits.length < stagedToDevDelta.aheadBy) {
+            throw new CliError(
+              `Refusing '--sync-dev' into staged release branch '${existingStagedPr.headRef}': unable to inspect all ${stagedToDevDelta.aheadBy} commit(s) between '${existingStagedPr.headRef}' and '${pinnedDevSha.slice(0, 7)}'.`
+            )
+          }
+          const offendingDeltaCommit = stagedToDevDelta.allRawCommits.find(
             (c) =>
+              c.parentCount > 1 ||
               !/^fix(?:\([a-z0-9._-]{1,32}\))?:\s+\S/i.test(c.subject) ||
               /BREAKING[ -]CHANGE:/i.test(c.message)
           )
@@ -3103,7 +3126,7 @@ export async function runReleaseWorkflow(
               )
             }
           }
-          const devFullCmp = await parseAndGatherReleaseCommits(mainBranch, devBranch, mainBranchSha)
+          const devFullCmp = await parseAndGatherReleaseCommits(mainBranch, pinnedDevSha, mainBranchSha)
           if (devFullCmp.behindBy > 0 && !options.syncMain) {
             throw new CliError(
               `Refusing '--sync-dev': '${devBranch}' is behind '${mainBranch}' by ${devFullCmp.behindBy} commit(s). Sync '${mainBranch}' into '${devBranch}' first (or pass '--sync-main').`
@@ -3123,7 +3146,7 @@ export async function runReleaseWorkflow(
             )
           }
           if (existingStagedPr && !options.dryRun) {
-          const latestDevSha = await client.getBranchSha!(owner, repo, devBranch)
+          const latestDevSha = pinnedDevSha
           if (devBehindStaged === 0) {
             log(
               `Fast-forwarding '${existingStagedPr.headRef}' (${sourceBranchSha.slice(0, 7)} -> ${latestDevSha.slice(0, 7)}) with ${devAheadOfStaged} new commit(s) from '${devBranch}' (--sync-dev)...`
@@ -3747,7 +3770,7 @@ export async function runReleaseWorkflow(
             title: releaseTitle,
             body: prBody,
             htmlUrl: prHtmlUrl,
-            draft: true,
+            draft: prIsDraft,
             merged: false,
             mergedSha: null
           },

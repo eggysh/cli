@@ -1749,21 +1749,33 @@ test('Strict SOP Enforcement: single-string headers, --dev-branch staging ban, r
     if (cmpMatch && method === 'GET') {
       const baseB = decodeURIComponent(cmpMatch[1]!)
       const headB = decodeURIComponent(cmpMatch[2]!)
+      const toRef = (r: string) => (/^[0-9a-f]{40,64}$/i.test(r) ? r : `refs/heads/${r}`)
+      const baseRef = toRef(baseB)
+      const headRef = toRef(headB)
       const ahead = Number(
-        execFileSync('git', ['rev-list', '--count', `refs/heads/${baseB}..refs/heads/${headB}`], {
+        execFileSync('git', ['rev-list', '--count', `${baseRef}..${headRef}`], {
           cwd: bareRemote,
           env: gitEnv,
           encoding: 'utf8'
         }).trim()
       )
       const behind = Number(
-        execFileSync('git', ['rev-list', '--count', `refs/heads/${headB}..refs/heads/${baseB}`], {
+        execFileSync('git', ['rev-list', '--count', `${headRef}..${baseRef}`], {
           cwd: bareRemote,
           env: gitEnv,
           encoding: 'utf8'
         }).trim()
       )
-      return sendJson(res, 200, { ahead_by: ahead, behind_by: behind })
+      const mergeBase = execFileSync('git', ['merge-base', baseRef, headRef], {
+        cwd: bareRemote,
+        env: gitEnv,
+        encoding: 'utf8'
+      }).trim()
+      return sendJson(res, 200, {
+        ahead_by: ahead,
+        behind_by: behind,
+        merge_base_commit: { sha: mergeBase }
+      })
     }
 
     if (url === '/repos/mnrendra/sop-demo/issues' && method === 'POST') {

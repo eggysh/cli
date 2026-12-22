@@ -753,15 +753,18 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       2
     )}\n`
   )
+  const rawCodeRabbitYaml = buildCodeRabbitYamlContent({
+    reviewer: { provider: 'coderabbit', plan: 'free', reviewDrafts: false },
+    mainBranch,
+    devBranch,
+    releaseBranch: 'release/v*',
+    hotfixBranch: 'hotfix/v*',
+    isPublic: true
+  })
   writeIfAllowed(
     '.coderabbit.yaml',
-    buildCodeRabbitYamlContent({
-      reviewer: { provider: 'coderabbit', plan: 'free', reviewDrafts: false },
-      mainBranch,
-      devBranch,
-      releaseBranch: 'release/v*',
-      hotfixBranch: 'hotfix/v*',
-      isPublic: true
+    rawCodeRabbitYaml.replace(/^(\s*-\s*)"(\^.*\$)"$/gm, (_m, prefix: string, rx: string) => {
+      return `${prefix}${JSON.stringify(rx)}`
     })
   )
   writeIfAllowed(
@@ -1676,9 +1679,15 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     } catch {
       stashRestored = false
       try {
-        exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: localGitEnv })
+        const unmerged = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
+          cwd: repoRoot,
+          env: localGitEnv
+        }).trim()
+        if (unmerged.length > 0) {
+          exec('git', ['reset', '--merge'], { cwd: repoRoot, env: localGitEnv })
+        }
       } catch {
-        // Best-effort cleanup of half-applied conflict markers on the freshly synced clean branch
+        // Best-effort cleanup of half-applied conflict markers without discarding newer edits
       }
       warnings.push(
         "Auto-stashed local changes conflicted when re-applying; your changes remain safely stored in 'git stash list' (run 'git stash pop' manually)."

@@ -2487,6 +2487,8 @@ ${ciPresetBlock}
               releaseBranch,
               hotfixBranch,
               isPublic: options.isPublic ?? true
+            }).replace(/^(\s*-\s*)"(\^.*\$)"$/gm, (_m, prefix: string, rx: string) => {
+              return `${prefix}${JSON.stringify(rx)}`
             })
           ] as [string, string]
         ]

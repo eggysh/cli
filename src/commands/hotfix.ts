@@ -613,36 +613,90 @@ export async function runHotfixWorkflow(
   }
 
   const alignRacedHotfixWorkBranchIfZeroAheadOfDev = async (
-    knownSha?: string
+    reusingExistingBranch = false
   ): Promise<void> => {
-    let remoteWorkSha = knownSha || ''
+    const refCheck = await client.request<{ object?: { sha?: unknown } }>(
+      `${repoPath}/git/ref/heads/${encodeRefPath(normalized.fixBranch)}`
+    )
+    const remoteWorkSha =
+      refCheck.ok && typeof refCheck.data?.object?.sha === 'string'
+        ? refCheck.data.object.sha.trim()
+        : ''
     if (!remoteWorkSha) {
-      const refCheck = await client.request<{ object?: { sha?: unknown } }>(
+      if (reusingExistingBranch) {
+        throw new CliError(
+          `Unable to inspect existing remote branch '${normalized.fixBranch}' before reusing it for '${hotfixBranch}'.`
+        )
+      }
+      return
+    }
+    if (remoteWorkSha === hotfixSha) return
+
+    const devRemoteSha = await client.getBranchSha!(owner, repo, repoCfg.devBranch)
+    const cmpDev = await client.request<{
+      ahead_by?: unknown
+      merge_base_commit?: { sha?: unknown }
+    }>(
+      `${repoPath}/compare/${encodeURIComponent(repoCfg.devBranch)}...${encodeURIComponent(remoteWorkSha)}`
+    )
+    if (!cmpDev.ok) {
+      if (reusingExistingBranch) {
+        throw new CliError(
+          `Unable to compare existing branch '${normalized.fixBranch}' against '${repoCfg.devBranch}' before reusing it for '${hotfixBranch}' (${cmpDev.errorMessage}).`
+        )
+      }
+      return
+    }
+
+    const aheadOfDev = remoteWorkSha === devRemoteSha ? 0 : Number(cmpDev.data?.ahead_by ?? -1)
+    if (aheadOfDev === 0) {
+      const openPrsRes = await client.request<Array<{ number?: unknown }>>(
+        `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${normalized.fixBranch}`)}&per_page=5`
+      )
+      if (!openPrsRes.ok || (Array.isArray(openPrsRes.data) && openPrsRes.data.length > 0)) {
+        throw new CliError(
+          `Refusing to realign existing branch '${normalized.fixBranch}' onto '${hotfixBranch}' while an open Pull Request references it.`
+        )
+      }
+      const recheckRef = await client.request<{ object?: { sha?: unknown } }>(
         `${repoPath}/git/ref/heads/${encodeRefPath(normalized.fixBranch)}`
       )
-      if (refCheck.ok && typeof refCheck.data?.object?.sha === 'string') {
-        remoteWorkSha = refCheck.data.object.sha
-      }
-    }
-    if (!remoteWorkSha || remoteWorkSha === hotfixSha) return
-    let zeroAheadOfDev = false
-    try {
-      const devRemoteSha = await client.getBranchSha!(owner, repo, repoCfg.devBranch)
-      if (remoteWorkSha === devRemoteSha) {
-        zeroAheadOfDev = true
-      } else {
-        const cmpDev = await client.request<{ ahead_by?: unknown }>(
-          `${repoPath}/compare/${encodeURIComponent(repoCfg.devBranch)}...${encodeURIComponent(normalized.fixBranch)}`
+      const latestSha =
+        recheckRef.ok && typeof recheckRef.data?.object?.sha === 'string'
+          ? recheckRef.data.object.sha.trim()
+          : ''
+      if (!latestSha || latestSha !== remoteWorkSha) {
+        throw new CliError(
+          `Remote branch '${normalized.fixBranch}' changed concurrently (${remoteWorkSha.slice(0, 7)} -> ${(latestSha || 'unknown').slice(0, 7)}); refusing to overwrite concurrent commits.`
         )
-        if (cmpDev.ok && Number(cmpDev.data?.ahead_by ?? -1) === 0) {
-          zeroAheadOfDev = true
+      }
+      await client.updateRemoteBranch!(owner, repo, normalized.fixBranch, hotfixSha, true)
+      return
+    }
+
+    if (reusingExistingBranch) {
+      const mergeBaseWithDev =
+        typeof cmpDev.data?.merge_base_commit?.sha === 'string'
+          ? cmpDev.data.merge_base_commit.sha.trim()
+          : ''
+      if (!mergeBaseWithDev) {
+        throw new CliError(
+          `Refusing to reuse existing branch '${normalized.fixBranch}' for '${hotfixBranch}': unable to verify merge-base ancestry against '${repoCfg.devBranch}'.`
+        )
+      }
+      if (mergeBaseWithDev !== hotfixSha) {
+        const cmpMergeBaseToHotfix = await client.request<{ ahead_by?: unknown }>(
+          `${repoPath}/compare/${encodeURIComponent(hotfixBranch)}...${encodeURIComponent(mergeBaseWithDev)}`
+        )
+        if (
+          !cmpMergeBaseToHotfix.ok ||
+          Number(cmpMergeBaseToHotfix.data?.ahead_by ?? -1) > 0
+        ) {
+          throw new CliError(
+            `Refusing to reuse existing branch '${normalized.fixBranch}' for '${hotfixBranch}': branch descends from unreleased '${repoCfg.devBranch}' commits (${mergeBaseWithDev.slice(0, 7)}). Create a fresh hotfix branch name or merge/delete the existing branch first.`
+          )
         }
       }
-    } catch {
-      zeroAheadOfDev = false
-    }
-    if (zeroAheadOfDev) {
-      await client.updateRemoteBranch!(owner, repo, normalized.fixBranch, hotfixSha, true)
     }
   }
 
@@ -659,12 +713,12 @@ export async function runHotfixWorkflow(
       branchName: normalized.fixBranch,
       requireIssueLink: Boolean(matchedIssue)
     })
-    await alignRacedHotfixWorkBranchIfZeroAheadOfDev()
+    await alignRacedHotfixWorkBranchIfZeroAheadOfDev(false)
   } else {
     log(
       `Remote hotfix work branch '${normalized.fixBranch}' already exists on '${fullRepo}'; checking out and binding to '${hotfixBranch}'...`
     )
-    await alignRacedHotfixWorkBranchIfZeroAheadOfDev(existingFixBranchSha)
+    await alignRacedHotfixWorkBranchIfZeroAheadOfDev(true)
   }
 
   let stashed = false
@@ -842,9 +896,15 @@ export async function runHotfixWorkflow(
     } catch {
       stashCarried = false
       try {
-        exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: localGitEnv })
+        const unmerged = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
+          cwd: repoRoot,
+          env: localGitEnv
+        }).trim()
+        if (unmerged.length > 0) {
+          exec('git', ['reset', '--merge'], { cwd: repoRoot, env: localGitEnv })
+        }
       } catch {
-        // Best-effort cleanup of half-applied conflict markers on the freshly checked-out branch
+        // Best-effort cleanup of half-applied conflict markers without discarding newer edits
       }
       warnings.push(
         `Stashed changes conflicted onto '${normalized.fixBranch}'; your work remains safely preserved in 'git stash list'.`
