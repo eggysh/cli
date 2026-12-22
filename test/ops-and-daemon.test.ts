@@ -1442,6 +1442,8 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
     }
     defaultExecRunner('git', ['init', '--bare', bareRemote], { cwd: sandbox, env: gitEnv })
     defaultExecRunner('git', ['init', '-b', 'main', repoDir], { cwd: sandbox, env: gitEnv })
+    defaultExecRunner('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['config', 'user.email', 'test@eggy.sh'], { cwd: repoDir, env: gitEnv })
     defaultExecRunner('git', ['remote', 'add', 'origin', bareRemote], { cwd: repoDir, env: gitEnv })
     writeFileSync(join(repoDir, 'README.md'), 'line 1\n', 'utf8')
     defaultExecRunner('git', ['add', '-A'], { cwd: repoDir, env: gitEnv })
