@@ -16,6 +16,10 @@ import type { AddressInfo } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CliError } from '../auth.js'
+import {
+  inspectRepositoryStashes,
+  summarizeRepositoryStashes
+} from '../branch-hygiene.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
 import {
   readStoredEggyCloudCredentials,
@@ -26,6 +30,7 @@ import { runHotfixWorkflow } from './hotfix.js'
 import { runRollbackWorkflow, runStatusWorkflow, runSyncWorkflow } from './ops.js'
 import { loadRepoEggyPushConfig, parseGitHubRepoFromRemoteUrl, runPushWorkflow } from './push.js'
 import { runReleaseWorkflow } from './release.js'
+import { runStashWorkflow } from './stash.js'
 import { runTaskWorkflow } from './task.js'
 import { runVercelWorkflow } from './vercel.js'
 
@@ -53,6 +58,10 @@ export interface RegisteredWorkspaceStatus {
   workingTreeClean: boolean
   aheadOfDev: number
   behindDev: number
+  stashCount: number
+  eggyAutoStashCount: number
+  conflictAutoStashCount: number
+  redundantStashCount: number
   lastCheckedAt: string
 }
 
@@ -84,7 +93,11 @@ export function resolveDaemonWorkspacesPath(
 }
 
 function buildLocalGitSubprocessEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const clean: NodeJS.ProcessEnv = { ...baseEnv, GIT_TERMINAL_PROMPT: '0' }
+  const clean: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    GIT_TERMINAL_PROMPT: '0',
+    EGGY_INTERNAL_GIT_OP: '1'
+  }
   for (const key of [
     'GH_TOKEN',
     'GITHUB_TOKEN',
@@ -301,6 +314,15 @@ export function inspectWorkspaceTelemetry(
       aheadOfDev = 0
       behindDev = 0
     }
+    const stashSummary = summarizeRepositoryStashes(
+      inspectRepositoryStashes({
+        repoRoot,
+        mainBranch: cfg.mainBranch,
+        devBranch: cfg.devBranch,
+        exec,
+        env: localGitEnv
+      })
+    )
     return {
       path: repoRoot,
       repository,
@@ -309,6 +331,10 @@ export function inspectWorkspaceTelemetry(
       workingTreeClean: dirty.length === 0,
       aheadOfDev,
       behindDev,
+      stashCount: stashSummary.stashCount,
+      eggyAutoStashCount: stashSummary.eggyAutoStashCount,
+      conflictAutoStashCount: stashSummary.conflictAutoStashCount,
+      redundantStashCount: stashSummary.redundantStashCount,
       lastCheckedAt: new Date().toISOString()
     }
   } catch {
@@ -482,7 +508,13 @@ export async function startInProcessDaemonServer(options: {
 
     if (method === 'GET' && (url === '/health' || url === '/v1/health')) {
       const creds = readStoredEggyCloudCredentials(env, options.homeDirectory)
-      const attention = cachedWorkspaces.some((w) => w.behindDev > 0 || !w.workingTreeClean)
+      const attention = cachedWorkspaces.some(
+        (w) =>
+          w.behindDev > 0 ||
+          !w.workingTreeClean ||
+          w.conflictAutoStashCount > 0 ||
+          w.redundantStashCount > 0
+      )
       const payload: DaemonHealthSnapshot = {
         status: 'ok',
         protocolVersion: EGGY_DAEMON_PROTOCOL_VERSION,
@@ -726,6 +758,47 @@ export async function startInProcessDaemonServer(options: {
           })
           data = vc
           summary = `Scaffolded Vercel (${vc.thirdPartyReadiness.databaseProvider} -> ${vc.domains.deploymentUrl}) — ${vc.writtenFiles.length} file(s)`
+        } else if (action === 'stash-list') {
+          const st = await runStashWorkflow({
+            cwd: resolvedWorkspace,
+            action: 'list',
+            env,
+            exec
+          })
+          data = st
+          summary = `Found ${st.summary.stashCount} stash(es) (${st.summary.conflictAutoStashCount} conflict, ${st.summary.redundantStashCount} redundant)`
+        } else if (action === 'stash-clean') {
+          const st = await runStashWorkflow({
+            cwd: resolvedWorkspace,
+            action: 'clean',
+            includeManual:
+              typeof body.includeManual === 'boolean' ? body.includeManual : true,
+            env,
+            exec
+          })
+          data = st
+          summary = `Pruned ${st.pruned?.length ?? 0} redundant stash(es); ${st.summary.stashCount} remaining`
+        } else if (action === 'stash-apply') {
+          const st = await runStashWorkflow({
+            cwd: resolvedWorkspace,
+            action: 'apply',
+            selector: typeof body.stashRef === 'string' ? body.stashRef : undefined,
+            env,
+            exec
+          })
+          data = st
+          summary = `Applied stash '${st.selected?.selector ?? 'stash@{0}'}'`
+        } else if (action === 'stash-drop') {
+          const st = await runStashWorkflow({
+            cwd: resolvedWorkspace,
+            action: 'drop',
+            selector: typeof body.stashRef === 'string' ? body.stashRef : undefined,
+            force: Boolean(body.force),
+            env,
+            exec
+          })
+          data = st
+          summary = `Dropped stash '${st.selected?.selector ?? 'stash@{0}'}'`
         } else {
           sendJson(res, 400, { error: `Unsupported daemon action '${action}'.` }, originHdr)
           return

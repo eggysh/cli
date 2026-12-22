@@ -4,6 +4,11 @@ import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, writeFile
 import { basename, join, relative, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
+  dropStashVerifiedByOid,
+  findStashSelectorByOid,
+  pushManagedEggyStash
+} from '../branch-hygiene.js'
+import {
   addOriginRemote,
   checkCreateRuntimeTools,
   configureLocalGitSecurity,
@@ -4404,12 +4409,16 @@ export async function runFullCreateWorkflow(
           env: gitLocalEnv
         }).trim()
         let autoStashed = false
+        let autoStashOid = ''
         if (dirtyStatus) {
-          effectiveExec('git', ['stash', 'push', '-u', '-m', 'eggy-create-auto-stash'], {
-            cwd: localPath,
+          const pushed = pushManagedEggyStash({
+            repoRoot: localPath,
+            message: 'eggy-create-auto-stash',
+            exec: effectiveExec,
             env: gitLocalEnv
           })
-          autoStashed = true
+          autoStashed = pushed.created
+          autoStashOid = pushed.oid
         }
 
         effectiveExec('git', [...credArgs, 'fetch', '--all', '--prune'], {
@@ -4445,13 +4454,28 @@ export async function runFullCreateWorkflow(
           { cwd: localPath, env: gitLocalEnv }
         )
         bindLocalEggyBranchConfig(featureBranch, issue.number, gitLocalEnv)
-        if (autoStashed) {
-          try {
-            effectiveExec('git', ['stash', 'pop'], { cwd: localPath, env: gitLocalEnv })
-          } catch {
-            warnings.push(
-              "Local untracked changes were stashed as 'eggy-create-auto-stash'; run 'git stash pop' to restore them."
-            )
+        if (autoStashed && autoStashOid) {
+          const sel = findStashSelectorByOid({
+            repoRoot: localPath,
+            oid: autoStashOid,
+            exec: effectiveExec,
+            env: gitLocalEnv
+          })
+          if (sel) {
+            try {
+              effectiveExec('git', ['stash', 'apply', sel], { cwd: localPath, env: gitLocalEnv })
+              dropStashVerifiedByOid({
+                repoRoot: localPath,
+                selector: sel,
+                expectedOid: autoStashOid,
+                exec: effectiveExec,
+                env: gitLocalEnv
+              })
+            } catch {
+              warnings.push(
+                `Local untracked changes were stashed as 'eggy-create-auto-stash' (${sel}); run 'eggy stash pop ${sel}' to restore them.`
+              )
+            }
           }
         }
         bootstrapLocalEnvFileWithSecret(localPath)

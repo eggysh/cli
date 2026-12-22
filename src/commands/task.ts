@@ -21,9 +21,15 @@ import {
   validateBranchNameInput
 } from './create.js'
 import {
+  dropStashVerifiedByOid,
+  findStashSelectorByOid,
   isLocalBranchSafelyMerged,
-  pruneWorktreesAndReleaseCleanLocks
+  pruneRedundantStashes,
+  pruneWorktreesAndReleaseCleanLocks,
+  pushManagedEggyStash,
+  restoreManagedEggyStash
 } from '../branch-hygiene.js'
+import type { Prompter } from '../prompts.js'
 import {
   detectInProgressGitOperation,
   detectLocalConflicts,
@@ -358,6 +364,8 @@ export interface TaskWorkflowOptions {
   repo?: string
   devBranch?: string
   timeoutMs?: string | number
+  prompter?: Prompter
+  isInteractiveTty?: boolean
   env?: NodeJS.ProcessEnv
   exec?: ExecRunner
   readGhCliToken?: (hostname: string) => string | null
@@ -384,6 +392,9 @@ export interface TaskWorkflowResult {
   stashed: boolean
   stashCarried: boolean
   stashMessage: string | null
+  stashConflict?: boolean
+  conflictingStashFiles?: string[]
+  prunedRedundantStashes?: number
   issue: CreatedIssue
   issueReused: boolean
   issueLinkedToBranch: boolean
@@ -1526,7 +1537,8 @@ export async function runTaskWorkflow(
     ...gitLocalEnv,
     GH_TOKEN: auth.token,
     GH_HOST: auth.hostname || 'github.com',
-    GIT_TERMINAL_PROMPT: '0'
+    GIT_TERMINAL_PROMPT: '0',
+    EGGY_INTERNAL_GIT_OP: '1'
   }
   const credArgs = gitCredentialArgs(safeOriginUrl)
 
@@ -1547,27 +1559,61 @@ export async function runTaskWorkflow(
     preExistingLocalBranchSha = ''
   }
 
-  // Step #2: Stash local working tree if there are unstaged / uncommitted changes
+  // Step #2: Stash local working tree if there are unstaged / uncommitted changes (Zero-Stash fast-path when staying cleanly on same synced branch!)
+  const shouldCarryChanges = options.carryChanges ?? true
   let stashed = false
+  let stashOid = ''
   let stashCarried = false
+  let stashConflict = false
+  let conflictingStashFiles: string[] = []
   let stashMessage: string | null = null
   let checkedOutRecoveryBranch: string | null = null
+  let switchedAwayFromPreviousBranch = false
   let createdIssue: CreatedIssue | null = null
   let issueReused = false
+
+  let sameBranchAlreadySynced = false
+  if (
+    shouldCarryChanges &&
+    previousBranch === taskSpec.branchName &&
+    hasPreExistingLocalTargetBranch &&
+    preExistingLocalBranchSha
+  ) {
+    try {
+      const remoteTargetSha = exec(
+        'git',
+        ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${taskSpec.branchName}`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      ).trim()
+      if (remoteTargetSha && remoteTargetSha === preExistingLocalBranchSha) {
+        sameBranchAlreadySynced = true
+      }
+    } catch {
+      sameBranchAlreadySynced = false
+    }
+  }
 
   const dirtyPorcelain = exec('git', ['status', '--porcelain'], {
     cwd: repoRoot,
     env: gitLocalEnv
   }).trim()
-  if (dirtyPorcelain.length > 0) {
-    stashMessage = `eggy: auto-stash before ${taskSpec.branchName}`
+  if (dirtyPorcelain.length > 0 && !sameBranchAlreadySynced) {
+    stashMessage = shouldCarryChanges
+      ? `eggy: auto-stash before ${taskSpec.branchName}`
+      : `eggy: auto-stash before ${taskSpec.branchName} [no-carry]`
     log(`Stashing uncommitted local changes ('${stashMessage}')...`)
     try {
-      exec('git', ['stash', 'push', '--include-untracked', '-m', stashMessage], {
-        cwd: repoRoot,
+      const pushed = pushManagedEggyStash({
+        repoRoot,
+        message: stashMessage,
+        exec,
         env: gitLocalEnv
       })
-      stashed = true
+      stashed = pushed.created
+      stashOid = pushed.oid
+      if (!stashed) {
+        stashMessage = null
+      }
     } catch (err) {
       throw new CliError(`Failed to stash uncommitted local changes: ${formatGitExecError(err)}`)
     }
@@ -1609,6 +1655,7 @@ export async function runTaskWorkflow(
         if (hasLocalBase) {
           if (previousBranch !== targetBaseBranch) {
             exec('git', ['checkout', targetBaseBranch], { cwd: repoRoot, env: gitLocalEnv })
+            switchedAwayFromPreviousBranch = true
           }
         } else {
           let hasRemoteBaseRef = false
@@ -1642,6 +1689,7 @@ export async function runTaskWorkflow(
               env: gitLocalEnv
             }
           )
+          switchedAwayFromPreviousBranch = true
         }
         checkedOutRecoveryBranch = targetBaseBranch
       } catch (err) {
@@ -2242,23 +2290,53 @@ export async function runTaskWorkflow(
     }
   }
 
-    const shouldCarryChanges = options.carryChanges ?? true
-    if (stashed && shouldCarryChanges) {
+    if (stashed && shouldCarryChanges && stashOid && stashMessage) {
       log(`Restoring stashed working tree changes onto '${taskSpec.branchName}'...`)
-      try {
-        exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
+      const restoreRes = await restoreManagedEggyStash({
+        repoRoot,
+        oid: stashOid,
+        message: stashMessage,
+        mainBranch: repoCfg.mainBranch,
+        devBranch: repoCfg.devBranch,
+        targetBranch: taskSpec.branchName,
+        prompter: options.prompter,
+        isInteractiveTty: options.isInteractiveTty,
+        exec,
+        env: gitLocalEnv,
+        log
+      })
+      stashMessage = restoreRes.message
+      if (restoreRes.outcome === 'applied' || restoreRes.outcome === 'dropped-redundant') {
         stashCarried = true
-      } catch (err) {
-        try {
-          exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv })
-        } catch {
-          // Best-effort cleanup of half-applied conflict markers on the freshly checked-out branch
-        }
+      } else if (restoreRes.outcome === 'discarded-by-user') {
+        stashCarried = false
+      } else if (restoreRes.outcome === 'conflict-in-working-tree') {
+        stashCarried = true
+        stashConflict = true
+        conflictingStashFiles = restoreRes.conflictingFiles
         warnings.push(
-          `Could not auto-apply stashed changes cleanly onto '${taskSpec.branchName}' (${formatGitExecError(err)}). Your changes remain safe in 'git stash list' ('${stashMessage}').`
+          `Applied '${restoreRes.selector ?? 'stash@{0}'}' onto '${taskSpec.branchName}' with 3-way conflict markers (${restoreRes.conflictingFiles.join(', ') || 'files'}); resolve conflicts and run 'eggy commit --check'.`
+        )
+      } else if (restoreRes.outcome === 'parked-conflict') {
+        stashCarried = false
+        stashConflict = true
+        conflictingStashFiles = restoreRes.conflictingFiles
+        warnings.push(
+          `Could not auto-apply stashed changes cleanly onto '${taskSpec.branchName}' (${restoreRes.errorMessage || 'merge conflict'}). Your changes remain safe in 'git stash list' as '${restoreRes.selector ?? 'stash@{0}'}' ('${stashMessage}'; inspect via 'eggy stash list').`
         )
       }
     }
+
+    const redundantPruneRes = pruneRedundantStashes({
+      repoRoot,
+      mainBranch: repoCfg.mainBranch,
+      devBranch: repoCfg.devBranch,
+      includeManual: false,
+      exec,
+      env: gitLocalEnv,
+      log
+    })
+    const prunedRedundantStashes = redundantPruneRes.pruned.length
 
     const cherryPickedCommits: string[] = []
     if (cherryPickShas.length > 0) {
@@ -2335,6 +2413,8 @@ export async function runTaskWorkflow(
       stashed,
       stashCarried,
       stashMessage,
+      ...(stashConflict ? { stashConflict, conflictingStashFiles } : {}),
+      ...(prunedRedundantStashes > 0 ? { prunedRedundantStashes } : {}),
       issue: createdIssue,
       issueReused,
       issueLinkedToBranch: true,
@@ -2345,10 +2425,58 @@ export async function runTaskWorkflow(
       actor: identity
     }
   } catch (err) {
+    let rollbackRestoredStash = false
+    if (stashed && stashOid) {
+      try {
+        let canRestoreOnPrevious = !switchedAwayFromPreviousBranch
+        if (!canRestoreOnPrevious && previousBranch && previousBranch !== 'HEAD') {
+          try {
+            exec('git', ['checkout', previousBranch], { cwd: repoRoot, env: gitLocalEnv })
+            canRestoreOnPrevious = true
+            checkedOutRecoveryBranch = previousBranch
+          } catch {
+            canRestoreOnPrevious = false
+          }
+        }
+        if (canRestoreOnPrevious) {
+          const rollbackSelector = findStashSelectorByOid({
+            repoRoot,
+            oid: stashOid,
+            exec,
+            env: gitLocalEnv
+          })
+          if (rollbackSelector) {
+            try {
+              exec('git', ['stash', 'apply', '--index', rollbackSelector], {
+                cwd: repoRoot,
+                env: gitLocalEnv
+              })
+            } catch {
+              exec('git', ['stash', 'apply', rollbackSelector], { cwd: repoRoot, env: gitLocalEnv })
+            }
+            dropStashVerifiedByOid({
+              repoRoot,
+              selector: rollbackSelector,
+              expectedOid: stashOid,
+              exec,
+              env: gitLocalEnv
+            })
+            rollbackRestoredStash = true
+          }
+        }
+      } catch {
+        rollbackRestoredStash = false
+      }
+    }
+
     const recoveryLines: string[] = []
-    if (stashed && stashMessage) {
+    if (stashed && stashMessage && !rollbackRestoredStash) {
       recoveryLines.push(
-        `  - Uncommitted local changes were safely stashed as '${stashMessage}' (restore anytime with 'git stash pop').`
+        `  - Uncommitted local changes were safely stashed as '${stashMessage}' (restore anytime with 'eggy stash pop' or 'git stash pop').`
+      )
+    } else if (rollbackRestoredStash) {
+      recoveryLines.push(
+        `  - Uncommitted local changes were automatically restored back onto '${previousBranch ?? 'your working tree'}' (0 leftover stashes).`
       )
     }
     if (checkedOutRecoveryBranch && previousBranch && previousBranch !== checkedOutRecoveryBranch) {

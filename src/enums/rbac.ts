@@ -135,5 +135,9 @@ export const DESKTOP_DAEMON_ACTIONS = [
   'release-preview',
   'coolify-scaffold',
   'vercel-scaffold',
+  'stash-list',
+  'stash-clean',
+  'stash-apply',
+  'stash-drop',
 ] as const
 export type DesktopDaemonActionKind = (typeof DESKTOP_DAEMON_ACTIONS)[number]

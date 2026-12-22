@@ -317,7 +317,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       botReviewer: 'coderabbit',
       mode: 'actions'
     })
-    assert.equal(scaffoldedActions.length, 40)
+    assert.equal(scaffoldedActions.length, 42)
     assert.deepEqual(scaffoldedActions, getScaffoldingPaths('actions'))
     assert.equal(existsSync(join(rootActions, 'eggy/GITFLOW_STRICT.md')), true)
     assert.equal(existsSync(join(rootActions, '.github/release.yml')), true)
@@ -327,6 +327,8 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     assert.equal(existsSync(join(rootActions, '.githooks/pre-push')), true)
     assert.equal(existsSync(join(rootActions, '.githooks/pre-merge-commit')), true)
     assert.equal(existsSync(join(rootActions, '.githooks/reference-transaction')), true)
+    assert.equal(existsSync(join(rootActions, '.githooks/post-checkout')), true)
+    assert.equal(existsSync(join(rootActions, '.githooks/post-merge')), true)
     assert.ok(
       (statSync(join(rootActions, '.githooks/pre-push')).mode & 0o111) !== 0,
       'pre-push hook must be executable'
@@ -338,6 +340,14 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     assert.ok(
       (statSync(join(rootActions, '.githooks/reference-transaction')).mode & 0o111) !== 0,
       'reference-transaction hook must be executable'
+    )
+    assert.ok(
+      (statSync(join(rootActions, '.githooks/post-checkout')).mode & 0o111) !== 0,
+      'post-checkout hook must be executable'
+    )
+    assert.ok(
+      (statSync(join(rootActions, '.githooks/post-merge')).mode & 0o111) !== 0,
+      'post-merge hook must be executable'
     )
     assert.equal(existsSync(join(rootActions, '.editorconfig')), true)
     assert.equal(existsSync(join(rootActions, '.gitattributes')), true)
@@ -403,7 +413,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       mode: 'app',
       preserveExisting: true
     })
-    assert.equal(scaffoldedApp.length, 35)
+    assert.equal(scaffoldedApp.length, 37)
     assert.equal(existsSync(join(rootApp, '.github/release.yml')), true)
     assert.equal(existsSync(join(rootApp, '.github/workflows/package.yml')), true)
     assert.equal(readFileSync(join(rootApp, 'AGENTS.md'), 'utf8'), '# Custom User Agents\n')
@@ -891,7 +901,7 @@ test('Official shadcn preset codec & web-frontend scaffolding generate executabl
       devBranch: 'dev',
       projectType: 'web-frontend'
     })
-    assert.equal(written.length, 53)
+    assert.equal(written.length, 55)
     assert.deepEqual(
       written,
       getScaffoldingPaths('actions', { projectType: 'web-frontend', monorepo: true })

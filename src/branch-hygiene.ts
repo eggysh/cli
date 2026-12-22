@@ -1,5 +1,6 @@
 import { resolve } from 'node:path'
 import type { ExecRunner } from './git.js'
+import type { Prompter } from './prompts.js'
 import {
   encodeRefPath,
   listOpenRepositoryIssues,
@@ -477,4 +478,760 @@ export async function pruneRemoteGarbageBranches(
   }
 
   return { deletedRemoteBranches, mergedPrHeadShaByRef }
+}
+
+export type StashOriginKind = 'eggy-conflict' | 'eggy-parked' | 'eggy-auto' | 'manual'
+
+export interface InspectedStashEntry {
+  index: number
+  selector: string
+  oid: string
+  baseOid: string
+  indexOid: string | null
+  untrackedOid: string | null
+  createdAtUnix: number
+  subject: string
+  originKind: StashOriginKind
+  changedFiles: string[]
+  redundant: boolean
+  redundantIn: string | null
+}
+
+export interface RepositoryStashSummary {
+  stashCount: number
+  eggyAutoStashCount: number
+  conflictAutoStashCount: number
+  parkedAutoStashCount: number
+  manualStashCount: number
+  redundantStashCount: number
+}
+
+const EGGY_STASH_SUBJECT_RE =
+  /(?:^|:\s*)(?:eggy:\s*(?:auto-stash|sync auto-stash|hotfix auto-stash|post-merge auto-stash)|eggy-(?:commit-post-sync|create-auto-stash))/i
+const EMPTY_TREE_OIDS = new Set([
+  '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+  '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'
+])
+
+export function classifyStashOriginKind(subject: string): StashOriginKind {
+  const trimmed = String(subject ?? '').trim()
+  if (!EGGY_STASH_SUBJECT_RE.test(trimmed)) {
+    return 'manual'
+  }
+  if (/\[no-carry\]|\(no-carry\)/i.test(trimmed)) {
+    return 'eggy-parked'
+  }
+  if (/\[conflict\]|\(conflict\)/i.test(trimmed)) {
+    return 'eggy-conflict'
+  }
+  return 'eggy-auto'
+}
+
+export function summarizeRepositoryStashes(
+  entries: readonly InspectedStashEntry[]
+): RepositoryStashSummary {
+  let eggyAutoStashCount = 0
+  let conflictAutoStashCount = 0
+  let parkedAutoStashCount = 0
+  let manualStashCount = 0
+  let redundantStashCount = 0
+  for (const entry of entries) {
+    if (entry.redundant) redundantStashCount += 1
+    if (entry.originKind === 'manual') {
+      manualStashCount += 1
+    } else {
+      eggyAutoStashCount += 1
+      if (entry.originKind === 'eggy-parked') {
+        parkedAutoStashCount += 1
+      } else {
+        conflictAutoStashCount += 1
+      }
+    }
+  }
+  return {
+    stashCount: entries.length,
+    eggyAutoStashCount,
+    conflictAutoStashCount,
+    parkedAutoStashCount,
+    manualStashCount,
+    redundantStashCount
+  }
+}
+
+function readVerifiedTreeOid(
+  repoRoot: string,
+  refExpr: string,
+  exec: ExecRunner,
+  env: NodeJS.ProcessEnv
+): string {
+  try {
+    const raw = exec('git', ['rev-parse', '--verify', '--quiet', `${refExpr}^{tree}`], {
+      cwd: repoRoot,
+      env
+    }).trim()
+    return HEX_OID_RE.test(raw) ? raw : ''
+  } catch {
+    return ''
+  }
+}
+
+function parseNulLsTreeRecords(
+  raw: string
+): Array<{ mode: string; type: string; oid: string; path: string }> {
+  const out: Array<{ mode: string; type: string; oid: string; path: string }> = []
+  for (const chunk of raw.split('\0')) {
+    if (!chunk) continue
+    const tabIdx = chunk.indexOf('\t')
+    if (tabIdx <= 0) continue
+    const meta = chunk.slice(0, tabIdx).trim().split(/\s+/)
+    const filePath = chunk.slice(tabIdx + 1)
+    if (meta.length < 3 || !filePath) continue
+    out.push({
+      mode: meta[0] ?? '',
+      type: meta[1] ?? '',
+      oid: meta[2] ?? '',
+      path: filePath
+    })
+  }
+  return out
+}
+
+export interface StashRedundancyCheckOptions {
+  repoRoot: string
+  stashOid: string
+  baseOid: string
+  indexOid: string | null
+  untrackedOid: string | null
+  targetRefs: readonly string[]
+  exec: ExecRunner
+  env: NodeJS.ProcessEnv
+}
+
+/**
+ * 3-Parent Cryptographic Redundancy Proof (`S` working tree, `S^2` staged index, `S^3` untracked/all).
+ * Returns `{ redundant: true, redundantIn }` if and ONLY if 100% of tracked edits, staged-only edits,
+ * deletions, file permission modes, AND untracked/ignored files in the stash are already identically
+ * present in at least one standing target ref (read-only; never mutates working tree or index).
+ */
+export function isStashMathematicallyRedundant(
+  options: StashRedundancyCheckOptions
+): { redundant: boolean; redundantIn: string | null } {
+  const { repoRoot, stashOid, baseOid, indexOid, untrackedOid, targetRefs, exec, env } = options
+  if (!HEX_OID_RE.test(stashOid) || !HEX_OID_RE.test(baseOid)) {
+    return { redundant: false, redundantIn: null }
+  }
+
+  const baseTreeOid = readVerifiedTreeOid(repoRoot, baseOid, exec, env)
+  const workTreeOid = readVerifiedTreeOid(repoRoot, stashOid, exec, env)
+  if (!baseTreeOid || !workTreeOid) {
+    return { redundant: false, redundantIn: null }
+  }
+  const indexTreeOid = indexOid ? readVerifiedTreeOid(repoRoot, indexOid, exec, env) : baseTreeOid
+  if (indexOid && !indexTreeOid) {
+    return { redundant: false, redundantIn: null }
+  }
+
+  let untrackedEntries: Array<{ mode: string; type: string; oid: string; path: string }> = []
+  if (untrackedOid && HEX_OID_RE.test(untrackedOid)) {
+    const untrackedTreeOid = readVerifiedTreeOid(repoRoot, untrackedOid, exec, env)
+    if (!untrackedTreeOid) {
+      return { redundant: false, redundantIn: null }
+    }
+    if (!EMPTY_TREE_OIDS.has(untrackedTreeOid)) {
+      try {
+        const rawUntracked = exec('git', ['ls-tree', '-r', '-z', untrackedOid], {
+          cwd: repoRoot,
+          env
+        })
+        untrackedEntries = parseNulLsTreeRecords(rawUntracked)
+      } catch {
+        return { redundant: false, redundantIn: null }
+      }
+    }
+  }
+
+  for (const targetRef of targetRefs) {
+    if (!targetRef) continue
+    const targetTreeOid = readVerifiedTreeOid(repoRoot, targetRef, exec, env)
+    if (!targetTreeOid) continue
+
+    // 1. Working tree commit (`S`) 3-way merge-tree equivalence
+    if (workTreeOid !== baseTreeOid) {
+      try {
+        const out = exec(
+          'git',
+          ['merge-tree', '--write-tree', `--merge-base=${baseOid}`, targetRef, stashOid],
+          { cwd: repoRoot, env }
+        ).trim()
+        const mergedTree = out.split(/\r?\n/)[0]?.trim() ?? ''
+        if (!HEX_OID_RE.test(mergedTree) || mergedTree !== targetTreeOid) {
+          continue
+        }
+      } catch {
+        continue
+      }
+    }
+
+    // 2. Staged index commit (`S^2`) 3-way merge-tree equivalence (protects staged-only divergence)
+    if (indexOid && indexTreeOid !== baseTreeOid && indexTreeOid !== workTreeOid) {
+      try {
+        const out = exec(
+          'git',
+          ['merge-tree', '--write-tree', `--merge-base=${baseOid}`, targetRef, indexOid],
+          { cwd: repoRoot, env }
+        ).trim()
+        const mergedIdxTree = out.split(/\r?\n/)[0]?.trim() ?? ''
+        if (!HEX_OID_RE.test(mergedIdxTree) || mergedIdxTree !== targetTreeOid) {
+          continue
+        }
+      } catch {
+        continue
+      }
+    }
+
+    // 3. Untracked / `--all` commit (`S^3`) exact mode + blob OID inclusion inside committed `targetRef`
+    let untrackedAllMatched = true
+    for (const item of untrackedEntries) {
+      if (item.type !== 'blob' || !HEX_OID_RE.test(item.oid)) {
+        untrackedAllMatched = false
+        break
+      }
+      try {
+        const targetRaw = exec('git', ['ls-tree', '-z', targetRef, '--', item.path], {
+          cwd: repoRoot,
+          env
+        })
+        const matched = parseNulLsTreeRecords(targetRaw).find(
+          (t) =>
+            t.path === item.path &&
+            t.type === 'blob' &&
+            t.mode === item.mode &&
+            t.oid === item.oid
+        )
+        if (!matched) {
+          untrackedAllMatched = false
+          break
+        }
+      } catch {
+        untrackedAllMatched = false
+        break
+      }
+    }
+    if (!untrackedAllMatched) {
+      continue
+    }
+
+    return { redundant: true, redundantIn: targetRef }
+  }
+
+  return { redundant: false, redundantIn: null }
+}
+
+function collectStashChangedFiles(
+  repoRoot: string,
+  baseOid: string,
+  stashOid: string,
+  untrackedOid: string | null,
+  exec: ExecRunner,
+  env: NodeJS.ProcessEnv
+): string[] {
+  const files = new Set<string>()
+  try {
+    const rawTracked = exec('git', ['diff', '--name-only', '-z', baseOid, stashOid], {
+      cwd: repoRoot,
+      env
+    })
+    for (const p of rawTracked.split('\0')) {
+      if (p) files.add(p)
+    }
+  } catch {
+    // Non-fatal
+  }
+  if (untrackedOid && HEX_OID_RE.test(untrackedOid)) {
+    try {
+      const rawUntracked = exec('git', ['ls-tree', '-r', '--name-only', '-z', untrackedOid], {
+        cwd: repoRoot,
+        env
+      })
+      for (const p of rawUntracked.split('\0')) {
+        if (p) files.add(p)
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+  return [...files]
+}
+
+export interface InspectRepositoryStashesOptions {
+  repoRoot: string
+  mainBranch: string
+  devBranch: string
+  extraTargetRefs?: readonly string[]
+  exec: ExecRunner
+  env: NodeJS.ProcessEnv
+}
+
+export function inspectRepositoryStashes(
+  options: InspectRepositoryStashesOptions
+): InspectedStashEntry[] {
+  const { repoRoot, mainBranch, devBranch, exec, env } = options
+  try {
+    const top = exec('git', ['rev-parse', '--verify', '--quiet', 'refs/stash'], {
+      cwd: repoRoot,
+      env
+    }).trim()
+    if (!HEX_OID_RE.test(top)) return []
+  } catch {
+    return []
+  }
+
+  let rawList = ''
+  try {
+    rawList = exec(
+      'git',
+      ['log', '-g', '--format=%H%x1f%gd%x1f%P%x1f%ct%x1f%gs%x1e', 'refs/stash'],
+      { cwd: repoRoot, env }
+    )
+  } catch {
+    return []
+  }
+
+  const standingRemoteRefs: string[] = []
+  for (const candidate of [
+    `refs/remotes/origin/${devBranch}`,
+    `refs/remotes/origin/${mainBranch}`,
+    ...(options.extraTargetRefs ?? [])
+  ]) {
+    if (!candidate || standingRemoteRefs.includes(candidate)) continue
+    try {
+      const sha = exec('git', ['rev-parse', '--verify', '--quiet', candidate], {
+        cwd: repoRoot,
+        env
+      }).trim()
+      if (HEX_OID_RE.test(sha)) {
+        standingRemoteRefs.push(candidate)
+      }
+    } catch {
+      // Ref absent
+    }
+  }
+
+  const entries: InspectedStashEntry[] = []
+  const records = rawList.split('\x1e')
+  let idx = 0
+  for (const rec of records) {
+    const lines = rec
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+    const payloadLine = lines.find((l) => l.includes('\x1f'))
+    if (!payloadLine) continue
+    const [oid = '', rawSelector = '', parentsRaw = '', ctRaw = '0', subject = ''] =
+      payloadLine.split('\x1f')
+    if (!HEX_OID_RE.test(oid)) continue
+    const parents = parentsRaw.trim().split(/\s+/).filter((p) => HEX_OID_RE.test(p))
+    const baseOid = parents[0] ?? ''
+    const indexOid = parents[1] ?? null
+    const untrackedOid = parents[2] ?? null
+    const selectorMatch = rawSelector.match(/stash@\{(\d+)\}/)
+    const parsedIndex = selectorMatch ? Number.parseInt(selectorMatch[1] ?? String(idx), 10) : idx
+    const selector = `stash@{${parsedIndex}}`
+    const createdAtUnix = Number.parseInt(ctRaw, 10) || 0
+    const originKind = classifyStashOriginKind(subject)
+    const changedFiles = baseOid
+      ? collectStashChangedFiles(repoRoot, baseOid, oid, untrackedOid, exec, env)
+      : []
+    const red =
+      baseOid && standingRemoteRefs.length > 0
+        ? isStashMathematicallyRedundant({
+            repoRoot,
+            stashOid: oid,
+            baseOid,
+            indexOid,
+            untrackedOid,
+            targetRefs: standingRemoteRefs,
+            exec,
+            env
+          })
+        : { redundant: false, redundantIn: null }
+    const friendlyRedundantIn = red.redundantIn
+      ? red.redundantIn.replace(/^refs\/remotes\//, '')
+      : null
+
+    entries.push({
+      index: parsedIndex,
+      selector,
+      oid,
+      baseOid,
+      indexOid,
+      untrackedOid,
+      createdAtUnix,
+      subject: subject.trim(),
+      originKind,
+      changedFiles,
+      redundant: red.redundant,
+      redundantIn: friendlyRedundantIn
+    })
+    idx += 1
+  }
+
+  return entries
+}
+
+export function findStashSelectorByOid(options: {
+  repoRoot: string
+  oid: string
+  exec: ExecRunner
+  env: NodeJS.ProcessEnv
+}): string | null {
+  const { repoRoot, oid, exec, env } = options
+  if (!HEX_OID_RE.test(oid)) return null
+  try {
+    const raw = exec('git', ['log', '-g', '--format=%H%x1f%gd%x1e', 'refs/stash'], {
+      cwd: repoRoot,
+      env
+    })
+    for (const rec of raw.split('\x1e')) {
+      const line = rec
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.includes('\x1f'))
+      if (!line) continue
+      const [entryOid = '', rawSelector = ''] = line.split('\x1f')
+      if (entryOid.toLowerCase() === oid.toLowerCase()) {
+        const m = rawSelector.match(/stash@\{\d+\}/)
+        return m ? m[0] : rawSelector.trim() || null
+      }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+export function dropStashVerifiedByOid(options: {
+  repoRoot: string
+  selector: string
+  expectedOid: string
+  exec: ExecRunner
+  env: NodeJS.ProcessEnv
+}): boolean {
+  const { repoRoot, selector, expectedOid, exec, env } = options
+  if (!/^stash@\{\d+\}$/.test(selector) || !HEX_OID_RE.test(expectedOid)) {
+    return false
+  }
+  try {
+    const liveOid = exec('git', ['rev-parse', '--verify', '--quiet', selector], {
+      cwd: repoRoot,
+      env
+    }).trim()
+    if (!liveOid || liveOid.toLowerCase() !== expectedOid.toLowerCase()) {
+      return false
+    }
+    exec('git', ['stash', 'drop', selector], { cwd: repoRoot, env })
+    return true
+  } catch {
+    return false
+  }
+}
+
+export interface PruneRedundantStashesOptions {
+  repoRoot: string
+  mainBranch: string
+  devBranch: string
+  includeManual?: boolean
+  dryRun?: boolean
+  exec: ExecRunner
+  env: NodeJS.ProcessEnv
+  log?: (line: string) => void
+}
+
+export interface PruneRedundantStashesResult {
+  pruned: InspectedStashEntry[]
+  remaining: InspectedStashEntry[]
+}
+
+/**
+ * TOCTOU-safe, reverse-order redundant stash sweeper.
+ * By default (`includeManual: false`), automatically drops ONLY Eggy-managed stashes
+ * mathematically proven 100% redundant in `origin/<dev>` or `origin/<main>`.
+ * When `includeManual: true` (e.g. `eggy sync --clean` / `eggy stash clean`), also drops
+ * manual stashes proven 100% redundant — NEVER dropping any stash with unique unmerged work.
+ */
+export function pruneRedundantStashes(
+  options: PruneRedundantStashesOptions
+): PruneRedundantStashesResult {
+  const { repoRoot, mainBranch, devBranch, exec, env } = options
+  const includeManual = Boolean(options.includeManual)
+  const dryRun = Boolean(options.dryRun)
+  const log = options.log ?? (() => {})
+
+  const all = inspectRepositoryStashes({ repoRoot, mainBranch, devBranch, exec, env })
+  if (all.length === 0) {
+    return { pruned: [], remaining: [] }
+  }
+
+  const candidates = all
+    .filter((entry) => entry.redundant && (includeManual || entry.originKind !== 'manual'))
+    .sort((a, b) => b.index - a.index)
+
+  const prunedOids = new Set<string>()
+  const pruned: InspectedStashEntry[] = []
+
+  for (const entry of candidates) {
+    if (dryRun) {
+      prunedOids.add(entry.oid)
+      pruned.push(entry)
+      continue
+    }
+    const dropped = dropStashVerifiedByOid({
+      repoRoot,
+      selector: entry.selector,
+      expectedOid: entry.oid,
+      exec,
+      env
+    })
+    if (dropped) {
+      prunedOids.add(entry.oid)
+      pruned.push(entry)
+      log(
+        `Pruned redundant stash '${entry.selector}' (${entry.subject}; 100% already in ${entry.redundantIn ?? `origin/${devBranch}`}).`
+      )
+    }
+  }
+
+  const remaining = dryRun
+    ? all.filter((e) => !prunedOids.has(e.oid))
+    : inspectRepositoryStashes({ repoRoot, mainBranch, devBranch, exec, env })
+
+  return { pruned, remaining }
+}
+
+export interface ManagedStashPushResult {
+  created: boolean
+  oid: string
+  message: string
+}
+
+export function pushManagedEggyStash(options: {
+  repoRoot: string
+  message: string
+  exec: ExecRunner
+  env: NodeJS.ProcessEnv
+}): ManagedStashPushResult {
+  const { repoRoot, message, exec, env } = options
+  const readTop = (): string => {
+    try {
+      const raw = exec('git', ['rev-parse', '--verify', '--quiet', 'refs/stash'], {
+        cwd: repoRoot,
+        env
+      }).trim()
+      return HEX_OID_RE.test(raw) ? raw : ''
+    } catch {
+      return ''
+    }
+  }
+  const beforeOid = readTop()
+  exec('git', ['stash', 'push', '--include-untracked', '-m', message], { cwd: repoRoot, env })
+  const afterOid = readTop()
+  const created = Boolean(afterOid && afterOid !== beforeOid)
+  return { created, oid: created ? afterOid : '', message }
+}
+
+export function markManagedStashConflict(options: {
+  repoRoot: string
+  oid: string
+  originalMessage: string
+  exec: ExecRunner
+  env: NodeJS.ProcessEnv
+}): { selector: string | null; message: string } {
+  const { repoRoot, oid, originalMessage, exec, env } = options
+  const cleanMsg = originalMessage.replace(/\s*\[(?:conflict|no-carry)\]\s*$/i, '').trim()
+  const conflictMsg = `${cleanMsg} [conflict]`
+  const currentSelector = findStashSelectorByOid({ repoRoot, oid, exec, env })
+  if (!currentSelector) {
+    return { selector: null, message: conflictMsg }
+  }
+  const match = currentSelector.match(/^stash@\{(\d+)\}$/)
+  const oldIndex = match ? Number.parseInt(match[1] ?? '0', 10) : 0
+  try {
+    // Store first so `oid` is NEVER unreachable even for 1 microsecond, then drop shifted old slot
+    exec('git', ['stash', 'store', '-m', conflictMsg, oid], { cwd: repoRoot, env })
+    const shiftedOldSelector = `stash@{${oldIndex + 1}}`
+    dropStashVerifiedByOid({
+      repoRoot,
+      selector: shiftedOldSelector,
+      expectedOid: oid,
+      exec,
+      env
+    })
+    return { selector: 'stash@{0}', message: conflictMsg }
+  } catch {
+    return { selector: currentSelector, message: originalMessage }
+  }
+}
+
+export type RestoreManagedStashOutcome =
+  | 'applied'
+  | 'dropped-redundant'
+  | 'parked-conflict'
+  | 'conflict-in-working-tree'
+  | 'discarded-by-user'
+  | 'missing'
+
+export interface RestoreManagedStashResult {
+  outcome: RestoreManagedStashOutcome
+  selector: string | null
+  message: string
+  conflictingFiles: string[]
+  errorMessage?: string
+}
+
+/**
+ * 3-Stage Exact-SHA Managed Stash Restore:
+ *  Stage 1: `stash apply --index` (fallback `stash apply`) + OID-verified `stash drop`
+ *  Stage 2: On conflict, reset clean target HEAD & prove 3-parent mathematical redundancy -> auto-drop if 100% redundant
+ *  Stage 3: Real non-redundant conflict -> tag `[conflict]`; if interactive TTY + prompter, offer Keep / Resolve Now / Discard
+ */
+export async function restoreManagedEggyStash(options: {
+  repoRoot: string
+  oid: string
+  message: string
+  mainBranch: string
+  devBranch: string
+  targetBranch: string
+  prompter?: Prompter
+  isInteractiveTty?: boolean
+  exec: ExecRunner
+  env: NodeJS.ProcessEnv
+  log?: (line: string) => void
+}): Promise<RestoreManagedStashResult> {
+  const { repoRoot, oid, message, mainBranch, devBranch, targetBranch, exec, env } = options
+  const log = options.log ?? (() => {})
+  const selector = findStashSelectorByOid({ repoRoot, oid, exec, env })
+  if (!selector) {
+    return { outcome: 'missing', selector: null, message, conflictingFiles: [] }
+  }
+
+  // Stage 1: Clean apply + OID-verified drop
+  let applyErr: unknown = null
+  let appliedClean = false
+  try {
+    exec('git', ['stash', 'apply', '--index', selector], { cwd: repoRoot, env })
+    appliedClean = true
+  } catch {
+    try {
+      exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env })
+    } catch {
+      // Best-effort cleanup before retry without --index
+    }
+    try {
+      exec('git', ['stash', 'apply', selector], { cwd: repoRoot, env })
+      appliedClean = true
+    } catch (err) {
+      applyErr = err
+      appliedClean = false
+    }
+  }
+
+  if (appliedClean) {
+    dropStashVerifiedByOid({ repoRoot, selector, expectedOid: oid, exec, env })
+    return { outcome: 'applied', selector: null, message, conflictingFiles: [] }
+  }
+
+  // Stage 2: Clean half-applied conflict markers & check 3-parent mathematical redundancy against HEAD / standing remotes
+  try {
+    exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env })
+  } catch {
+    // Best-effort reset
+  }
+
+  const inspected = inspectRepositoryStashes({
+    repoRoot,
+    mainBranch,
+    devBranch,
+    extraTargetRefs: ['HEAD'],
+    exec,
+    env
+  }).find((s) => s.oid.toLowerCase() === oid.toLowerCase())
+
+  if (inspected?.redundant) {
+    dropStashVerifiedByOid({ repoRoot, selector: inspected.selector, expectedOid: oid, exec, env })
+    log(
+      `Auto-dropped redundant stash '${inspected.selector}' (changes were already applied in '${inspected.redundantIn ?? targetBranch}').`
+    )
+    return {
+      outcome: 'dropped-redundant',
+      selector: null,
+      message,
+      conflictingFiles: []
+    }
+  }
+
+  // Stage 3: Genuine non-redundant conflict -> tag `[conflict]` & offer Just-In-Time TTY choice
+  const conflictingFiles = inspected?.changedFiles ?? []
+  const tagged = markManagedStashConflict({
+    repoRoot,
+    oid,
+    originalMessage: message,
+    exec,
+    env
+  })
+  const errMsg = applyErr instanceof Error ? applyErr.message : String(applyErr ?? '')
+
+  if (options.isInteractiveTty && options.prompter) {
+    const filePreview =
+      conflictingFiles.length > 0
+        ? ` (${conflictingFiles.slice(0, 4).join(', ')}${conflictingFiles.length > 4 ? `, +${conflictingFiles.length - 4} more` : ''})`
+        : ''
+    try {
+      const choice = await options.prompter.askChoice({
+        label: `Auto-stashed changes conflicted onto '${targetBranch}'${filePreview}. How would you like to handle '${tagged.selector ?? selector}'?`,
+        choices: ['keep', 'resolve-now', 'discard'] as const,
+        defaultValue: 'keep',
+        descriptions: {
+          keep: "Keep safely in Eggy Stash Inbox (clean working tree; inspect via 'eggy stash')",
+          'resolve-now': 'Apply with 3-way conflict markers so you can resolve in your editor now',
+          discard: 'Discard obsolete stashed edits permanently'
+        }
+      })
+      if (choice === 'discard') {
+        const dropTarget = tagged.selector ?? selector
+        dropStashVerifiedByOid({ repoRoot, selector: dropTarget, expectedOid: oid, exec, env })
+        return {
+          outcome: 'discarded-by-user',
+          selector: null,
+          message: tagged.message,
+          conflictingFiles,
+          errorMessage: errMsg
+        }
+      }
+      if (choice === 'resolve-now') {
+        const applyTarget = tagged.selector ?? selector
+        try {
+          exec('git', ['stash', 'apply', applyTarget], { cwd: repoRoot, env })
+        } catch {
+          // Expected non-zero exit: 3-way conflict markers are now in working tree for editor resolution
+        }
+        return {
+          outcome: 'conflict-in-working-tree',
+          selector: applyTarget,
+          message: tagged.message,
+          conflictingFiles,
+          errorMessage: errMsg
+        }
+      }
+    } catch {
+      // Fall back to safe 'keep' on Ctrl+C / EOF
+    }
+  }
+
+  return {
+    outcome: 'parked-conflict',
+    selector: tagged.selector ?? selector,
+    message: tagged.message,
+    conflictingFiles,
+    errorMessage: errMsg
+  }
 }

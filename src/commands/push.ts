@@ -17,7 +17,10 @@ import {
 } from '../github.js'
 import {
   isLocalBranchSafelyMerged,
-  pruneWorktreesAndReleaseCleanLocks
+  pruneRedundantStashes,
+  pruneWorktreesAndReleaseCleanLocks,
+  pushManagedEggyStash,
+  restoreManagedEggyStash
 } from '../branch-hygiene.js'
 import {
   assertNoLocalConflictsOrInProgressGitOp,
@@ -2998,20 +3001,18 @@ export async function runPushWorkflow(
   const dirtyAfterMerge =
     exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: gitLocalEnv }).trim().length > 0
   let postMergeStashed = false
+  let postMergeStashOid = ''
+  const postMergeStashMsg = `eggy: post-merge auto-stash from ${currentBranch}`
   if (dirtyAfterMerge) {
     try {
-      exec(
-        'git',
-        [
-          'stash',
-          'push',
-          '--include-untracked',
-          '-m',
-          `eggy: post-merge auto-stash from ${currentBranch}`
-        ],
-        { cwd: repoRoot, env: gitLocalEnv }
-      )
-      postMergeStashed = true
+      const pushed = pushManagedEggyStash({
+        repoRoot,
+        message: postMergeStashMsg,
+        exec,
+        env: gitLocalEnv
+      })
+      postMergeStashed = pushed.created
+      postMergeStashOid = pushed.oid
     } catch {
       warnings.push(
         `Local working tree gained uncommitted changes while waiting for PR #${prNumber}; skipped automatic checkout to '${repoCfg.devBranch}' to protect your files.`
@@ -3498,19 +3499,42 @@ export async function runPushWorkflow(
     log(`Checked out remote-created work branch '${validatedNextBranch}' from '${nextBase}'.`)
   }
 
-  if (postMergeStashed) {
-    try {
-      exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
-    } catch (popErr) {
-      try {
-        exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv })
-      } catch {
-        // Best-effort cleanup of half-applied conflict markers on the freshly checked-out branch
-      }
+  if (postMergeStashed && postMergeStashOid) {
+    const restoreRes = await restoreManagedEggyStash({
+      repoRoot,
+      oid: postMergeStashOid,
+      message: postMergeStashMsg,
+      mainBranch: repoCfg.mainBranch,
+      devBranch: repoCfg.devBranch,
+      targetBranch: checkedOutBranch,
+      exec,
+      env: gitLocalEnv,
+      log
+    })
+    if (restoreRes.outcome === 'parked-conflict') {
       warnings.push(
-        `Auto-stashed post-merge working tree changes conflicted onto '${checkedOutBranch}' (${formatGitExecError(popErr)}); your changes remain safe in 'git stash list'.`
+        `Auto-stashed post-merge working tree changes conflicted onto '${checkedOutBranch}' (${restoreRes.errorMessage || 'merge conflict'}); your changes remain safe in 'git stash list' as '${restoreRes.selector ?? 'stash@{0}'}' (inspect via 'eggy stash list').`
       )
     }
+  }
+
+  // Sweep any Eggy auto-stashes now 100% redundant in `origin/<devBranch>` or `origin/<mainBranch>`
+  const postMergePrune = pruneRedundantStashes({
+    repoRoot,
+    mainBranch: repoCfg.mainBranch,
+    devBranch: repoCfg.devBranch,
+    includeManual: false,
+    exec,
+    env: gitLocalEnv,
+    log
+  })
+  const remainingUnappliedEggy = postMergePrune.remaining.filter(
+    (s) => s.originKind === 'eggy-conflict' || s.originKind === 'eggy-auto'
+  )
+  if (remainingUnappliedEggy.length > 0) {
+    warnings.push(
+      `${remainingUnappliedEggy.length} unapplied Eggy auto-stash entry remains in 'git stash list' (run 'eggy stash list' or 'eggy sync --clean').`
+    )
   }
 
   return {
