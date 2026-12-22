@@ -31,7 +31,13 @@ const BASE_GIT_ENV: NodeJS.ProcessEnv = {
   GIT_COMMITTER_NAME: 'Eggy Test',
   GIT_COMMITTER_EMAIL: 'test@eggy.sh',
   GIT_TERMINAL_PROMPT: '0',
-  EGGY_INTERNAL_GIT_OP: '1'
+  EGGY_INTERNAL_GIT_OP: '1',
+  GITHUB_API_URL: '',
+  GITHUB_GRAPHQL_URL: '',
+  GITHUB_SERVER_URL: '',
+  GH_HOST: '',
+  GH_TOKEN: '',
+  GITHUB_TOKEN: ''
 }
 
 const realGitExec: ExecRunner = (file, args, opts) =>
