@@ -633,7 +633,7 @@ test('TODO 9-19 security & DX hardening: SemVer status sorting (v0.10.0 > v0.9.0
     }
     assert.equal(rbDryJson.targetTag, 'v0.10.0')
     assert.equal(rbDryJson.nextRollbackTag, 'v0.10.1')
-    assert.equal(rbDryJson.rollbackBranch, 'fix/rollback-v0-10-0')
+    assert.equal(rbDryJson.rollbackBranch, 'fix/rollback-to-v0-10-0')
 
     // 4. TODO 15, 16, 17: anti-phishing verification URL, masked login --json, expired whoami, & online /device/revoke logout
     assert.equal(
@@ -1097,6 +1097,8 @@ test('branch-hygiene prunes multi-commit squash-merged branches, unlocks clean s
     execFileSync('git', ['push', 'origin', 'main:refs/heads/release/v0.1.0'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
     execFileSync('git', ['push', 'origin', 'dev:refs/heads/release/v0.2.0'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
     execFileSync('git', ['push', 'origin', 'dev:refs/heads/feat/open-issue-task'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', 'origin', 'dev:refs/heads/fix/enforce-strict-release-and-hotfix-fix-only-sop'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', 'origin', 'dev:refs/heads/feat/dark-mode-toggle'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
     execFileSync('git', ['push', 'origin', 'dev:refs/heads/chore/dependabot'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
     execFileSync('git', ['fetch', 'origin', '--prune'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
 
@@ -1117,7 +1119,11 @@ test('branch-hygiene prunes multi-commit squash-merged branches, unlocks clean s
           return {
             ok: true,
             status: 200,
-            data: [{ number: 5, title: 'feat: open issue task' }] as unknown as T,
+            data: [
+              { number: 5, title: 'feat: open issue task' },
+              { number: 6, title: 'fix: enforce strict release and hotfix fix-only sop' },
+              { number: 7, title: 'feat(ui): dark-mode toggle' }
+            ] as unknown as T,
             errorMessage: ''
           }
         }

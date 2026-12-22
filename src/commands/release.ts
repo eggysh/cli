@@ -2955,6 +2955,20 @@ export async function runReleaseWorkflow(
       : []
 
     if (sameRepoChildPrs.length > 0) {
+      const nonFixChildPrs = sameRepoChildPrs.filter((p) => {
+        const h = typeof p?.head?.ref === 'string' ? p.head.ref.trim() : ''
+        return !h.startsWith('fix/') || h.length <= 'fix/'.length
+      })
+      if (!options.stageOnly && nonFixChildPrs.length > 0) {
+        const invalidList = nonFixChildPrs
+          .filter((p) => typeof p?.number === 'number')
+          .map((p) => `#${p.number}${typeof p.head?.ref === 'string' ? ` (${p.head.ref})` : ''}`)
+          .slice(0, 5)
+          .join(', ')
+        throw new CliError(
+          `Refusing to promote '${childTargetBranch}' into '${mainBranch}' while non-'fix/*' Pull Request(s) target '${childTargetBranch}': ${invalidList}. '${childTargetBranch}' strictly accepts non-breaking 'fix/*' branches only — close those PR(s) and recreate them on '${devBranch}' via 'eggy task <type> "<title>"'.`
+        )
+      }
       const uatList = sameRepoChildPrs
         .filter((p) => typeof p?.number === 'number')
         .map((p) => `#${p.number}${typeof p.head?.ref === 'string' ? ` (${p.head.ref})` : ''}`)
@@ -2984,6 +2998,21 @@ export async function runReleaseWorkflow(
       const devBehindStaged = Number(cmpStagedToDev.data.behind_by ?? 0)
       if (devAheadOfStaged > 0) {
         if (options.syncDev) {
+          const stagedToDevDelta = await parseAndGatherReleaseCommits(
+            existingStagedPr.headRef,
+            devBranch,
+            sourceBranchSha
+          )
+          const offendingDeltaCommit = stagedToDevDelta.commits.find(
+            (c) =>
+              !/^fix(?:\([a-z0-9._-]{1,32}\))?:\s+\S/i.test(c.subject) ||
+              /BREAKING[ -]CHANGE:/i.test(c.message)
+          )
+          if (offendingDeltaCommit) {
+            throw new CliError(
+              `Refusing '--sync-dev' into staged release branch '${existingStagedPr.headRef}': commit '${offendingDeltaCommit.subject}' (${offendingDeltaCommit.sha.slice(0, 7)}) on '${devBranch}' is not a non-breaking 'fix' commit. Staged 'release/v*' branches strictly accept non-breaking 'fix' changes only — ship '${existingStagedPr.headRef}' first via 'eggy production', or close PR #${existingStagedPr.number} and cut a new release.`
+            )
+          }
           const devFullCmp = await parseAndGatherReleaseCommits(mainBranch, devBranch, mainBranchSha)
           const devCalculatedPlan = calculateReleaseVersionPlan({
             existingTagNames: allTags,
@@ -3193,8 +3222,7 @@ export async function runReleaseWorkflow(
   if (options.hotfix) {
     const offendingHotfixCommit = releaseCommits.find(
       (c) =>
-        /^feat(?:\([^)]+\))?!?:/i.test(c.subject) ||
-        /^[a-z]+(?:\([^)]+\))?!:/i.test(c.subject) ||
+        !/^fix(?:\([a-z0-9._-]{1,32}\))?:\s+\S/i.test(c.subject) ||
         /BREAKING[ -]CHANGE:/i.test(c.message)
     )
     if (offendingHotfixCommit || options.breaking || options.minor) {
@@ -3202,7 +3230,7 @@ export async function runReleaseWorkflow(
         ? `found non-hotfix commit '${offendingHotfixCommit.subject}' (${offendingHotfixCommit.sha.slice(0, 7)})`
         : 'minor/breaking bump flags are not allowed on hotfix releases'
       throw new CliError(
-        `Refusing '--hotfix' release from '${sourceBranch}': ${detail}. Hotfix releases from '${mainBranch}' may only contain patch/fix/security commits — ship features or breaking changes through '${devBranch}' via 'eggy release'.`
+        `Refusing '--hotfix' release from '${sourceBranch}': ${detail}. Hotfix branches from '${mainBranch}' strictly accept non-breaking 'fix' commits only — ship features, chores, docs, refactors, or breaking changes through '${devBranch}' via 'eggy release'.`
       )
     }
   }
@@ -4330,6 +4358,20 @@ export async function runReleaseWorkflow(
       ? preMergeChildPrs.items.filter((p) => isSameRepoPullRequestHead(p?.head, fullRepo, owner))
       : []
     if (sameRepoPreMergePrs.length > 0) {
+      const nonFixPreMergePrs = sameRepoPreMergePrs.filter((p) => {
+        const h = typeof p?.head?.ref === 'string' ? p.head.ref.trim() : ''
+        return !h.startsWith('fix/') || h.length <= 'fix/'.length
+      })
+      if (!options.stageOnly && nonFixPreMergePrs.length > 0) {
+        const invalidList = nonFixPreMergePrs
+          .filter((p) => typeof p?.number === 'number')
+          .map((p) => `#${p.number}${typeof p.head?.ref === 'string' ? ` (${p.head.ref})` : ''}`)
+          .slice(0, 5)
+          .join(', ')
+        throw new CliError(
+          `Refusing to merge '${releaseBranch}' into '${mainBranch}' while non-'fix/*' Pull Request(s) target '${releaseBranch}': ${invalidList}. '${releaseBranch}' strictly accepts non-breaking 'fix/*' branches only.`
+        )
+      }
       const childList = sameRepoPreMergePrs
         .filter((p) => typeof p?.number === 'number')
         .map((p) => `#${p.number}${typeof p.head?.ref === 'string' ? ` (${p.head.ref})` : ''}`)
@@ -4894,9 +4936,84 @@ export async function runReleaseWorkflow(
             }).catch(() => [])
           }
         } else if (zeroSync.status === 'conflict') {
-          const conflictTitle = `fix: resolve ${versionPlan.nextTag} conflict on ${devBranch}`
+          const tagSlug = versionPlan.nextTag
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+          const syncBranch = `chore/sync-${mainBranch}-${tagSlug}`
+          const conflictTitle = `chore: sync ${mainBranch} ${versionPlan.nextTag}`
+          const conflictSummaryBody = `Release \`${versionPlan.nextTag}\` (\`${mergedSha.slice(0, 7)}\`) modified lines overlapping with unreleased commit \`${(zeroSync.conflictCommitSha || '').slice(0, 7)}\` on \`${devBranch}\`. Resolve conflicts on \`${syncBranch}\` and run \`eggy push\` to preserve 100% linear history.`
+
+          let syncIssue: CreatedIssue | null = null
+          try {
+            const openIssuesForSync = await listOpenRepositoryIssues(client, repoPath)
+            if (openIssuesForSync.ok) {
+              const foundSyncIssue = openIssuesForSync.items.find(
+                (it) =>
+                  typeof it.number === 'number' &&
+                  typeof it.title === 'string' &&
+                  it.title.trim().toLowerCase() === conflictTitle.toLowerCase()
+              )
+              if (foundSyncIssue && typeof foundSyncIssue.number === 'number') {
+                syncIssue = {
+                  number: foundSyncIssue.number,
+                  nodeId:
+                    typeof foundSyncIssue.node_id === 'string' ? foundSyncIssue.node_id : '',
+                  title: conflictTitle,
+                  htmlUrl:
+                    typeof foundSyncIssue.html_url === 'string' ? foundSyncIssue.html_url : ''
+                }
+              }
+            }
+            if (!syncIssue) {
+              syncIssue = await client.createIssue!(
+                owner,
+                repo,
+                conflictTitle,
+                conflictSummaryBody
+              )
+            }
+            if (syncIssue && syncIssue.number >= 1) {
+              await client
+                .request(`${repoPath}/issues/${syncIssue.number}/assignees`, {
+                  method: 'POST',
+                  body: { assignees: [identity.login] }
+                })
+                .catch(() => undefined)
+            }
+          } catch {
+            syncIssue = null
+          }
+
+          let syncHeadBranch = syncBranch
+          try {
+            const existingSyncRef = await client.request(
+              `${repoPath}/git/ref/heads/${encodeRefPath(syncBranch)}`
+            )
+            if (existingSyncRef.status === 404) {
+              if (syncIssue) {
+                try {
+                  await client.createLinkedBranch!({
+                    owner,
+                    repo,
+                    issueNodeId: syncIssue.nodeId || undefined,
+                    issueNumber: syncIssue.number,
+                    baseSha: mergedSha,
+                    branchName: syncBranch
+                  })
+                } catch {
+                  await client.createRemoteBranch!(owner, repo, syncBranch, mergedSha)
+                }
+              } else {
+                await client.createRemoteBranch!(owner, repo, syncBranch, mergedSha)
+              }
+            }
+          } catch {
+            syncHeadBranch = mainBranch
+          }
+
           const existingSync = await client.request<Array<{ number?: unknown }>>(
-            `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${mainBranch}`)}&base=${encodeURIComponent(devBranch)}&per_page=5`
+            `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${syncHeadBranch}`)}&base=${encodeURIComponent(devBranch)}&per_page=5`
           )
           let syncPrNum =
             existingSync.ok &&
@@ -4905,16 +5022,19 @@ export async function runReleaseWorkflow(
               ? existingSync.data[0].number
               : null
           if (syncPrNum === null) {
+            const prSyncBody = syncIssue
+              ? `issues:\n- ${conflictTitle} (#${syncIssue.number})\n\n${conflictSummaryBody}`
+              : conflictSummaryBody
             const createdSyncPr = await client.request<{ number?: unknown }>(
               `${repoPath}/pulls`,
               {
                 method: 'POST',
                 body: {
                   title: conflictTitle,
-                  head: mainBranch,
+                  head: syncHeadBranch,
                   base: devBranch,
                   draft: true,
-                  body: `Release \`${versionPlan.nextTag}\` (\`${mergedSha.slice(0, 7)}\`) modified lines overlapping with unreleased commit \`${(zeroSync.conflictCommitSha || '').slice(0, 7)}\` on \`${devBranch}\`. Resolve via \`eggy sync\` / \`eggy push\` to preserve 100% linear history.`
+                  body: prSyncBody
                 }
               }
             )
@@ -4924,7 +5044,7 @@ export async function runReleaseWorkflow(
           }
           devSyncStatus = syncPrNum !== null ? 'conflict-pr-opened' : 'skipped'
           warnings.push(
-            `Release '${versionPlan.nextTag}' has overlapping line edits with an unreleased commit on '${devBranch}'${syncPrNum !== null ? ` (${repoWebUrl}/pull/${syncPrNum})` : ''}. Resolve via a 'fix/*' branch targeting '${devBranch}' to keep zero sync commits.`
+            `Release '${versionPlan.nextTag}' has overlapping line edits with an unreleased commit on '${devBranch}'${syncPrNum !== null ? ` (${repoWebUrl}/pull/${syncPrNum})` : ''}. Resolve on '${syncHeadBranch}' and run 'eggy push' to keep zero sync commits.`
           )
         } else {
           devSyncFailureDetail = zeroSync.errorDetail || devSyncFailureDetail
@@ -5186,15 +5306,39 @@ export async function runReleaseWorkflow(
       } catch {
         hasLocalDev = false
       }
+      let hasRemoteDev = false
+      try {
+        exec('git', ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${devBranch}`], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        hasRemoteDev = true
+      } catch {
+        hasRemoteDev = false
+      }
+      const configuredHotfixStem = repoCfg.hotfixBranch || 'hotfix'
       const shouldSwitchToDev =
-        hasLocalDev &&
+        (hasLocalDev || hasRemoteDev) &&
         (activeLocalBranch === devBranch ||
           activeLocalBranch === mainBranch ||
           activeLocalBranch === releaseBranch ||
-          activeLocalBranch.startsWith('release/'))
+          activeLocalBranch.startsWith('release/') ||
+          activeLocalBranch.startsWith(`${configuredReleaseStem}/`) ||
+          activeLocalBranch === 'hotfix' ||
+          activeLocalBranch.startsWith('hotfix/') ||
+          activeLocalBranch === configuredHotfixStem ||
+          activeLocalBranch.startsWith(`${configuredHotfixStem}/`))
       if (shouldSwitchToDev) {
         if (activeLocalBranch !== devBranch) {
-          exec('git', ['checkout', devBranch], { cwd: repoRoot, env: gitLocalEnv })
+          if (hasLocalDev) {
+            exec('git', ['checkout', devBranch], { cwd: repoRoot, env: gitLocalEnv })
+          } else {
+            exec(
+              'git',
+              ['checkout', '-b', devBranch, '--track', `origin/${devBranch}`],
+              { cwd: repoRoot, env: gitLocalEnv }
+            )
+          }
           activeLocalBranch = devBranch
         }
         try {
@@ -5246,7 +5390,9 @@ export async function runReleaseWorkflow(
       const [localName = '', upstream = '', track = ''] = rawLine.split('\t')
       if (!localName || standingPostProd.has(localName)) continue
       const isEphemeral =
-        localName.startsWith('release/v') ||
+        localName.startsWith('release/') ||
+        localName.startsWith(`${configuredReleaseStem}/`) ||
+        localName.startsWith('hotfix/') ||
         localName === 'chore/dependabot' ||
         (repoCfg.hotfixBranch &&
           (localName === repoCfg.hotfixBranch || localName.startsWith(`${repoCfg.hotfixBranch}/`)))

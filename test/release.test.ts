@@ -1147,6 +1147,18 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
       'hotfix/v1.0.1 branch exists prior to eggy production'
     )
 
+    // Simulate standing on local `hotfix/v1.0.1` when running `eggy production --hotfix` -> MUST switch local HEAD back to `dev` and prune local `hotfix/v1.0.1`!
+    execFileSync('git', ['fetch', 'origin', '+refs/heads/hotfix/v1.0.1:refs/remotes/origin/hotfix/v1.0.1'], {
+      cwd: localRepo,
+      env: testEnv,
+      stdio: 'ignore'
+    })
+    execFileSync('git', ['checkout', '-B', 'hotfix/v1.0.1', '--track', 'origin/hotfix/v1.0.1'], {
+      cwd: localRepo,
+      env: testEnv,
+      stdio: 'ignore'
+    })
+
     const hfProdOut: string[] = []
     const hfProdErr: string[] = []
     const hfProdCode = await runCli(
@@ -1171,6 +1183,28 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
       }
     )
     assert.equal(hfProdCode, 0, hfProdErr.join('\n'))
+    assert.equal(
+      execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], {
+        cwd: localRepo,
+        env: testEnv,
+        encoding: 'utf8'
+      }).trim(),
+      'dev',
+      'eggy production --hotfix must switch local HEAD back to dev'
+    )
+    const postHfLocalBranches = execFileSync(
+      'git',
+      ['for-each-ref', '--format=%(refname:short)', 'refs/heads'],
+      { cwd: localRepo, env: testEnv, encoding: 'utf8' }
+    )
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    assert.equal(
+      postHfLocalBranches.includes('hotfix/v1.0.1'),
+      false,
+      'eggy production --hotfix must prune local ephemeral hotfix/v1.0.1'
+    )
     const hfProd = JSON.parse(hfProdOut.join('\n')) as {
       status: string
       releaseBranch: string
@@ -1222,6 +1256,34 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
     assert.equal(dirtyHfCode, 1)
     assert.match(dirtyHfErr.join('\n'), /Refusing '--hotfix' release/)
     assert.match(dirtyHfErr.join('\n'), /feat: sneak unverified feature into hotfix/)
+
+    // Non-`fix` patch commits (such as `chore:`) on `hotfix/v*` MUST also fail closed!
+    execFileSync('git', ['update-ref', 'refs/heads/hotfix/v1.0.2', mainAfterHfSha], {
+      cwd: bareRemote,
+      env: testEnv
+    })
+    advanceBareBranch({
+      bareRepoPath: bareRemote,
+      branch: 'hotfix/v1.0.2',
+      filePath: 'sneaky-chore.ts',
+      content: 'export const chore = true\n',
+      message: 'chore: update internal tooling on hotfix'
+    })
+    const dirtyChoreHfErr: string[] = []
+    const dirtyChoreHfCode = await runCli(
+      ['production', '--hotfix', '--repo', 'mnrendra/rel-demo', '--yes'],
+      {
+        cwd: localRepo,
+        env: testEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: (l) => dirtyChoreHfErr.push(l)
+      }
+    )
+    assert.equal(dirtyChoreHfCode, 1)
+    assert.match(dirtyChoreHfErr.join('\n'), /Refusing '--hotfix' release/)
+    assert.match(dirtyChoreHfErr.join('\n'), /chore: update internal tooling on hotfix/)
   } finally {
     await new Promise<void>((r) => server.close(() => r()))
     rmSync(root, { recursive: true, force: true })
@@ -1891,7 +1953,39 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
       }
     }
 
-    // C. Advance `dev` after staging -> `eggy release --dry-run` warns, and `eggy release -y --sync-dev` fast-forwards `release/v0.1.0`!
+    // C. Advance `dev` after staging:
+    //    - First verify `--sync-dev` REJECTS `feat:` (or any non-`fix`) delta commits on `dev`!
+    //    - Then verify `eggy release --dry-run` warns, and `eggy release -y --sync-dev` ALLOWS & fast-forwards `fix:` delta commits!
+    const devShaAtStage = resolveBareSha('dev')!
+    advanceBareBranch({
+      bareRepoPath: bareRemote,
+      branch: 'dev',
+      filePath: 'sneak-feat.ts',
+      content: 'export const sneakFeat = true\n',
+      message: 'feat: add billing page after release cut'
+    })
+    const syncDevFeatErr: string[] = []
+    const syncDevFeatCode = await runCli(
+      ['release', '--repo', 'mnrendra/cli-tool', '-y', '--sync-dev', '--poll-interval-ms', '25'],
+      {
+        cwd: localRepo,
+        env: testEnv,
+        exec: trackedGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: (l) => syncDevFeatErr.push(l)
+      }
+    )
+    assert.equal(syncDevFeatCode, 1)
+    assert.match(
+      syncDevFeatErr.join('\n'),
+      /Refusing '--sync-dev' into staged release branch 'release\/v0\.1\.0'[\s\S]*feat: add billing page after release cut/
+    )
+    execFileSync('git', ['update-ref', 'refs/heads/dev', devShaAtStage], {
+      cwd: bareRemote,
+      env: gitEnv
+    })
+
     const newerDevSha = advanceBareBranch({
       bareRepoPath: bareRemote,
       branch: 'dev',

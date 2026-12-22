@@ -97,15 +97,16 @@ COMMANDS
     create [name|owner/name]   Interactive or flag-driven repository bootstrapper
     clone <owner/repo> [dir]   Clone an Eggy repository, check out 'feat/init-feat', & bootstrap 0600 .env
     init [options]             Adopt an existing brownfield or polyglot repo into Eggy governance
-    task [type] ["<title>"]    Create & assign Issue '<type>(<scope>): <title>', branch '<type>/<slug>' from dev (or hotfix/release for fix), sync, & check out
+    task [type] ["<title>"]    Create/reuse 1:1 Issue & create-or-checkout '<type>/<slug>' from dev (release/v* & hotfix/v* accept fix/* only)
     commit [options]           Sync remote/local base branch, verify uncommitted files, stage, & commit with Eggy convention + diff description
     push [options]             Run 'eggy commit', push, open Draft PR, gate Codecov/CodeRabbit, squash-merge, & prune
     release [options]          Stage monotonic SemVer release branch 'release/v<ver>' -> Staging (stg) & gate checks/CodeRabbit
     production [options]       Promote staged release/hotfix into main via Signed Merge Commit, publish Signed Tag/Release, & deploy Production
+    npm <trust|status|approve> Configure 1-time tokenless npmjs.com OIDC Trusted Publishing & inspect/approve staged releases
     status [options]           Show current branch, linked Issue, dev queue lock state, ahead/behind counts, & next SemVer tag
     sync [options]             Fetch & prune remotes/tags, fast-forward main & dev, prune merged branches, & carry uncommitted work
     hotfix <slug> [options]    Cut/sync hotfix/v<version> from main and check out fix/<slug> for signed squash delivery
-    rollback [tag] [options]   Prepare a signed monotonic patch revert ('fix/rollback-<tag>') without force-pushing or deleting tags
+    rollback [tag] [options]   Prepare a signed monotonic patch revert ('fix/rollback-to-<tag>') without force-pushing or deleting tags
     vercel [options]           Link Vercel Serverless project, sync Supabase/Neon + NestJS suite + 3rd-party APIs, & auto-open URL
     coolify [options]          Provision & harden a self-hosted Coolify v4 VPS over Ed25519 SSH (Tailscale, Resend, R2)
     spaces | org | team | repo Manage Multi-Org, Multi-Team, & Multi-Repository workspaces and active repository context

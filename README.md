@@ -45,7 +45,7 @@ Full flag-by-flag documentation for every command lives on [`docs.eggy.sh/guides
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
-| **`eggy task [type] "<title>"`** | `branch`, `issue` | 10-step governed task bootstrap: conflict preflight, auto-stash (`--carry` default), base checkout (`dev`, `hotfix/v*` via `--hotfix`, `release/v*` via `--release`), Issue creation/reuse & self-assignment, 1:1 linked remote branch (`createLinkedBranch`), fetch/prune, stale local branch cleanup, and task checkout |
+| **`eggy task [type] "<title>"`** | `branch`, `issue` | 10-step governed task bootstrap (or shorthand `eggy task "feat(ui): ..."`): conflict preflight, auto-stash (`--carry` default), context-aware base routing (`release/v*` & `hotfix/v*` **strictly accept non-breaking `fix/*` only**; any non-`fix`/breaking task always routes onto `dev`), immediate 1:1 Issue creation/reuse (`<!-- eggy-task-base: ... -->` on staging/hotfix), idempotent linked remote branch create-or-checkout, fetch/prune, local ephemeral cleanup, and task checkout |
 | **`eggy commit`** | `ci-local`, `checkpoint` | Sync remote/local base (`origin/<base>`), run fast uncommitted checks (`--check`), scan staged files for secrets/`50 MiB`/symlinks/nested `.git`/BiDi characters, and create a local Conventional Commit without pushing (`1 Prompt Completed = 1 Local Commit`) |
 | **`eggy push`** | `pr`, `ship` | Run `eggy commit`, push, open/update Draft PR (`1 Issue = 1 Branch = 1 PR`), gate CI & Codecov, promote Ready for Review, gate CodeRabbit & required approvals (or hand off with `--async`), squash-merge into `dev`/`release/v*`/`hotfix/v*`, auto-close Issue, delete remote & local task branch, unlock clean secondary worktrees, and return local workspace cleanly to `dev` |
 | **`eggy status`** | `st`, `info` | Fast local + remote telemetry: active branch, linked Issue, ahead/behind delta, `devQueueLock` status, parked Dependabot PR count, and next calculated SemVer tag |
@@ -55,10 +55,10 @@ Full flag-by-flag documentation for every command lives on [`docs.eggy.sh/guides
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
-| **`eggy release`** | `rel`, `stage`, `staging` | Compute monotonic SemVer 2.0, require typed `<owner>/<repo> v<version>` confirmation (or `--confirm`), create Release Issue & linked `release/v<version>` from `dev` to deploy Staging (`stg`), gate CI/Codecov, prune stale `release/v<old>` refs, and auto-supersede outdated staging PRs via `--sync-dev` when `dev` advances SemVer with `0` unmerged UAT commits |
-| **`eggy production`** | `prod`, `promote` | Promote staged `release/v<version>` (or `hotfix/v<patch>` via `--hotfix`) into `main` via GitHub-Verified Merge Commit, publish **100% cloud-signed annotated SemVer & floating tags** (`@eggyshbot` Ed25519 `SSHSIG` via `api.eggy.sh`, zero local user GPG), publish GitHub Release notes, trigger CD & attested packages, delete the ephemeral release branch, and run 3-Tier Zero-Sync-Commit `main -> dev` hash alignment |
-| **`eggy hotfix <slug>`** | `hf` | Create or fast-forward `hotfix/v<patch>` from `main`, open Issue `fix: <summary>`, and check out linked `fix/<slug>` for emergency production patching |
-| **`eggy rollback [vX.Y.Z]`** | `undo` | Prepare an immutable, auditable monotonic patch revert (`fix/rollback-<tag>`) without deleting SemVer tags or force-pushing `main` |
+| **`eggy release`** | `rel`, `stage`, `staging` | Compute monotonic SemVer 2.0, require typed `<owner>/<repo> v<version>` confirmation (or `--confirm`), create Release Issue & linked `release/v<version>` from `dev` to deploy Staging (`stg`), gate CI/Codecov, prune stale `release/v<old>` refs, and enforce `fix/*`-only commits via `--sync-dev` on active staging branches |
+| **`eggy production`** | `prod`, `promote` | Promote staged `release/v<version>` (or `hotfix/v<patch>` via `--hotfix`) into `main` via GitHub-Verified Merge Commit, publish **100% cloud-signed annotated SemVer & floating tags** (`@eggyshbot` Ed25519 `SSHSIG` via `api.eggy.sh`, zero local user GPG), publish GitHub Release notes, trigger CD & attested packages, delete the ephemeral release/hotfix branch, and run 3-Tier Zero-Sync-Commit `main -> dev` hash alignment |
+| **`eggy hotfix <slug>`** | `hf` | Create or fast-forward `hotfix/v<patch>` from `main`, open Issue `fix: <summary>` (with `eggy-task-base`), and idempotently create-or-checkout linked `fix/<slug>` for emergency production patching (`fix/*`-only) |
+| **`eggy rollback [vX.Y.Z]`** | `undo` | Prepare an immutable, auditable monotonic patch revert (`fix/rollback-to-<tag>` matching `fix: rollback to <tag>` 1:1) without deleting SemVer tags or force-pushing `main` |
 
 ### 4. Dependency Pool Governance
 
@@ -99,11 +99,19 @@ eggy push
 # Sync local clone & purge all merged/orphan local and remote garbage branches
 eggy sync --clean
 
-# Stage release on stg, fix UAT bugs if needed, then ship signed production release
-eggy release --confirm my-org/my-fullstack-app@v0.2.0
+# Stage release on stg, ship a UAT bugfix (fix/* only on release/v*), then promote to main
+eggy release --stage --confirm my-org/my-fullstack-app@v0.2.0
 eggy task fix "resolve uat checkout timeout" --release
 eggy push
 eggy production --confirm my-org/my-fullstack-app@v0.2.0
+
+# Non-fix work while on release/v* or hotfix/v* automatically routes onto dev with 1:1 Issue creation
+eggy task "feat(ui): add billing overview"
+
+# Signed production hotfix (fix/* only -> hotfix/v* -> main -> auto-sync dev)
+eggy hotfix "urgent auth bug"
+eggy push
+eggy production --hotfix --confirm my-org/my-fullstack-app@v0.2.1
 
 # Configure 1-time hands-free tokenless npmjs.com OIDC Trusted Publishing
 eggy npm trust

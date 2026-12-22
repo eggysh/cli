@@ -29,6 +29,7 @@ import {
   formatGitExecError,
   isParkedDraftTrustedBotPr,
   loadRepoEggyPushConfig,
+  parseConventionalCommitHeader,
   parseGitHubRepoFromRemoteUrl,
   runCommitWorkflow,
   validateExplicitPushTitle,
@@ -543,6 +544,7 @@ export async function runPushWorkflow(
   const { repoRoot, repoCfg, owner, repo, featureBranch: currentBranch } = preflight
   const fullRepo = `${owner}/${repo}`
   const releaseStem = repoCfg.releaseBranch || 'release'
+  const hotfixStem = repoCfg.hotfixBranch || 'hotfix'
   const protectedBranches = new Set(
     [repoCfg.mainBranch, repoCfg.devBranch, repoCfg.hotfixBranch ?? '', releaseStem].filter(Boolean)
   )
@@ -550,9 +552,19 @@ export async function runPushWorkflow(
   let validatedNextBranch: string | null = null
   if (options.nextBranch !== undefined && options.nextBranch.trim()) {
     const candidateNext = validateBranchNameInput(options.nextBranch.trim(), 'next branch')
-    if (protectedBranches.has(candidateNext) || candidateNext.startsWith(`${releaseStem}/`)) {
+    if (
+      protectedBranches.has(candidateNext) ||
+      candidateNext === 'release' ||
+      candidateNext.startsWith('release/') ||
+      candidateNext.startsWith(`${releaseStem}/`) ||
+      candidateNext === 'hotfix' ||
+      candidateNext.startsWith('hotfix/') ||
+      candidateNext.startsWith(`${hotfixStem}/`) ||
+      candidateNext === 'chore/dependabot' ||
+      (repoCfg.dependabotPoolBranch && candidateNext === repoCfg.dependabotPoolBranch)
+    ) {
       throw new CliError(
-        `--next branch '${candidateNext}' cannot be a protected or release branch.`
+        `--next branch '${candidateNext}' cannot be a protected, release, hotfix, or dependency pool branch.`
       )
     }
     validateWorkBranchForPush(candidateNext, repoCfg.allowedTypes)
@@ -842,6 +854,55 @@ export async function runPushWorkflow(
     throw new CliError(
       `No new commits or local file changes found on '${currentBranch}' compared to 'origin/${targetBaseBranch}'.`
     )
+  }
+
+  const isStagingOrHotfixPushTarget =
+    targetBaseBranch === 'release' ||
+    targetBaseBranch.startsWith('release/') ||
+    targetBaseBranch === releaseStem ||
+    targetBaseBranch.startsWith(`${releaseStem}/`) ||
+    targetBaseBranch === 'hotfix' ||
+    targetBaseBranch.startsWith('hotfix/') ||
+    targetBaseBranch === hotfixStem ||
+    targetBaseBranch.startsWith(`${hotfixStem}/`)
+
+  if (isStagingOrHotfixPushTarget) {
+    if (!currentBranch.startsWith('fix/') || currentBranch.length <= 'fix/'.length) {
+      throw new CliError(
+        `Pull Requests targeting '${targetBaseBranch}' must originate from a 'fix/...' branch without breaking changes (got '${currentBranch}').`
+      )
+    }
+    const parsedPushTaskHeader = parseConventionalCommitHeader(firstCommitTitle)
+    if (!parsedPushTaskHeader || parsedPushTaskHeader.type !== 'fix' || parsedPushTaskHeader.breaking) {
+      throw new CliError(
+        `Pull Requests targeting '${targetBaseBranch}' strictly accept non-breaking 'fix' tasks only (got '${firstCommitTitle}'). Run 'eggy task feat "<summary>"' to branch non-fix work from '${repoCfg.devBranch}'.`
+      )
+    }
+    try {
+      const aheadRawLog = exec(
+        'git',
+        ['log', '--no-merges', '--format=%H%x1f%s%x1f%b%x1e', `origin/${targetBaseBranch}..HEAD`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+      for (const rec of aheadRawLog.split('\x1e')) {
+        const trimmedRec = rec.trim()
+        if (!trimmedRec) continue
+        const [cSha = '', cSubj = '', cBody = ''] = trimmedRec.split('\x1f')
+        const parsedCommitHdr = parseConventionalCommitHeader(cSubj.trim())
+        if (parsedCommitHdr?.breaking || /^BREAKING[ -]CHANGE:/m.test(cBody)) {
+          throw new CliError(
+            `Breaking commit '${cSubj.trim()}' (${cSha.slice(0, 7)}) is not allowed on '${currentBranch}' targeting '${targetBaseBranch}'.`
+          )
+        }
+        if (parsedCommitHdr && parsedCommitHdr.type !== 'fix') {
+          throw new CliError(
+            `Non-fix commit '${cSubj.trim()}' (${cSha.slice(0, 7)}) is not allowed on '${currentBranch}' targeting '${targetBaseBranch}' — '${targetBaseBranch}' strictly accepts non-breaking 'fix' commits only.`
+          )
+        }
+      }
+    } catch (err) {
+      if (err instanceof CliError) throw err
+    }
   }
 
   const countCommitsBehindBase = (): number => {
@@ -2796,38 +2857,54 @@ export async function runPushWorkflow(
 
   const dirtyAfterMerge =
     exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: gitLocalEnv }).trim().length > 0
+  let postMergeStashed = false
   if (dirtyAfterMerge) {
-    warnings.push(
-      `Local working tree gained uncommitted changes while waiting for PR #${prNumber}; skipped automatic checkout to '${repoCfg.devBranch}' to protect your files.`
-    )
-    return {
-      status: 'merged',
-      repository: fullRepo,
-      featureBranch: currentBranch,
-      devBranch: targetBaseBranch,
-      commitCreated,
-      commitTitle: branchCommitTitle,
-      commitDescription: branchCommitDescription,
-      firstCommitTitle,
-      headSha,
-      issue: matchedIssue,
-      issueAutoCreated,
-      pullRequest: {
-        number: prNumber,
-        nodeId: prNodeId,
-        title: prTitle,
-        htmlUrl: prHtmlUrl,
-        draft: false,
-        merged: true,
-        mergedSha
-      },
-      failedChecks: [],
-      reviewFindings: [],
-      deletedLocalBranches,
-      preservedLocalBranches,
-      checkedOutBranch: currentBranch,
-      warnings,
-      actor: identity
+    try {
+      exec(
+        'git',
+        [
+          'stash',
+          'push',
+          '--include-untracked',
+          '-m',
+          `eggy: post-merge auto-stash from ${currentBranch}`
+        ],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+      postMergeStashed = true
+    } catch {
+      warnings.push(
+        `Local working tree gained uncommitted changes while waiting for PR #${prNumber}; skipped automatic checkout to '${repoCfg.devBranch}' to protect your files.`
+      )
+      return {
+        status: 'merged',
+        repository: fullRepo,
+        featureBranch: currentBranch,
+        devBranch: targetBaseBranch,
+        commitCreated,
+        commitTitle: branchCommitTitle,
+        commitDescription: branchCommitDescription,
+        firstCommitTitle,
+        headSha,
+        issue: matchedIssue,
+        issueAutoCreated,
+        pullRequest: {
+          number: prNumber,
+          nodeId: prNodeId,
+          title: prTitle,
+          htmlUrl: prHtmlUrl,
+          draft: false,
+          merged: true,
+          mergedSha
+        },
+        failedChecks: [],
+        reviewFindings: [],
+        deletedLocalBranches,
+        preservedLocalBranches,
+        checkedOutBranch: currentBranch,
+        warnings,
+        actor: identity
+      }
     }
   }
 
@@ -3147,132 +3224,138 @@ export async function runPushWorkflow(
 
   let checkedOutBranch = postMergeCheckoutBranch
   if (validatedNextBranch) {
-    try {
-      const nextIssueTitle = deriveCommitTitleFromBranch(validatedNextBranch)
-      let nextIssue: CreatedIssue | null = null
-      try {
-        const openNextIssues = await listOpenRepositoryIssues(client, repoPath)
-        if (openNextIssues.ok) {
-          const found = openNextIssues.items.find(
-            (it) =>
-              typeof it.number === 'number' &&
-              typeof it.title === 'string' &&
-              it.title.trim() === nextIssueTitle
-          )
-          if (found && typeof found.number === 'number') {
-            nextIssue = {
-              number: found.number,
-              nodeId: typeof found.node_id === 'string' ? found.node_id : '',
-              title: typeof found.title === 'string' ? found.title.trim() : nextIssueTitle,
-              htmlUrl: typeof found.html_url === 'string' ? found.html_url : ''
-            }
-          }
-        }
-        if (!nextIssue) {
-          nextIssue = await client.createIssue!(
-            owner,
-            repo,
-            nextIssueTitle,
-            `Track implementation and delivery for branch \`${validatedNextBranch}\` (\`${nextIssueTitle}\`).`
-          )
-        }
-        if (nextIssue && nextIssue.number >= 1) {
-          await client
-            .request(`${repoPath}/issues/${nextIssue.number}/assignees`, {
-              method: 'POST',
-              body: { assignees: [identity.login] }
-            })
-            .catch(() => undefined)
-        }
-      } catch {
-        // Non-fatal if remote Issue API is restricted
-      }
+    const nextSpec = validateWorkBranchForPush(validatedNextBranch, repoCfg.allowedTypes)
+    const nextBase =
+      nextSpec.baseType !== 'fix' || nextSpec.breaking ? repoCfg.devBranch : targetBaseBranch
+    const nextIssueTitle = deriveCommitTitleFromBranch(validatedNextBranch)
+    const baseNextDesc = `Track implementation and delivery for branch \`${validatedNextBranch}\` (\`${nextIssueTitle}\`).`
+    const nextIssueBody =
+      nextBase !== repoCfg.devBranch
+        ? `<!-- eggy-task-base: ${nextBase} -->\n${baseNextDesc}`
+        : baseNextDesc
 
-      let remoteNextCreated = false
-      try {
-        const remoteBaseSha =
-          mergedSha ||
-          exec('git', ['rev-parse', `refs/remotes/origin/${targetBaseBranch}`], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          }).trim()
-        await client.createLinkedBranch!({
-          owner,
-          repo,
-          issueNodeId: nextIssue?.nodeId || undefined,
-          issueNumber: nextIssue?.number,
-          baseSha: remoteBaseSha,
-          branchName: validatedNextBranch
-        })
-        remoteNextCreated = true
-      } catch {
-        remoteNextCreated = false
-      }
-
-      if (!remoteNextCreated) {
-        exec(
-          'git',
-          [
-            ...credArgs,
-            'push',
-            'origin',
-            `refs/remotes/origin/${targetBaseBranch}:refs/heads/${validatedNextBranch}`
-          ],
-          { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+    let nextIssue: CreatedIssue | null = null
+    const openNextIssues = await listOpenRepositoryIssues(client, repoPath)
+    if (openNextIssues.ok) {
+      const found =
+        openNextIssues.items.find(
+          (it) =>
+            typeof it.number === 'number' &&
+            typeof it.title === 'string' &&
+            it.title.trim() === nextIssueTitle
+        ) ??
+        openNextIssues.items.find(
+          (it) =>
+            typeof it.number === 'number' &&
+            typeof it.title === 'string' &&
+            it.title.trim().toLowerCase() === nextIssueTitle.toLowerCase()
         )
+      if (found && typeof found.number === 'number') {
+        nextIssue = {
+          number: found.number,
+          nodeId: typeof found.node_id === 'string' ? found.node_id : '',
+          title: typeof found.title === 'string' ? found.title.trim() : nextIssueTitle,
+          htmlUrl: typeof found.html_url === 'string' ? found.html_url : ''
+        }
       }
+    }
+    if (!nextIssue) {
+      nextIssue = await client.createIssue!(owner, repo, nextIssueTitle, nextIssueBody)
+    }
+    if (nextIssue && nextIssue.number >= 1) {
+      await client
+        .request(`${repoPath}/issues/${nextIssue.number}/assignees`, {
+          method: 'POST',
+          body: { assignees: [identity.login] }
+        })
+        .catch(() => undefined)
+    }
 
-      let hasLocalNext = false
+    let remoteNextBaseSha = ''
+    if (nextBase === targetBaseBranch && mergedSha) {
+      remoteNextBaseSha = mergedSha
+    } else {
       try {
-        exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${validatedNextBranch}`], {
+        remoteNextBaseSha = await client.getBranchSha!(owner, repo, nextBase)
+      } catch {
+        remoteNextBaseSha = exec('git', ['rev-parse', `refs/remotes/origin/${nextBase}`], {
           cwd: repoRoot,
           env: gitLocalEnv
-        })
-        hasLocalNext = true
-      } catch {
-        hasLocalNext = false
+        }).trim()
       }
-      if (hasLocalNext) {
-        throw new Error(
-          `Local branch '${validatedNextBranch}' already exists; refusing to overwrite it with --next. Check out, rename, or delete it first.`
-        )
-      }
+    }
 
-      exec(
-        'git',
-        [
-          ...credArgs,
-          'fetch',
-          'origin',
-          `+refs/heads/${validatedNextBranch}:refs/remotes/origin/${validatedNextBranch}`
-        ],
-        { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+    await client.createLinkedBranch!({
+      owner,
+      repo,
+      issueNodeId: nextIssue.nodeId || undefined,
+      issueNumber: nextIssue.number,
+      baseSha: remoteNextBaseSha,
+      branchName: validatedNextBranch,
+      requireIssueLink: true
+    })
+
+    let hasLocalNext = false
+    try {
+      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${validatedNextBranch}`], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+      hasLocalNext = true
+    } catch {
+      hasLocalNext = false
+    }
+    if (hasLocalNext) {
+      throw new CliError(
+        `Local branch '${validatedNextBranch}' already exists; refusing to overwrite it with --next. Check out, rename, or delete it first.`
       )
+    }
+
+    exec(
+      'git',
+      [
+        ...credArgs,
+        'fetch',
+        'origin',
+        `+refs/heads/${validatedNextBranch}:refs/remotes/origin/${validatedNextBranch}`
+      ],
+      { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+    )
+    exec(
+      'git',
+      ['checkout', '-b', validatedNextBranch, '--track', `origin/${validatedNextBranch}`],
+      { cwd: repoRoot, env: gitLocalEnv }
+    )
+    exec('git', ['config', `branch.${validatedNextBranch}.eggyBase`, nextBase], {
+      cwd: repoRoot,
+      env: gitLocalEnv
+    })
+    exec('git', ['config', `branch.${validatedNextBranch}.eggyTitle`, nextIssueTitle], {
+      cwd: repoRoot,
+      env: gitLocalEnv
+    })
+    if (nextIssue.number >= 1) {
       exec(
         'git',
-        ['checkout', '-b', validatedNextBranch, '--track', `origin/${validatedNextBranch}`],
+        ['config', `branch.${validatedNextBranch}.eggyIssue`, String(nextIssue.number)],
         { cwd: repoRoot, env: gitLocalEnv }
       )
-      exec('git', ['config', `branch.${validatedNextBranch}.eggyBase`, targetBaseBranch], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      exec('git', ['config', `branch.${validatedNextBranch}.eggyTitle`, nextIssueTitle], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      if (nextIssue && nextIssue.number >= 1) {
-        exec(
-          'git',
-          ['config', `branch.${validatedNextBranch}.eggyIssue`, String(nextIssue.number)],
-          { cwd: repoRoot, env: gitLocalEnv }
-        )
+    }
+    checkedOutBranch = validatedNextBranch
+    log(`Checked out remote-created work branch '${validatedNextBranch}' from '${nextBase}'.`)
+  }
+
+  if (postMergeStashed) {
+    try {
+      exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
+    } catch (popErr) {
+      try {
+        exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv })
+      } catch {
+        // Best-effort cleanup of half-applied conflict markers on the freshly checked-out branch
       }
-      checkedOutBranch = validatedNextBranch
-      log(`Checked out remote-created work branch '${validatedNextBranch}' from '${targetBaseBranch}'.`)
-    } catch (err) {
       warnings.push(
-        `Could not check out --next branch '${validatedNextBranch}': ${formatGitExecError(err)}`
+        `Auto-stashed post-merge working tree changes conflicted onto '${checkedOutBranch}' (${formatGitExecError(popErr)}); your changes remain safe in 'git stash list'.`
       )
     }
   }

@@ -1035,6 +1035,13 @@ test('eggy hotfix cuts/fast-forwards hotfix from main, checks out fix/<slug> wit
     issueTitle: 'fix: urgent auth bug'
   })
   assert.throws(() => normalizeHotfixTarget('feat/not-a-hotfix'), /must use the 'fix\/' prefix/)
+  const longHotfix = normalizeHotfixTarget(
+    'fix: extremely long production hotfix title that exceeds fifty six characters cap by far'
+  )
+  assert.ok(
+    longHotfix.slug.length <= 56,
+    `Expected hotfix slug capped at 56 chars, got ${longHotfix.slug.length}`
+  )
 
   const sandbox = mkdtempSync(join(tmpdir(), 'eggy-hotfix-e2e-'))
   const bareRemote = join(sandbox, 'remote.git')
@@ -1110,7 +1117,7 @@ test('eggy hotfix cuts/fast-forwards hotfix from main, checks out fix/<slug> wit
     })
   }
 
-  const hotfixIssues: Array<{ number: number; title: string }> = []
+  const hotfixIssues: Array<{ number: number; title: string; body?: string }> = []
   let hotfixPr: { number: number; title: string; head: string; base: string; draft: boolean } | null = null
 
   const server = createServer((req, res) => {
@@ -1228,6 +1235,7 @@ test('eggy hotfix cuts/fast-forwards hotfix from main, checks out fix/<slug> wit
           number: 50 + hotfixIssues.length + 1,
           node_id: `I_HF_${hotfixIssues.length + 1}`,
           title: String(body?.title || ''),
+          body: String(body?.body || ''),
           html_url: 'https://github.com/mnrendra/hotfix-demo/issues/51'
         }
         hotfixIssues.push(created)
@@ -1335,6 +1343,28 @@ test('eggy hotfix cuts/fast-forwards hotfix from main, checks out fix/<slug> wit
     assert.equal(hfRes1.fixBranch, 'fix/urgent-auth-bug')
     assert.equal(hfRes1.issueTitle, 'fix: urgent auth bug')
     assert.equal(existsSync(join(localRepo, 'UNRELEASED_V1_1.md')), false)
+    assert.match(
+      hotfixIssues[0]?.body || '',
+      /^<!-- eggy-task-base: hotfix\/v1\.0\.1 -->\n/,
+      'eggy hotfix must prepend <!-- eggy-task-base: hotfix/v... --> to Issue body'
+    )
+
+    // Re-running `eggy hotfix urgent-auth-bug` while `fix/urgent-auth-bug` already exists on origin is idempotent!
+    const hfRerunOut: string[] = []
+    const hfRerunErr: string[] = []
+    const hfRerunCode = await runCli(
+      ['hotfix', 'urgent-auth-bug', '--repo', 'mnrendra/hotfix-demo', '--json'],
+      {
+        cwd: localRepo,
+        env: hfEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: (l) => hfRerunOut.push(l),
+        stderr: (l) => hfRerunErr.push(l)
+      }
+    )
+    assert.equal(hfRerunCode, 0, hfRerunErr.join('\n'))
+    assert.equal(hotfixIssues.length, 1, 'Idempotent hotfix rerun must reuse open hotfix Issue')
 
     // 2. Write an UNSIGNED local fix on `fix/urgent-auth-bug` and run `eggy push` -> automatically targets `hotfix/v1.0.1` via `eggyBase` and squash-merges!
     writeFileSync(join(localRepo, 'auth-patch.ts'), 'export const fixed = true\n', 'utf8')
@@ -1737,6 +1767,16 @@ test('eggy push 14-point audit hardening: content secret & BiDi block, --staged,
     }
     if (url === '/graphql') {
       const q = String(body?.query || '')
+      if (q.includes('createLinkedBranch')) {
+        const inp = (body?.variables as { input: { name: string; oid: string } }).input
+        execFileSync('git', ['update-ref', `refs/heads/${inp.name}`, inp.oid], {
+          cwd: bareRemote,
+          env: gitEnv
+        })
+        return sendJson(res, 200, {
+          data: { createLinkedBranch: { linkedBranch: { ref: { name: inp.name } } } }
+        })
+      }
       if (q.includes('markPullRequestReadyForReview')) {
         prDraft = false
         readyPromotedAtPoll = checkPollCount
@@ -1747,9 +1787,23 @@ test('eggy push 14-point audit hardening: content secret & BiDi block, --staged,
       return sendJson(res, 200, {
         data: {
           viewer: { login: 'mnrendra' },
-          repository: { pullRequest: { reviewThreads: { nodes: [] } } }
+          repository: { id: 'R_88', pullRequest: { reviewThreads: { nodes: [] } } }
         }
       })
+    }
+    const auditRefMatch = url.match(/^\/repos\/mnrendra\/audit14\/git\/ref\/heads\/(.+)$/)
+    if (auditRefMatch && method === 'GET') {
+      const bName = decodeURIComponent(auditRefMatch[1]!)
+      try {
+        const bSha = execFileSync(
+          'git',
+          ['rev-parse', '--verify', '--quiet', `refs/heads/${bName}^{commit}`],
+          { cwd: bareRemote, env: gitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+        ).trim()
+        return sendJson(res, 200, { ref: `refs/heads/${bName}`, object: { sha: bSha } })
+      } catch {
+        return sendJson(res, 404, { message: 'Not Found' })
+      }
     }
     if (url.startsWith('/repos/mnrendra/audit14/issues?')) {
       return sendJson(res, 200, [])

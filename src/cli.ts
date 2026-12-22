@@ -234,8 +234,10 @@ import {
   DEFAULT_TASK_TYPES,
   isSupportedTaskType,
   parseInteractiveTaskChoice,
+  parseTaskHeaderShorthand,
   resolveCandidateTaskConfig,
   runTaskWorkflow,
+  stripRedundantTaskTitlePrefix,
   validateTaskTitleAndScope
 } from './commands/task.js'
 import { defaultExecRunner, validateHashAlgorithm, type ExecRunner } from './git.js'
@@ -5487,6 +5489,11 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       }
 
       // Normalize `--release vX.Y.Z` / `--release release/vX.Y.Z` / `--release=vX.Y.Z` into `--release-branch <val>`
+      const candidateReleaseStem = candidateTaskConfig.releaseBranch || 'release'
+      const escapedRelStem = candidateReleaseStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const inlineReleaseValRe = new RegExp(
+        `^(?:release/v|${escapedRelStem}/v|v?\\d+\\.\\d+\\.\\d+)`
+      )
       const normalizedTaskArgs: string[] = []
       for (let i = 0; i < rest.length; i += 1) {
         const arg = rest[i]!
@@ -5497,7 +5504,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         if (
           arg === '--release' &&
           i + 1 < rest.length &&
-          /^(?:release\/v|v?\d+\.\d+\.\d+)/.test(rest[i + 1]!)
+          inlineReleaseValRe.test(rest[i + 1]!)
         ) {
           normalizedTaskArgs.push('--release-branch', rest[i + 1]!)
           i += 1
@@ -5557,12 +5564,13 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       let resolvedTaskType = ''
       let resolvedTaskTitle = ''
       let resolvedScope = values.scope as string | undefined
-      const resolvedBreaking = Boolean(values.breaking)
+      let resolvedBreaking = Boolean(values.breaking)
       let resolvedHotfix = Boolean(values.hotfix)
       let resolvedReleaseFlag = Boolean(values.release)
       const explicitReleaseBranch = values['release-branch'] as string | undefined
       let resolvedDesc =
         (values.desc as string | undefined) ?? (values.description as string | undefined)
+      let parsedFromSingleHeaderArg = false
 
       let ownedPrompter: Prompter | null = null
       try {
@@ -5604,6 +5612,30 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           resolvedTaskType = parsedChoice.taskType
           if (parsedChoice.hotfix) resolvedHotfix = true
           if (parsedChoice.release) resolvedReleaseFlag = true
+        } else if (
+          positionals.length === 1 &&
+          positionals[0]!.includes(':') &&
+          parseTaskHeaderShorthand(positionals[0]!, candidateTaskTypes)
+        ) {
+          const parsedHeader = parseTaskHeaderShorthand(positionals[0]!, candidateTaskTypes)!
+          resolvedTaskType = parsedHeader.taskType
+          resolvedTaskTitle = parsedHeader.taskTitle
+          if (parsedHeader.scope !== undefined) {
+            if (
+              resolvedScope !== undefined &&
+              resolvedScope.trim() &&
+              resolvedScope.trim().toLowerCase() !== parsedHeader.scope.toLowerCase()
+            ) {
+              throw new CliError(
+                `Conflicting --scope '${resolvedScope.trim()}' and header scope '(${parsedHeader.scope})' in '${positionals[0]}'.`
+              )
+            }
+            resolvedScope = resolvedScope !== undefined && resolvedScope.trim() ? resolvedScope : parsedHeader.scope
+          }
+          if (parsedHeader.breaking) {
+            resolvedBreaking = true
+          }
+          parsedFromSingleHeaderArg = true
         } else {
           const parsedFirstArg = parseInteractiveTaskChoice(positionals[0]!)
           resolvedTaskType = parsedFirstArg.taskType
@@ -5615,6 +5647,19 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
               `Invalid task type '${positionals[0]}'. Allowed Conventional Commit task types: ${candidateTaskTypes.join(', ')}.`
             )
           }
+        }
+
+        if (positionals.length >= 2) {
+          const stripped = stripRedundantTaskTitlePrefix({
+            taskType: resolvedTaskType,
+            taskTitle: positionals[1]!,
+            scope: resolvedScope,
+            breaking: resolvedBreaking,
+            allowedTypes: candidateTaskTypes
+          })
+          resolvedTaskTitle = stripped.taskTitle
+          resolvedScope = stripped.scope
+          resolvedBreaking = stripped.breaking
         }
 
         if (resolvedHotfix && (resolvedReleaseFlag || explicitReleaseBranch !== undefined)) {
@@ -5639,8 +5684,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           )
         }
 
-        if (positionals.length >= 2) {
-          resolvedTaskTitle = positionals[1]!
+        if (positionals.length >= 2 || parsedFromSingleHeaderArg) {
+          // Title already resolved from positional arguments
         } else if (canPrompt) {
           const prompter = getPrompter()
           if (resolvedScope === undefined) {
@@ -5706,6 +5751,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         breaking: resolvedBreaking,
         hotfix: resolvedHotfix,
         release: releaseOption || undefined,
+        releaseBranch: explicitReleaseBranch,
         carryChanges: values['no-carry'] ? false : true,
         dryRun: Boolean(values['dry-run']),
         description: resolvedDesc,
