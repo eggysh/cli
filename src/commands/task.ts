@@ -186,6 +186,30 @@ export interface ParsedTaskHeaderShorthand {
   taskTitle: string
 }
 
+function findLinearCommentMarkerSpan(
+  body: string,
+  markerName: string
+): { start: number; end: number; value: string } | null {
+  const needle = markerName.toLowerCase()
+  let pos = 0
+  while (pos < body.length) {
+    const start = body.indexOf('<!--', pos)
+    if (start === -1) return null
+    const end = body.indexOf('-->', start + 4)
+    if (end === -1) return null
+    const inner = body.slice(start + 4, end).trim()
+    const colonIdx = inner.indexOf(':')
+    if (colonIdx > 0 && inner.slice(0, colonIdx).trim().toLowerCase() === needle) {
+      const value = inner.slice(colonIdx + 1).trim()
+      if (value && !/\s|>/.test(value)) {
+        return { start, end: end + 3, value }
+      }
+    }
+    pos = end + 3
+  }
+  return null
+}
+
 export function embedEggyTaskBaseMarker(
   body: string,
   targetBaseBranch: string,
@@ -195,16 +219,16 @@ export function embedEggyTaskBaseMarker(
     return body
   }
   const marker = `<!-- eggy-task-base: ${targetBaseBranch} -->`
-  if (/<!--\s*eggy-task-base:\s*[^\s>]+\s*-->/.test(body)) {
-    return body.replace(/<!--\s*eggy-task-base:\s*[^\s>]+\s*-->/, marker)
+  const existing = findLinearCommentMarkerSpan(body, 'eggy-task-base')
+  if (existing) {
+    return `${body.slice(0, existing.start)}${marker}${body.slice(existing.end)}`
   }
   return `${marker}\n${body}`
 }
 
 export function extractEggyTaskBaseMarker(body: string | null | undefined): string | null {
   if (!body) return null
-  const m = /<!--\s*eggy-task-base:\s*([^\s>]+)\s*-->/.exec(body)
-  return m?.[1]?.trim() || null
+  return findLinearCommentMarkerSpan(body, 'eggy-task-base')?.value ?? null
 }
 
 function escapeRegExpLiteral(raw: string): string {
