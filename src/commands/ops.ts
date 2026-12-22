@@ -1266,6 +1266,7 @@ export interface SyncWorkflowOptions {
   repo?: string
   devBranch?: string
   carry?: boolean
+  resolve?: boolean
   dryRun?: boolean
   env?: NodeJS.ProcessEnv
   exec?: ExecRunner
@@ -1284,6 +1285,8 @@ export interface SyncWorkflowResult {
   deletedLocalBranches: string[]
   preservedLocalBranches: Array<{ branch: string; reason: string }>
   reactivatedRulesets?: string[]
+  resolvedSyncBranch?: string
+  replayedCommits?: string[]
   warnings: string[]
 }
 
@@ -1729,6 +1732,115 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     }
   }
 
+  let resolvedSyncBranch: string | undefined
+  let replayedCommits: string[] | undefined
+  if (options.resolve) {
+    const syncPrefix = `chore/sync-${cfg.mainBranch}-`
+    let targetSyncBranch =
+      effectiveCurrentBranch.startsWith(syncPrefix) &&
+      existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${effectiveCurrentBranch}`)
+        ? effectiveCurrentBranch
+        : ''
+    if (!targetSyncBranch) {
+      try {
+        const remoteRefsRaw = exec(
+          'git',
+          ['for-each-ref', '--sort=-committerdate', '--format=%(refname:short)', `refs/remotes/origin/${syncPrefix}*`],
+          { cwd: repoRoot, env: localGitEnv }
+        )
+        const firstRef = remoteRefsRaw
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean)
+        if (firstRef && firstRef.startsWith('origin/')) {
+          targetSyncBranch = firstRef.slice('origin/'.length)
+        }
+      } catch {
+        targetSyncBranch = ''
+      }
+    }
+    if (!targetSyncBranch) {
+      throw new CliError(
+        `No active Tier-3 sync branch ('origin/${syncPrefix}*') found to resolve. If a sync PR is open, fetch first or check GitHub.`
+      )
+    }
+
+    log(`Checking out Tier-3 sync branch '${targetSyncBranch}' from 'origin/${targetSyncBranch}'...`)
+    try {
+      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${targetSyncBranch}`], {
+        cwd: repoRoot,
+        env: localGitEnv
+      })
+      exec('git', ['checkout', targetSyncBranch, '--'], { cwd: repoRoot, env: localGitEnv })
+    } catch {
+      exec('git', ['checkout', '-B', targetSyncBranch, `origin/${targetSyncBranch}`], {
+        cwd: repoRoot,
+        env: localGitEnv
+      })
+    }
+    effectiveCurrentBranch = targetSyncBranch
+    resolvedSyncBranch = targetSyncBranch
+
+    // Identify un-replayed commits in `origin/<main>..origin/<dev>` via patch equivalence (`git cherry HEAD origin/<dev>`)
+    const cherryLines = exec('git', ['cherry', 'HEAD', `origin/${cfg.devBranch}`], {
+      cwd: repoRoot,
+      env: localGitEnv
+    })
+    const pendingShas: string[] = []
+    for (const line of cherryLines.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith('+')) continue
+      const sha = trimmed.slice(1).trim().split(/\s+/)[0] || ''
+      if (!sha) continue
+      try {
+        const parentsRaw = exec('git', ['show', '-s', '--format=%P', sha], {
+          cwd: repoRoot,
+          env: localGitEnv
+        }).trim()
+        const subj = exec('git', ['show', '-s', '--format=%s', sha], {
+          cwd: repoRoot,
+          env: localGitEnv
+        }).trim()
+        if (parentsRaw.split(/\s+/).filter(Boolean).length > 1 && /^chore:\s*sync\s+/i.test(subj)) {
+          continue
+        }
+      } catch {
+        // Keep commit if inspection fails
+      }
+      pendingShas.push(sha)
+    }
+
+    replayedCommits = []
+    for (const sha of pendingShas) {
+      const shortSha = sha.slice(0, 7)
+      log(`Replaying '${shortSha}' linearly onto '${targetSyncBranch}' (--empty=drop)...`)
+      try {
+        exec('git', ['cherry-pick', '--empty=drop', sha], {
+          cwd: repoRoot,
+          env: localGitEnv
+        })
+        replayedCommits.push(sha)
+      } catch {
+        const conflictedFiles = detectLocalConflicts({ repoRoot, exec, env: localGitEnv })
+        throw new CliError(
+          [
+            `Line-level conflict while replaying commit ${shortSha} onto '${targetSyncBranch}': ${conflictedFiles.join(', ') || '(see git status)'}.`,
+            '  1. Resolve all conflict markers while preserving both production main changes and the dev commit intent.',
+            "  2. Run 'eggy commit' to conclude this cherry-pick commit (preserving its original Conventional Commit header).",
+            "  3. Re-run 'eggy sync --resolve' to replay any remaining commits, then run 'eggy push' to promote linearly onto '" +
+              cfg.devBranch +
+              "' with zero sync commits."
+          ].join('\n')
+        )
+      }
+    }
+    log(
+      replayedCommits.length > 0
+        ? `Replayed ${replayedCommits.length} commit(s) cleanly onto '${targetSyncBranch}'. Run 'eggy push' to linearly promote onto '${cfg.devBranch}' with zero sync commits.`
+        : `All commits on '${cfg.devBranch}' are already applied or patch-equivalent on '${targetSyncBranch}'. Run 'eggy push' to align '${cfg.devBranch}' with '${cfg.mainBranch}'.`
+    )
+  }
+
   return {
     currentBranch: effectiveCurrentBranch,
     devBranch: cfg.devBranch,
@@ -1738,6 +1850,8 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     deletedLocalBranches,
     preservedLocalBranches,
     ...(reactivatedRulesets.length > 0 ? { reactivatedRulesets } : {}),
+    ...(resolvedSyncBranch ? { resolvedSyncBranch } : {}),
+    ...(replayedCommits ? { replayedCommits } : {}),
     warnings
   }
 }

@@ -4992,6 +4992,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'dev-branch': { type: 'string' },
             carry: { type: 'boolean' },
             'no-carry': { type: 'boolean' },
+            resolve: { type: 'boolean' },
             'dry-run': { type: 'boolean' },
             json: { type: 'boolean' },
             help: { type: 'boolean', short: 'h' }
@@ -5007,6 +5008,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         cwd: io?.cwd,
         devBranch: parsed.values['dev-branch'] as string | undefined,
         carry: parsed.values['no-carry'] ? false : true,
+        resolve: Boolean(parsed.values.resolve),
         dryRun: Boolean(parsed.values['dry-run']),
         env,
         exec: io?.exec,

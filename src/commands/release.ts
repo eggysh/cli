@@ -26,6 +26,10 @@ import {
   type CreatedIssue
 } from '../github.js'
 import { selfHealDisabledEggyRulesets } from './ops.js'
+import {
+  encodeTier3SyncMetaComment,
+  sanitizeReplayedCommitBody
+} from '../sync-linear.js'
 
 export { assertPublicDnsResolution, isPrivateOrReservedIpAddress }
 import type { Prompter } from '../prompts.js'
@@ -245,7 +249,7 @@ function buildReplayedLinearCommitMessage(
   rawMessage: unknown,
   author?: { name?: unknown; email?: unknown } | null
 ): string {
-  const cleanMsg = String(rawMessage ?? '').trim() || 'chore: replay commit'
+  const cleanMsg = sanitizeReplayedCommitBody(rawMessage)
   const rawName =
     typeof author?.name === 'string' ? author.name.replace(/[\r\n<>]+/g, ' ').trim() : ''
   const rawEmail =
@@ -270,6 +274,9 @@ export interface ZeroCommitCliBranchSyncResult {
   sha?: string
   replayedCount?: number
   conflictCommitSha?: string
+  prefixTipSha?: string
+  baseTargetSha?: string
+  remainingCommitShas?: string[]
   errorDetail?: string
 }
 
@@ -592,7 +599,8 @@ export async function syncBranchOntoBaseZeroCommit(options: {
     let replayedCount = 0
     let replayErr = ''
     try {
-      for (const entry of commitsToReplay) {
+      for (let idx = 0; idx < commitsToReplay.length; idx += 1) {
+        const entry = commitsToReplay[idx]!
         const commitSha = String(entry.sha).trim()
         const mergeStep = await client.request<{
           sha?: unknown
@@ -610,7 +618,16 @@ export async function syncBranchOntoBaseZeroCommit(options: {
           continue
         }
         if (mergeStep.status === 409) {
-          return { status: 'conflict', conflictCommitSha: commitSha }
+          return {
+            status: 'conflict',
+            conflictCommitSha: commitSha,
+            prefixTipSha: currentTip,
+            baseTargetSha: initialTarget.sha,
+            remainingCommitShas: commitsToReplay
+              .slice(idx)
+              .map((c) => String(c?.sha ?? '').trim())
+              .filter(Boolean)
+          }
         }
         if (!mergeStep.ok) {
           replayErr = mergeStep.errorMessage
@@ -743,6 +760,8 @@ export async function cascadeReplayOpenWorkBranchesOntoBase(options: {
       protectedHeads.has(headRef) ||
       headRef.startsWith('release/') ||
       headRef.startsWith('hotfix/') ||
+      headRef.startsWith('chore/sync-') ||
+      headRef === 'chore/dependabot' ||
       headRef.startsWith('__eggy-')
     ) {
       continue
@@ -3075,7 +3094,7 @@ export async function runReleaseWorkflow(
             ? openDevSyncPrsRes.items.find((p) => {
                 if (!isSameRepoPullRequestHead(p?.head, fullRepo, owner)) return false
                 const h = typeof p?.head?.ref === 'string' ? p.head.ref.trim() : ''
-                return h.startsWith(`chore/sync-${mainBranch}-`)
+                return h === mainBranch || h.startsWith(`chore/sync-${mainBranch}-`)
               })
             : undefined
           if (unresolvedSyncPr && typeof unresolvedSyncPr.number === 'number') {
@@ -3222,7 +3241,7 @@ export async function runReleaseWorkflow(
         : []
       const unresolvedMainSyncPr = sameRepoOpenDevPrs.find((p) => {
         const h = typeof p?.head?.ref === 'string' ? p.head.ref.trim() : ''
-        return h.startsWith(`chore/sync-${mainBranch}-`)
+        return h === mainBranch || h.startsWith(`chore/sync-${mainBranch}-`)
       })
       if (unresolvedMainSyncPr && typeof unresolvedMainSyncPr.number === 'number') {
         throw new CliError(
@@ -5033,7 +5052,18 @@ export async function runReleaseWorkflow(
             .replace(/^-+|-+$/g, '')
           const syncBranch = `chore/sync-${mainBranch}-${tagSlug}`
           const conflictTitle = `chore: sync ${mainBranch} ${versionPlan.nextTag}`
-          const conflictSummaryBody = `Release \`${versionPlan.nextTag}\` (\`${mergedSha.slice(0, 7)}\`) modified lines overlapping with unreleased commit \`${(zeroSync.conflictCommitSha || '').slice(0, 7)}\` on \`${devBranch}\`. Resolve conflicts on \`${syncBranch}\` and run \`eggy push\` to preserve 100% linear history.`
+          const seedSyncSha = zeroSync.prefixTipSha || mergedSha
+          const syncMetaComment = encodeTier3SyncMetaComment({
+            mainSha: mergedSha,
+            prefixTipSha: seedSyncSha,
+            ...(zeroSync.baseTargetSha ? { baseDevSha: zeroSync.baseTargetSha } : {}),
+            ...(zeroSync.conflictCommitSha ? { conflictCommitSha: zeroSync.conflictCommitSha } : {}),
+            tag: versionPlan.nextTag,
+            ...(zeroSync.remainingCommitShas && zeroSync.remainingCommitShas.length > 0
+              ? { remainingCommits: zeroSync.remainingCommitShas }
+              : {})
+          })
+          const conflictSummaryBody = `Release \`${versionPlan.nextTag}\` (\`${mergedSha.slice(0, 7)}\`) modified lines overlapping with unreleased commit \`${(zeroSync.conflictCommitSha || '').slice(0, 7)}\` on \`${devBranch}\`. Run \`eggy sync --resolve\` locally (or use GitHub Web UI "Resolve conflicts" on \`${syncBranch}\`) and run \`eggy push\` to promote linearly onto \`${devBranch}\` with 0 synthetic sync commits.`
 
           let syncIssue: CreatedIssue | null = null
           try {
@@ -5089,14 +5119,14 @@ export async function runReleaseWorkflow(
                     repo,
                     issueNodeId: syncIssue.nodeId || undefined,
                     issueNumber: syncIssue.number,
-                    baseSha: mergedSha,
+                    baseSha: seedSyncSha,
                     branchName: syncBranch
                   })
                 } catch {
-                  await client.createRemoteBranch!(owner, repo, syncBranch, mergedSha)
+                  await client.createRemoteBranch!(owner, repo, syncBranch, seedSyncSha)
                 }
               } else {
-                await client.createRemoteBranch!(owner, repo, syncBranch, mergedSha)
+                await client.createRemoteBranch!(owner, repo, syncBranch, seedSyncSha)
               }
             }
           } catch {
@@ -5112,10 +5142,12 @@ export async function runReleaseWorkflow(
             typeof existingSync.data[0]?.number === 'number'
               ? existingSync.data[0].number
               : null
+          const prSyncBody = [
+            ...(syncIssue ? [`issues:\n- ${conflictTitle} (#${syncIssue.number})`] : []),
+            conflictSummaryBody,
+            ...(syncMetaComment ? [syncMetaComment] : [])
+          ].join('\n\n')
           if (syncPrNum === null) {
-            const prSyncBody = syncIssue
-              ? `issues:\n- ${conflictTitle} (#${syncIssue.number})\n\n${conflictSummaryBody}`
-              : conflictSummaryBody
             const createdSyncPr = await client.request<{ number?: unknown }>(
               `${repoPath}/pulls`,
               {
@@ -5132,6 +5164,13 @@ export async function runReleaseWorkflow(
             if (createdSyncPr.ok && typeof createdSyncPr.data?.number === 'number') {
               syncPrNum = createdSyncPr.data.number
             }
+          } else {
+            await client
+              .request(`${repoPath}/pulls/${syncPrNum}`, {
+                method: 'PATCH',
+                body: { title: conflictTitle, body: prSyncBody }
+              })
+              .catch(() => undefined)
           }
           devSyncStatus = syncPrNum !== null ? 'conflict-pr-opened' : 'skipped'
           warnings.push(
