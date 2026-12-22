@@ -156,10 +156,10 @@ jobs:
             printf '%s\n' "$NPM_PUB_OUT"
             if [ "$NPM_PUB_STATUS" -ne 0 ]; then
               if [ "$HAS_NPM_TOKEN" = "false" ] && printf '%s\n' "$NPM_PUB_OUT" | grep -Eiq 'OIDC permission denied for this action'; then
-                echo "::warning::Trusted Publisher currently permits 'npm stage publish' only; staging release via 'npm stage publish'. Enable '--allow-publish' (Direct publishing) on https://www.npmjs.com/package/@eggysh/cli/access or run 'npm trust github @eggysh/cli --repo eggysh/cli --file release.yml --allow-publish --allow-stage-publish -y' for hands-free direct publishing."
+                echo "::warning::Trusted Publisher currently permits 'npm stage publish' only; staging release via 'npm stage publish'. Approve with 'eggy npm approve' or run 'eggy npm trust' once locally for 100% hands-free direct publishing forever."
                 npm stage publish "$TARBALL" --access public
               else
-                echo "::error::npmjs.com publish failed. Link GitHub Actions Trusted Publisher (org: eggysh, repo: cli, workflow: release.yml, Allowed actions: Allow npm publish) at https://www.npmjs.com/package/@eggysh/cli/access or set NPM_TOKEN."
+                echo "::error::npmjs.com publish failed. Run 'eggy npm trust' once locally to configure tokenless GitHub Actions OIDC Trusted Publishing (zero manual /access browser setup) or set NPM_TOKEN."
                 exit "$NPM_PUB_STATUS"
               fi
             fi
