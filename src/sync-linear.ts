@@ -124,8 +124,33 @@ export function sanitizeReplayedCommitBody(rawMessage: unknown): string {
   return collapsed ? `${subject}\n\n${collapsed}` : subject
 }
 
+function stripHtmlCommentsLinear(raw: unknown): string {
+  let current = String(raw ?? '').slice(0, 250_000)
+  while (true) {
+    const start = current.indexOf('<!--')
+    if (start === -1) break
+    const endStd = current.indexOf('-->', start + 4)
+    const endBang = current.indexOf('--!>', start + 4)
+    let endIdx = -1
+    let endLen = 0
+    if (endStd !== -1 && (endBang === -1 || endStd < endBang)) {
+      endIdx = endStd
+      endLen = 3
+    } else if (endBang !== -1) {
+      endIdx = endBang
+      endLen = 4
+    }
+    if (endIdx === -1) {
+      current = current.slice(0, start)
+      break
+    }
+    current = current.slice(0, start) + current.slice(endIdx + endLen)
+  }
+  return current
+}
+
 export function extractIssueNumbersFromPrBody(rawBody: unknown): number[] {
-  const text = String(rawBody ?? '').replace(/<!--[\s\S]*?-->/g, '')
+  const text = stripHtmlCommentsLinear(rawBody)
   const fromIssuesBlock = new Set<number>()
   let inIssuesBlock = false
   for (const line of text.split(/\r?\n/)) {
