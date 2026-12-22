@@ -331,3 +331,99 @@ test('eggy npm CLI subcommands (trust --dry-run --json, status --json, approve) 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('runNpmTrustWorkflow elevates cold EOTP session on trust list and auto-recovers on 409 conflict', async () => {
+  const dir = createTempPkgRepo({ name: '@eggysh/core' })
+  try {
+    // Case 1: Cold session EOTP on piped `npm trust list --json` -> interactive `npm trust list` elevation -> revoke -> trust github
+    let elevated = false
+    const calls1: Array<{ file: string; args: string[] }> = []
+    const exec1: ExecRunner = (file, args) => {
+      if (file === 'git' && args[0] === 'rev-parse') return dir
+      if (file === 'git' && args[0] === 'remote') return 'https://github.com/eggysh/core.git'
+      if (file === 'npm' && args[0] === '--version') return '11.20.0'
+      if (file === 'npm' && args[0] === 'whoami') return 'mnrendra'
+      if (file === 'npm' && args[0] === 'trust' && args[1] === 'list') {
+        if (!elevated) {
+          throw new Error('npm error code EOTP: This operation requires a one-time password.')
+        }
+        return JSON.stringify({
+          id: 'trust-cold-stage-1',
+          type: 'github',
+          repository: 'eggysh/core',
+          file: 'release.yml',
+          permissions: ['createStagedPackage']
+        })
+      }
+      throw new Error(`Unexpected exec1: ${file} ${args.join(' ')}`)
+    }
+    const interactive1: InteractiveExecRunner = (file, args) => {
+      calls1.push({ file, args })
+      if (file === 'npm' && args[0] === 'trust' && args[1] === 'list') {
+        elevated = true
+      }
+      return { status: 0 }
+    }
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ 'dist-tags': { latest: '0.0.1' } }), { status: 200 })
+
+    const res1 = await runNpmTrustWorkflow({
+      cwd: dir,
+      exec: exec1,
+      interactiveExec: interactive1,
+      fetchImpl,
+      isInteractiveTty: true
+    })
+    assert.equal(res1.status, 'upgraded')
+    assert.deepEqual(res1.revokedTrustIds, ['trust-cold-stage-1'])
+    assert.equal(calls1.length, 3)
+    assert.equal(calls1[0]?.args[1], 'list')
+    assert.equal(calls1[1]?.args[1], 'revoke')
+    assert.equal(calls1[2]?.args[1], 'github')
+
+    // Case 2: Initial `npm trust list` returns empty, then `npm trust github` hits 409 Conflict -> post-2FA re-list discovers conflict, revokes, and retries cleanly
+    let githubAttempts = 0
+    const calls2: Array<{ file: string; args: string[] }> = []
+    const exec2: ExecRunner = (file, args) => {
+      if (file === 'git' && args[0] === 'rev-parse') return dir
+      if (file === 'git' && args[0] === 'remote') return 'https://github.com/eggysh/core.git'
+      if (file === 'npm' && args[0] === '--version') return '11.20.0'
+      if (file === 'npm' && args[0] === 'whoami') return 'mnrendra'
+      if (file === 'npm' && args[0] === 'trust' && args[1] === 'list') {
+        if (githubAttempts === 0) return ''
+        return JSON.stringify({
+          id: 'trust-409-conflict-2',
+          type: 'github',
+          repository: 'eggysh/core',
+          file: 'release.yml',
+          permissions: ['createStagedPackage']
+        })
+      }
+      throw new Error(`Unexpected exec2: ${file} ${args.join(' ')}`)
+    }
+    const interactive2: InteractiveExecRunner = (file, args) => {
+      calls2.push({ file, args })
+      if (file === 'npm' && args[0] === 'trust' && args[1] === 'github') {
+        githubAttempts += 1
+        return { status: githubAttempts === 1 ? 1 : 0 }
+      }
+      return { status: 0 }
+    }
+
+    const res2 = await runNpmTrustWorkflow({
+      cwd: dir,
+      exec: exec2,
+      interactiveExec: interactive2,
+      fetchImpl,
+      isInteractiveTty: true
+    })
+    assert.equal(res2.status, 'upgraded')
+    assert.deepEqual(res2.revokedTrustIds, ['trust-409-conflict-2'])
+    assert.equal(calls2.length, 3)
+    assert.equal(calls2[0]?.args[1], 'github')
+    assert.equal(calls2[1]?.args[1], 'revoke')
+    assert.equal(calls2[2]?.args[1], 'github')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

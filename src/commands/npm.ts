@@ -665,19 +665,67 @@ export async function runNpmTrustWorkflow(
     bootstrappedInitialPublish = true
   }
 
-  // 4. Inspect existing Trusted Publisher entries via `npm trust list <pkg> --json`
+  // 4. Inspect existing Trusted Publisher entries via `npm trust list <pkg> --json`.
+  // On a cold session right after `npm login`, npm's `otplease` requires a TTY (`stdin.isTTY && stdout.isTTY`)
+  // to complete 1-time web 2FA (`EOTP`); if non-TTY `exec` hits `EOTP`, elevate interactively once and re-read JSON.
+  const isOtpAuthError = (err: unknown): boolean => {
+    const parts: string[] = []
+    if (err instanceof Error && err.message) parts.push(err.message)
+    if (err && typeof err === 'object') {
+      const obj = err as { stderr?: unknown; stdout?: unknown }
+      if (typeof obj.stderr === 'string') parts.push(obj.stderr)
+      if (typeof obj.stdout === 'string') parts.push(obj.stdout)
+    }
+    const combined = parts.join('\n')
+    return /EOTP|E401|one-time pass|two-factor|Authenticate your account/i.test(combined)
+  }
+
+  const readExistingTrustConfigs = (allowInteractiveElevation: boolean): NpmTrustRelationship[] => {
+    try {
+      const rawList = exec(
+        'npm',
+        ['trust', 'list', ctx.packageName, '--json', '--registry', registry],
+        {
+          cwd: ctx.repoRoot,
+          env: npmEnv,
+          timeoutMs: 20_000
+        }
+      )
+      return parseNpmTrustListJson(rawList)
+    } catch (err) {
+      if (allowInteractiveElevation && isInteractive && !options.dryRun && isOtpAuthError(err)) {
+        log(
+          `Completing 1-time npm 2FA to inspect existing Trusted Publisher settings for '${ctx.packageName}'...`
+        )
+        const elevateRes = interactiveExec(
+          'npm',
+          ['trust', 'list', ctx.packageName, '--registry', registry],
+          { cwd: ctx.repoRoot, env: npmEnv }
+        )
+        if (!elevateRes.error && elevateRes.status === 0) {
+          try {
+            const rawAfter = exec(
+              'npm',
+              ['trust', 'list', ctx.packageName, '--json', '--registry', registry],
+              {
+                cwd: ctx.repoRoot,
+                env: npmEnv,
+                timeoutMs: 20_000
+              }
+            )
+            return parseNpmTrustListJson(rawAfter)
+          } catch {
+            return []
+          }
+        }
+      }
+      return []
+    }
+  }
+
   let existingTrustConfigs: NpmTrustRelationship[] = []
   if (packageExistsOnRegistry && npmUser) {
-    try {
-      const rawList = exec('npm', ['trust', 'list', ctx.packageName, '--json', '--registry', registry], {
-        cwd: ctx.repoRoot,
-        env: npmEnv,
-        timeoutMs: 20_000
-      })
-      existingTrustConfigs = parseNpmTrustListJson(rawList)
-    } catch {
-      existingTrustConfigs = []
-    }
+    existingTrustConfigs = readExistingTrustConfigs(true)
   }
 
   const plannedTrustArgs = [
@@ -696,15 +744,15 @@ export async function runNpmTrustWorkflow(
     '-y'
   ]
 
-  const matchingExact = existingTrustConfigs.find(
-    (cfg) =>
-      cfg.type === 'github' &&
-      (cfg.repository || '').toLowerCase() === ctx.fullRepo!.toLowerCase() &&
-      cfg.file === workflowFile &&
-      (cfg.environment || null) === environment &&
-      cfg.allowPublish === allowPublish &&
-      cfg.allowStagePublish === allowStagePublish
-  )
+  const isMatchingExactTrust = (cfg: NpmTrustRelationship): boolean =>
+    cfg.type === 'github' &&
+    (cfg.repository || '').toLowerCase() === ctx.fullRepo!.toLowerCase() &&
+    cfg.file === workflowFile &&
+    (cfg.environment || null) === environment &&
+    cfg.allowPublish === allowPublish &&
+    cfg.allowStagePublish === allowStagePublish
+
+  const matchingExact = existingTrustConfigs.find(isMatchingExactTrust)
 
   if (matchingExact) {
     return {
@@ -754,32 +802,74 @@ export async function runNpmTrustWorkflow(
 
   // 5. npmjs.com currently allows 1 Trusted Publisher per package: revoke stale/stage-only entry before upgrading
   const revokedTrustIds: string[] = []
-  for (const existing of existingTrustConfigs) {
-    if (!existing.id) continue
-    log(
-      `Replacing existing Trusted Publisher (${existing.id}${existing.allowPublish ? '' : ', stage-only'}) for '${ctx.packageName}'...`
-    )
-    const revRes = interactiveExec(
-      'npm',
-      ['trust', 'revoke', ctx.packageName, `--id=${existing.id}`, '--registry', registry],
-      { cwd: ctx.repoRoot, env: npmEnv }
-    )
-    if (revRes.error || revRes.status !== 0) {
-      throw new CliError(
-        `Failed to revoke previous Trusted Publisher '${existing.id}' on '${ctx.packageName}' (exit ${revRes.status ?? 'error'}).`
+  const revokeTrustEntries = (entries: NpmTrustRelationship[]): void => {
+    for (const existing of entries) {
+      if (!existing.id || revokedTrustIds.includes(existing.id)) continue
+      log(
+        `Replacing existing Trusted Publisher (${existing.id}${existing.allowPublish ? '' : ', stage-only'}) for '${ctx.packageName}'...`
       )
+      const revRes = interactiveExec(
+        'npm',
+        ['trust', 'revoke', ctx.packageName, `--id=${existing.id}`, '--registry', registry],
+        { cwd: ctx.repoRoot, env: npmEnv }
+      )
+      if (revRes.error || revRes.status !== 0) {
+        throw new CliError(
+          `Failed to revoke previous Trusted Publisher '${existing.id}' on '${ctx.packageName}' (exit ${revRes.status ?? 'error'}).`
+        )
+      }
+      revokedTrustIds.push(existing.id)
     }
-    revokedTrustIds.push(existing.id)
   }
+
+  revokeTrustEntries(existingTrustConfigs)
 
   // 6. Create GitHub Actions OIDC Trusted Publisher (`--allow-publish --allow-stage-publish -y`)
   log(
     `Linking '${ctx.packageName}' <-> GitHub Actions (${ctx.fullRepo} / ${workflowFile}${allowPublish ? ', direct OIDC publish enabled' : ', staged-only'})...`
   )
-  const trustRes = interactiveExec('npm', plannedTrustArgs, {
+  let trustRes = interactiveExec('npm', plannedTrustArgs, {
     cwd: ctx.repoRoot,
     env: npmEnv
   })
+  if (trustRes.error || trustRes.status !== 0) {
+    // Self-healing 409 Conflict recovery: if the user's 2FA session was just elevated by `npm trust github`,
+    // re-list existing Trusted Publishers, revoke any conflicting stage-only/stale entry, and retry once automatically.
+    const postFailureConfigs = readExistingTrustConfigs(false)
+    if (postFailureConfigs.some(isMatchingExactTrust)) {
+      return {
+        status: 'already-trusted',
+        packageName: ctx.packageName,
+        packageVersion: ctx.packageVersion,
+        repository: ctx.fullRepo,
+        workflowFile,
+        environment,
+        registry,
+        npmUser,
+        packageExistsOnRegistry,
+        bootstrappedInitialPublish,
+        allowPublish,
+        allowStagePublish,
+        revokedTrustIds,
+        existingTrustConfigs: postFailureConfigs,
+        plannedTrustArgs
+      }
+    }
+    const unrevokedConflicts = postFailureConfigs.filter(
+      (c) => Boolean(c.id) && !revokedTrustIds.includes(c.id)
+    )
+    if (unrevokedConflicts.length > 0) {
+      existingTrustConfigs = postFailureConfigs
+      log(
+        `Detected pre-existing Trusted Publisher on '${ctx.packageName}' after 2FA elevation; upgrading automatically...`
+      )
+      revokeTrustEntries(unrevokedConflicts)
+      trustRes = interactiveExec('npm', plannedTrustArgs, {
+        cwd: ctx.repoRoot,
+        env: npmEnv
+      })
+    }
+  }
   if (trustRes.error || trustRes.status !== 0) {
     throw new CliError(
       `'npm trust github' failed for '${ctx.packageName}' (exit ${trustRes.status ?? 'error'}). Ensure 2FA is enabled on your npm account and you have write access to '${ctx.packageName}'.`
