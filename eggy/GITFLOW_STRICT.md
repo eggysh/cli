@@ -21,8 +21,9 @@ This specification defines the **immutable, zero-exception Eggy GitFlow, Branch 
 
 ## 2. Protected Branch, Hook, & Signature Integrity
 
-1. **Never Commit Directly on Protected Branches:**
+1. **Never Commit Directly on Protected Branches & Enforce Default Release Freeze:**
    - Direct local commits and local merges on `main`, `dev`, `release/*`, and `hotfix/*` are strictly forbidden.
+   - **Default Release Freeze & Pre-Flight `main -> dev` Sync Gate:** Once `release/v*` or `hotfix/v*` is active, newer commits merged into `dev` are strictly excluded by default. `eggy release` blocks while any `release/v*` or `hotfix/v*` is in flight OR while `dev` has not synced 100% of `main` commits (`dev` behind `main` or open `chore/sync-main-*` PR). `eggy production` promotes only the frozen `release/v*` or `hotfix/v*` (active `hotfix/v*` takes strict priority over `release/v*`) and syncs `main -> dev`; `eggy release --resume` advances a frozen Draft `release/v*` without pulling newer `dev` commits. `--sync-dev` (strictly forbidden on `hotfix/v*`; strictly non-breaking `fix` delta commits only on `release/v*`) and `eggy task fix "<bug>" --release|--hotfix --cherry-pick <fix-sha>` are explicitly `[NOT RECOMMENDED]` escape hatches requiring full CI/Codecov/CodeRabbit re-verification.
 2. **Never Bypass Git Hooks or Branch Protections:**
    - `--no-verify`, `--force`, `--force-with-lease` on shared/protected refs, disabling `.githooks/*`, or weakening `.github/eggy.json` / GitHub Rulesets to bypass checks are strictly forbidden.
 3. **Zero-Garbage-Branch & Worktree Hygiene (Local & Remote):**

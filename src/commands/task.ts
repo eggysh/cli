@@ -308,6 +308,8 @@ export interface TaskWorkflowOptions {
   hotfix?: boolean
   release?: boolean | string
   releaseBranch?: string
+  /** [NOT RECOMMENDED] Backport specific non-breaking `fix` commit SHA(s) onto a governed `fix/* -> release/v*|hotfix/v*` branch. */
+  cherryPick?: string | string[]
   carryChanges?: boolean
   dryRun?: boolean
   description?: string
@@ -338,6 +340,7 @@ export interface TaskWorkflowResult {
   devSha: string
   branchName: string
   branchReused?: boolean
+  cherryPickedCommits?: string[]
   previousBranch: string | null
   stashed: boolean
   stashCarried: boolean
@@ -1073,6 +1076,39 @@ export async function runTaskWorkflow(
       return `${releaseStem}/${rawRel}`
     }
     return `${releaseStem}/v${rawRel}`
+  }
+
+  const cherryPickShas: string[] = (() => {
+    if (!options.cherryPick) return []
+    const rawItems = Array.isArray(options.cherryPick)
+      ? options.cherryPick
+      : [options.cherryPick]
+    const out: string[] = []
+    for (const item of rawItems) {
+      for (const token of String(item ?? '')
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)) {
+        if (!/^[0-9a-f]{7,64}$/i.test(token)) {
+          throw new CliError(
+            `Invalid '--cherry-pick' commit SHA '${token}'. Expected 7-64 hexadecimal characters.`
+          )
+        }
+        if (!out.includes(token)) out.push(token)
+      }
+    }
+    return out
+  })()
+
+  if (cherryPickShas.length > 0) {
+    if (taskSpec.taskType !== 'fix' || taskSpec.breaking || (!effectiveHotfix && !effectiveRelease)) {
+      throw new CliError(
+        "'--cherry-pick' is a [NOT RECOMMENDED] escape hatch strictly restricted to non-breaking 'eggy task fix ... --release' or 'eggy task fix ... --hotfix'."
+      )
+    }
+    const cherryWarn = `NOT RECOMMENDED: '--cherry-pick' backports commit(s) (${cherryPickShas.join(', ')}) across frozen release/hotfix boundaries. Verify no hidden dependencies on unreleased '${repoCfg.devBranch}' features exist, run full tests, and merge via 'eggy push'.`
+    warnings.push(cherryWarn)
+    log(`Warning: ${cherryWarn}`)
   }
 
   const resolvedDesc = resolveTaskDescription({
@@ -2185,6 +2221,60 @@ export async function runTaskWorkflow(
       }
     }
 
+    const cherryPickedCommits: string[] = []
+    if (cherryPickShas.length > 0) {
+      for (const sha of cherryPickShas) {
+        try {
+          exec('git', ['cat-file', '-e', `${sha}^{commit}`], { cwd: repoRoot, env: gitLocalEnv })
+        } catch {
+          throw new CliError(
+            `Cannot '--cherry-pick' commit '${sha}': commit object not found in local Git history after fetch.`
+          )
+        }
+        const rawCommitInfo = exec('git', ['show', '-s', '--format=%P%n%s%n%b', sha], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        const infoLines = rawCommitInfo.split(/\r?\n/)
+        const parentTokens = (infoLines[0] ?? '').trim().split(/\s+/).filter(Boolean)
+        const subjectLine = (infoLines[1] ?? '').trim()
+        const fullMessage = infoLines.slice(1).join('\n')
+        if (parentTokens.length > 1) {
+          throw new CliError(
+            `Refusing '--cherry-pick' of merge commit '${sha}' ('${subjectLine}'). Only single-parent non-breaking 'fix' commits may be backported onto '${targetBaseBranch}'.`
+          )
+        }
+        if (
+          !/^fix(?:\([a-z0-9._-]{1,32}\))?:\s+\S/i.test(subjectLine) ||
+          /BREAKING[ -]CHANGE:/i.test(fullMessage)
+        ) {
+          throw new CliError(
+            `Refusing '--cherry-pick' of commit '${sha}' ('${subjectLine}'): '${targetBaseBranch}' strictly accepts non-breaking 'fix' commits only.`
+          )
+        }
+      }
+      for (const sha of cherryPickShas) {
+        log(`Cherry-picking non-breaking fix commit '${sha}' onto '${taskSpec.branchName}'...`)
+        try {
+          exec('git', ['cherry-pick', '-x', sha], { cwd: repoRoot, env: gitLocalEnv })
+          cherryPickedCommits.push(sha)
+        } catch (err) {
+          try {
+            exec('git', ['cherry-pick', '--abort'], { cwd: repoRoot, env: gitLocalEnv })
+          } catch {
+            try {
+              exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv })
+            } catch {
+              // Best-effort cleanup
+            }
+          }
+          throw new CliError(
+            `Cherry-pick conflict applying '${sha}' onto '${targetBaseBranch}' (${formatGitExecError(err)}). This commit likely depends on unreleased '${repoCfg.devBranch}' code — apply the targeted fix manually on '${taskSpec.branchName}' and run 'eggy commit --check'.`
+          )
+        }
+      }
+    }
+
     return {
       repository: fullRepo,
       taskType: taskSpec.taskType,
@@ -2201,6 +2291,7 @@ export async function runTaskWorkflow(
       ...(remoteBranchAlreadyExists || hasPreExistingLocalTargetBranch
         ? { branchReused: true }
         : {}),
+      ...(cherryPickedCommits.length > 0 ? { cherryPickedCommits } : {}),
       previousBranch,
       stashed,
       stashCarried,

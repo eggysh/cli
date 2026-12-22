@@ -2132,6 +2132,92 @@ test('Strict SOP Enforcement: single-string headers, --dev-branch staging ban, r
     assert.ok(autoRelFixRes.deletedLocalBranches.includes('release/v0.2.0'))
     const autoRelIssue = createdIssues.find((it) => it.number === autoRelFixRes.issue.number)!
     assert.match(autoRelIssue.body, /^<!-- eggy-task-base: release\/v0\.2\.0 -->\n/)
+
+    // 7. `--cherry-pick` escape hatch: rejects dev target, rejects `feat:` commits, and cleanly backports a non-breaking `fix:` commit onto `release/v0.2.0`!
+    execFileSync('git', ['checkout', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+    writeFileSync(join(localRepo, 'patch-only.txt'), 'patched\n', 'utf8')
+    execFileSync('git', ['add', 'patch-only.txt'], { cwd: localRepo, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'fix: isolated release patch'], { cwd: localRepo, env: gitEnv })
+    const fixOnlySha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: localRepo,
+      env: gitEnv,
+      encoding: 'utf8'
+    }).trim()
+    execFileSync('git', ['push', 'origin', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+
+    const devCpErr: string[] = []
+    assert.equal(
+      await runCli(
+        ['task', 'fix', 'bad dev cherry pick', '--cherry-pick', fixOnlySha, '--repo', 'mnrendra/sop-demo'],
+        {
+          cwd: localRepo,
+          env: taskEnv,
+          exec: realGitExec,
+          readGhCliToken: () => TOKEN,
+          stdout: () => {},
+          stderr: (l) => devCpErr.push(l)
+        }
+      ),
+      1
+    )
+    assert.match(devCpErr.join('\n'), /--cherry-pick.*strictly restricted/i)
+
+    const featCpErr: string[] = []
+    assert.equal(
+      await runCli(
+        ['task', 'fix', 'sneak feat cherry pick', '--release', '--cherry-pick', devSha, '--repo', 'mnrendra/sop-demo'],
+        {
+          cwd: localRepo,
+          env: taskEnv,
+          exec: realGitExec,
+          readGhCliToken: () => TOKEN,
+          stdout: () => {},
+          stderr: (l) => featCpErr.push(l)
+        }
+      ),
+      1
+    )
+    assert.match(featCpErr.join('\n'), /Refusing '--cherry-pick' of commit.*strictly accepts non-breaking 'fix' commits only/i)
+
+    const validCpOut: string[] = []
+    const validCpErr: string[] = []
+    assert.equal(
+      await runCli(
+        [
+          'task',
+          'fix',
+          'backport isolated patch',
+          '--release',
+          '--cherry-pick',
+          fixOnlySha,
+          '--repo',
+          'mnrendra/sop-demo',
+          '--json'
+        ],
+        {
+          cwd: localRepo,
+          env: taskEnv,
+          exec: realGitExec,
+          readGhCliToken: () => TOKEN,
+          stdout: (l) => validCpOut.push(l),
+          stderr: (l) => validCpErr.push(l)
+        }
+      ),
+      0,
+      validCpErr.join('\n')
+    )
+    const validCpRes = JSON.parse(validCpOut.join('\n')) as {
+      baseBranch: string
+      branchName: string
+      cherryPickedCommits?: string[]
+      warnings: string[]
+    }
+    assert.equal(validCpRes.baseBranch, 'release/v0.2.0')
+    assert.equal(validCpRes.branchName, 'fix/backport-isolated-patch')
+    assert.deepEqual(validCpRes.cherryPickedCommits, [fixOnlySha])
+    assert.ok(validCpRes.warnings.some((w) => w.includes('NOT RECOMMENDED')))
+    assert.equal(existsSync(join(localRepo, 'patch-only.txt')), true)
+    assert.equal(existsSync(join(localRepo, 'DEV_ONLY.md')), false, 'Cherry-pick must NOT bring unreleased dev features')
   } finally {
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
     rmSync(root, { recursive: true, force: true })
