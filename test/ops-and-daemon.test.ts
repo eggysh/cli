@@ -1174,3 +1174,323 @@ test('branch-hygiene prunes multi-commit squash-merged branches, unlocks clean s
     rmSync(sandbox, { recursive: true, force: true })
   }
 })
+
+test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 0-diff, drift, non-Admin 403 /sync-dev delegation) & eggy sync --resolve + commit', async () => {
+  const {
+    encodeTier3SyncMetaComment,
+    promoteSyncBranchLinearlyOntoDevCli
+  } = await import('../src/sync-linear.js')
+  const { runCommitWorkflow } = await import('../src/commands/commit.js')
+  const { runSyncWorkflow } = await import('../src/commands/ops.js')
+  const { defaultExecRunner } = await import('../src/git.js')
+
+  const MAIN_SHA = '1'.repeat(40)
+  const MAIN_TREE = 'a'.repeat(40)
+  const BASE_DEV_SHA = '2'.repeat(40)
+  const DRIFT_DEV_SHA = '3'.repeat(40)
+  const HEAD_SHA = '4'.repeat(40)
+  const HEAD_TREE = 'b'.repeat(40)
+  const MINTED_1 = '5'.repeat(40)
+  const MINTED_DRIFT = '6'.repeat(40)
+  const DRIFT_TREE = 'c'.repeat(40)
+
+  const makeMockClient = (mode: 'cli-1p-drift' | 'webui-2p' | 'zero-diff' | 'non-admin-403') => {
+    const patchOrder: string[] = []
+    const mintedMsgs: string[] = []
+    const commentsPosted: string[] = []
+    const closedIssues: number[] = []
+    let devSha = mode === 'cli-1p-drift' ? DRIFT_DEV_SHA : BASE_DEV_SHA
+    let prHead = HEAD_SHA
+    let delegatedDone = false
+
+    const client = {
+      request: async <T = unknown>(
+        path: string,
+        init?: { method?: string; body?: unknown }
+      ): Promise<{ ok: boolean; status: number; data: T | null; errorMessage: string }> => {
+        const m = init?.method ?? 'GET'
+        if (m === 'GET' && path.endsWith('/git/ref/heads/main')) {
+          return { ok: true, status: 200, data: { object: { sha: MAIN_SHA } } as T, errorMessage: '' }
+        }
+        if (m === 'GET' && path.endsWith('/git/ref/heads/dev')) {
+          return { ok: true, status: 200, data: { object: { sha: devSha } } as T, errorMessage: '' }
+        }
+        if (m === 'GET' && path.includes(`/compare/${MAIN_SHA}...${HEAD_SHA}`)) {
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              behind_by: 0,
+              commits:
+                mode === 'webui-2p'
+                  ? [
+                      {
+                        sha: HEAD_SHA,
+                        parents: [{ sha: MAIN_SHA }, { sha: BASE_DEV_SHA }],
+                        commit: { message: "Merge branch 'dev'", tree: { sha: HEAD_TREE } }
+                      }
+                    ]
+                  : [
+                      {
+                        sha: HEAD_SHA,
+                        parents: [{ sha: MAIN_SHA }],
+                        commit: {
+                          message: 'feat: docs ui (#95)\n\nCloses #90',
+                          tree: { sha: mode === 'zero-diff' ? MAIN_TREE : HEAD_TREE },
+                          author: { name: 'Rendra', email: 'rendra@eggy.sh' }
+                        }
+                      }
+                    ]
+            } as T,
+            errorMessage: ''
+          }
+        }
+        if (m === 'GET' && path.includes(`/compare/${MAIN_SHA}...${BASE_DEV_SHA}`)) {
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              commits: [
+                {
+                  sha: BASE_DEV_SHA,
+                  parents: [{}],
+                  commit: { message: 'feat: docs ui (#95)\n\nCloses #90' }
+                }
+              ]
+            } as T,
+            errorMessage: ''
+          }
+        }
+        if (m === 'GET' && path.includes(`/compare/${BASE_DEV_SHA}...${DRIFT_DEV_SHA}`)) {
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              ahead_by: 1,
+              commits: [
+                {
+                  sha: DRIFT_DEV_SHA,
+                  parents: [{ sha: BASE_DEV_SHA }],
+                  commit: { message: 'fix: concurrent patch (#104)\n\nCloses #103' }
+                }
+              ]
+            } as T,
+            errorMessage: ''
+          }
+        }
+        if (m === 'GET' && path.endsWith(`/git/commits/${MAIN_SHA}`)) {
+          return { ok: true, status: 200, data: { tree: { sha: MAIN_TREE } } as T, errorMessage: '' }
+        }
+        if (m === 'GET' && path.endsWith(`/git/commits/${HEAD_SHA}`)) {
+          return {
+            ok: true,
+            status: 200,
+            data: { tree: { sha: mode === 'zero-diff' ? MAIN_TREE : HEAD_TREE } } as T,
+            errorMessage: ''
+          }
+        }
+        if (m === 'GET' && path.endsWith(`/git/commits/${MINTED_1}`)) {
+          return { ok: true, status: 200, data: { tree: { sha: HEAD_TREE } } as T, errorMessage: '' }
+        }
+        if (m === 'POST' && path.endsWith('/git/refs')) {
+          return { ok: true, status: 201, data: {} as T, errorMessage: '' }
+        }
+        if (m === 'POST' && path.endsWith('/merges')) {
+          return {
+            ok: true,
+            status: 201,
+            data: { sha: '7'.repeat(40), commit: { tree: { sha: DRIFT_TREE } } } as T,
+            errorMessage: ''
+          }
+        }
+        if (m === 'POST' && path.endsWith('/git/commits')) {
+          const b = init?.body as { message: string; tree: string }
+          mintedMsgs.push(b.message)
+          return {
+            ok: true,
+            status: 201,
+            data: { sha: b.tree === DRIFT_TREE ? MINTED_DRIFT : MINTED_1 } as T,
+            errorMessage: ''
+          }
+        }
+        if (m === 'GET' && path.includes('/rulesets')) {
+          if (mode === 'non-admin-403') {
+            return { ok: false, status: 403, data: null, errorMessage: 'Must have admin rights to Repository.' }
+          }
+          return { ok: true, status: 200, data: [] as T, errorMessage: '' }
+        }
+        if (m === 'PATCH' && path.includes('/git/refs/heads/')) {
+          const b = init?.body as { sha: string }
+          if (mode === 'non-admin-403' && path.endsWith('/dev')) {
+            return { ok: false, status: 403, data: null, errorMessage: 'Protected branch ruleset violation' }
+          }
+          patchOrder.push(path)
+          if (path.endsWith('/chore/sync-main-v0-2-0')) prHead = b.sha
+          if (path.endsWith('/dev')) devSha = b.sha
+          return { ok: true, status: 200, data: {} as T, errorMessage: '' }
+        }
+        if (m === 'POST' && path.endsWith('/issues/50/comments')) {
+          const b = init?.body as { body: string }
+          commentsPosted.push(b.body)
+          delegatedDone = true
+          devSha = MINTED_1
+          return { ok: true, status: 201, data: {} as T, errorMessage: '' }
+        }
+        if (m === 'GET' && path.endsWith('/pulls/50')) {
+          const merged =
+            delegatedDone ||
+            (mode !== 'zero-diff' && devSha !== BASE_DEV_SHA && devSha !== DRIFT_DEV_SHA)
+          return {
+            ok: true,
+            status: 200,
+            data: { state: merged ? 'closed' : 'open', merged, head: { sha: prHead } } as T,
+            errorMessage: ''
+          }
+        }
+        if (m === 'PATCH' && path.endsWith('/issues/40')) {
+          closedIssues.push(40)
+          return { ok: true, status: 200, data: {} as T, errorMessage: '' }
+        }
+        return { ok: true, status: 200, data: {} as T, errorMessage: '' }
+      }
+    }
+    return { client: client as never, patchOrder, mintedMsgs, commentsPosted, closedIssues }
+  }
+
+  const metaBody = `issues:\n- chore: sync main v0.2.0 (#40)\n\n${encodeTier3SyncMetaComment({ mainSha: MAIN_SHA, baseDevSha: BASE_DEV_SHA, tag: 'v0.2.0' })}`
+
+  // 1. 1-parent CLI replay + concurrent dev drift + head-first purple Merged order + Issue close
+  const m1 = makeMockClient('cli-1p-drift')
+  const r1 = await promoteSyncBranchLinearlyOntoDevCli({
+    client: m1.client,
+    repoPath: '/repos/eggysh/demo',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    prNumber: 50,
+    prBody: metaBody,
+    headRef: 'chore/sync-main-v0-2-0',
+    headSha: HEAD_SHA,
+    pollIntervalMs: 0
+  })
+  assert.equal(r1.status, 'promoted')
+  assert.equal(r1.devSha, MINTED_DRIFT)
+  assert.equal(m1.patchOrder[0]?.endsWith('/chore/sync-main-v0-2-0'), true)
+  assert.equal(m1.patchOrder[1]?.endsWith('/dev'), true)
+  assert.deepEqual(m1.closedIssues, [40])
+  assert.doesNotMatch(m1.mintedMsgs.join('\n'), /Closes #90|Closes #103/)
+
+  // 2. Web UI 2-parent merge resolution
+  const m2 = makeMockClient('webui-2p')
+  const r2 = await promoteSyncBranchLinearlyOntoDevCli({
+    client: m2.client,
+    repoPath: '/repos/eggysh/demo',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    prNumber: 50,
+    prBody: metaBody,
+    headRef: 'chore/sync-main-v0-2-0',
+    headSha: HEAD_SHA,
+    pollIntervalMs: 0
+  })
+  assert.equal(r2.status, 'promoted')
+  assert.ok(m2.mintedMsgs[0]?.startsWith('feat: docs ui (#95)'))
+
+  // 3. 0-diff aligns SHA(dev) === SHA(main) with 0 commits
+  const m3 = makeMockClient('zero-diff')
+  const r3 = await promoteSyncBranchLinearlyOntoDevCli({
+    client: m3.client,
+    repoPath: '/repos/eggysh/demo',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    prNumber: 50,
+    prBody: metaBody,
+    headRef: 'chore/sync-main-v0-2-0',
+    headSha: HEAD_SHA,
+    pollIntervalMs: 0
+  })
+  assert.equal(r3.status, 'promoted')
+  assert.equal(r3.devSha, MAIN_SHA)
+  assert.equal(m3.mintedMsgs.length, 0)
+
+  // 4. Non-Admin Org member 403 delegates to `/sync-dev` comment
+  const m4 = makeMockClient('non-admin-403')
+  const r4 = await promoteSyncBranchLinearlyOntoDevCli({
+    client: m4.client,
+    repoPath: '/repos/eggysh/demo',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    prNumber: 50,
+    prBody: metaBody,
+    headRef: 'chore/sync-main-v0-2-0',
+    headSha: HEAD_SHA,
+    pollIntervalMs: 0
+  })
+  assert.equal(r4.status, 'delegated-sync-dev')
+  assert.deepEqual(m4.commentsPosted, ['/sync-dev'])
+
+  // 5. Real local Git test: `eggy sync --resolve` + `eggy commit` on `chore/sync-main-v0-2-0` preserves `feat:` header and NEVER reverse-merges `origin/dev`
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-tier3-sync-'))
+  try {
+    const bareRemote = join(sandbox, 'origin.git')
+    const repoDir = join(sandbox, 'repo')
+    const gitEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test User',
+      GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+      GIT_COMMITTER_NAME: 'Test User',
+      GIT_COMMITTER_EMAIL: 'test@eggy.sh'
+    }
+    defaultExecRunner('git', ['init', '--bare', bareRemote], { cwd: sandbox, env: gitEnv })
+    defaultExecRunner('git', ['init', '-b', 'main', repoDir], { cwd: sandbox, env: gitEnv })
+    defaultExecRunner('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['config', 'user.email', 'test@eggy.sh'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['remote', 'add', 'origin', bareRemote], { cwd: repoDir, env: gitEnv })
+    writeFileSync(join(repoDir, 'README.md'), 'line 1\n', 'utf8')
+    defaultExecRunner('git', ['add', '-A'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['commit', '-m', 'chore: init'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['checkout', '-b', 'dev'], { cwd: repoDir, env: gitEnv })
+    writeFileSync(join(repoDir, 'feature.txt'), 'new feature\n', 'utf8')
+    defaultExecRunner('git', ['add', '-A'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['commit', '-m', 'feat: add feature widget\n\nCloses #12'], {
+      cwd: repoDir,
+      env: gitEnv
+    })
+    defaultExecRunner('git', ['checkout', 'main'], { cwd: repoDir, env: gitEnv })
+    writeFileSync(join(repoDir, 'hotfix.txt'), 'prod patch\n', 'utf8')
+    defaultExecRunner('git', ['add', '-A'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['commit', '-m', 'release: v0.2.0 (#1)'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['checkout', '-b', 'chore/sync-main-v0-2-0'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['push', '-u', 'origin', 'main', 'dev', 'chore/sync-main-v0-2-0'], {
+      cwd: repoDir,
+      env: gitEnv
+    })
+    defaultExecRunner('git', ['checkout', 'dev'], { cwd: repoDir, env: gitEnv })
+
+    const syncRes = await runSyncWorkflow({
+      cwd: repoDir,
+      resolve: true,
+      pruneRemote: false,
+      env: gitEnv
+    })
+    assert.equal(syncRes.currentBranch, 'chore/sync-main-v0-2-0')
+    assert.equal(syncRes.resolvedSyncBranch, 'chore/sync-main-v0-2-0')
+    assert.equal(syncRes.replayedCommits?.length, 1)
+
+    // Subsequent `eggy commit` on `chore/sync-main-v0-2-0` must NOT merge/rebase `origin/dev` backwards
+    writeFileSync(join(repoDir, 'feature.txt'), 'new feature v2\n', 'utf8')
+    const commitRes = await runCommitWorkflow({
+      cwd: repoDir,
+      title: 'feat: refine feature widget',
+      skipVerify: true,
+      env: gitEnv
+    })
+    assert.equal(commitRes.commitTitle, 'feat: refine feature widget')
+    const parentsRaw = defaultExecRunner('git', ['show', '-s', '--format=%P', 'HEAD'], {
+      cwd: repoDir,
+      env: gitEnv
+    }).trim()
+    assert.equal(parentsRaw.split(/\s+/).length, 1, 'HEAD must stay 1-parent linear (never reverse-merge origin/dev)')
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
