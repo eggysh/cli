@@ -28,6 +28,7 @@ import {
 import { selfHealDisabledEggyRulesets } from './ops.js'
 import {
   encodeTier3SyncMetaComment,
+  parseTier3SyncMetaComment,
   sanitizeReplayedCommitBody
 } from '../sync-linear.js'
 
@@ -5107,8 +5108,10 @@ export async function runReleaseWorkflow(
           }
 
           let syncHeadBranch = syncBranch
+          let createdFreshSyncBranch = false
+          let existingSyncHeadSha = ''
           try {
-            const existingSyncRef = await client.request(
+            const existingSyncRef = await client.request<{ object?: { sha?: unknown } }>(
               `${repoPath}/git/ref/heads/${encodeRefPath(syncBranch)}`
             )
             if (existingSyncRef.status === 404) {
@@ -5122,18 +5125,26 @@ export async function runReleaseWorkflow(
                     baseSha: seedSyncSha,
                     branchName: syncBranch
                   })
+                  createdFreshSyncBranch = true
                 } catch {
                   await client.createRemoteBranch!(owner, repo, syncBranch, seedSyncSha)
+                  createdFreshSyncBranch = true
                 }
               } else {
                 await client.createRemoteBranch!(owner, repo, syncBranch, seedSyncSha)
+                createdFreshSyncBranch = true
               }
+            } else if (
+              existingSyncRef.ok &&
+              typeof existingSyncRef.data?.object?.sha === 'string'
+            ) {
+              existingSyncHeadSha = existingSyncRef.data.object.sha.trim()
             }
           } catch {
             syncHeadBranch = mainBranch
           }
 
-          const existingSync = await client.request<Array<{ number?: unknown }>>(
+          const existingSync = await client.request<Array<{ number?: unknown; body?: unknown }>>(
             `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${syncHeadBranch}`)}&base=${encodeURIComponent(devBranch)}&per_page=5`
           )
           let syncPrNum =
@@ -5142,10 +5153,48 @@ export async function runReleaseWorkflow(
             typeof existingSync.data[0]?.number === 'number'
               ? existingSync.data[0].number
               : null
+          const existingPrBody =
+            existingSync.ok &&
+            Array.isArray(existingSync.data) &&
+            typeof existingSync.data[0]?.body === 'string'
+              ? existingSync.data[0].body
+              : ''
+          let effectiveMetaComment = syncMetaComment
+          if (!createdFreshSyncBranch && syncPrNum !== null) {
+            const existingMeta = parseTier3SyncMetaComment(existingPrBody)
+            if (existingMeta) {
+              if (existingMeta.mainSha === mergedSha) {
+                effectiveMetaComment = encodeTier3SyncMetaComment(existingMeta)
+              } else {
+                const isUntouchedExistingSeed =
+                  Boolean(existingSyncHeadSha) &&
+                  (existingSyncHeadSha === existingMeta.prefixTipSha ||
+                    existingSyncHeadSha === existingMeta.mainSha)
+                let reseededExistingBranch = false
+                if (isUntouchedExistingSeed && syncHeadBranch !== mainBranch) {
+                  const reseedRes = await client
+                    .request(`${repoPath}/git/refs/heads/${encodeRefPath(syncHeadBranch)}`, {
+                      method: 'PATCH',
+                      body: { sha: seedSyncSha, force: true }
+                    })
+                    .catch(() => ({ ok: false }))
+                  reseededExistingBranch = Boolean(reseedRes.ok)
+                }
+                if (!reseededExistingBranch) {
+                  effectiveMetaComment = encodeTier3SyncMetaComment({
+                    ...existingMeta,
+                    ...(zeroSync.baseTargetSha && !existingMeta.baseDevSha
+                      ? { baseDevSha: zeroSync.baseTargetSha }
+                      : {})
+                  })
+                }
+              }
+            }
+          }
           const prSyncBody = [
             ...(syncIssue ? [`issues:\n- ${conflictTitle} (#${syncIssue.number})`] : []),
             conflictSummaryBody,
-            ...(syncMetaComment ? [syncMetaComment] : [])
+            ...(effectiveMetaComment ? [effectiveMetaComment] : [])
           ].join('\n\n')
           if (syncPrNum === null) {
             const createdSyncPr = await client.request<{ number?: unknown }>(

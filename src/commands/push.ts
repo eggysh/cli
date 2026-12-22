@@ -1218,7 +1218,7 @@ export async function runPushWorkflow(
   })
   if (isSystemSyncBranch && preservedSyncMeta) {
     const encodedMeta = encodeTier3SyncMetaComment(preservedSyncMeta)
-    if (encodedMeta && !prBody.includes('eggy-sync-meta:')) {
+    if (encodedMeta && !parseTier3SyncMetaComment(prBody)) {
       prBody = `${prBody}\n\n${encodedMeta}`
     }
   }
@@ -2474,6 +2474,19 @@ export async function runPushWorkflow(
     }
   }
 
+  let prePromotionRemoteBaseSha = ''
+  if (isSystemSyncBranch) {
+    try {
+      prePromotionRemoteBaseSha = exec(
+        'git',
+        ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${targetBaseBranch}`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      ).trim()
+    } catch {
+      prePromotionRemoteBaseSha = ''
+    }
+  }
+
   // Re-verify remote `<targetBaseBranch>` lock, then Auto-Promote Sync PR linearly OR Auto-Squash Merge regular work PR into `<targetBaseBranch>`
   if (!alreadyMerged && isSystemSyncBranch) {
     await assertRemoteTargetBranchUnlocked(prNumber, 'ready-or-merge')
@@ -2516,6 +2529,10 @@ export async function runPushWorkflow(
           }).catch(() => undefined)
         }
       }
+    } else if (promoted.status === 'delegated-pending') {
+      throw new CliError(
+        `Delegated Tier-3 linear promotion via '/sync-dev' on Pull Request #${prNumber} (${prHtmlUrl}), and Eggy GitHub App is still processing it. Keeping '${currentBranch}' and its linked Issue open — check ${prHtmlUrl} and run 'eggy sync' once promotion completes.`
+      )
     } else {
       throw new CliError(
         `Failed to linearly promote Tier-3 sync PR #${prNumber} ('${currentBranch}') into '${targetBaseBranch}': ${promoted.reason || promoted.status} — ${prHtmlUrl}.`
@@ -3144,7 +3161,20 @@ export async function runPushWorkflow(
             { cwd: repoRoot, env: gitLocalEnv }
           )
           const hasUnpushed = cherryOut.split(/\r?\n/).some((line) => line.trim().startsWith('+'))
-          if (!hasUnpushed || isSystemSyncBranch) {
+          let isLocalAncestorOfPrePromotionRemote = false
+          if (isSystemSyncBranch && prePromotionRemoteBaseSha) {
+            try {
+              exec(
+                'git',
+                ['merge-base', '--is-ancestor', postMergeCheckoutBranch, prePromotionRemoteBaseSha],
+                { cwd: repoRoot, env: gitLocalEnv }
+              )
+              isLocalAncestorOfPrePromotionRemote = true
+            } catch {
+              isLocalAncestorOfPrePromotionRemote = false
+            }
+          }
+          if (!hasUnpushed || (isSystemSyncBranch && isLocalAncestorOfPrePromotionRemote)) {
             exec('git', ['reset', '--hard', `origin/${postMergeCheckoutBranch}`], {
               cwd: repoRoot,
               env: gitLocalEnv
