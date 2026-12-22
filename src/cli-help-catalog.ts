@@ -1034,12 +1034,14 @@ Options:
   --dev-branch <name>    Integration branch to fast-forward & check out (default: dev)
   --carry                Auto-stash and re-apply uncommitted changes (default: true)
   --no-carry             Keep uncommitted changes stashed without re-applying
+  --resolve              Check out active Tier-3 chore/sync-<main>-* branch and linearly cherry-pick remaining dev commits (--empty=drop)
   --dry-run              Preview local branch & uncommitted stash plan without fetching or mutating refs
   --json                 Output structured JSON result
   -h, --help             Show this help message
 
 Examples:
   eggy sync
+  eggy sync --resolve
   eggy sync --no-carry
   eggy sync --dry-run
 `
