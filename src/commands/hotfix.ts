@@ -30,6 +30,7 @@ import {
   isSameRepoPullRequestHead,
   resolveRemoteHotfixBranchTarget
 } from './release.js'
+import { embedEggyTaskBaseMarker, MAX_TASK_TITLE_LENGTH } from './task.js'
 
 export interface NormalizedHotfixTarget {
   slug: string
@@ -161,7 +162,7 @@ export function normalizeHotfixTarget(rawInput: string): NormalizedHotfixTarget 
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 80)
+    .slice(0, MAX_TASK_TITLE_LENGTH)
     .replace(/-+$/g, '')
 
   if (!slug) {
@@ -417,13 +418,48 @@ export async function runHotfixWorkflow(
       `Cannot create hotfix branch '${normalized.fixBranch}' because a top-level branch named 'fix' exists on '${fullRepo}' (Git ref D/F collision). Delete or rename remote branch 'fix' first.`
     )
   }
-  const existingFixRefRes = await client.request(
+  const existingFixRefRes = await client.request<{ object?: { sha?: unknown } }>(
     `${repoPath}/git/ref/heads/${encodeRefPath(normalized.fixBranch)}`
   )
-  if (existingFixRefRes.ok) {
+  if (!existingFixRefRes.ok && existingFixRefRes.status !== 404) {
     throw new CliError(
-      `Remote branch '${normalized.fixBranch}' already exists on '${fullRepo}'. Choose a distinct hotfix slug or finish the existing branch.`
+      `Failed to inspect remote branch '${normalized.fixBranch}' (${existingFixRefRes.errorMessage}).`
     )
+  }
+  const fixBranchAlreadyExists = existingFixRefRes.ok
+  const existingFixBranchSha =
+    existingFixRefRes.ok && typeof existingFixRefRes.data?.object?.sha === 'string'
+      ? existingFixRefRes.data.object.sha
+      : ''
+  if (fixBranchAlreadyExists) {
+    const existingFixPrsRes = await client.request<
+      Array<{
+        number?: unknown
+        base?: { ref?: unknown } | null
+        head?: {
+          ref?: unknown
+          label?: unknown
+          repo?: { full_name?: unknown; fork?: unknown } | null
+        } | null
+      }>
+    >(
+      `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${normalized.fixBranch}`)}&per_page=10`
+    )
+    if (existingFixPrsRes.ok && Array.isArray(existingFixPrsRes.data)) {
+      const conflictingBasePr = existingFixPrsRes.data.find(
+        (pr) =>
+          typeof pr?.number === 'number' &&
+          isSameRepoPullRequestHead(pr.head, fullRepo, owner) &&
+          pr.head?.ref === normalized.fixBranch &&
+          typeof pr.base?.ref === 'string' &&
+          pr.base.ref.trim() !== hotfixBranch
+      )
+      if (conflictingBasePr && typeof conflictingBasePr.number === 'number') {
+        throw new CliError(
+          `Existing branch '${normalized.fixBranch}' has open Pull Request #${conflictingBasePr.number} targeting '${String(conflictingBasePr.base?.ref)}'. Close PR #${conflictingBasePr.number} or choose a distinct hotfix slug.`
+        )
+      }
+    }
   }
   const childFixRefsRes = await client.request<Array<{ ref?: unknown }>>(
     `${repoPath}/git/matching-refs/heads/${encodeRefPath(normalized.fixBranch)}/`
@@ -523,15 +559,26 @@ export async function runHotfixWorkflow(
             : normalized.issueTitle,
         htmlUrl: typeof exact.html_url === 'string' ? exact.html_url : ''
       }
+      const existingIssueBody = String(exact.body ?? '')
+      const bodyWithMarker = embedEggyTaskBaseMarker(
+        existingIssueBody,
+        hotfixBranch,
+        repoCfg.devBranch
+      )
+      if (bodyWithMarker !== existingIssueBody) {
+        await client
+          .request(`${repoPath}/issues/${matchedIssue.number}`, {
+            method: 'PATCH',
+            body: { body: bodyWithMarker }
+          })
+          .catch(() => undefined)
+      }
     }
   }
 
   if (!matchedIssue && createIssue) {
     log(`Creating hotfix GitHub Issue '${normalized.issueTitle}'...`)
-    matchedIssue = await client.createIssue!(
-      owner,
-      repo,
-      normalized.issueTitle,
+    const hotfixIssueBody = embedEggyTaskBaseMarker(
       [
         '## Summary',
         '',
@@ -543,7 +590,15 @@ export async function runHotfixWorkflow(
         `1. Implement & verify fix on \`${normalized.fixBranch}\` (local commits may be unsigned).`,
         `2. Run \`eggy push\` to Squash & Merge \`${normalized.fixBranch} -> ${hotfixBranch}\` (creates a GitHub-signed \`Verified\` commit on \`${hotfixBranch}\`).`,
         `3. Run \`eggy production --hotfix\` to merge \`${hotfixBranch} -> ${mainBranch}\` via Signed Merge Commit (\`release: v<patch>\`), automatically delete ephemeral \`${hotfixBranch}\`, deploy Production, and sync 100% of \`${mainBranch}\` commit hashes back into \`${repoCfg.devBranch}\`.`
-      ].join('\n')
+      ].join('\n'),
+      hotfixBranch,
+      repoCfg.devBranch
+    )
+    matchedIssue = await client.createIssue!(
+      owner,
+      repo,
+      normalized.issueTitle,
+      hotfixIssueBody
     )
     issueAutoCreated = true
   }
@@ -557,17 +612,114 @@ export async function runHotfixWorkflow(
       .catch(() => undefined)
   }
 
-  log(
-    `Creating linked hotfix work branch '${normalized.fixBranch}' from '${hotfixBranch}' (${hotfixSha.slice(0, 7)})...`
-  )
-  await client.createLinkedBranch!({
-    owner,
-    repo,
-    issueNodeId: matchedIssue?.nodeId || undefined,
-    issueNumber: matchedIssue?.number,
-    baseSha: hotfixSha,
-    branchName: normalized.fixBranch
-  })
+  const alignRacedHotfixWorkBranchIfZeroAheadOfDev = async (
+    reusingExistingBranch = false
+  ): Promise<void> => {
+    const refCheck = await client.request<{ object?: { sha?: unknown } }>(
+      `${repoPath}/git/ref/heads/${encodeRefPath(normalized.fixBranch)}`
+    )
+    const remoteWorkSha =
+      refCheck.ok && typeof refCheck.data?.object?.sha === 'string'
+        ? refCheck.data.object.sha.trim()
+        : ''
+    if (!remoteWorkSha) {
+      if (reusingExistingBranch) {
+        throw new CliError(
+          `Unable to inspect existing remote branch '${normalized.fixBranch}' before reusing it for '${hotfixBranch}'.`
+        )
+      }
+      return
+    }
+    if (remoteWorkSha === hotfixSha) return
+
+    const devRemoteSha = await client.getBranchSha!(owner, repo, repoCfg.devBranch)
+    const cmpDev = await client.request<{
+      ahead_by?: unknown
+      merge_base_commit?: { sha?: unknown }
+    }>(
+      `${repoPath}/compare/${encodeURIComponent(repoCfg.devBranch)}...${encodeURIComponent(remoteWorkSha)}`
+    )
+    if (!cmpDev.ok) {
+      if (reusingExistingBranch) {
+        throw new CliError(
+          `Unable to compare existing branch '${normalized.fixBranch}' against '${repoCfg.devBranch}' before reusing it for '${hotfixBranch}' (${cmpDev.errorMessage}).`
+        )
+      }
+      return
+    }
+
+    const aheadOfDev = remoteWorkSha === devRemoteSha ? 0 : Number(cmpDev.data?.ahead_by ?? -1)
+    if (aheadOfDev === 0) {
+      const openPrsRes = await client.request<Array<{ number?: unknown }>>(
+        `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${normalized.fixBranch}`)}&per_page=5`
+      )
+      if (!openPrsRes.ok || (Array.isArray(openPrsRes.data) && openPrsRes.data.length > 0)) {
+        throw new CliError(
+          `Refusing to realign existing branch '${normalized.fixBranch}' onto '${hotfixBranch}' while an open Pull Request references it.`
+        )
+      }
+      const recheckRef = await client.request<{ object?: { sha?: unknown } }>(
+        `${repoPath}/git/ref/heads/${encodeRefPath(normalized.fixBranch)}`
+      )
+      const latestSha =
+        recheckRef.ok && typeof recheckRef.data?.object?.sha === 'string'
+          ? recheckRef.data.object.sha.trim()
+          : ''
+      if (!latestSha || latestSha !== remoteWorkSha) {
+        throw new CliError(
+          `Remote branch '${normalized.fixBranch}' changed concurrently (${remoteWorkSha.slice(0, 7)} -> ${(latestSha || 'unknown').slice(0, 7)}); refusing to overwrite concurrent commits.`
+        )
+      }
+      await client.updateRemoteBranch!(owner, repo, normalized.fixBranch, hotfixSha, true)
+      return
+    }
+
+    if (reusingExistingBranch) {
+      const mergeBaseWithDev =
+        typeof cmpDev.data?.merge_base_commit?.sha === 'string'
+          ? cmpDev.data.merge_base_commit.sha.trim()
+          : ''
+      if (!mergeBaseWithDev) {
+        throw new CliError(
+          `Refusing to reuse existing branch '${normalized.fixBranch}' for '${hotfixBranch}': unable to verify merge-base ancestry against '${repoCfg.devBranch}'.`
+        )
+      }
+      if (mergeBaseWithDev !== hotfixSha) {
+        const cmpMergeBaseToHotfix = await client.request<{ ahead_by?: unknown }>(
+          `${repoPath}/compare/${encodeURIComponent(hotfixBranch)}...${encodeURIComponent(mergeBaseWithDev)}`
+        )
+        if (
+          !cmpMergeBaseToHotfix.ok ||
+          Number(cmpMergeBaseToHotfix.data?.ahead_by ?? -1) > 0
+        ) {
+          throw new CliError(
+            `Refusing to reuse existing branch '${normalized.fixBranch}' for '${hotfixBranch}': branch descends from unreleased '${repoCfg.devBranch}' commits (${mergeBaseWithDev.slice(0, 7)}). Create a fresh hotfix branch name or merge/delete the existing branch first.`
+          )
+        }
+      }
+    }
+  }
+
+  if (!fixBranchAlreadyExists) {
+    log(
+      `Creating linked hotfix work branch '${normalized.fixBranch}' from '${hotfixBranch}' (${hotfixSha.slice(0, 7)})...`
+    )
+    await client.createLinkedBranch!({
+      owner,
+      repo,
+      issueNodeId: matchedIssue?.nodeId || undefined,
+      issueNumber: matchedIssue?.number,
+      baseSha: hotfixSha,
+      branchName: normalized.fixBranch,
+      requireIssueLink: Boolean(matchedIssue)
+    })
+    await alignRacedHotfixWorkBranchIfZeroAheadOfDev(false)
+  } else {
+    log(
+      `Remote hotfix work branch '${normalized.fixBranch}' already exists on '${fullRepo}'; checking out and binding to '${hotfixBranch}'...`
+    )
+    await alignRacedHotfixWorkBranchIfZeroAheadOfDev(true)
+  }
 
   let stashed = false
   let stashCarried = false
@@ -605,6 +757,24 @@ export async function runHotfixWorkflow(
       )
       exec('git', [...credArgs, 'fetch', 'origin', '--prune'], { cwd: repoRoot, env: gitNetEnv })
     }
+    try {
+      exec(
+        'git',
+        ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${normalized.fixBranch}`],
+        { cwd: repoRoot, env: localGitEnv }
+      )
+    } catch {
+      exec(
+        'git',
+        [
+          ...credArgs,
+          'fetch',
+          'origin',
+          `+refs/heads/${normalized.fixBranch}:refs/remotes/origin/${normalized.fixBranch}`
+        ],
+        { cwd: repoRoot, env: gitNetEnv }
+      )
+    }
     exec(
       'git',
       ['checkout', '-B', normalized.fixBranch, '--track', `origin/${normalized.fixBranch}`],
@@ -614,23 +784,60 @@ export async function runHotfixWorkflow(
       }
     )
 
-    // Keep local repository clean: never leave an ephemeral local `hotfix/v*` branch behind
+    // Keep local repository clean: prune any ephemeral local `release/v*`, `hotfix/v*`, or `chore/dependabot` branches
+    const releaseStemForPrune = repoCfg.releaseBranch || 'release'
+    const standingForHotfix = new Set(
+      [mainBranch, repoCfg.devBranch, normalized.fixBranch].filter(Boolean)
+    )
     try {
-      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${hotfixBranch}`], {
-        cwd: repoRoot,
-        env: localGitEnv
-      })
-      try {
-        exec('git', ['merge-base', '--is-ancestor', hotfixBranch, `origin/${hotfixBranch}`], {
-          cwd: repoRoot,
-          env: localGitEnv
-        })
-        exec('git', ['branch', '-D', '--', hotfixBranch], { cwd: repoRoot, env: localGitEnv })
-      } catch {
-        // Preserve local hotfix branch if it unexpectedly has unpushed local commits
+      const localHeadsRaw = exec(
+        'git',
+        ['for-each-ref', '--format=%(refname:short)', 'refs/heads'],
+        { cwd: repoRoot, env: localGitEnv }
+      )
+      for (const line of localHeadsRaw.split(/\r?\n/)) {
+        const localName = line.trim()
+        if (!localName || standingForHotfix.has(localName)) continue
+        const isEphemeral =
+          localName === 'release' ||
+          localName.startsWith('release/') ||
+          localName === releaseStemForPrune ||
+          localName.startsWith(`${releaseStemForPrune}/`) ||
+          localName === 'hotfix' ||
+          localName.startsWith('hotfix/') ||
+          localName === hotfixStem ||
+          localName.startsWith(`${hotfixStem}/`) ||
+          localName === 'chore/dependabot' ||
+          (repoCfg.dependabotPoolBranch && localName === repoCfg.dependabotPoolBranch)
+        if (!isEphemeral) continue
+        let safelyMerged = false
+        for (const cmpRef of [
+          `refs/remotes/origin/${localName}`,
+          `refs/remotes/origin/${hotfixBranch}`,
+          `refs/remotes/origin/${repoCfg.devBranch}`,
+          `refs/remotes/origin/${mainBranch}`
+        ]) {
+          try {
+            exec('git', ['merge-base', '--is-ancestor', localName, cmpRef], {
+              cwd: repoRoot,
+              env: localGitEnv
+            })
+            safelyMerged = true
+            break
+          } catch {
+            // Try next candidate base
+          }
+        }
+        if (safelyMerged) {
+          try {
+            exec('git', ['branch', '-D', '--', localName], { cwd: repoRoot, env: localGitEnv })
+          } catch {
+            // Non-fatal
+          }
+        }
       }
     } catch {
-      // No local hotfix branch exists (desired clean state)
+      // Non-fatal ephemeral branch pruning
     }
 
     reinforceLocalBranchLocksAndTrustedHooks({
@@ -688,6 +895,17 @@ export async function runHotfixWorkflow(
       stashCarried = true
     } catch {
       stashCarried = false
+      try {
+        const unmerged = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
+          cwd: repoRoot,
+          env: localGitEnv
+        }).trim()
+        if (unmerged.length > 0) {
+          exec('git', ['reset', '--merge'], { cwd: repoRoot, env: localGitEnv })
+        }
+      } catch {
+        // Best-effort cleanup of half-applied conflict markers without discarding newer edits
+      }
       warnings.push(
         `Stashed changes conflicted onto '${normalized.fixBranch}'; your work remains safely preserved in 'git stash list'.`
       )

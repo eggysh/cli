@@ -4,10 +4,10 @@ While `@eggysh/cli` itself runs with **zero external runtime dependencies** and 
 
 | CLI Flag | Default (`fullstack`) | Zero-Cost Free-Tier Provider |
 | --- | --- | --- |
-| `--eggy` / `--actions` | `actions` (or `app` via `--eggy`) | **Eggy (`https://eggy.sh`)** — Signed Rulesets, OIDC broker, & GitFlow automation |
-| `--auto-reviewer` | `coderabbit` (`free`) | **CodeRabbit Free Plan** — AI PR review on Ready PRs |
+| `--eggy` / `--gitops-mode` | `app` (via `--eggy`) or `actions` | **Eggy (`https://eggy.sh`)** — Signed Rulesets, OIDC broker, & GitFlow automation |
+| `--reviewer` | `coderabbit` (`free`) | **CodeRabbit Free Plan** — AI PR review on Ready PRs |
 | `--tester` | `codecov` (`free`) | **Codecov Free Plan** — Tokenless OIDC test coverage reporting |
-| `--auth` | Built-in `scrypt` + OAuth/Passkeys/TOTP | **Zero-cost Built-in Auth** — OAuth 2.0/OIDC PKCE + RFC 6238 TOTP + passkey registration/sign-in placeholder scaffold (wire WebAuthn assertion verification before production passkey use) |
+| `--auth` | Built-in `scrypt` + OAuth/Passkeys/TOTP | **Zero-cost Built-in Auth** — OAuth 2.0/OIDC PKCE + RFC 6238 TOTP + starter WebAuthn/FIDO2 Passkeys (`scripts/provision-auth-mfa.mjs` configures relying-party env/secrets; scaffolded passkey registration stores a starter placeholder `pk_<n>` record, so production deployments must wire full WebAuthn registration & assertion verification such as `@simplewebauthn/server`) |
 | `--email-provider` | `resend` (`free`) | **Resend Free Tier** — 3,000 emails/mo + Svix inbound webhook |
 | `--monitoring-provider` | `sentry` (`free`) | **Sentry Developer Free + W3C OTel** — 5,000 errors/mo (`sendDefaultPii: false`) |
 | `--bot-protection` | `turnstile` | **Cloudflare Turnstile Free** — Unlimited anti-bot verification |

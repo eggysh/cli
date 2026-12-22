@@ -627,7 +627,7 @@ test('TODO 9-19 security & DX hardening: SemVer status sorting (v0.10.0 > v0.9.0
     }
     assert.equal(rbDryJson.targetTag, 'v0.10.0')
     assert.equal(rbDryJson.nextRollbackTag, 'v0.10.1')
-    assert.equal(rbDryJson.rollbackBranch, 'fix/rollback-v0-10-0')
+    assert.equal(rbDryJson.rollbackBranch, 'fix/rollback-to-v0-10-0')
 
     // 4. TODO 15, 16, 17: anti-phishing verification URL, masked login --json, expired whoami, & online /device/revoke logout
     assert.equal(

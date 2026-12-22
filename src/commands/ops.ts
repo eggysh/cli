@@ -14,6 +14,7 @@ import { CliError, resolveGitHubToken } from '../auth.js'
 import { buildEggyGitflowStrictMarkdown } from '../eggy-blueprint.js'
 import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import {
+  buildCodeRabbitYamlContent,
   CODERABBIT_GITHUB_APP_SLUG,
   CODECOV_GITHUB_APP_SLUG
 } from '../features-preset.js'
@@ -50,6 +51,7 @@ import {
   renderStandaloneGitopsActionWorkflows
 } from '../templates.js'
 import { parseRepoTarget, validateBranchNameInput, validateEggyAppInput } from './create.js'
+import { embedEggyTaskBaseMarker } from './task.js'
 import {
   detectInProgressGitOperation,
   detectLocalConflicts,
@@ -751,19 +753,19 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       2
     )}\n`
   )
+  const rawCodeRabbitYaml = buildCodeRabbitYamlContent({
+    reviewer: { provider: 'coderabbit', plan: 'free', reviewDrafts: false },
+    mainBranch,
+    devBranch,
+    releaseBranch: 'release/v*',
+    hotfixBranch: 'hotfix/v*',
+    isPublic: true
+  })
   writeIfAllowed(
     '.coderabbit.yaml',
-    [
-      '# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json',
-      'language: "en-US"',
-      'reviews:',
-      '  profile: "chill"',
-      '  high_level_summary: true',
-      '  auto_review:',
-      '    enabled: true',
-      '    drafts: false',
-      ''
-    ].join('\n')
+    rawCodeRabbitYaml.replace(/^(\s*-\s*)"(\^.*\$)"$/gm, (_m, prefix: string, rx: string) => {
+      return `${prefix}${JSON.stringify(rx)}`
+    })
   )
   writeIfAllowed(
     'codecov.yml',
@@ -840,11 +842,15 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     '',
     '## Mandatory Per-Prompt Protocol (`1 Prompt Completed = 1 Local Commit`)',
     '',
-    `1. **Work Strictly on Governed Branches:** Never commit directly on \`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, or \`hotfix/*\`. If dirty edits exist on a protected branch, move them in one command via \`eggy task feat "<short-task-title>" --carry\` (or \`npx --yes @eggysh/cli task feat "<short-task-title>" --carry\`).`,
+    `1. **Strict Governed Task Branches (\`release/*\` & \`hotfix/v*\` Are \`fix/*\`-ONLY; Auto-\`eggy task <non-fix>\` Onto \`${devBranch}\`):**`,
+    `   - Never commit directly on \`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, or \`hotfix/*\`, and NEVER run manual \`git checkout -b\` or \`git switch -c\`.`,
+    '   - `release/*` (`release/v*`) and `hotfix/v*` strictly accept **ONLY non-breaking `fix/*` (`fix: <summary>`)** task branches (`eggy task fix "<summary>" --release` or `eggy task fix "<summary>" --hotfix`).',
+    `   - Whenever the user prompts **ANY non-\`fix\` task** (\`feat\`, \`docs\`, \`refactor\`, \`perf\`, \`chore\`, \`test\`, \`ci\`, \`build\`, \`style\`, \`security\`, \`revert\`, or any breaking \`!\` change) — **even while checked out on \`release/*\`, \`hotfix/v*\`, \`${mainBranch}\`, \`${devBranch}\`, or an active \`fix/*\` staging/hotfix branch** — immediately run \`eggy task <type> "<short-task-title>"\` (append \`--carry\` only if moving uncommitted edits belonging to that task) so Eggy immediately creates/links the 1:1 GitHub Issue and creates-or-checkouts \`<type>/<slug>\` from \`origin/${devBranch}\`.`,
+    `   - Keep only standing branches (\`${mainBranch}\` and \`${devBranch}\`) locally once task branches merge.`,
     '2. **Pass 100% Verification Checks:** Run the repository test, security, typecheck, and lint suite and ensure **100% pass**.',
-    `3. **1 Completed Prompt = 1 New Local Commit (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing), run \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`) **before** ending your reply:`,
-    `   - Syncs latest \`origin/<baseBranch>\` first (e.g. \`origin/${devBranch}\` for ordinary development, falling back to local \`<baseBranch>\` when offline).`,
-    '   - If merge conflicts (`<<<<<<< / ======= / >>>>>>>`) occur, resolve every conflict semantically preserving both upstream and branch intent, then re-run `eggy commit --check`.',
+    `3. **1 Completed Prompt = 1 New Local Commit (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing), run \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`) **before** ending your reply:`,
+    `   - Syncs latest \`origin/<baseBranch>\` first (\`origin/${devBranch}\` for \`${devBranch}\` tasks, \`origin/release/v*\` for \`--release\` \`fix/*\` tasks, or \`origin/hotfix/v*\` for \`--hotfix\` \`fix/*\` tasks; falling back to local \`<baseBranch>\` when offline).`,
+    '   - If merge conflicts (`<<<<<<< / ======= / >>>>>>>`) occur, resolve every conflict semantically preserving both upstream and branch intent, re-run non-committing scoped checks, then run `eggy commit --check` once.',
     '   - Runs fast uncommitted checks and creates **1 new local Conventional Commit** without pushing.',
     '4. **Never Auto-Push, Release, or Deploy:** Never execute `eggy push`, `git push`, `eggy release`, `eggy production`, or ad-hoc deployments unless explicitly requested by the user.',
     ''
@@ -856,8 +862,8 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   const eggyAgentsRuleSection = [
     '## Eggy GitFlow & Per-Prompt Local Auto-Commit Rule (Non-Negotiable)',
     '',
-    `- **Strict Eggy GitFlow (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`):** Never commit directly on protected branches (\`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, \`hotfix/*\`), and never push, tag, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.`,
-    `- **Mandatory \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) and **100%** of tests/checks pass: sync \`origin/<baseBranch>\` first (e.g. \`origin/${devBranch}\` for ordinary development, falling back to local \`<baseBranch>\` when offline, and resolving any conflicts semantically), run fast uncommitted checks, and **before ending your reply**, auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`, without pushing).`,
+    `- **Strict Eggy GitFlow & \`release/*\` / \`hotfix/v*\` \`fix/*\`-Only Routing (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`):** Never commit directly on protected branches (\`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, \`hotfix/*\`), never create branches manually via \`git checkout -b\` / \`git switch -c\`, and never push, tag, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user. \`release/*\` and \`hotfix/v*\` strictly accept **non-breaking \`fix/*\`** branches only (\`eggy task fix "<summary>" --release\` / \`--hotfix\`); whenever the user prompts any non-\`fix\` task — even while on \`release/*\`, \`hotfix/v*\`, \`${mainBranch}\`, \`${devBranch}\`, or a \`fix/*\` staging/hotfix branch — automatically run \`eggy task <type> "<summary>"\` to create the 1:1 GitHub Issue immediately and create-or-checkout \`<type>/<slug>\` from \`origin/${devBranch}\`, keeping only standing \`${mainBranch}\` and \`${devBranch}\` branches locally once tasks merge.`,
+    `- **Mandatory \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) and **100%** of tests/checks pass: sync \`origin/<baseBranch>\` first (falling back to local \`<baseBranch>\` only when offline, and resolving any conflicts semantically), run fast non-committing scoped checks, and **before ending your reply**, auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`, without pushing).`,
     ''
   ].join('\n')
 
@@ -874,7 +880,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
 
   const defaultInitClaudeGeminiMd = ['@AGENTS.md', '@eggy/GITFLOW_STRICT.md', '@eggy/AI_AUTOPILOT.md', ''].join('\n')
 
-  const eggyCopilotRuleBullet = `- **Mandatory Per-Prompt Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`):** Obey [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md). Never commit on \`${mainBranch}\`/\`${devBranch}\`/\`release/*\`/\`hotfix/*\` and never push/release/deploy unless requested; whenever a completed prompt changes any file (\`git status --porcelain\` non-empty) and passes 100% of checks, always finish by running \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\` if \`eggy\` is not globally installed) before replying.`
+  const eggyCopilotRuleBullet = `- **Mandatory Eggy GitFlow (\`release/*\` & \`hotfix/v*\` \`fix/*\`-Only) & Per-Prompt Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`):** Obey [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md). Never commit on \`${mainBranch}\`/\`${devBranch}\`/\`release/*\`/\`hotfix/*\`, never run \`git checkout -b\` / \`git switch -c\` manually, and never push/release/deploy unless requested; \`release/*\` and \`hotfix/v*\` strictly accept non-breaking \`fix/*\` branches only, so automatically run \`eggy task <type> "<summary>"\` (onto \`${devBranch}\`, creating the 1:1 Issue immediately) whenever any non-\`fix\` task is requested; keep only standing \`${mainBranch}\` and \`${devBranch}\` branches locally after merges; whenever a completed prompt changes any file (\`git status --porcelain\` non-empty) and passes 100% of checks, finish by running \`eggy commit --check\` once (or \`npx --yes @eggysh/cli commit --check\`) before replying.`
   const defaultInitCopilotMd = [
     `# GitHub Copilot Instructions — ${parsedRemote.repo}`,
     '',
@@ -1672,6 +1678,17 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
       stashRestored = true
     } catch {
       stashRestored = false
+      try {
+        const unmerged = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
+          cwd: repoRoot,
+          env: localGitEnv
+        }).trim()
+        if (unmerged.length > 0) {
+          exec('git', ['reset', '--merge'], { cwd: repoRoot, env: localGitEnv })
+        }
+      } catch {
+        // Best-effort cleanup of half-applied conflict markers without discarding newer edits
+      }
       warnings.push(
         "Auto-stashed local changes conflicted when re-applying; your changes remain safely stored in 'git stash list' (run 'git stash pop' manually)."
       )
@@ -1885,11 +1902,11 @@ export async function runRollbackWorkflow(
       targetCommitSha: dryTargetSha,
       nextRollbackTag: dryPlan.nextTag,
       baseBranch: cfg.hotfixBranch ? `${cfg.hotfixBranch}/${dryPlan.nextTag}` : cfg.devBranch,
-      rollbackBranch: `fix/rollback-${dryTagSlug}`,
+      rollbackBranch: `fix/rollback-to-${dryTagSlug}`,
       issue: {
         number: 0,
         nodeId: '',
-        title: `fix: rollback ${dryTargetTag}`,
+        title: `fix: rollback to ${dryTargetTag}`,
         htmlUrl: ''
       },
       revertCommitSha: ''
@@ -2043,14 +2060,22 @@ export async function runRollbackWorkflow(
   }
 
   const tagSlug = targetTag.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
-  const issueTitle = `fix: rollback ${targetTag}`
-  const rollbackBranch = `fix/rollback-${tagSlug}`
+  const issueTitle = `fix: rollback to ${targetTag}`
+  const rollbackBranch = `fix/rollback-to-${tagSlug}`
+  const rollbackIssueBody = embedEggyTaskBaseMarker(
+    `Automated forward-fix rollback of release \`${targetTag}\` (\`${targetCommitSha.slice(0, 7)}\`) preparing patch release \`${plan.nextTag}\`.`,
+    baseBranch,
+    cfg.devBranch
+  )
 
   const openIssues = await listOpenRepositoryIssues(client, repoPath)
   let issue: CreatedIssue | null = null
   if (openIssues.ok) {
     const found = openIssues.items.find(
-      (it) => typeof it.number === 'number' && typeof it.title === 'string' && it.title.trim() === issueTitle
+      (it) =>
+        typeof it.number === 'number' &&
+        typeof it.title === 'string' &&
+        it.title.trim().toLowerCase() === issueTitle.toLowerCase()
     )
     if (found && typeof found.number === 'number') {
       issue = {
@@ -2058,6 +2083,16 @@ export async function runRollbackWorkflow(
         nodeId: typeof found.node_id === 'string' ? found.node_id : '',
         title: issueTitle,
         htmlUrl: typeof found.html_url === 'string' ? found.html_url : ''
+      }
+      const existingBody = String(found.body ?? '')
+      const updatedBody = embedEggyTaskBaseMarker(existingBody, baseBranch, cfg.devBranch)
+      if (updatedBody !== existingBody) {
+        await client
+          .request(`${repoPath}/issues/${issue.number}`, {
+            method: 'PATCH',
+            body: { body: updatedBody }
+          })
+          .catch(() => undefined)
       }
     }
   }
@@ -2067,7 +2102,7 @@ export async function runRollbackWorkflow(
       parsedRemote.owner,
       parsedRemote.repo,
       issueTitle,
-      `Automated forward-fix rollback of release \`${targetTag}\` (\`${targetCommitSha.slice(0, 7)}\`) preparing patch release \`${plan.nextTag}\`.`
+      rollbackIssueBody
     )
   }
 
@@ -2078,7 +2113,7 @@ export async function runRollbackWorkflow(
     })
     .catch(() => undefined)
 
-  const existingRollbackRef = await client.request(
+  const existingRollbackRef = await client.request<{ object?: { sha?: unknown } }>(
     `${repoPath}/git/ref/heads/${rollbackBranch.split('/').map(encodeURIComponent).join('/')}`
   )
   if (existingRollbackRef.status === 404) {
@@ -2089,14 +2124,48 @@ export async function runRollbackWorkflow(
       issueNumber: issue.number,
       baseSha,
       branchName: rollbackBranch,
-      requireIssueLink: Boolean(issue.nodeId)
+      requireIssueLink: true
     })
+  } else if (
+    existingRollbackRef.ok &&
+    baseBranch !== cfg.devBranch &&
+    typeof existingRollbackRef.data?.object?.sha === 'string' &&
+    existingRollbackRef.data.object.sha !== baseSha
+  ) {
+    try {
+      const devShaNow = await client.getBranchSha!(
+        parsedRemote.owner,
+        parsedRemote.repo,
+        cfg.devBranch
+      )
+      if (existingRollbackRef.data.object.sha === devShaNow) {
+        await client.updateRemoteBranch!(
+          parsedRemote.owner,
+          parsedRemote.repo,
+          rollbackBranch,
+          baseSha,
+          true
+        )
+      }
+    } catch {
+      // Non-fatal alignment check
+    }
   }
 
-  exec('git', [...credArgs, 'fetch', 'origin', baseBranch, rollbackBranch], {
-    cwd: repoRoot,
-    env: gitNetEnv
-  })
+  exec(
+    'git',
+    [
+      ...credArgs,
+      'fetch',
+      'origin',
+      `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`,
+      `+refs/heads/${rollbackBranch}:refs/remotes/origin/${rollbackBranch}`
+    ],
+    {
+      cwd: repoRoot,
+      env: gitNetEnv
+    }
+  )
   exec('git', ['checkout', '-B', rollbackBranch, '--track', `origin/${rollbackBranch}`], {
     cwd: repoRoot,
     env: localGitEnv
@@ -2122,6 +2191,39 @@ export async function runRollbackWorkflow(
     cwd: repoRoot,
     env: localGitEnv
   })
+
+  // Prune any clean local ephemeral `release/v*` or `hotfix/v*` branches
+  try {
+    const releaseStemForRb = cfg.releaseBranch || 'release'
+    const hotfixStemForRb = cfg.hotfixBranch || 'hotfix'
+    const standingForRb = new Set([cfg.mainBranch, cfg.devBranch, rollbackBranch].filter(Boolean))
+    const rbHeads = exec('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads'], {
+      cwd: repoRoot,
+      env: localGitEnv
+    })
+    for (const line of rbHeads.split(/\r?\n/)) {
+      const localName = line.trim()
+      if (!localName || standingForRb.has(localName)) continue
+      if (
+        localName.startsWith('release/') ||
+        localName.startsWith(`${releaseStemForRb}/`) ||
+        localName.startsWith('hotfix/') ||
+        localName.startsWith(`${hotfixStemForRb}/`)
+      ) {
+        try {
+          exec('git', ['merge-base', '--is-ancestor', localName, `refs/remotes/origin/${baseBranch}`], {
+            cwd: repoRoot,
+            env: localGitEnv
+          })
+          exec('git', ['branch', '-D', '--', localName], { cwd: repoRoot, env: localGitEnv })
+        } catch {
+          // Preserve if not an ancestor
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
 
   const parentsLine = exec('git', ['rev-list', '--parents', '-n', '1', targetCommitSha], {
     cwd: repoRoot,
