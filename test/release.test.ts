@@ -729,7 +729,7 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
       return sendJson(res, 201, { tag_name: tagName, body: relBody, html_url: htmlUrl })
     }
 
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
 
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
@@ -1812,7 +1812,7 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
       ])
     }
 
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
 
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
@@ -2887,7 +2887,7 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
       })
     }
 
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
 
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
@@ -3883,7 +3883,7 @@ test('eggy release & production fail closed when remote protected branches lack 
     if (url === '/repos/mnrendra/unprotected-demo/branches/dev' && method === 'GET') {
       return sendJson(res, 200, { name: 'dev', protected: false })
     }
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
   const port = (server.address() as { port: number }).port
@@ -4150,7 +4150,7 @@ test('Strict Release Freeze: active hotfix priority lock, pre-flight main->dev s
       )
       return sendJson(res, 200, { ahead_by: ahead, behind_by: behind, commits: [] })
     }
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
   const port = (server.address() as { port: number }).port

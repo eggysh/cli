@@ -240,10 +240,29 @@ export function parseTaskHeaderShorthand(
   allowedTypes: readonly string[] = DEFAULT_TASK_TYPES
 ): ParsedTaskHeaderShorthand | null {
   const clean = String(rawHeader ?? '').trim()
-  if (!clean || CONTROL_CHARS_RE.test(clean)) return null
-  const m = clean.match(/^([A-Za-z][A-Za-z0-9-]{0,31})(?:\(([^)\r\n]+)\))?(!)?:\s*(.+)$/)
-  if (!m) return null
-  const rawTypeLower = (m[1] ?? '').trim().toLowerCase()
+  if (!clean || clean.length > 512 || CONTROL_CHARS_RE.test(clean)) return null
+  const colonIdx = clean.indexOf(':')
+  if (colonIdx <= 0) return null
+  const prefixPart = clean.slice(0, colonIdx)
+  const summaryPart = clean.slice(colonIdx + 1).trim()
+  if (!summaryPart) return null
+
+  const isBreaking = prefixPart.endsWith('!')
+  const withoutBang = isBreaking ? prefixPart.slice(0, -1) : prefixPart
+  let rawTypeToken = withoutBang
+  let scopePart: string | undefined
+  const openParen = withoutBang.indexOf('(')
+  if (openParen !== -1) {
+    if (!withoutBang.endsWith(')') || openParen === 0) return null
+    rawTypeToken = withoutBang.slice(0, openParen)
+    const innerScope = withoutBang.slice(openParen + 1, -1)
+    if (!innerScope || innerScope.includes(')') || innerScope.includes('\n') || innerScope.includes('\r')) {
+      return null
+    }
+    scopePart = innerScope.trim()
+  }
+  if (!/^[A-Za-z][A-Za-z0-9-]{0,31}$/.test(rawTypeToken)) return null
+  const rawTypeLower = rawTypeToken.toLowerCase()
   const mappedType =
     allowedTypes.includes(rawTypeLower)
       ? rawTypeLower
@@ -251,10 +270,6 @@ export function parseTaskHeaderShorthand(
         ? TASK_TYPE_ALIASES[rawTypeLower]!
         : ''
   if (!mappedType || RESERVED_CLI_COMMANDS.has(mappedType)) return null
-  const scopePart = m[2] !== undefined ? m[2].trim() : undefined
-  const isBreaking = m[3] === '!'
-  const summaryPart = (m[4] ?? '').trim()
-  if (!summaryPart) return null
   return {
     taskType: mappedType,
     ...(scopePart !== undefined ? { scope: scopePart } : {}),

@@ -45,7 +45,9 @@ function sendJson(
 ): void {
   const payload = body === null ? '' : JSON.stringify(body)
   res.writeHead(status, {
-    ...(body === null ? {} : { 'Content-Type': 'application/json' }),
+    ...(body === null
+      ? {}
+      : { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' }),
     ...headers
   })
   res.end(payload)
@@ -788,7 +790,7 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
       return sendJson(res, 200, { merged: true, sha: mergedSha })
     }
 
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
 
   await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()))
@@ -1814,7 +1816,7 @@ test('Strict SOP Enforcement: single-string headers, --dev-branch staging ban, r
       return sendJson(res, 200, [])
     }
 
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
 
   await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()))
