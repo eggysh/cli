@@ -25,6 +25,7 @@ import {
   formatGitExecError,
   isParkedDraftTrustedBotPr,
   loadRepoEggyPushConfig,
+  parseConventionalCommitHeader,
   parseGitHubRepoFromRemoteUrl,
   runCommitWorkflow,
   validateExplicitPushTitle,
@@ -33,6 +34,17 @@ import {
   type PushRepoConfig
 } from './commit.js'
 import { validateBranchNameInput } from './create.js'
+import {
+  encodeTier3SyncMetaComment,
+  extractIssueNumbersFromPrBody,
+  isSystemMainToDevSyncBranch,
+  parseTier3SyncMetaComment,
+  promoteSyncBranchLinearlyOntoDevCli
+} from '../sync-linear.js'
+import {
+  cascadeReplayOpenWorkBranchesOntoBase,
+  syncBranchOntoBaseZeroCommit
+} from './release.js'
 
 export {
   DEFAULT_PUSH_ALLOWED_TYPES,
@@ -539,6 +551,7 @@ export async function runPushWorkflow(
   const { repoRoot, repoCfg, owner, repo, featureBranch: currentBranch } = preflight
   const fullRepo = `${owner}/${repo}`
   const releaseStem = repoCfg.releaseBranch || 'release'
+  const hotfixStem = repoCfg.hotfixBranch || 'hotfix'
   const protectedBranches = new Set(
     [repoCfg.mainBranch, repoCfg.devBranch, repoCfg.hotfixBranch ?? '', releaseStem].filter(Boolean)
   )
@@ -546,9 +559,19 @@ export async function runPushWorkflow(
   let validatedNextBranch: string | null = null
   if (options.nextBranch !== undefined && options.nextBranch.trim()) {
     const candidateNext = validateBranchNameInput(options.nextBranch.trim(), 'next branch')
-    if (protectedBranches.has(candidateNext) || candidateNext.startsWith(`${releaseStem}/`)) {
+    if (
+      protectedBranches.has(candidateNext) ||
+      candidateNext === 'release' ||
+      candidateNext.startsWith('release/') ||
+      candidateNext.startsWith(`${releaseStem}/`) ||
+      candidateNext === 'hotfix' ||
+      candidateNext.startsWith('hotfix/') ||
+      candidateNext.startsWith(`${hotfixStem}/`) ||
+      candidateNext === 'chore/dependabot' ||
+      (repoCfg.dependabotPoolBranch && candidateNext === repoCfg.dependabotPoolBranch)
+    ) {
       throw new CliError(
-        `--next branch '${candidateNext}' cannot be a protected or release branch.`
+        `--next branch '${candidateNext}' cannot be a protected, release, hotfix, or dependency pool branch.`
       )
     }
     validateWorkBranchForPush(candidateNext, repoCfg.allowedTypes)
@@ -732,11 +755,16 @@ export async function runPushWorkflow(
           item.headRepoFullName.toLowerCase() === fullRepo.toLowerCase())
     )
 
+    const isCurrentSystemSync = isSystemMainToDevSyncBranch(currentBranch, repoCfg.mainBranch)
     const prioritySyncPr = parsedPrs.find(
       (item) =>
         (!ownPr || item.number !== ownPr.number) &&
+        !item.draft &&
         (item.headRef === repoCfg.mainBranch || item.headRef.startsWith('chore/sync-'))
     )
+    if (isCurrentSystemSync && !prioritySyncPr) {
+      return
+    }
     if (!prioritySyncPr) {
       if (repoCfg.devQueueLock === 'off') {
         return
@@ -747,7 +775,12 @@ export async function runPushWorkflow(
     }
 
     const nonBotParkedPool = parsedPrs.filter(
-      (item) => !item.isParkedBotDraft || (ownPr && item.number === ownPr.number)
+      (item) =>
+        !(
+          item.draft &&
+          (item.headRef === repoCfg.mainBranch || item.headRef.startsWith('chore/sync-'))
+        ) &&
+        (!item.isParkedBotDraft || (ownPr && item.number === ownPr.number))
     )
     const candidatePool =
       repoCfg.devQueueLock === 'ready-only'
@@ -840,6 +873,55 @@ export async function runPushWorkflow(
     )
   }
 
+  const isStagingOrHotfixPushTarget =
+    targetBaseBranch === 'release' ||
+    targetBaseBranch.startsWith('release/') ||
+    targetBaseBranch === releaseStem ||
+    targetBaseBranch.startsWith(`${releaseStem}/`) ||
+    targetBaseBranch === 'hotfix' ||
+    targetBaseBranch.startsWith('hotfix/') ||
+    targetBaseBranch === hotfixStem ||
+    targetBaseBranch.startsWith(`${hotfixStem}/`)
+
+  if (isStagingOrHotfixPushTarget) {
+    if (!currentBranch.startsWith('fix/') || currentBranch.length <= 'fix/'.length) {
+      throw new CliError(
+        `Pull Requests targeting '${targetBaseBranch}' must originate from a 'fix/...' branch without breaking changes (got '${currentBranch}').`
+      )
+    }
+    const parsedPushTaskHeader = parseConventionalCommitHeader(firstCommitTitle)
+    if (!parsedPushTaskHeader || parsedPushTaskHeader.type !== 'fix' || parsedPushTaskHeader.breaking) {
+      throw new CliError(
+        `Pull Requests targeting '${targetBaseBranch}' strictly accept non-breaking 'fix' tasks only (got '${firstCommitTitle}'). Run 'eggy task feat "<summary>"' to branch non-fix work from '${repoCfg.devBranch}'.`
+      )
+    }
+    try {
+      const aheadRawLog = exec(
+        'git',
+        ['log', '--no-merges', '--format=%H%x1f%s%x1f%b%x1e', `origin/${targetBaseBranch}..HEAD`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+      for (const rec of aheadRawLog.split('\x1e')) {
+        const trimmedRec = rec.trim()
+        if (!trimmedRec) continue
+        const [cSha = '', cSubj = '', cBody = ''] = trimmedRec.split('\x1f')
+        const parsedCommitHdr = parseConventionalCommitHeader(cSubj.trim())
+        if (parsedCommitHdr?.breaking || /^BREAKING[ -]CHANGE:/m.test(cBody)) {
+          throw new CliError(
+            `Breaking commit '${cSubj.trim()}' (${cSha.slice(0, 7)}) is not allowed on '${currentBranch}' targeting '${targetBaseBranch}'.`
+          )
+        }
+        if (parsedCommitHdr && parsedCommitHdr.type !== 'fix') {
+          throw new CliError(
+            `Non-fix commit '${cSubj.trim()}' (${cSha.slice(0, 7)}) is not allowed on '${currentBranch}' targeting '${targetBaseBranch}' — '${targetBaseBranch}' strictly accepts non-breaking 'fix' commits only.`
+          )
+        }
+      }
+    } catch (err) {
+      if (err instanceof CliError) throw err
+    }
+  }
+
   const countCommitsBehindBase = (): number => {
     const countRaw = exec(
       'git',
@@ -876,10 +958,30 @@ export async function runPushWorkflow(
   }
 
   // Step 6: Re-verify remote `<targetBaseBranch>` lock, find/auto-create matching Issue, then open Draft PR & assign committer
+  const isSystemSyncBranch = isSystemMainToDevSyncBranch(currentBranch, repoCfg.mainBranch)
   await assertRemoteTargetBranchUnlocked(
     undefined,
     options.draftOnly || options.asyncMode ? 'draft' : 'ready-or-merge'
   )
+
+  const existingPrsRes = await client.request<
+    Array<{
+      number?: unknown
+      node_id?: unknown
+      title?: unknown
+      body?: unknown
+      html_url?: unknown
+      draft?: unknown
+    }>
+  >(
+    `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${currentBranch}`)}&base=${encodeURIComponent(targetBaseBranch)}`
+  )
+  const existingPr =
+    existingPrsRes.ok && Array.isArray(existingPrsRes.data) ? existingPrsRes.data[0] : undefined
+  const preservedSyncMeta = isSystemSyncBranch
+    ? parseTier3SyncMetaComment(existingPr?.body)
+    : null
+
   const issuesRes = await listOpenRepositoryIssues(client, repoPath)
 
   let configuredEggyIssueNumber = 0
@@ -900,7 +1002,44 @@ export async function runPushWorkflow(
   let matchedIssue: CreatedIssue | null = null
   let issueAutoCreated = false
 
-  if (issuesRes.ok) {
+  if (isSystemSyncBranch && existingPr && typeof existingPr.title === 'string' && existingPr.title.trim()) {
+    const existingPrTitle = existingPr.title.trim()
+    const prLinkedNums = extractIssueNumbersFromPrBody(existingPr.body)
+    if (issuesRes.ok && prLinkedNums.length > 0) {
+      const linkedOpen = issuesRes.items.find(
+        (it) => typeof it.number === 'number' && prLinkedNums.includes(it.number)
+      )
+      if (linkedOpen && typeof linkedOpen.number === 'number') {
+        matchedIssue = {
+          number: linkedOpen.number,
+          nodeId: typeof linkedOpen.node_id === 'string' ? linkedOpen.node_id : '',
+          title:
+            typeof linkedOpen.title === 'string' && linkedOpen.title.trim()
+              ? linkedOpen.title.trim()
+              : existingPrTitle,
+          htmlUrl: typeof linkedOpen.html_url === 'string' ? linkedOpen.html_url : ''
+        }
+      }
+    }
+    if (!matchedIssue && issuesRes.ok) {
+      const titleMatch = issuesRes.items.find(
+        (it) =>
+          typeof it.number === 'number' &&
+          typeof it.title === 'string' &&
+          it.title.trim().toLowerCase() === existingPrTitle.toLowerCase()
+      )
+      if (titleMatch && typeof titleMatch.number === 'number') {
+        matchedIssue = {
+          number: titleMatch.number,
+          nodeId: typeof titleMatch.node_id === 'string' ? titleMatch.node_id : '',
+          title: String(titleMatch.title).trim(),
+          htmlUrl: typeof titleMatch.html_url === 'string' ? titleMatch.html_url : ''
+        }
+      }
+    }
+  }
+
+  if (issuesRes.ok && !matchedIssue) {
     const configuredOpenMatch =
       configuredEggyIssueNumber >= 1
         ? issuesRes.items.find(
@@ -1030,9 +1169,16 @@ export async function runPushWorkflow(
     }
   }
 
-  const prTitle = matchedIssue ? matchedIssue.title : firstCommitTitle
+  const prTitle =
+    matchedIssue?.title ||
+    (isSystemSyncBranch && typeof existingPr?.title === 'string' && existingPr.title.trim()
+      ? existingPr.title.trim()
+      : firstCommitTitle)
   const branchCommitsForPr: Array<{ sha: string; subject: string; body: string }> = []
   try {
+    const commitRangeSpec = isSystemSyncBranch
+      ? `origin/${repoCfg.mainBranch}..HEAD`
+      : `origin/${targetBaseBranch}...HEAD`
     const rawLog = exec(
       'git',
       [
@@ -1042,7 +1188,7 @@ export async function runPushWorkflow(
         '--cherry-pick',
         '--right-only',
         '--format=%H%x1f%s%x1f%b%x1e',
-        `origin/${targetBaseBranch}...HEAD`
+        commitRangeSpec
       ],
       { cwd: repoRoot, env: gitLocalEnv }
     )
@@ -1070,27 +1216,17 @@ export async function runPushWorkflow(
     commits: branchCommitsForPr,
     prTitle
   })
-
-  const existingPrsRes = await client.request<
-    Array<{
-      number?: unknown
-      node_id?: unknown
-      title?: unknown
-      body?: unknown
-      html_url?: unknown
-      draft?: unknown
-    }>
-  >(
-    `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${currentBranch}`)}&base=${encodeURIComponent(targetBaseBranch)}`
-  )
+  if (isSystemSyncBranch && preservedSyncMeta) {
+    const encodedMeta = encodeTier3SyncMetaComment(preservedSyncMeta)
+    if (encodedMeta && !parseTier3SyncMetaComment(prBody)) {
+      prBody = `${prBody}\n\n${encodedMeta}`
+    }
+  }
 
   let prNumber = 0
   let prNodeId = ''
   let prHtmlUrl = ''
   let prIsDraft = true
-
-  const existingPr =
-    existingPrsRes.ok && Array.isArray(existingPrsRes.data) ? existingPrsRes.data[0] : undefined
 
   if (existingPr && typeof existingPr.number === 'number') {
     prNumber = existingPr.number
@@ -2338,7 +2474,72 @@ export async function runPushWorkflow(
     }
   }
 
-  // Re-verify remote `<targetBaseBranch>` lock, then Auto-Squash Merge PR into `<targetBaseBranch>` (with 1x auto-sync retry on non-conflicting base drift & graceful Org peer-review handoff!)
+  let prePromotionRemoteBaseSha = ''
+  if (isSystemSyncBranch) {
+    try {
+      prePromotionRemoteBaseSha = exec(
+        'git',
+        ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${targetBaseBranch}`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      ).trim()
+    } catch {
+      prePromotionRemoteBaseSha = ''
+    }
+  }
+
+  // Re-verify remote `<targetBaseBranch>` lock, then Auto-Promote Sync PR linearly OR Auto-Squash Merge regular work PR into `<targetBaseBranch>`
+  if (!alreadyMerged && isSystemSyncBranch) {
+    await assertRemoteTargetBranchUnlocked(prNumber, 'ready-or-merge')
+    log(
+      `All checks and reviews passed! Promoting Tier-3 sync branch '${currentBranch}' linearly onto '${targetBaseBranch}' with zero synthetic 'chore: sync' commits...`
+    )
+    const promoted = await promoteSyncBranchLinearlyOntoDevCli({
+      client,
+      repoPath,
+      mainBranch: repoCfg.mainBranch,
+      devBranch: targetBaseBranch,
+      prNumber,
+      prBody,
+      headRef: currentBranch,
+      headSha,
+      pollIntervalMs: Math.min(pollIntervalMs, 500),
+      log
+    })
+    if (promoted.status === 'promoted' || promoted.status === 'delegated-sync-dev') {
+      mergedSha = promoted.devSha ?? headSha
+      alreadyMerged = true
+      if (promoted.status === 'promoted' && mergedSha) {
+        await cascadeReplayOpenWorkBranchesOntoBase({
+          client,
+          repoPath,
+          repositoryFullName: fullRepo,
+          devBranch: targetBaseBranch,
+          newDevSha: mergedSha,
+          protectedMainBranch: repoCfg.mainBranch
+        }).catch(() => [])
+        if (repoCfg.dependabotMode === 'branch-pool' && repoCfg.dependabotPoolBranch) {
+          await syncBranchOntoBaseZeroCommit({
+            client,
+            repoPath,
+            baseBranch: targetBaseBranch,
+            baseSha: mergedSha,
+            targetBranch: repoCfg.dependabotPoolBranch,
+            protectedMainBranch: repoCfg.mainBranch,
+            allowScopedRulesetWindow: true
+          }).catch(() => undefined)
+        }
+      }
+    } else if (promoted.status === 'delegated-pending') {
+      throw new CliError(
+        `Delegated Tier-3 linear promotion via '/sync-dev' on Pull Request #${prNumber} (${prHtmlUrl}), and Eggy GitHub App is still processing it. Keeping '${currentBranch}' and its linked Issue open — check ${prHtmlUrl} and run 'eggy sync' once promotion completes.`
+      )
+    } else {
+      throw new CliError(
+        `Failed to linearly promote Tier-3 sync PR #${prNumber} ('${currentBranch}') into '${targetBaseBranch}': ${promoted.reason || promoted.status} — ${prHtmlUrl}.`
+      )
+    }
+  }
+
   for (let mergeAttempt = 0; !alreadyMerged && mergeAttempt < 2; mergeAttempt += 1) {
     await assertRemoteTargetBranchUnlocked(prNumber, 'ready-or-merge')
     log(
@@ -2792,38 +2993,88 @@ export async function runPushWorkflow(
 
   const dirtyAfterMerge =
     exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: gitLocalEnv }).trim().length > 0
+  let postMergeStashed = false
+  const readTopStashOid = (): string => {
+    try {
+      return exec('git', ['rev-parse', '--verify', '--quiet', 'refs/stash'], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      }).trim()
+    } catch {
+      return ''
+    }
+  }
+  const restorePostMergeStashIfNeeded = (branchLabel: string): void => {
+    if (!postMergeStashed) return
+    postMergeStashed = false
+    try {
+      exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
+    } catch (popErr) {
+      try {
+        const unmerged = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        }).trim()
+        if (unmerged.length > 0) {
+          exec('git', ['reset', '--merge'], { cwd: repoRoot, env: gitLocalEnv })
+        }
+      } catch {
+        // Best-effort cleanup of half-applied conflict markers without discarding newer edits
+      }
+      warnings.push(
+        `Auto-stashed post-merge working tree changes conflicted onto '${branchLabel}' (${formatGitExecError(popErr)}); your changes remain safe in 'git stash list'.`
+      )
+    }
+  }
   if (dirtyAfterMerge) {
-    warnings.push(
-      `Local working tree gained uncommitted changes while waiting for PR #${prNumber}; skipped automatic checkout to '${repoCfg.devBranch}' to protect your files.`
-    )
-    return {
-      status: 'merged',
-      repository: fullRepo,
-      featureBranch: currentBranch,
-      devBranch: targetBaseBranch,
-      commitCreated,
-      commitTitle: branchCommitTitle,
-      commitDescription: branchCommitDescription,
-      firstCommitTitle,
-      headSha,
-      issue: matchedIssue,
-      issueAutoCreated,
-      pullRequest: {
-        number: prNumber,
-        nodeId: prNodeId,
-        title: prTitle,
-        htmlUrl: prHtmlUrl,
-        draft: false,
-        merged: true,
-        mergedSha
-      },
-      failedChecks: [],
-      reviewFindings: [],
-      deletedLocalBranches,
-      preservedLocalBranches,
-      checkedOutBranch: currentBranch,
-      warnings,
-      actor: identity
+    try {
+      const beforeStashOid = readTopStashOid()
+      exec(
+        'git',
+        [
+          'stash',
+          'push',
+          '--include-untracked',
+          '-m',
+          `eggy: post-merge auto-stash from ${currentBranch}`
+        ],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+      const afterStashOid = readTopStashOid()
+      postMergeStashed = Boolean(afterStashOid && afterStashOid !== beforeStashOid)
+    } catch {
+      warnings.push(
+        `Local working tree gained uncommitted changes while waiting for PR #${prNumber}; skipped automatic checkout to '${repoCfg.devBranch}' to protect your files.`
+      )
+      return {
+        status: 'merged',
+        repository: fullRepo,
+        featureBranch: currentBranch,
+        devBranch: targetBaseBranch,
+        commitCreated,
+        commitTitle: branchCommitTitle,
+        commitDescription: branchCommitDescription,
+        firstCommitTitle,
+        headSha,
+        issue: matchedIssue,
+        issueAutoCreated,
+        pullRequest: {
+          number: prNumber,
+          nodeId: prNodeId,
+          title: prTitle,
+          htmlUrl: prHtmlUrl,
+          draft: false,
+          merged: true,
+          mergedSha
+        },
+        failedChecks: [],
+        reviewFindings: [],
+        deletedLocalBranches,
+        preservedLocalBranches,
+        checkedOutBranch: currentBranch,
+        warnings,
+        actor: identity
+      }
     }
   }
 
@@ -2910,7 +3161,20 @@ export async function runPushWorkflow(
             { cwd: repoRoot, env: gitLocalEnv }
           )
           const hasUnpushed = cherryOut.split(/\r?\n/).some((line) => line.trim().startsWith('+'))
-          if (!hasUnpushed) {
+          let isLocalAncestorOfPrePromotionRemote = false
+          if (isSystemSyncBranch && prePromotionRemoteBaseSha) {
+            try {
+              exec(
+                'git',
+                ['merge-base', '--is-ancestor', postMergeCheckoutBranch, prePromotionRemoteBaseSha],
+                { cwd: repoRoot, env: gitLocalEnv }
+              )
+              isLocalAncestorOfPrePromotionRemote = true
+            } catch {
+              isLocalAncestorOfPrePromotionRemote = false
+            }
+          }
+          if (!hasUnpushed || (isSystemSyncBranch && isLocalAncestorOfPrePromotionRemote)) {
             exec('git', ['reset', '--hard', `origin/${postMergeCheckoutBranch}`], {
               cwd: repoRoot,
               env: gitLocalEnv
@@ -2961,6 +3225,7 @@ export async function runPushWorkflow(
       }
     }
   } catch (syncErr) {
+    restorePostMergeStashIfNeeded(activeBranchOnSyncFailure)
     warnings.push(
       `PR #${prNumber} was squash-merged into '${targetBaseBranch}', but local post-merge checkout/pull could not complete (${formatGitExecError(syncErr)}). Run 'git fetch --prune origin' to sync manually.`
     )
@@ -3135,79 +3400,76 @@ export async function runPushWorkflow(
   let checkedOutBranch = postMergeCheckoutBranch
   if (validatedNextBranch) {
     try {
+      const nextSpec = validateWorkBranchForPush(validatedNextBranch, repoCfg.allowedTypes)
+      const nextBase =
+        nextSpec.baseType !== 'fix' || nextSpec.breaking ? repoCfg.devBranch : targetBaseBranch
       const nextIssueTitle = deriveCommitTitleFromBranch(validatedNextBranch)
+      const baseNextDesc = `Track implementation and delivery for branch \`${validatedNextBranch}\` (\`${nextIssueTitle}\`).`
+      const nextIssueBody =
+        nextBase !== repoCfg.devBranch
+          ? `<!-- eggy-task-base: ${nextBase} -->\n${baseNextDesc}`
+          : baseNextDesc
+
       let nextIssue: CreatedIssue | null = null
-      try {
-        const openNextIssues = await listOpenRepositoryIssues(client, repoPath)
-        if (openNextIssues.ok) {
-          const found = openNextIssues.items.find(
+      const openNextIssues = await listOpenRepositoryIssues(client, repoPath)
+      if (openNextIssues.ok) {
+        const found =
+          openNextIssues.items.find(
             (it) =>
               typeof it.number === 'number' &&
               typeof it.title === 'string' &&
               it.title.trim() === nextIssueTitle
+          ) ??
+          openNextIssues.items.find(
+            (it) =>
+              typeof it.number === 'number' &&
+              typeof it.title === 'string' &&
+              it.title.trim().toLowerCase() === nextIssueTitle.toLowerCase()
           )
-          if (found && typeof found.number === 'number') {
-            nextIssue = {
-              number: found.number,
-              nodeId: typeof found.node_id === 'string' ? found.node_id : '',
-              title: typeof found.title === 'string' ? found.title.trim() : nextIssueTitle,
-              htmlUrl: typeof found.html_url === 'string' ? found.html_url : ''
-            }
+        if (found && typeof found.number === 'number') {
+          nextIssue = {
+            number: found.number,
+            nodeId: typeof found.node_id === 'string' ? found.node_id : '',
+            title: typeof found.title === 'string' ? found.title.trim() : nextIssueTitle,
+            htmlUrl: typeof found.html_url === 'string' ? found.html_url : ''
           }
         }
-        if (!nextIssue) {
-          nextIssue = await client.createIssue!(
-            owner,
-            repo,
-            nextIssueTitle,
-            `Track implementation and delivery for branch \`${validatedNextBranch}\` (\`${nextIssueTitle}\`).`
-          )
-        }
-        if (nextIssue && nextIssue.number >= 1) {
-          await client
-            .request(`${repoPath}/issues/${nextIssue.number}/assignees`, {
-              method: 'POST',
-              body: { assignees: [identity.login] }
-            })
-            .catch(() => undefined)
-        }
-      } catch {
-        // Non-fatal if remote Issue API is restricted
+      }
+      if (!nextIssue) {
+        nextIssue = await client.createIssue!(owner, repo, nextIssueTitle, nextIssueBody)
+      }
+      if (nextIssue && nextIssue.number >= 1) {
+        await client
+          .request(`${repoPath}/issues/${nextIssue.number}/assignees`, {
+            method: 'POST',
+            body: { assignees: [identity.login] }
+          })
+          .catch(() => undefined)
       }
 
-      let remoteNextCreated = false
-      try {
-        const remoteBaseSha =
-          mergedSha ||
-          exec('git', ['rev-parse', `refs/remotes/origin/${targetBaseBranch}`], {
+      let remoteNextBaseSha = ''
+      if (nextBase === targetBaseBranch && mergedSha) {
+        remoteNextBaseSha = mergedSha
+      } else {
+        try {
+          remoteNextBaseSha = await client.getBranchSha!(owner, repo, nextBase)
+        } catch {
+          remoteNextBaseSha = exec('git', ['rev-parse', `refs/remotes/origin/${nextBase}`], {
             cwd: repoRoot,
             env: gitLocalEnv
           }).trim()
-        await client.createLinkedBranch!({
-          owner,
-          repo,
-          issueNodeId: nextIssue?.nodeId || undefined,
-          issueNumber: nextIssue?.number,
-          baseSha: remoteBaseSha,
-          branchName: validatedNextBranch
-        })
-        remoteNextCreated = true
-      } catch {
-        remoteNextCreated = false
+        }
       }
 
-      if (!remoteNextCreated) {
-        exec(
-          'git',
-          [
-            ...credArgs,
-            'push',
-            'origin',
-            `refs/remotes/origin/${targetBaseBranch}:refs/heads/${validatedNextBranch}`
-          ],
-          { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
-        )
-      }
+      await client.createLinkedBranch!({
+        owner,
+        repo,
+        issueNodeId: nextIssue.nodeId || undefined,
+        issueNumber: nextIssue.number,
+        baseSha: remoteNextBaseSha,
+        branchName: validatedNextBranch,
+        requireIssueLink: true
+      })
 
       let hasLocalNext = false
       try {
@@ -3220,7 +3482,7 @@ export async function runPushWorkflow(
         hasLocalNext = false
       }
       if (hasLocalNext) {
-        throw new Error(
+        throw new CliError(
           `Local branch '${validatedNextBranch}' already exists; refusing to overwrite it with --next. Check out, rename, or delete it first.`
         )
       }
@@ -3240,7 +3502,7 @@ export async function runPushWorkflow(
         ['checkout', '-b', validatedNextBranch, '--track', `origin/${validatedNextBranch}`],
         { cwd: repoRoot, env: gitLocalEnv }
       )
-      exec('git', ['config', `branch.${validatedNextBranch}.eggyBase`, targetBaseBranch], {
+      exec('git', ['config', `branch.${validatedNextBranch}.eggyBase`, nextBase], {
         cwd: repoRoot,
         env: gitLocalEnv
       })
@@ -3248,7 +3510,7 @@ export async function runPushWorkflow(
         cwd: repoRoot,
         env: gitLocalEnv
       })
-      if (nextIssue && nextIssue.number >= 1) {
+      if (nextIssue.number >= 1) {
         exec(
           'git',
           ['config', `branch.${validatedNextBranch}.eggyIssue`, String(nextIssue.number)],
@@ -3256,12 +3518,12 @@ export async function runPushWorkflow(
         )
       }
       checkedOutBranch = validatedNextBranch
-      log(`Checked out remote-created work branch '${validatedNextBranch}' from '${targetBaseBranch}'.`)
-    } catch (err) {
-      warnings.push(
-        `Could not check out --next branch '${validatedNextBranch}': ${formatGitExecError(err)}`
-      )
+      log(`Checked out remote-created work branch '${validatedNextBranch}' from '${nextBase}'.`)
+    } finally {
+      restorePostMergeStashIfNeeded(checkedOutBranch)
     }
+  } else {
+    restorePostMergeStashIfNeeded(checkedOutBranch)
   }
 
   return {

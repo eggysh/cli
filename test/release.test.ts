@@ -729,7 +729,7 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
       return sendJson(res, 201, { tag_name: tagName, body: relBody, html_url: htmlUrl })
     }
 
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
 
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
@@ -1147,6 +1147,18 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
       'hotfix/v1.0.1 branch exists prior to eggy production'
     )
 
+    // Simulate standing on local `hotfix/v1.0.1` when running `eggy production --hotfix` -> MUST switch local HEAD back to `dev` and prune local `hotfix/v1.0.1`!
+    execFileSync('git', ['fetch', 'origin', '+refs/heads/hotfix/v1.0.1:refs/remotes/origin/hotfix/v1.0.1'], {
+      cwd: localRepo,
+      env: testEnv,
+      stdio: 'ignore'
+    })
+    execFileSync('git', ['checkout', '-B', 'hotfix/v1.0.1', '--track', 'origin/hotfix/v1.0.1'], {
+      cwd: localRepo,
+      env: testEnv,
+      stdio: 'ignore'
+    })
+
     const hfProdOut: string[] = []
     const hfProdErr: string[] = []
     const hfProdCode = await runCli(
@@ -1171,6 +1183,28 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
       }
     )
     assert.equal(hfProdCode, 0, hfProdErr.join('\n'))
+    assert.equal(
+      execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], {
+        cwd: localRepo,
+        env: testEnv,
+        encoding: 'utf8'
+      }).trim(),
+      'dev',
+      'eggy production --hotfix must switch local HEAD back to dev'
+    )
+    const postHfLocalBranches = execFileSync(
+      'git',
+      ['for-each-ref', '--format=%(refname:short)', 'refs/heads'],
+      { cwd: localRepo, env: testEnv, encoding: 'utf8' }
+    )
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    assert.equal(
+      postHfLocalBranches.includes('hotfix/v1.0.1'),
+      false,
+      'eggy production --hotfix must prune local ephemeral hotfix/v1.0.1'
+    )
     const hfProd = JSON.parse(hfProdOut.join('\n')) as {
       status: string
       releaseBranch: string
@@ -1222,6 +1256,34 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
     assert.equal(dirtyHfCode, 1)
     assert.match(dirtyHfErr.join('\n'), /Refusing '--hotfix' release/)
     assert.match(dirtyHfErr.join('\n'), /feat: sneak unverified feature into hotfix/)
+
+    // Non-`fix` patch commits (such as `chore:`) on `hotfix/v*` MUST also fail closed!
+    execFileSync('git', ['update-ref', 'refs/heads/hotfix/v1.0.2', mainAfterHfSha], {
+      cwd: bareRemote,
+      env: testEnv
+    })
+    advanceBareBranch({
+      bareRepoPath: bareRemote,
+      branch: 'hotfix/v1.0.2',
+      filePath: 'sneaky-chore.ts',
+      content: 'export const chore = true\n',
+      message: 'chore: update internal tooling on hotfix'
+    })
+    const dirtyChoreHfErr: string[] = []
+    const dirtyChoreHfCode = await runCli(
+      ['production', '--hotfix', '--repo', 'mnrendra/rel-demo', '--yes'],
+      {
+        cwd: localRepo,
+        env: testEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: (l) => dirtyChoreHfErr.push(l)
+      }
+    )
+    assert.equal(dirtyChoreHfCode, 1)
+    assert.match(dirtyChoreHfErr.join('\n'), /Refusing '--hotfix' release/)
+    assert.match(dirtyChoreHfErr.join('\n'), /chore: update internal tooling on hotfix/)
   } finally {
     await new Promise<void>((r) => server.close(() => r()))
     rmSync(root, { recursive: true, force: true })
@@ -1750,7 +1812,7 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
       ])
     }
 
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
 
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
@@ -1891,7 +1953,39 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
       }
     }
 
-    // C. Advance `dev` after staging -> `eggy release --dry-run` warns, and `eggy release -y --sync-dev` fast-forwards `release/v0.1.0`!
+    // C. Advance `dev` after staging:
+    //    - First verify `--sync-dev` REJECTS `feat:` (or any non-`fix`) delta commits on `dev`!
+    //    - Then verify `eggy release --dry-run` warns, and `eggy release -y --sync-dev` ALLOWS & fast-forwards `fix:` delta commits!
+    const devShaAtStage = resolveBareSha('dev')!
+    advanceBareBranch({
+      bareRepoPath: bareRemote,
+      branch: 'dev',
+      filePath: 'sneak-feat.ts',
+      content: 'export const sneakFeat = true\n',
+      message: 'feat: add billing page after release cut'
+    })
+    const syncDevFeatErr: string[] = []
+    const syncDevFeatCode = await runCli(
+      ['release', '--repo', 'mnrendra/cli-tool', '-y', '--sync-dev', '--poll-interval-ms', '25'],
+      {
+        cwd: localRepo,
+        env: testEnv,
+        exec: trackedGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: (l) => syncDevFeatErr.push(l)
+      }
+    )
+    assert.equal(syncDevFeatCode, 1)
+    assert.match(
+      syncDevFeatErr.join('\n'),
+      /Refusing '--sync-dev' into staged release branch 'release\/v0\.1\.0'[\s\S]*feat: add billing page after release cut/
+    )
+    execFileSync('git', ['update-ref', 'refs/heads/dev', devShaAtStage], {
+      cwd: bareRemote,
+      env: gitEnv
+    })
+
     const newerDevSha = advanceBareBranch({
       bareRepoPath: bareRemote,
       branch: 'dev',
@@ -1914,6 +2008,47 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
       'Must warn when dev advances ahead of an open staged release branch'
     )
 
+    // Default non-dry-run `eggy release` MUST HARD-BLOCK when `dev` has newer commits ahead of frozen `release/v0.1.0`!
+    const freezeBlockErr: string[] = []
+    const freezeBlockCode = await runCli(
+      ['release', '--repo', 'mnrendra/cli-tool', '-y', '--poll-interval-ms', '25'],
+      {
+        cwd: localRepo,
+        env: testEnv,
+        exec: trackedGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: (l) => freezeBlockErr.push(l)
+      }
+    )
+    assert.equal(freezeBlockCode, 1)
+    assert.match(freezeBlockErr.join('\n'), /Release freeze active: 'release\/v0\.1\.0'/)
+
+    // `eggy release --resume` MUST advance frozen `release/v0.1.0` WITHOUT pulling `newerDevSha`!
+    const resumeOut: string[] = []
+    const resumeCode = await runCli(
+      ['release', '--repo', 'mnrendra/cli-tool', '-y', '--resume', '--poll-interval-ms', '25', '--json'],
+      {
+        cwd: localRepo,
+        env: testEnv,
+        exec: trackedGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: (l) => resumeOut.push(l),
+        stderr: () => {}
+      }
+    )
+    assert.equal(resumeCode, 0)
+    const resumeRes = JSON.parse(resumeOut.join('\n')) as { warnings: string[] }
+    assert.equal(
+      resolveBareSha('release/v0.1.0'),
+      devShaAtStage,
+      '--resume must keep release/v0.1.0 frozen without pulling newer dev commits'
+    )
+    assert.ok(
+      resumeRes.warnings.some((w) => w.includes("via '--resume'") && w.includes('strictly excluded'))
+    )
+
+    const syncDevOut: string[] = []
     const syncDevCode = await runCli(
       ['release', '--repo', 'mnrendra/cli-tool', '-y', '--sync-dev', '--poll-interval-ms', '25', '--json'],
       {
@@ -1921,11 +2056,16 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
         env: testEnv,
         exec: trackedGitExec,
         readGhCliToken: () => TOKEN,
-        stdout: () => {},
+        stdout: (l) => syncDevOut.push(l),
         stderr: () => {}
       }
     )
     assert.equal(syncDevCode, 0)
+    const syncDevRes = JSON.parse(syncDevOut.join('\n')) as { warnings: string[] }
+    assert.ok(
+      syncDevRes.warnings.some((w) => w.includes('NOT RECOMMENDED')),
+      '--sync-dev must emit explicit NOT RECOMMENDED freeze-break warning'
+    )
     assert.equal(
       resolveBareSha('release/v0.1.0'),
       newerDevSha,
@@ -2747,7 +2887,7 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
       })
     }
 
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
 
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
@@ -3743,7 +3883,7 @@ test('eggy release & production fail closed when remote protected branches lack 
     if (url === '/repos/mnrendra/unprotected-demo/branches/dev' && method === 'GET') {
       return sendJson(res, 200, { name: 'dev', protected: false })
     }
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
   const port = (server.address() as { port: number }).port
@@ -3808,6 +3948,279 @@ test('eggy release & production fail closed when remote protected branches lack 
     )
     assert.notEqual(codeFreePlan, 0)
     assert.match(errLogs.join('\n'), /GitHub Pro|make.*public/i)
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()))
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Strict Release Freeze: active hotfix priority lock, pre-flight main->dev sync conflict PR block, --hotfix --sync-dev ban, & frozen eggy production independence from newer dev commits', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'eggy-release-freeze-'))
+  const bareRemote = join(root, 'remote.git')
+  const localRepo = join(root, 'local')
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Rendra',
+    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_COMMITTER_NAME: 'Rendra',
+    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh'
+  }
+  execFileSync('git', ['init', '--bare', bareRemote], { env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['init', '-b', 'main', localRepo], { env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: localRepo, env: gitEnv })
+  mkdirSync(join(localRepo, '.github'), { recursive: true })
+  writeFileSync(
+    join(localRepo, '.github', 'eggy.json'),
+    JSON.stringify({
+      mainBranch: 'main',
+      devBranch: 'dev',
+      releaseBranch: 'release/v*',
+      hotfixBranch: 'hotfix/v*',
+      reviewer: { provider: 'none' },
+      tester: { provider: 'none' }
+    }),
+    'utf8'
+  )
+  writeFileSync(join(localRepo, 'README.md'), '# freeze-demo\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['checkout', '-b', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  writeFileSync(join(localRepo, 'feat1.txt'), 'v1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'feat: initial feature'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  const devAtCutSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+    cwd: localRepo,
+    env: gitEnv,
+    encoding: 'utf8'
+  }).trim()
+  execFileSync('git', ['update-ref', 'refs/heads/release/v0.1.0', devAtCutSha], {
+    cwd: bareRemote,
+    env: gitEnv
+  })
+  // Advance `dev` with a newer non-fix commit after `release/v0.1.0` was cut
+  writeFileSync(join(localRepo, 'next-sprint.txt'), 'next\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'feat: next sprint work'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', 'origin', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  // Create an emergency hotfix/v0.1.1 branch from main with 1 fix commit
+  const mainSha = execFileSync('git', ['rev-parse', 'main'], {
+    cwd: localRepo,
+    env: gitEnv,
+    encoding: 'utf8'
+  }).trim()
+  execFileSync('git', ['update-ref', 'refs/heads/hotfix/v0.1.1', mainSha], {
+    cwd: bareRemote,
+    env: gitEnv
+  })
+  const hotfixSha = advanceBareBranch({
+    bareRepoPath: bareRemote,
+    branch: 'hotfix/v0.1.1',
+    filePath: 'hotfix.txt',
+    content: 'urgent\n',
+    message: 'fix: urgent production crash'
+  })
+
+  const resolveBare = (ref: string): string | null => {
+    try {
+      return execFileSync('git', ['rev-parse', '--verify', `refs/heads/${ref}`], {
+        cwd: bareRemote,
+        env: gitEnv,
+        encoding: 'utf8'
+      }).trim()
+    } catch {
+      return null
+    }
+  }
+
+  let hasOpenHotfixPr = true
+  let hasOpenReleasePr = true
+  let hasOpenSyncConflictPr = false
+
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const method = (req.method || 'GET').toUpperCase()
+    const url = req.url || '/'
+    if (url === '/rate_limit') return sendJson(res, 200, { resources: {} })
+    if (url === '/user') return sendJson(res, 200, { id: 101, login: 'mnrendra', type: 'User' })
+    if (url === '/graphql' && method === 'POST') {
+      return sendJson(res, 200, { data: { viewer: { login: 'mnrendra' } } })
+    }
+    if (url.startsWith('/repos/mnrendra/freeze-demo/rulesets')) {
+      return sendJson(res, 200, [{ id: 1, name: 'Eggy main Protection', target: 'branch', enforcement: 'active' }])
+    }
+    if (url === '/repos/mnrendra/freeze-demo/branches/main' || url === '/repos/mnrendra/freeze-demo/branches/dev') {
+      return sendJson(res, 200, { name: url.endsWith('/main') ? 'main' : 'dev', protected: true })
+    }
+    if (url.startsWith('/repos/mnrendra/freeze-demo/tags')) {
+      return sendJson(res, 200, [])
+    }
+    if (url.startsWith('/repos/mnrendra/freeze-demo/pulls?state=open&base=main')) {
+      const list: Array<Record<string, unknown>> = []
+      if (hasOpenReleasePr) {
+        list.push({
+          number: 10,
+          node_id: 'PR_10',
+          title: 'release: v0.1.0',
+          body: 'release: v0.1.0',
+          html_url: 'https://github.com/mnrendra/freeze-demo/pull/10',
+          draft: false,
+          head: {
+            ref: 'release/v0.1.0',
+            sha: devAtCutSha,
+            label: 'mnrendra:release/v0.1.0',
+            repo: { full_name: 'mnrendra/freeze-demo', fork: false }
+          }
+        })
+      }
+      if (hasOpenHotfixPr) {
+        list.push({
+          number: 11,
+          node_id: 'PR_11',
+          title: 'release: v0.1.1',
+          body: 'release: v0.1.1',
+          html_url: 'https://github.com/mnrendra/freeze-demo/pull/11',
+          draft: false,
+          head: {
+            ref: 'hotfix/v0.1.1',
+            sha: hotfixSha,
+            label: 'mnrendra:hotfix/v0.1.1',
+            repo: { full_name: 'mnrendra/freeze-demo', fork: false }
+          }
+        })
+      }
+      return sendJson(res, 200, list)
+    }
+    if (url.startsWith('/repos/mnrendra/freeze-demo/pulls?state=open&base=dev')) {
+      return sendJson(
+        res,
+        200,
+        hasOpenSyncConflictPr
+          ? [
+              {
+                number: 12,
+                title: 'chore: sync main v0.1.0',
+                head: {
+                  ref: 'chore/sync-main-v0-1-0',
+                  label: 'mnrendra:chore/sync-main-v0-1-0',
+                  repo: { full_name: 'mnrendra/freeze-demo', fork: false }
+                }
+              }
+            ]
+          : []
+      )
+    }
+    if (url.startsWith('/repos/mnrendra/freeze-demo/pulls?state=open&base=release')) {
+      return sendJson(res, 200, [])
+    }
+    if (url.startsWith('/repos/mnrendra/freeze-demo/git/matching-refs/heads/hotfix/v')) {
+      return sendJson(
+        res,
+        200,
+        hasOpenHotfixPr ? [{ ref: 'refs/heads/hotfix/v0.1.1', object: { sha: hotfixSha } }] : []
+      )
+    }
+    const refMatch = url.match(/^\/repos\/mnrendra\/freeze-demo\/git\/ref\/heads\/(.+)$/)
+    if (refMatch && method === 'GET') {
+      const br = decodeURIComponent(refMatch[1]!)
+      const sha = resolveBare(br)
+      if (!sha) return sendJson(res, 404, { message: 'Not Found' })
+      return sendJson(res, 200, { ref: `refs/heads/${br}`, object: { sha } })
+    }
+    const cmpMatch = url.match(/^\/repos\/mnrendra\/freeze-demo\/compare\/([^?]+)$/)
+    if (cmpMatch && method === 'GET') {
+      const [rawBase = '', rawHead = ''] = cmpMatch[1]!.split('...')
+      const b = decodeURIComponent(rawBase)
+      const h = decodeURIComponent(rawHead)
+      const bSha = /^[0-9a-f]{40}$/i.test(b) ? b : resolveBare(b)!
+      const hSha = /^[0-9a-f]{40}$/i.test(h) ? h : resolveBare(h)!
+      const ahead = Number(
+        execFileSync('git', ['rev-list', '--count', `${bSha}..${hSha}`], {
+          cwd: bareRemote,
+          env: gitEnv,
+          encoding: 'utf8'
+        }).trim()
+      )
+      const behind = Number(
+        execFileSync('git', ['rev-list', '--count', `${hSha}..${bSha}`], {
+          cwd: bareRemote,
+          env: gitEnv,
+          encoding: 'utf8'
+        }).trim()
+      )
+      return sendJson(res, 200, { ahead_by: ahead, behind_by: behind, commits: [] })
+    }
+    return sendJson(res, 404, { message: 'Not Found' })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const port = (server.address() as { port: number }).port
+  const apiOrigin = `http://127.0.0.1:${port}`
+  const runEnv: NodeJS.ProcessEnv = {
+    ...gitEnv,
+    GH_TOKEN: TOKEN,
+    GITHUB_API_URL: apiOrigin,
+    GITHUB_GRAPHQL_URL: `${apiOrigin}/graphql`,
+    GITHUB_STATUS_URL: `${apiOrigin}/rate_limit`
+  }
+
+  try {
+    // 1. `--hotfix --sync-dev` is strictly forbidden with actionable cherry-pick hint
+    const hfSyncErr: string[] = []
+    assert.equal(
+      await runCli(['release', '--hotfix', '--sync-dev', '--repo', 'mnrendra/freeze-demo'], {
+        cwd: localRepo,
+        env: runEnv,
+        stdout: () => {},
+        stderr: (l) => hfSyncErr.push(l)
+      }),
+      1
+    )
+    assert.match(hfSyncErr.join('\n'), /Refusing '--sync-dev' with '--hotfix'[\s\S]*--cherry-pick/)
+
+    // 2. Active `hotfix/v0.1.1` PR blocks both `eggy release` and non-hotfix `eggy production`!
+    const hfBlockRelErr: string[] = []
+    assert.equal(
+      await runCli(['release', '--repo', 'mnrendra/freeze-demo', '-y'], {
+        cwd: localRepo,
+        env: runEnv,
+        stdout: () => {},
+        stderr: (l) => hfBlockRelErr.push(l)
+      }),
+      1
+    )
+    assert.match(hfBlockRelErr.join('\n'), /blocked by active emergency hotfix 'hotfix\/v0\.1\.1'/)
+
+    const hfBlockProdErr: string[] = []
+    assert.equal(
+      await runCli(
+        ['production', '--repo', 'mnrendra/freeze-demo', '--confirm', 'mnrendra/freeze-demo@v0.1.0'],
+        {
+          cwd: localRepo,
+          env: runEnv,
+          stdout: () => {},
+          stderr: (l) => hfBlockProdErr.push(l)
+        }
+      ),
+      1
+    )
+    assert.match(hfBlockProdErr.join('\n'), /blocked by active emergency hotfix 'hotfix\/v0\.1\.1'/)
+
+    // 3. Once hotfix & release PRs are closed, an open `chore/sync-main-*` conflict PR on `dev` MUST block cutting a new release!
+    hasOpenHotfixPr = false
+    hasOpenReleasePr = false
+    hasOpenSyncConflictPr = true
+    execFileSync('git', ['branch', '-D', 'hotfix/v0.1.1'], { cwd: bareRemote, env: gitEnv })
+    const syncPrBlockErr: string[] = []
+    assert.equal(
+      await runCli(['release', '--repo', 'mnrendra/freeze-demo', '-y'], {
+        cwd: localRepo,
+        env: runEnv,
+        stdout: () => {},
+        stderr: (l) => syncPrBlockErr.push(l)
+      }),
+      1
+    )
+    assert.match(syncPrBlockErr.join('\n'), /unresolved 'main -> dev' sync conflict PR #12/)
   } finally {
     await new Promise<void>((r) => server.close(() => r()))
     rmSync(root, { recursive: true, force: true })

@@ -594,6 +594,22 @@ export async function startInProcessDaemonServer(options: {
             sendJson(res, 400, { error: 'taskTitle is required for action=task.' }, originHdr)
             return
           }
+          const releaseOption =
+            typeof body.release === 'string' && body.release.trim()
+              ? body.release.trim()
+              : typeof body.release === 'boolean'
+                ? body.release
+                : undefined
+          const releaseBranchOption =
+            typeof body.releaseBranch === 'string' && body.releaseBranch.trim()
+              ? body.releaseBranch.trim()
+              : undefined
+          const carryChangesOption =
+            typeof body.carryChanges === 'boolean'
+              ? body.carryChanges
+              : typeof body.carry === 'boolean'
+                ? body.carry
+                : true
           const tk = await runTaskWorkflow({
             cwd: resolvedWorkspace,
             taskType,
@@ -602,7 +618,10 @@ export async function startInProcessDaemonServer(options: {
             description: typeof body.description === 'string' ? body.description : undefined,
             allowDescriptionFileRead: false,
             breaking: Boolean(body.breaking),
-            carryChanges: true,
+            hotfix: Boolean(body.hotfix),
+            release: releaseOption,
+            releaseBranch: releaseBranchOption,
+            carryChanges: carryChangesOption,
             env,
             exec
           })

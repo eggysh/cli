@@ -13,7 +13,7 @@ Security updates are applied to the latest stable release (`main`). Always updat
 
 Please **do not** report security vulnerabilities through public GitHub issues, discussions, or pull requests.
 
-Report vulnerabilities privately via GitHub's **[Private Vulnerability Reporting](https://github.com/eggysh/eggy-cli/security/advisories/new)** ("Report a vulnerability" under the repository's **Security** tab) or by emailing **security@eggy.sh**.
+Report vulnerabilities privately via GitHub's **[Private Vulnerability Reporting](https://github.com/eggysh/cli/security/advisories/new)** ("Report a vulnerability" under the repository's **Security** tab) or by emailing **security@eggy.sh**.
 
 - **Acknowledgement**: within **5 working days**
 - **Remediation & coordinated advisory**: targeted within **14 days** for confirmed vulnerabilities

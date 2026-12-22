@@ -268,6 +268,78 @@ test('fix/* commits targeting release/hotfix staging bases reject breaking chang
 
     const ordinary = await runCommit(['-m', 'fix: patch null guard'])
     assert.equal(ordinary.code, 0, ordinary.err)
+
+    // Strict SOP: non-`fix` commit messages (`feat:`, `chore:`, `docs:`) on a `fix/*` branch targeting `release/v*` or `hotfix/v*` MUST be rejected!
+    const featOnRelease = await runCommit(['-m', 'feat: add billing page during uat'])
+    assert.equal(featOnRelease.code, 1)
+    assert.match(featOnRelease.err, /Non-fix commit 'feat: add billing page during uat'/)
+    assert.match(
+      featOnRelease.err,
+      /eggy task feat "add billing page during uat" --carry/
+    )
+
+    const choreOnHotfixErr: string[] = []
+    const choreOnHotfixCode = await runCli(
+      ['commit', '--base', 'hotfix/v0.2.1', '--no-sync', '--dry-run', '-m', 'chore: bump deps'],
+      {
+        cwd: repoDir,
+        env: gitEnv,
+        exec,
+        stdout: () => {},
+        stderr: (l) => choreOnHotfixErr.push(l)
+      }
+    )
+    assert.equal(choreOnHotfixCode, 1)
+    assert.match(choreOnHotfixErr.join('\n'), /Non-fix commit 'chore: bump deps'/)
+    assert.match(choreOnHotfixErr.join('\n'), /eggy task chore "bump deps" --carry/)
+
+    // Malformed non-`v<semver>` release/hotfix base targets (`release/0.2.0`, `release/foo`, `hotfix/0.2.1`, `hotfix/foo`) MUST fail closed!
+    for (const badBase of ['release/0.2.0', 'release/foo', 'hotfix/0.2.1', 'hotfix/foo']) {
+      const badBaseErr: string[] = []
+      const badBaseCode = await runCli(
+        ['commit', '--base', badBase, '--no-sync', '--dry-run', '-m', 'fix: patch'],
+        {
+          cwd: repoDir,
+          env: gitEnv,
+          exec,
+          stdout: () => {},
+          stderr: (l) => badBaseErr.push(l)
+        }
+      )
+      assert.equal(badBaseCode, 1, `Expected malformed base '${badBase}' to be rejected`)
+      assert.match(
+        badBaseErr.join('\n'),
+        /Invalid (?:release staging|hotfix) target branch/,
+        `Unexpected error for '${badBase}': ${badBaseErr.join('\n')}`
+      )
+    }
+
+    // Non-`fix/*` branch (`feat/sneak` or `fix-breaking/drop`) targeting `release/v0.2.0` or custom `rel/v0.2.0` MUST fail closed!
+    writeFileSync(
+      join(repoDir, '.github/eggy.json'),
+      JSON.stringify({
+        mainBranch: 'main',
+        devBranch: 'dev',
+        releaseBranch: 'rel/v*',
+        hotfixBranch: 'hotfix/v*'
+      }),
+      'utf8'
+    )
+    execFileSync('git', ['checkout', '-b', 'feat/sneak'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    const sneakErr: string[] = []
+    const sneakCode = await runCli(
+      ['commit', '--base', 'rel/v0.2.0', '--no-sync', '--dry-run', '-m', 'feat: sneak'],
+      {
+        cwd: repoDir,
+        env: gitEnv,
+        exec,
+        stdout: () => {},
+        stderr: (l) => sneakErr.push(l)
+      }
+    )
+    assert.equal(sneakCode, 1)
+    assert.match(sneakErr.join('\n'), /must originate from a 'fix\/\.\.\.' branch/)
+    assert.match(sneakErr.join('\n'), /eggy task feat "<summary>" --carry/)
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }

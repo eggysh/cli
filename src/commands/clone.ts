@@ -24,6 +24,7 @@ import {
   validateBranchNameInput
 } from './create.js'
 import { deriveCommitTitleFromBranch } from './push.js'
+import { extractEggyTaskBaseMarker } from './task.js'
 
 function stripControlChars(raw: string): string {
   return raw.replace(/[\x00-\x1f\x7f]/g, '')
@@ -656,9 +657,10 @@ export async function runCloneWorkflow(
     }
   }
 
-  // Best-effort GitHub actor & paginated open Issue lookup so `eggy push` auto-detects the linked issue number
+  // Best-effort GitHub actor, open PR base, & paginated open Issue lookup so `eggy push` auto-detects the linked issue number and target base branch
   let linkedIssueNumber: number | null = null
   let matchedIssueTitle = derivedWorkTitle
+  let recoveredEggyBase = resolvedDevBranch
   if (resolvedToken && parsedTarget.owner) {
     const rawTimeout = Number(options.timeoutMs ?? 10_000)
     const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 10_000
@@ -675,20 +677,82 @@ export async function runCloneWorkflow(
       })
       const me = await client.getAuthenticatedUser()
       actorLogin = me.login
-      if (isWorkBranch && derivedWorkTitle) {
+      if (isWorkBranch) {
         const repoPath = `/repos/${encodeURIComponent(parsedTarget.owner)}/${encodeURIComponent(parsedTarget.repo)}`
-        const issuesRes = await listOpenRepositoryIssues(client, repoPath)
-        if (issuesRes.ok) {
-          const match = issuesRes.items.find(
-            (it) =>
-              typeof it.number === 'number' &&
-              typeof it.title === 'string' &&
-              it.title.trim().toLowerCase() === derivedWorkTitle.toLowerCase()
+        let foundBaseFromOpenPr = false
+        try {
+          const openPrsRes = await client.request<
+            Array<{
+              base?: { ref?: unknown } | null
+              head?: { ref?: unknown; repo?: { full_name?: unknown; fork?: unknown } | null } | null
+            }>
+          >(
+            `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedTarget.owner}:${checkedOutBranch}`)}&per_page=5`
           )
-          if (match && typeof match.number === 'number') {
-            linkedIssueNumber = match.number
-            if (typeof match.title === 'string' && match.title.trim()) {
-              matchedIssueTitle = match.title.trim()
+          if (openPrsRes.ok && Array.isArray(openPrsRes.data)) {
+            const fullSlugLower = `${parsedTarget.owner}/${parsedTarget.repo}`.toLowerCase()
+            const matchingOpenPr = openPrsRes.data.find(
+              (pr) =>
+                pr?.head?.ref === checkedOutBranch &&
+                !pr?.head?.repo?.fork &&
+                (!pr?.head?.repo?.full_name ||
+                  String(pr.head.repo.full_name).toLowerCase() === fullSlugLower) &&
+                typeof pr?.base?.ref === 'string' &&
+                pr.base.ref.trim().length > 0
+            )
+            if (matchingOpenPr && typeof matchingOpenPr.base?.ref === 'string') {
+              const candidateBase = validateBranchNameInput(
+                matchingOpenPr.base.ref.trim(),
+                'recovered PR base'
+              )
+              const isStagingOrHotfixCandidate =
+                candidateBase.startsWith('release/') ||
+                candidateBase.startsWith('hotfix/') ||
+                candidateBase.startsWith(`${resolvedHotfixBranch}/`)
+              if (!isStagingOrHotfixCandidate || checkedOutBranch.startsWith('fix/')) {
+                recoveredEggyBase = candidateBase
+                foundBaseFromOpenPr = true
+              }
+            }
+          }
+        } catch {
+          // Best-effort open PR lookup
+        }
+
+        if (derivedWorkTitle) {
+          const issuesRes = await listOpenRepositoryIssues(client, repoPath)
+          if (issuesRes.ok) {
+            const match = issuesRes.items.find(
+              (it) =>
+                typeof it.number === 'number' &&
+                typeof it.title === 'string' &&
+                it.title.trim().toLowerCase() === derivedWorkTitle.toLowerCase()
+            )
+            if (match && typeof match.number === 'number') {
+              linkedIssueNumber = match.number
+              if (typeof match.title === 'string' && match.title.trim()) {
+                matchedIssueTitle = match.title.trim()
+              }
+              if (!foundBaseFromOpenPr && typeof match.body === 'string') {
+                const markerBase = extractEggyTaskBaseMarker(match.body)
+                if (markerBase) {
+                  try {
+                    const validatedMarkerBase = validateBranchNameInput(
+                      markerBase,
+                      'recovered Issue eggy-task-base'
+                    )
+                    const isStagingOrHotfixMarker =
+                      validatedMarkerBase.startsWith('release/') ||
+                      validatedMarkerBase.startsWith('hotfix/') ||
+                      validatedMarkerBase.startsWith(`${resolvedHotfixBranch}/`)
+                    if (!isStagingOrHotfixMarker || checkedOutBranch.startsWith('fix/')) {
+                      recoveredEggyBase = validatedMarkerBase
+                    }
+                  } catch {
+                    // Ignore malformed marker
+                  }
+                }
+              }
             }
           }
         }
@@ -700,7 +764,7 @@ export async function runCloneWorkflow(
 
   if (isWorkBranch) {
     try {
-      exec('git', ['config', `branch.${checkedOutBranch}.eggyBase`, resolvedDevBranch], {
+      exec('git', ['config', `branch.${checkedOutBranch}.eggyBase`, recoveredEggyBase], {
         cwd: localPath,
         env: gitLocalEnv
       })

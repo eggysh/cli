@@ -1,10 +1,10 @@
 # Support
 
-Need help installing or using **eggy-cli**? Use the channels below so your question reaches the right place.
+Need help installing or using **@eggysh/cli**? Use the channels below so your question reaches the right place.
 
 ## Documentation
 
-Before opening a thread, check [README.md](./README.md) for installation, authentication (`gh auth login` or `GH_TOKEN` / `GITHUB_TOKEN`), and `eggy create` options.
+Before opening a thread, check [https://docs.eggy.sh](https://docs.eggy.sh) and [README.md](./README.md) for installation, authentication (`gh auth login` or `GH_TOKEN` / `GITHUB_TOKEN`), and `eggy create` options.
 
 ## Where to Ask
 

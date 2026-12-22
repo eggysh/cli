@@ -51,6 +51,7 @@ Staging, Production & Recovery:
 Cloud & Self-Hosted Provisioning:
   vercel [options]           Link Vercel Serverless project, sync Supabase/Neon + NestJS Devtools/Observe/Mau + 3rd-party APIs, & auto-open URL
   coolify [options]          Provision & harden a self-hosted Coolify v4 VPS over Ed25519 SSH (Tailscale, Resend, R2, & auto-deploy on main release)
+  npm <trust|status|approve> Link 1-time tokenless npmjs.com OIDC Trusted Publishing for hands-free forever releases (zero manual /access setup)
 
 Eggy Studio Workspaces, Graph, Config & Observability:
   spaces [options]           Show 2-level Repository Owner (Personal / Team) -> Repository hierarchy & active repo
@@ -496,6 +497,7 @@ Options:
       --hotfix                 ('eggy task fix' only) Create 'fix/*' branch from <hotfix-branch> instead of <dev-branch>
       --release [vX.Y.Z]       ('eggy task fix' only) Create 'fix/*' branch from active 'release/v*' branch instead of <dev-branch>
       --release-branch <name>  ('eggy task fix' only) Explicit 'release/v<semver>' branch target
+      --cherry-pick <shas>     [NOT RECOMMENDED] ('eggy task fix --release|--hotfix' only) Backport specific non-breaking 'fix' commit SHA(s) via governed 'fix/*' PR
       --carry                  Automatically re-apply stashed local changes onto the newly checked-out branch ('git stash pop')
       --pop-stash              Alias for --carry
   -d, --desc <text|file|@file> Optional Issue description text or path to an external Markdown/text file
@@ -539,7 +541,8 @@ Options:
   -y, --yes                    Auto-confirm calculated SemVer release version (CI/non-interactive parity)
       --domain <fqdn>          Optional custom root domain for Staging/Production URL display
       --hotfix                 Prepare release from <hotfix-branch> -> <main-branch> instead of <dev-branch>
-      --sync-dev               Sync newer <dev-branch> commits into an active staged 'release/v*' branch
+      --resume                 Advance an already-staged frozen 'release/v*' PR through CI/CodeRabbit without pulling newer <dev-branch> commits
+      --sync-dev               [NOT RECOMMENDED] Sync newer non-breaking 'fix' commits from <dev-branch> into active 'release/v*' (breaks release freeze; forbidden on --hotfix; re-runs CI & CodeRabbit)
       --sync-main              Merge <main-branch> server-side into candidate branch when behind <main-branch>
       --allow-failing-source   Allow cutting a release branch even if <dev-branch> HEAD has a failing CI check
       --merge                  Immediately Merge Commit into <main-branch> after checks & review pass
@@ -1031,12 +1034,14 @@ Options:
   --dev-branch <name>    Integration branch to fast-forward & check out (default: dev)
   --carry                Auto-stash and re-apply uncommitted changes (default: true)
   --no-carry             Keep uncommitted changes stashed without re-applying
+  --resolve              Check out active Tier-3 chore/sync-<main>-* branch and linearly cherry-pick remaining dev commits (--empty=drop)
   --dry-run              Preview local branch & uncommitted stash plan without fetching or mutating refs
   --json                 Output structured JSON result
   -h, --help             Show this help message
 
 Examples:
   eggy sync
+  eggy sync --resolve
   eggy sync --no-carry
   eggy sync --dry-run
 `
@@ -1184,6 +1189,43 @@ Examples:
   eggy clone mnrendra/my-app --ssh --skip-install
 `
 
+export const NPM_HELP = `Usage:
+  eggy npm [trust|status|approve] [options]
+
+Description:
+  1-time CLI setup for 100% hands-free forever npmjs.com OIDC Trusted Publishing
+  with Sigstore Provenance (zero manual npmjs.com/package/<pkg>/access browser
+  visits and zero long-lived NPM_TOKEN secrets):
+    • trust (default)  Checks npm >= 11.15.0 & npm login, bootstraps initial
+                       v0.0.1 publish if package returns 404 on registry.npmjs.org,
+                       upgrades any stage-only trust config, and runs
+                       'npm trust github ... --allow-publish --allow-stage-publish -y'.
+                       Safe under Eggy's 0-bypass signed 'main' Ruleset & 40-char
+                       SHA-pinned workflows.
+    • status           Shows live registry version, npm login, Trusted Publisher
+                       permissions, and any pending staged releases.
+    • approve [id]     Approves pending staged releases ('npm stage approve <id>')
+                       when '--staged-only' policy is intentionally enabled.
+
+Options:
+  --package <name>         Override package name (default: package.json "name")
+  --repo <owner/repo>      Override GitHub repository (default: origin remote)
+  --file <workflow.yml>    Override GitHub Actions workflow filename (default: auto-detected release.yml)
+  --environment <name>     Optional GitHub Actions Environment bound to the OIDC trust
+  --registry <url>         npm registry URL (default: https://registry.npmjs.org)
+  --staged-only            Restrict Trusted Publisher to 'npm stage publish' (requires manual 2FA per release)
+  --no-bootstrap           Do not run initial 'npm publish --access public' if package is 404 on npmjs.com
+  --dry-run                Preview trust configuration commands without modifying npmjs.com
+  --json                   Output structured JSON result
+  -h, --help               Show this help message
+
+Examples:
+  eggy npm trust
+  eggy npm trust --dry-run
+  eggy npm status
+  eggy npm approve
+`
+
 export const HELP_HELP = `Usage:
   eggy help [command] [options]
   eggy <command> --help
@@ -1325,6 +1367,13 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
     usage: 'eggy coolify [options]',
     summary: 'Provision & harden a self-hosted Coolify v4 VPS over Ed25519 SSH with Zero-Trust Tailscale, Resend, & R2',
     aliases: ['self-host', 'selfhost', 'vps']
+  },
+  {
+    command: 'npm',
+    category: 'provisioning',
+    usage: 'eggy npm [trust|status|approve] [options]',
+    summary: 'Configure 1-time tokenless npmjs.com OIDC Trusted Publishing for hands-free forever releases',
+    aliases: ['npmjs', 'trust-npm']
   },
   {
     command: 'spaces',
@@ -1564,6 +1613,8 @@ export function renderTopicHelpByCanonicalName(canonical: string): string {
       return COOLIFY_HELP.trimEnd()
     case 'vercel':
       return VERCEL_HELP.trimEnd()
+    case 'npm':
+      return NPM_HELP.trimEnd()
     case 'spaces':
       return SPACES_HELP.trimEnd()
     case 'org':
