@@ -632,9 +632,7 @@ const DEPENDENCY_REVIEW_REF =
 const CODEQL_INIT_REF = 'github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5'
 const CODEQL_ANALYZE_REF =
   'github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5'
-const TOKEN_SETUP_REF =
-  'mnrendra/eggy-token-setup@6398dd3fea1f931eb2cfbdfa073aa44992135f49 # v0.1.0'
-const GITOPS_REF = 'mnrendra/eggy-gitops@2ab9954e11e7c3f341d5043d3dcd012f1b813652 # v0.1.1'
+const GITOPS_REF = 'eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2'
 
 export function buildProductionReadinessMarkdown(options: {
   repoName: string
@@ -655,8 +653,8 @@ export function buildProductionReadinessMarkdown(options: {
    - Execute external subprocesses exclusively via \`execFileSync\` / \`execFile\` with fixed argument arrays (\`shell: false\`) and enforce strict Git remote transport and input validation.
 2. **Hardened Outbound HTTP & Bounded Streams:**
    - Enforce HTTPS on outbound API endpoints (loopback HTTP allowed only in local tests), set \`redirect: "error"\`, apply explicit \`AbortSignal.timeout(...)\` on every \`fetch\`, and bound response body reads before JSON parsing.
-3. **Deterministic Builds & Provenance Publishing:**
-   - Keep builds reproducible under \`pnpm\`, forbid \`package-lock.json\` / \`yarn.lock\`, validate package contents via \`pnpm pack --dry-run\`, and publish only through governed SemVer release workflows with Sigstore build provenance attestation.`
+3. **Deterministic Builds, Cloud-Signed Tags, & Tokenless OIDC Provenance Publishing:**
+   - Keep builds reproducible under \`pnpm\`, forbid \`package-lock.json\` / \`yarn.lock\`, validate package contents via \`pnpm pack --dry-run\`, rely on Eggy's cloud SSH-signed annotated SemVer & floating tags (\`api.eggy.sh\`, zero local user GPG), and publish exclusively through governed SemVer release workflows using 1-time \`eggy npm trust\` tokenless OIDC Trusted Publishing with Sigstore build provenance attestation (zero manual \`npmjs.com/.../access\` setup or static \`NPM_TOKEN\` on public repos).`
     : isGitHubAction
       ? `## 2. Production GitHub Action Security & Reliability Invariants
 
@@ -664,8 +662,8 @@ export function buildProductionReadinessMarkdown(options: {
    - Treat all Pull Request titles, bodies, branch names, and issue comments as untrusted input; never execute untrusted PR code inside privileged workflows or interpolate event payloads directly into shell scripts.
 2. **Least-Privilege OIDC Token Lifecycle & Secret Scrubbing:**
    - Mint short-lived, single-repository GitHub App tokens via OIDC (\`https://api.eggy.sh\`) or minimal \`GITHUB_TOKEN\` scopes, mask tokens in logs, and revoke installation tokens in \`runs.post\`.
-3. **Hardened Outbound HTTP & Fail-Closed GitOps Gates:**
-   - Enforce HTTPS with \`redirect: "error"\` and \`AbortSignal.timeout(...)\` on every GitHub/OIDC API request, bound response bodies, and fail closed on malformed \`.github/eggy.json\` or policy mismatches.`
+3. **Hardened Outbound HTTP, Marketplace Hygiene, & Cloud-Signed Tags:**
+   - Enforce HTTPS with \`redirect: "error"\` and \`AbortSignal.timeout(...)\` on every GitHub/OIDC API request, keep \`action.yml\` Marketplace-clean (no \`&\` or forbidden punctuation), ship cloud SSH-signed annotated SemVer & floating tags (\`vX.Y.Z\`, \`vX.Y\`, \`vX\`, zero local user GPG), and fail closed on malformed \`.github/eggy.json\` or policy mismatches.`
       : `## 2. Production Security, Reliability, & Observability Invariants
 
 1. **Zero Secret Leakage, Fail-Closed CSRF, & OAuth Account-Linking Safety:**
@@ -1218,6 +1216,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
     outputs:
       version: \${{ steps.gitops.outputs.version }}
       tag: \${{ steps.gitops.outputs.tag }}
@@ -1225,6 +1224,8 @@ jobs:
       - id: gitops
         uses: ${GITOPS_REF}
         with:
+          mode: release
+          use-oidc: "true"
           github-token: \${{ github.token }}${branchInputsWithHeader}
 `
 
@@ -1451,7 +1452,7 @@ trim_trailing_whitespace = false
     mode === 'app'
       ? `- **Eggy GitHub App (\`eggysh\`)** — Enforces GitOps governance (Issue → branch provisioning, PR validation via \`validate\` Check Run, \`/release\` merges, signed tags & releases) via webhooks at \`https://api.eggy.sh/webhook\` using [\`.github/eggy.json\`](./.github/eggy.json).
 - \`.github/workflows/ci.yml\` — Repository CI (build, verifiers, & Codecov coverage).`
-      : `- \`.github/workflows/{ci,issue,pr,release}.yml\` — CI and GitOps workflows powered by [\`mnrendra/eggy-gitops\`](https://github.com/mnrendra/eggy-gitops), [\`mnrendra/eggy-token-setup\`](https://github.com/mnrendra/eggy-token-setup), and the [\`eggysh\`](https://github.com/apps/eggysh) GitHub App (\`https://api.eggy.sh\`, configured via [\`.github/eggy.json\`](./.github/eggy.json)).
+      : `- \`.github/workflows/{ci,issue,pr,release}.yml\` — CI and GitOps workflows powered by the unified [\`eggysh/gitops\`](https://github.com/eggysh/gitops) Marketplace Action and the [\`eggysh\`](https://github.com/apps/eggysh) GitHub App (\`https://api.eggy.sh\`, configured via [\`.github/eggy.json\`](./.github/eggy.json)).
 - \`.github/eggy-token-policy.json\` — Least-privilege GitHub App OIDC token policy evaluated from \`${mainBranch}\`.`
 
   const bundledCoc = readBundledAsset('CODE_OF_CONDUCT.md')
@@ -1517,7 +1518,7 @@ ${governanceLines}
 ## Non-Negotiable Rules
 
 1. **Supply-chain, GitHub, & production safety (\`eggy/PRODUCTION_READINESS.md\` & \`eggy/THIRD_PARTY_STACK.md\`).** Never commit secrets (\`.env*\`, \`*.pem\`), never log credentials, never bypass \`.githooks/pre-commit\` with \`--no-verify\`, pin third-party GitHub Actions to full 40-char commit SHAs with \`persist-credentials: false\`, keep CodeQL & Dependency Review active, reuse zero-bloat blueprints in \`eggy/scaffolding/*\`, and pass \`node scripts/verify-production-readiness.mjs\`.
-2. **Strict Eggy GitFlow, Zero Out-of-Band Deployments, & AI Autopilot (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`).** Direct commits and local merges on ${protectedBranches.map((b) => `\`${b}\``).join(', ')} are blocked; follow \`CONTRIBUTING.md\` (\`<type>: <summary>\` or \`<type>(<scope>): <summary>\` for work tasks on linked branches from \`${devBranch}\`, and \`release: v<version>\` for releases into \`${mainBranch}\`). For urgent production fixes, run \`eggy hotfix <slug>\` to branch \`fix/<slug>\` from \`hotfix\` (cut from \`${mainBranch}\`), squash-merge \`fix/<slug> -> hotfix\` via \`eggy push\` (ensuring GitHub-signed commits even when local commits are unsigned), and release \`hotfix -> ${mainBranch}\` (which automatically syncs 100% of \`${mainBranch}\` commit hashes back into \`${devBranch}\`). NEVER deploy uncommitted or unmerged code to \`dev\`, \`stg\`, \`hot\`, or \`prod\` via ad-hoc CLI commands (\`vercel deploy\`, \`vercel --prod\`, \`npm publish\`, \`docker push\`, etc.) before governed PR merge & SemVer release, and NEVER tag, push, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.
+2. **Strict Eggy GitFlow, 1:1 Issue<->Branch Parity, Clean Local Branches, Cloud-Signed Tags, & Zero Out-of-Band Deployments (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`).** Direct commits and local merges on ${protectedBranches.map((b) => `\`${b}\``).join(', ')} are blocked; always branch remotely from a 1:1 matching Issue (\`<type>: <summary>\` <-> \`<type>/<slug>\` from \`${devBranch}\`; multiple commits allowed inside that branch via \`eggy commit\`), keep only standing \`${mainBranch}\` and \`${devBranch}\` branches locally once tasks/releases merge, never ask users for local GPG keys (Eggy signs release & floating tags in the cloud on \`api.eggy.sh\`), and use 1-time \`eggy npm trust\` (never manual browser \`/access\` clicks) for public npm packages. For urgent production fixes, run \`eggy hotfix <slug>\` to branch \`fix/<slug>\` from \`hotfix\` (cut from \`${mainBranch}\`), squash-merge \`fix/<slug> -> hotfix\` via \`eggy push\`, and release \`hotfix -> ${mainBranch}\`. NEVER deploy uncommitted or unmerged code to \`dev\`, \`stg\`, \`hot\`, or \`prod\` via ad-hoc CLI commands (\`vercel deploy\`, \`vercel --prod\`, \`npm publish\`, \`docker push\`, etc.) before governed PR merge & SemVer release, and NEVER tag, push, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.
 3. **Mandatory Per-Prompt Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`).** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) on a governed work branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`; if dirty edits occurred on a protected branch, rescue them first via \`eggy task feat "<short-task-title>" --carry\`) and **100%** of unit tests, security checks, lint, typechecks, and verifiers pass: (a) always sync/pull from the task's actual base branch first — prioritizing remote \`origin/<baseBranch>\` (falling back to local \`<baseBranch>\` only when offline), e.g. \`origin/${devBranch}\` for ordinary development tasks, while release-fix tasks sync from their \`${releaseBranch}\` base${hotfixStem ? ` and hotfix tasks from their \`${hotfixBranch}\` base` : ''}; (b) if any conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) occur, immediately resolve all conflicts semantically preserving both upstream \`origin/<baseBranch>\` changes and the branch's intent (never blindly drop code with \`--ours\`/\`--theirs\`); (c) re-run **non-committing** checks scoped strictly to **only the uncommitted / newly affected files** (incremental lint/security/typecheck and targeted unit tests — do **not** run \`eggy commit --check\` here because it stages and commits once checks pass) so checking stays fast while guaranteeing **100% pass**; and (d) **before ending your reply**, auto-commit locally by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`; following the task's scope when applicable or omitting scope when unscoped/unrelated, without pushing — **1 completed prompt = 1 new local commit**, all squashing cleanly when merged into \`${devBranch}\`).${agentsDesignRule}
 `
 
@@ -2089,10 +2090,10 @@ jobs:
               printf '%s\\n' "$NPM_PUB_OUT"
               if [ "$NPM_PUB_STATUS" -ne 0 ]; then
                 if printf '%s\\n' "$NPM_PUB_OUT" | grep -Eiq 'OIDC permission denied for this action'; then
-                  echo "::warning::npmjs.com Trusted Publisher allows 'npm stage publish' only; staging release via 'npm stage publish'. Approve with 'npm stage approve' or enable 'Allow npm publish' (Direct publishing) in npmjs.com Package Settings."
+                  echo "::warning::npmjs.com Trusted Publisher allows 'npm stage publish' only; staging release via 'npm stage publish'. Approve with 'eggy npm approve' (or run 'eggy npm trust' once locally for hands-free direct OIDC publishing forever)."
                   npm stage publish "$TARBALL_PATH" --access public --tag "$NPM_DIST_TAG"
                 else
-                  echo "::error::npmjs.com publish failed. Link Trusted Publisher for this workflow (Allowed actions: Allow npm publish) or configure NPM_TOKEN."
+                  echo "::error::npmjs.com publish failed. Run 'eggy npm trust' once locally to configure tokenless GitHub Actions OIDC Trusted Publishing (zero manual /access browser setup) or configure NPM_TOKEN."
                   exit "$NPM_PUB_STATUS"
                 fi
               fi
@@ -2217,14 +2218,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - id: token
-        if: contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)
-        uses: ${TOKEN_SETUP_REF}
-        with:
-          broker-url: "https://api.eggy.sh"
       - uses: ${GITOPS_REF}
         with:
-          github-token: \${{ steps.token.outputs.token || github.token }}${branchInputsWithHeader}
+          mode: issue
+          use-oidc: "true"
+          broker-url: "https://api.eggy.sh"
+          github-token: \${{ github.token }}${branchInputsWithHeader}
 `
 
   const prYml = `name: Pull Request
@@ -2271,14 +2270,12 @@ ${validateStepBlock}
       contents: read
       id-token: write
     steps:
-      - id: token
-        uses: ${TOKEN_SETUP_REF}
-        with:
-          broker-url: "https://api.eggy.sh"
       - uses: ${GITOPS_REF}
         with:
           mode: pr-merge
-          github-token: \${{ steps.token.outputs.token }}${branchInputsWithHeader}
+          use-oidc: "true"
+          broker-url: "https://api.eggy.sh"
+          github-token: \${{ github.token }}${branchInputsWithHeader}
 
   close-linked-issue:
     if: github.event_name == 'pull_request_target' && github.event.action == 'closed'
@@ -2324,20 +2321,19 @@ ${ciPresetBlock}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write
       id-token: write
     outputs:
       version: \${{ steps.gitops.outputs.version }}
       tag: \${{ steps.gitops.outputs.tag }}
     steps:
-      - id: token
-        uses: ${TOKEN_SETUP_REF}
-        with:
-          broker-url: "https://api.eggy.sh"
       - id: gitops
         uses: ${GITOPS_REF}
         with:
-          github-token: \${{ steps.token.outputs.token }}${branchInputsWithHeader}
+          mode: release
+          use-oidc: "true"
+          broker-url: "https://api.eggy.sh"
+          github-token: \${{ github.token }}${branchInputsWithHeader}
 `
 
   const claudeAndGeminiImports = [
@@ -2352,8 +2348,8 @@ ${ciPresetBlock}
   ]
   const claudeAndGeminiMd = `${claudeAndGeminiImports.join('\n')}\n`
 
-  const resolvedWorkflowMode: 'app' | 'split-actions' =
-    mode === 'actions' ? 'split-actions' : 'app'
+  const resolvedWorkflowMode: 'app' | 'unified-action' =
+    mode === 'actions' ? 'unified-action' : 'app'
   const blueprintParams = {
     repoName,
     owner,

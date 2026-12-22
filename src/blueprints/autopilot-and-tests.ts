@@ -164,7 +164,7 @@ This \`eggy/\` directory centralizes **100% of the AI instructions, architecture
      - \`eggy push\` — runs \`eggy commit\`, pushes, opens Draft PR, gates CI/Codecov & CodeRabbit, squash-merges into \`${params.devBranch}\`, and prunes merged branches.
      - \`eggy hotfix <slug>\` — cuts a GitHub-signed production hotfix via \`fix/<slug> -> ${params.hotfixBranch ?? 'hotfix'} -> ${params.mainBranch}\`.
      - \`eggy release\` — computes monotonic SemVer, cuts ephemeral \`release/v*\` from \`${params.devBranch}\` to deploy Staging (\`stg\`), and gates CI/Codecov & CodeRabbit.
-     - \`eggy production\` — promotes staged \`release/v*\` (or \`${params.hotfixBranch ?? 'hotfix'}\`) into \`${params.mainBranch}\` via GitHub-Verified Merge Commit, publishes signed tags & GitHub Release notes, deletes the ephemeral branch, and syncs \`${params.mainBranch} -> ${params.devBranch}\`.
+     - \`eggy production\` — promotes staged \`release/v*\` (or \`${params.hotfixBranch ?? 'hotfix'}\`) into \`${params.mainBranch}\` via GitHub-Verified Merge Commit, publishes cloud SSH-signed annotated tags (\`api.eggy.sh\` Ed25519 \`SSHSIG\`, zero local user GPG required) & GitHub Release notes, deletes the ephemeral branch, prunes merged local branches, and syncs \`${params.mainBranch} -> ${params.devBranch}\`.${params.projectType === 'cli' || params.projectType === 'npm-library' ? '\n     - `eggy npm trust` — 1-time CLI setup linking tokenless `npmjs.com` OIDC Trusted Publishing (`--allow-publish --allow-stage-publish`) so every `eggy production` release publishes 100% automatically forever with the green Sigstore Provenance badge (zero manual browser `/access` clicks, zero `NPM_TOKEN`).' : ''}
 2. **Prompt-Only AI Feature Mode (Zero Git/Setup Overhead — \`1 Prompt Completed = 1 Local Commit\`):**
    - Root pointer files (\`AGENTS.md\`, \`CLAUDE.md\`, \`GEMINI.md\`, \`.github/copilot-instructions.md\`) automatically load the specifications in \`eggy/\`.
    - You simply type your feature idea or follow-up prompt — the AI agent reads \`eggy/*\` and handles branch creation, architecture compliance, 3rd-party wiring from \`eggy/scaffolding/*\`, 100% unit/security/lint checks, remote-first base-branch sync & conflict resolution, fast uncommitted re-checking, and **automatic local task-branch commits at the end of every completed prompt that modifies any file (\`1 completed prompt = 1 new local commit\` via \`eggy commit --check\`, or \`npx --yes @eggysh/cli commit --check\` when \`eggy\` is not globally installed)** — only running \`eggy push\` / \`eggy release\` / \`eggy production\` when you explicitly ask to push or release.
@@ -299,19 +299,22 @@ This specification defines the **immutable, zero-exception Eggy GitFlow, Branch 
 1. **Absolute Ban on Manual CLI Deployments Bypassing GitFlow:**
    - **NEVER** deploy uncommitted working-tree edits or unmerged topic branches (\`<type>/<slug>\`) directly to \`dev\`, \`stg\`, \`hot\`, or \`prod\` via ad-hoc CLI commands (\`vercel deploy\`, \`vercel --prod\`, \`vercel alias\`, manual registry publish, or manual server push).
    - Every deployment environment is strictly bound to its governed Eggy GitFlow branch and stage:
-     - **Work / Topic Branches (\`<type>/<slug>\` branched from \`${params.devBranch}\`):** Linked to a GitHub Issue (\`eggy task\`). Merged into \`${params.devBranch}\` (\`<type>: <summary> (#PR)\`) via Squash Merge **only** after CI, Codecov, and CodeRabbit gates pass.
+     - **Work / Topic Branches (\`<type>/<slug>\` branched from \`${params.devBranch}\`):** Always created remotely from an Issue with a **1:1 matching slug** (Issue title \`<type>: <summary>\` <-> branch \`<type>/<slug>\`; individual commits inside that task branch may use distinct Conventional Commit messages via \`eggy commit\`). Squash-merging into \`${params.devBranch}\` (\`<type>: <summary> (#PR)\`) automatically closes the linked Issue, deletes the remote branch, and prunes the local branch so **only standing base branches (\`${params.mainBranch}\` and \`${params.devBranch}\`) remain locally** once tasks/releases finish.
      - **Development (\`${params.devBranch}\` -> ${devTargetLabel}):** Updated **exclusively** by governed Squash Merges from \`<type>/<slug>\` PRs or zero-diff back-sync from \`${params.mainBranch}\`.
      - **Release Staging (\`${releasePattern}\` -> ${stgTargetLabel}):** Cut **exclusively** from \`${params.devBranch}\` (\`eggy release\`), verified on \`stg\`, promoted into \`${params.mainBranch}\`, and automatically deleted upon merge.
-${hotfixStagingRow}     - **Production (\`${params.mainBranch}\` -> ${prodTargetLabel}):** Updated **exclusively** by merging a verified ${productionSources} Pull Request into \`${params.mainBranch}\` (\`release: v<version> (#PR)\`) via GitHub-Verified Merge Commit, followed by signed annotated SemVer tag publication and 3-Tier Zero-Sync-Commit \`${params.mainBranch} -> ${params.devBranch}\` hash alignment.
+${hotfixStagingRow}     - **Production (\`${params.mainBranch}\` -> ${prodTargetLabel}):** Updated **exclusively** by merging a verified ${productionSources} Pull Request into \`${params.mainBranch}\` (\`release: v<version> (#PR)\`) via GitHub-Verified Merge Commit, followed by **100% cloud SSH-signed annotated SemVer & floating tags** (\`api.eggy.sh\` Ed25519 \`SSHSIG\`, green \`Verified\` on both \`/releases\` and \`/tags\` with **zero local user GPG keys**) and 3-Tier Zero-Sync-Commit \`${params.mainBranch} -> ${params.devBranch}\` hash alignment.
 
 ---
 
-## 3. Protected Branch, Hook, & Signature Integrity
+## 3. Protected Branch, Hook, Cloud Signing, & Zero-Manual-Access Automation Integrity
 
 1. **Never Commit Directly on Protected Branches:**
    - Direct local commits and local merges on \`${params.mainBranch}\`, \`${params.devBranch}\`, \`${releaseProtected}\`, and \`hotfix/*\` are strictly forbidden.
 2. **Never Bypass Git Hooks or Branch Protections:**
    - \`--no-verify\`, \`--force\`, \`--force-with-lease\` on shared/protected refs, disabling \`.githooks/*\`, or weakening \`.github/eggy.json\` / GitHub Rulesets to bypass checks are strictly forbidden.
+3. **100% Cloud-Signed Release Tags & Tokenless OIDC Publishing (Zero Local GPG / Zero Manual \`/access\`):**
+   - Never instruct users to generate local GPG keys for release tags (Eggy signs annotated tags in the cloud on \`api.eggy.sh\`).
+   - For public npm packages (\`npm-library\` / \`cli\`), never instruct users to manually toggle checkboxes in \`npmjs.com/package/<pkg>/access\` or paste static \`NPM_TOKEN\` secrets; instruct them to run \`eggy npm trust\` once on Day 0 (hands-free direct OIDC + Sigstore Provenance forever, protected by Eggy's 0-bypass signed \`${params.mainBranch}\` Ruleset and 40-char SHA-pinned workflows; optional \`--staged-only\` + \`eggy npm approve\` for regulated teams).
 `
 }
 
@@ -342,9 +345,9 @@ export function buildEggyAiAutopilotMarkdown(params: EggyDirectoryBlueprintParam
    - Before installing heavy SDKs, check \`eggy/scaffolding/integrations-blueprint.ts\` and \`eggy/THIRD_PARTY_STACK.md\`.
    - Copy or adapt the audited Node 24 implementations for Sentry Envelope v7 + W3C \`traceparent\`, Cloudflare Turnstile, Resend + Svix, PostHog zero-PII telemetry, Polar.sh / Stripe webhooks, Cloudflare R2 AWS SigV4 presigned URLs, Upstash Redis rate limiting, and Better Stack \`/api/health\`.
 3. **Obey Every Specification in \`eggy/*.md\` Without Exception:**
-   - Strict Eggy GitFlow, post-task auto-commit, & zero out-of-band deployments: \`eggy/GITFLOW_STRICT.md\`
+   - Strict Eggy GitFlow, 1:1 Issue<->branch naming, clean standing-only local branches (\`${params.mainBranch}\` & \`${params.devBranch}\`), cloud-signed tags (never ask users for local GPG keys), & zero out-of-band deployments: \`eggy/GITFLOW_STRICT.md\`
    - Security, supply chain, headers, & zero-PII scrubbing: \`eggy/PRODUCTION_READINESS.md\`
-   - 3rd-party Free-Tier architecture: \`eggy/THIRD_PARTY_STACK.md\`${params.hasShadcn ? '\n   - UI Design System (`shadcn/ui` locked preset): `eggy/DESIGN_SYSTEM.md`' : ''}${params.hasNextJs ? '\n   - Next.js App Router, Server Components, URL state, & SEO: `eggy/NEXTJS_BEST_PRACTICES.md`' : ''}${params.hasBackend ? '\n   - NestJS 11, `pnpm`, Prisma/Supabase transactions, & Serverless safety: `eggy/BACKEND_ARCHITECTURE.md`' : ''}
+   - 3rd-party Free-Tier & tokenless OIDC package/Marketplace setup (\`eggy npm trust\` for npm packages — never ask users to open \`npmjs.com/.../access\` manually): \`eggy/THIRD_PARTY_STACK.md\` & \`eggy/FEATURES_SETUP.md\`${params.hasShadcn ? '\n   - UI Design System (`shadcn/ui` locked preset): `eggy/DESIGN_SYSTEM.md`' : ''}${params.hasNextJs ? '\n   - Next.js App Router, Server Components, URL state, & SEO: `eggy/NEXTJS_BEST_PRACTICES.md`' : ''}${params.hasBackend ? '\n   - NestJS 11, `pnpm`, Prisma/Supabase transactions, & Serverless safety: `eggy/BACKEND_ARCHITECTURE.md`' : ''}
 4. **Run Mandatory 100% Verification Gates (Unit Tests, Security, Lint, Typecheck, & Verifiers):**
    \`\`\`sh
 ${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
@@ -385,9 +388,9 @@ export function buildThirdPartyStackMarkdown(params: EggyDirectoryBlueprintParam
     const distributionTarget =
       params.projectType === 'github-action'
         ? isStandaloneWorkflow
-          ? '**GitHub Marketplace Action** (annotated `vX.Y.Z` + floating `vX.Y` / `vX` tags via `.github/workflows/release.yml`)'
-          : '**GitHub Marketplace Action** (annotated `vX.Y.Z` + floating `vX.Y` / `vX` tags via Eggy GitHub App)'
-        : `**npm (\`npmjs.org\`) & GitHub Packages** (Sigstore build provenance via \`actions/attest\` + \`${packageWorkflowPath}\`)`
+          ? '**GitHub Marketplace Action** (cloud SSH-signed annotated `vX.Y.Z` + floating `vX.Y` / `vX` tags via `api.eggy.sh` & `.github/workflows/release.yml`, 0 local GPG)'
+          : '**GitHub Marketplace Action** (cloud SSH-signed annotated `vX.Y.Z` + floating `vX.Y` / `vX` tags via Eggy GitHub App, 0 local GPG)'
+        : `**npm (\`npmjs.org\`) & GitHub Packages** (tokenless OIDC via 1-time \`eggy npm trust\` + Sigstore Provenance via \`actions/attest\` + cloud SSH-signed tags via \`${packageWorkflowPath}\`, 0 local GPG)`
     const distributionWorkflow =
       params.projectType === 'github-action'
         ? isStandaloneWorkflow

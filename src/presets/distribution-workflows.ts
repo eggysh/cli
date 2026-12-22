@@ -426,10 +426,10 @@ jobs:
               printf '%s\\n' "$NPM_PUB_OUT"
               if [ "$NPM_PUB_STATUS" -ne 0 ]; then
                 if printf '%s\\n' "$NPM_PUB_OUT" | grep -Eiq 'OIDC permission denied for this action'; then
-                  echo "::notice::npmjs.com Trusted Publisher allows 'npm stage publish' only; staging @\${DIST_TAG} via 'npm stage publish'. Approve with 'npm stage approve' or enable 'Allow npm publish' (Direct publishing) in npmjs.com Package Settings."
+                  echo "::notice::npmjs.com Trusted Publisher allows 'npm stage publish' only; staging @\${DIST_TAG} via 'npm stage publish'. Approve with 'eggy npm approve' (or run 'eggy npm trust' once for hands-free direct OIDC publishing forever)."
                   npm stage publish "$TARBALL_PATH" --tag "$DIST_TAG" --access ${accessFlag}
                 elif printf '%s\\n' "$NPM_PUB_OUT" | grep -Eiq '^npm (ERR!|error).*(ENEEDAUTH|E401|Unable to authenticate|need auth|requires authentication|Access token expired|trusted publisher|404 Not Found - PUT https://registry\\.npmjs\\.org/)'; then
-                  echo "::notice::Connect NPM_TOKEN in Eggy Integrations (or link OIDC Trusted Publishing on npmjs.com) to publish @\${DIST_TAG} pre-releases to npmjs.com."
+                  echo "::notice::Run 'eggy npm trust' once locally (or connect NPM_TOKEN in Eggy Integrations) to publish @\${DIST_TAG} pre-releases to npmjs.com."
                 else
                   exit "$NPM_PUB_STATUS"
                 fi
@@ -2491,7 +2491,7 @@ ${params.hasGitHubAction ? `| **Action \`action.yml\` Branding** | \`icon: "${cf
 
 Every production release created through Eggy + \`.github/workflows/github-marketplace-release.yml\` guarantees:
 
-1. **\`Verified\` Signed Git Tags**: Exact SemVer tags (\`v1.0.0\`) and floating tags (\`v1\`, \`v1.0\`) are minted as **annotated tag objects via GitHub's Git Database REST API** so GitHub signs them with GitHub's official \`web-flow\` GPG key and displays the green **\`Verified\`** badge.
+1. **\`Verified\` Cloud SSH-Signed Annotated Git Tags (Zero Local User GPG)**: Exact SemVer tags (\`v1.0.0\`) and floating tags (\`v1\`, \`v1.0\`) are signed in the cloud on \`api.eggy.sh\` as annotated Git tag objects (\`Ed25519 SSHSIG\` over Git Smart-HTTP) so GitHub displays the green **\`Verified\`** badge on both \`/releases\` and \`/tags\` with zero local user GPG keys. Keep \`action.yml\` free of punctuation stripped by GitHub Marketplace (such as \`&\`).
 2. **\`Verified\` Signed GitHub Release**: Published on \`Verified\` merge commits on \`main\` with \`SHA256SUMS.txt\`, release archive \`${safeRepo}-v<version>.tar.gz\`, and Sigstore signature bundles attached.
 3. **SLSA v1.0 Build Provenance & Keyless Sigstore Cosign OIDC**:
    \`\`\`sh
@@ -3130,7 +3130,7 @@ jobs:
         run: |
           {
             echo "## GitHub Marketplace Verified Signed Release (\`\${TAG_NAME}\` • \`\${STAGE_NAME}\`)"
-            echo "- **Verified Signed Tag**: \`\${TAG_NAME}\` (GitHub \`web-flow\` signed annotated tag)"
+            echo "- **Verified Signed Tag**: \`\${TAG_NAME}\` (Cloud Ed25519 SSHSIG annotated tag)"
             echo "- **Primary Marketplace Category**: **${primaryLabel}** (\`${cfg.primaryCategory}\`)"
             echo "- **Secondary Marketplace Category**: **${secondaryLabel}** (\`${cfg.secondaryCategory}\`)"
             echo "- **Marketplace Icon Asset**: \`assets/marketplace-icon.*\` (verified)"
