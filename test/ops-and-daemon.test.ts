@@ -16,6 +16,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
+  isLocalBranchSafelyMerged,
+  pruneRemoteGarbageBranches,
+  pruneWorktreesAndReleaseCleanLocks
+} from '../src/branch-hygiene.js'
+import { defaultExecRunner } from '../src/git.js'
+import {
   detectPolyglotEcosystem,
   getScaffoldingPaths,
   listOpenRepositoryIssues,
@@ -976,6 +982,199 @@ test('eggy init scaffolds per-prompt eggy commit AI .md rules and non-destructiv
   }
 })
 
+test('branch-hygiene prunes multi-commit squash-merged branches, unlocks clean secondary worktrees, and supports --clean & remote garbage pruning', async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-branch-hygiene-'))
+  const bareOrigin = join(sandbox, 'origin.git')
+  const repoDir = join(sandbox, 'repo')
+  const wtDir = join(sandbox, 'wt-dev')
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Eggy Test',
+    GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+    GIT_COMMITTER_NAME: 'Eggy Test',
+    GIT_COMMITTER_EMAIL: 'test@eggy.sh',
+    GIT_TERMINAL_PROMPT: '0'
+  }
+  try {
+    execFileSync('git', ['init', '--bare', bareOrigin], { env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['init', '-b', 'main', repoDir], { env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['remote', 'add', 'origin', bareOrigin], { cwd: repoDir, env: gitEnv })
+    writeFileSync(join(repoDir, 'README.md'), '# Demo\n', 'utf8')
+    execFileSync('git', ['add', 'README.md'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'chore: init commit'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['checkout', '-b', 'dev'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+
+    // 1. Multi-commit branch with intermediate `origin/dev` merge -> squash-merged into `origin/dev`!
+    execFileSync('git', ['checkout', '-b', 'feat/multi-squash'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    writeFileSync(join(repoDir, 'a.txt'), 'alpha\n', 'utf8')
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'feat: add alpha'], { cwd: repoDir, env: gitEnv })
+    writeFileSync(join(repoDir, 'b.txt'), 'beta\n', 'utf8')
+    execFileSync('git', ['add', 'b.txt'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'feat: add beta'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['push', '-u', 'origin', 'feat/multi-squash'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+
+    // Simulate upstream `dev` advancing + merging into `feat/multi-squash` + squash-merging `feat/multi-squash` onto `dev`
+    execFileSync('git', ['checkout', 'dev'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    writeFileSync(join(repoDir, 'upstream.txt'), 'from dev\n', 'utf8')
+    execFileSync('git', ['add', 'upstream.txt'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'chore: upstream dev'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['push', 'origin', 'dev'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+
+    execFileSync('git', ['checkout', 'feat/multi-squash'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['merge', '--no-edit', 'origin/dev'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+
+    execFileSync('git', ['checkout', 'dev'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['merge', '--squash', 'feat/multi-squash'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'feat: multi squash (#10)'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['push', 'origin', 'dev'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    // Delete remote branch (like GitHub auto-delete after squash merge)
+    execFileSync('git', ['branch', '-D', 'feat/multi-squash'], { cwd: bareOrigin, env: gitEnv, stdio: 'ignore' })
+
+    // 2. Never-pushed empty local garbage branch + never-pushed unmerged WIP branch
+    execFileSync('git', ['branch', 'chore/empty-untracked', 'dev'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['checkout', '-b', 'feat/local-wip', 'dev'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    writeFileSync(join(repoDir, 'wip.txt'), 'keep me\n', 'utf8')
+    execFileSync('git', ['add', 'wip.txt'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'feat: local wip'], { cwd: repoDir, env: gitEnv })
+
+    // Verify 3-way merge-tree recognizes `feat/multi-squash` as safely merged, and `feat/local-wip` as NOT merged
+    assert.equal(
+      isLocalBranchSafelyMerged({
+        repoRoot: repoDir,
+        branch: 'feat/multi-squash',
+        comparisonBases: ['origin/dev'],
+        exec: defaultExecRunner,
+        env: gitEnv
+      }),
+      true
+    )
+    assert.equal(
+      isLocalBranchSafelyMerged({
+        repoRoot: repoDir,
+        branch: 'feat/local-wip',
+        comparisonBases: ['origin/dev'],
+        exec: defaultExecRunner,
+        env: gitEnv
+      }),
+      false
+    )
+
+    // 3. Create a clean secondary worktree locking `dev` and run `eggy sync --clean --no-prune-remote --json` from `main`
+    execFileSync('git', ['checkout', 'main'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['worktree', 'add', wtDir, 'dev'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+
+    const syncOut: string[] = []
+    const syncErr: string[] = []
+    const syncCode = await runCli(['sync', '--clean', '--no-prune-remote', '--json'], {
+      cwd: repoDir,
+      env: gitEnv,
+      stdout: (l) => syncOut.push(l),
+      stderr: (l) => syncErr.push(l)
+    })
+    assert.equal(syncCode, 0, syncErr.join('\n'))
+    const syncRes = JSON.parse(syncOut.join('\n')) as {
+      deletedLocalBranches: string[]
+      preservedLocalBranches: Array<{ branch: string }>
+    }
+    assert.ok(syncRes.deletedLocalBranches.includes('feat/multi-squash'))
+    assert.ok(syncRes.deletedLocalBranches.includes('chore/empty-untracked'))
+    assert.equal(syncRes.deletedLocalBranches.includes('feat/local-wip'), false)
+
+    // Confirm secondary worktree was detached cleanly so `dev` is unlocked
+    const wtHead = execFileSync('git', ['-C', wtDir, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+      env: gitEnv,
+      encoding: 'utf8'
+    }).trim()
+    assert.equal(wtHead, 'HEAD')
+
+    // 4. Test `pruneRemoteGarbageBranches`: deletes merged/orphan/released remote branches, protects standing/open PR/open Issue
+    execFileSync('git', ['tag', 'v0.1.0', 'main'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['push', 'origin', 'dev:refs/heads/chore/orphan-empty'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', 'origin', 'main:refs/heads/release/v0.1.0'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', 'origin', 'dev:refs/heads/release/v0.2.0'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', 'origin', 'dev:refs/heads/feat/open-issue-task'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', 'origin', 'dev:refs/heads/fix/enforce-strict-release-and-hotfix-fix-only-sop'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', 'origin', 'dev:refs/heads/feat/dark-mode-toggle'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', 'origin', 'dev:refs/heads/chore/dependabot'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['fetch', 'origin', '--prune'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+
+    const devSha = execFileSync('git', ['rev-parse', 'origin/dev'], { cwd: repoDir, env: gitEnv, encoding: 'utf8' }).trim()
+    const mainSha = execFileSync('git', ['rev-parse', 'origin/main'], { cwd: repoDir, env: gitEnv, encoding: 'utf8' }).trim()
+    const deletedRemoteUrls: string[] = []
+    const mockClient = {
+      request: async <T = unknown>(path: string, opts?: { method?: string }) => {
+        if (path.includes('/pulls?state=open')) {
+          return {
+            ok: true,
+            status: 200,
+            data: [{ head: { ref: 'release/v0.2.0' } }] as unknown as T,
+            errorMessage: ''
+          }
+        }
+        if (path.includes('/issues?state=open')) {
+          return {
+            ok: true,
+            status: 200,
+            data: [
+              { number: 5, title: 'feat: open issue task' },
+              { number: 6, title: 'fix: enforce strict release and hotfix fix-only sop' },
+              { number: 7, title: 'feat(ui): dark-mode toggle' }
+            ] as unknown as T,
+            errorMessage: ''
+          }
+        }
+        if (path.includes('/pulls?state=closed')) {
+          return { ok: true, status: 200, data: [] as unknown as T, errorMessage: '' }
+        }
+        if (path.includes('/git/ref/heads/')) {
+          const sha = path.endsWith('/release/v0.1.0') ? mainSha : devSha
+          return { ok: true, status: 200, data: { object: { sha } } as unknown as T, errorMessage: '' }
+        }
+        if (opts?.method === 'DELETE' && path.includes('/git/refs/heads/')) {
+          deletedRemoteUrls.push(path)
+          return { ok: true, status: 204, data: null as unknown as T, errorMessage: '' }
+        }
+        return { ok: true, status: 200, data: null as unknown as T, errorMessage: '' }
+      }
+    } as unknown as Parameters<typeof pruneRemoteGarbageBranches>[0]['client']
+
+    const remotePruneRes = await pruneRemoteGarbageBranches({
+      client: mockClient,
+      repoPath: '/repos/eggysh/demo',
+      repoRoot: repoDir,
+      mainBranch: 'main',
+      devBranch: 'dev',
+      hotfixBranch: 'hotfix',
+      dependabotPoolBranch: 'chore/dependabot',
+      activeLocalBranch: 'main',
+      exec: defaultExecRunner,
+      env: gitEnv
+    })
+    assert.deepEqual(
+      [...remotePruneRes.deletedRemoteBranches].sort(),
+      ['chore/orphan-empty', 'release/v0.1.0']
+    )
+    assert.equal(deletedRemoteUrls.length, 2)
+
+    // Verify helper is exported & safe with empty targetBranches
+    assert.deepEqual(
+      pruneWorktreesAndReleaseCleanLocks({
+        repoRoot: repoDir,
+        targetBranches: [],
+        exec: defaultExecRunner,
+        env: gitEnv
+      }),
+      []
+    )
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
 test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 0-diff, seed guard, parent-anchored drift, atomic updateRefs CAS, CWE-459 ruleset restore, /sync-dev pending) & eggy sync --resolve + commit', async () => {
   const {
     encodeTier3SyncMetaComment,
@@ -1454,7 +1653,7 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
 
     // 5a. First `eggy sync --resolve` stops on conflict.txt
     await assert.rejects(
-      () => runSyncWorkflow({ cwd: repoDir, resolve: true, env: gitEnv }),
+      () => runSyncWorkflow({ cwd: repoDir, resolve: true, pruneRemote: false, env: gitEnv }),
       /Line-level conflict while replaying commit/
     )
     // Resolve semantically (`prod and dev`) and conclude with `eggy commit`
@@ -1464,7 +1663,7 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
 
     // 5b. Re-running `eggy sync --resolve` skips already-resolved conflict.txt commit (despite different patch!) and hits zero.txt conflict
     await assert.rejects(
-      () => runSyncWorkflow({ cwd: repoDir, resolve: true, env: gitEnv }),
+      () => runSyncWorkflow({ cwd: repoDir, resolve: true, pruneRemote: false, env: gitEnv }),
       /zero\.txt/
     )
     // Resolve zero.txt identically to production (`prod-version\n`) -> 0 staged delta -> `eggy commit` handles empty cherry-pick cleanly!
@@ -1479,7 +1678,7 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
     )
 
     // 5c. Third `eggy sync --resolve` finishes cleanly with remaining feature.txt commit (and 1-parent linearity preserved!)
-    const syncDone = await runSyncWorkflow({ cwd: repoDir, resolve: true, env: gitEnv })
+    const syncDone = await runSyncWorkflow({ cwd: repoDir, resolve: true, pruneRemote: false, env: gitEnv })
     assert.equal(syncDone.currentBranch, 'chore/sync-main-v0-2-0')
     assert.equal(syncDone.replayedCommits?.length, 1)
     const parentsRaw = defaultExecRunner('git', ['show', '-s', '--format=%P', 'HEAD'], {

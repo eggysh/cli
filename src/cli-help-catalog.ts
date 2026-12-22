@@ -87,6 +87,9 @@ Global Options:
   -C, --cwd <dir>            Run as if started in <dir> (like 'git -C <dir>')
   -h, --help                 Show help
   -v, --version              Show CLI version
+
+Documentation:
+  https://docs.eggy.sh (Guides, CLI Reference, GitOps Action, & 4-Stage Distribution)
 `
 
 export const CREATE_HELP = `Usage:
@@ -1025,24 +1028,30 @@ export const SYNC_HELP = `Usage:
 
 Description:
   Synchronize your local clone safely with remote governance branches:
-    1. Fetches & prunes remote-tracking refs and tags across origin.
-    2. Fast-forwards local main and dev branches cleanly.
-    3. Prunes already-merged local work branches while preserving active work.
+    1. Fetches & prunes remote-tracking refs and tags across origin (pruning stale worktrees).
+    2. Fast-forwards local main and dev branches cleanly (unlocking clean secondary worktrees).
+    3. Prunes already-merged & squash-merged local branches (plus stale remote merged/orphan
+       branches with 0 open PRs/Issues) while strictly preserving active unmerged work.
     4. Carries uncommitted working-tree changes safely by default (disable via --no-carry).
 
 Options:
   --dev-branch <name>    Integration branch to fast-forward & check out (default: dev)
   --carry                Auto-stash and re-apply uncommitted changes (default: true)
   --no-carry             Keep uncommitted changes stashed without re-applying
+  --clean                Also prune never-pushed local branches with 0 unmerged changes
   --resolve              Check out active Tier-3 chore/sync-<main>-* branch and linearly cherry-pick remaining dev commits (--empty=drop)
+  --prune-remote         Prune stale merged/orphan remote branches on origin (default: true when online)
+  --no-prune-remote      Skip remote garbage-branch pruning on origin
   --dry-run              Preview local branch & uncommitted stash plan without fetching or mutating refs
   --json                 Output structured JSON result
   -h, --help             Show this help message
 
 Examples:
   eggy sync
+  eggy sync --clean
   eggy sync --resolve
   eggy sync --no-carry
+  eggy sync --no-prune-remote
   eggy sync --dry-run
 `
 
