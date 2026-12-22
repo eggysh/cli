@@ -43,11 +43,15 @@ function sendJson(
   body: unknown,
   headers: Record<string, string> = {}
 ): void {
-  const payload = body === null ? '' : JSON.stringify(body)
+  if (body === null) {
+    res.writeHead(status, headers)
+    res.end()
+    return
+  }
+  const payload = JSON.stringify(body).replace(/</g, '\\u003c')
   res.writeHead(status, {
-    ...(body === null
-      ? {}
-      : { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' }),
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
     ...headers
   })
   res.end(payload)
