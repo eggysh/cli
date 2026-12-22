@@ -86,6 +86,9 @@ Global Options:
   -C, --cwd <dir>            Run as if started in <dir> (like 'git -C <dir>')
   -h, --help                 Show help
   -v, --version              Show CLI version
+
+Documentation:
+  https://docs.eggy.sh (Guides, CLI Reference, GitOps Action, & 4-Stage Distribution)
 `
 
 export const CREATE_HELP = `Usage:

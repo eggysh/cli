@@ -2151,3 +2151,33 @@ test('github-app scaffolding emits 5-stage GitHub App manifests (1 Public + 4 Pr
     rmSync(tempDir, { recursive: true, force: true })
   }
 })
+
+test('stage-aware Eggy docs URL helpers and 3-pane Docs UI design system spec', async () => {
+  const {
+    EGGY_DOCS_DOMAINS,
+    resolveEggyDocsStage,
+    resolveEggyDocsOrigin,
+    buildEggyDocsUrl,
+    buildDesignSystemMarkdown,
+    createDefaultShadcnConfiguration
+  } = await import('../src/index.js')
+
+  assert.deepEqual(EGGY_DOCS_DOMAINS, {
+    production: 'docs.eggy.sh',
+    staging: 'docs-stg.eggy.sh',
+    hotfix: 'docs-hot.eggy.sh',
+    development: 'docs-dev.eggy.sh'
+  })
+  assert.equal(resolveEggyDocsStage('https://api-stg.eggy.sh'), 'STG')
+  assert.equal(resolveEggyDocsStage('hotfix/v0.1.2'), 'HOT')
+  assert.equal(resolveEggyDocsStage('dev.eggy.sh'), 'DEV')
+  assert.equal(resolveEggyDocsOrigin(undefined, { EGGY_API_URL: 'https://api-dev.eggy.sh' }), 'https://docs-dev.eggy.sh')
+  assert.equal(resolveEggyDocsOrigin(undefined, { EGGY_API_URL: 'https://api-stg.eggy.sh' }), 'https://docs-stg.eggy.sh')
+  assert.equal(resolveEggyDocsOrigin(undefined, { EGGY_API_URL: 'https://api-hot.eggy.sh' }), 'https://docs-hot.eggy.sh')
+  assert.equal(resolveEggyDocsOrigin(undefined, {}), 'https://docs.eggy.sh')
+  assert.equal(buildEggyDocsUrl('/cli/deps#promote', 'STG'), 'https://docs-stg.eggy.sh/cli/deps#promote')
+
+  const designMd = buildDesignSystemMarkdown(createDefaultShadcnConfiguration())
+  assert.match(designMd, /3-Pane Documentation Surface Architecture/)
+  assert.match(designMd, /Right Nav \(Sub-Navigation & Smooth Scroll Up \/ Down\)/)
+})
