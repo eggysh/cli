@@ -157,8 +157,14 @@ export function isNpmTrustSupportedVersion(rawVersion: string): boolean {
   return major > 11 || (major === 11 && minor >= 15)
 }
 
+function stripTrailingSlashes(raw: string): string {
+  let out = raw
+  while (out.endsWith('/')) out = out.slice(0, -1)
+  return out
+}
+
 export function normalizeNpmRegistryUrl(raw?: string): string {
-  const value = (raw || DEFAULT_NPM_REGISTRY).trim().replace(/\/+$/, '')
+  const value = stripTrailingSlashes((raw || DEFAULT_NPM_REGISTRY).trim())
   let parsed: URL
   try {
     parsed = new URL(value)
@@ -168,7 +174,7 @@ export function normalizeNpmRegistryUrl(raw?: string): string {
   if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname))) {
     throw new CliError(`npm registry URL must use HTTPS (got '${value}').`)
   }
-  return parsed.origin + parsed.pathname.replace(/\/+$/, '')
+  return parsed.origin + stripTrailingSlashes(parsed.pathname)
 }
 
 export function validateWorkflowFilename(raw: string): string {
