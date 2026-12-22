@@ -43,9 +43,15 @@ function sendJson(
   body: unknown,
   headers: Record<string, string> = {}
 ): void {
-  const payload = body === null ? '' : JSON.stringify(body)
+  if (body === null) {
+    res.writeHead(status, headers)
+    res.end()
+    return
+  }
+  const payload = JSON.stringify(body).replace(/</g, '\\u003c')
   res.writeHead(status, {
-    ...(body === null ? {} : { 'Content-Type': 'application/json' }),
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
     ...headers
   })
   res.end(payload)
@@ -788,7 +794,7 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
       return sendJson(res, 200, { merged: true, sha: mergedSha })
     }
 
-    return sendJson(res, 404, { message: `Unhandled ${method} ${url}` })
+    return sendJson(res, 404, { message: 'Not Found' })
   })
 
   await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()))
@@ -1589,5 +1595,637 @@ test('TODO 5 hardening: resolveTaskDescription blocks secret/BiDi/system-path ex
     assert.equal(dryJson.baseBranch, 'dev')
   } finally {
     rmSync(sb, { recursive: true, force: true })
+  }
+})
+
+test('Strict SOP Enforcement: single-string headers, --dev-branch staging ban, release/hotfix context routing onto dev + local pruning, eggy-task-base marker, and idempotent create-or-checkout', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'eggy-task-strict-sop-'))
+  const bareRemote = join(root, 'remote.git')
+  const seedWork = join(root, 'seed')
+  const localRepo = join(root, 'local')
+
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Rendra',
+    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_COMMITTER_NAME: 'Rendra',
+    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh',
+    GIT_CONFIG_NOSYSTEM: '1'
+  }
+
+  const realGitExec: ExecRunner = (cmd, args, opts) =>
+    execFileSync(cmd, args, {
+      cwd: opts?.cwd,
+      env: { ...gitEnv, ...opts?.env },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+
+  const createdIssues: Array<{
+    number: number
+    node_id: string
+    title: string
+    body: string
+    assignees: string[]
+  }> = []
+  let simulateWebhookRaceToDev = false
+
+  const server = createServer(async (req, res) => {
+    const url = req.url || '/'
+    const method = (req.method || 'GET').toUpperCase()
+    const body =
+      method === 'POST' || method === 'PATCH' || method === 'PUT' ? await readJsonBody(req) : null
+
+    if (url === '/rate_limit') return sendJson(res, 200, {})
+    if (url === '/user') {
+      return sendJson(
+        res,
+        200,
+        { id: 1001, node_id: 'U_1001', login: 'mnrendra', name: 'Rendra', type: 'User' },
+        { 'x-oauth-scopes': 'repo, read:org, workflow' }
+      )
+    }
+
+    if (url === '/graphql' && method === 'POST') {
+      const gql = body as {
+        query?: string
+        variables?: {
+          input?: { repositoryId?: string; issueId: string; oid: string; name: string }
+        }
+      }
+      const q = gql?.query || ''
+      if (q.includes('viewer')) {
+        return sendJson(res, 200, { data: { viewer: { login: 'mnrendra' } } })
+      }
+      if (q.includes('repository(owner:')) {
+        return sendJson(res, 200, { data: { repository: { id: 'R_901' } } })
+      }
+      if (q.includes('createLinkedBranch') && gql.variables?.input) {
+        if (simulateWebhookRaceToDev) {
+          // Simulate GitHub App webhook having already raced and created the branch from `dev`
+          const devShaNow = execFileSync('git', ['rev-parse', 'refs/heads/dev'], {
+            cwd: bareRemote,
+            env: gitEnv,
+            encoding: 'utf8'
+          }).trim()
+          execFileSync(
+            'git',
+            ['update-ref', `refs/heads/${gql.variables.input.name}`, devShaNow],
+            { cwd: bareRemote, env: gitEnv }
+          )
+          return sendJson(res, 200, {
+            data: {
+              createLinkedBranch: {
+                linkedBranch: { ref: { name: gql.variables.input.name } }
+              }
+            }
+          })
+        }
+        execFileSync(
+          'git',
+          ['update-ref', `refs/heads/${gql.variables.input.name}`, gql.variables.input.oid],
+          { cwd: bareRemote, env: gitEnv }
+        )
+        return sendJson(res, 200, {
+          data: {
+            createLinkedBranch: {
+              linkedBranch: { ref: { name: gql.variables.input.name } }
+            }
+          }
+        })
+      }
+      return sendJson(res, 200, { data: {} })
+    }
+
+    const matchingRefMatch = url.match(
+      /^\/repos\/mnrendra\/sop-demo\/git\/matching-refs\/heads\/(.+)$/
+    )
+    if (matchingRefMatch && method === 'GET') {
+      const prefix = decodeURIComponent(matchingRefMatch[1]!)
+      const refsOut = execFileSync(
+        'git',
+        ['for-each-ref', '--format=%(refname)|%(objectname)', `refs/heads/${prefix}*`],
+        { cwd: bareRemote, env: gitEnv, encoding: 'utf8' }
+      )
+      const items = refsOut
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const [ref = '', sha = ''] = line.split('|')
+          return { ref, object: { sha } }
+        })
+      return sendJson(res, 200, items)
+    }
+
+    const refGetMatch = url.match(/^\/repos\/mnrendra\/sop-demo\/git\/ref\/heads\/(.+)$/)
+    if (refGetMatch && method === 'GET') {
+      const branch = decodeURIComponent(refGetMatch[1]!)
+      try {
+        const sha = execFileSync('git', ['rev-parse', `refs/heads/${branch}`], {
+          cwd: bareRemote,
+          env: gitEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim()
+        return sendJson(res, 200, { ref: `refs/heads/${branch}`, object: { sha } })
+      } catch {
+        return sendJson(res, 404, { message: 'Not Found' })
+      }
+    }
+
+    const refPatchMatch = url.match(/^\/repos\/mnrendra\/sop-demo\/git\/refs\/heads\/(.+)$/)
+    if (refPatchMatch && method === 'PATCH') {
+      const branch = decodeURIComponent(refPatchMatch[1]!)
+      const payload = body as { sha: string }
+      execFileSync('git', ['update-ref', `refs/heads/${branch}`, payload.sha], {
+        cwd: bareRemote,
+        env: gitEnv
+      })
+      return sendJson(res, 200, { ref: `refs/heads/${branch}`, object: { sha: payload.sha } })
+    }
+
+    const cmpMatch = url.match(/^\/repos\/mnrendra\/sop-demo\/compare\/(.+?)\.\.\.(.+)$/)
+    if (cmpMatch && method === 'GET') {
+      const baseB = decodeURIComponent(cmpMatch[1]!)
+      const headB = decodeURIComponent(cmpMatch[2]!)
+      const ahead = Number(
+        execFileSync('git', ['rev-list', '--count', `refs/heads/${baseB}..refs/heads/${headB}`], {
+          cwd: bareRemote,
+          env: gitEnv,
+          encoding: 'utf8'
+        }).trim()
+      )
+      const behind = Number(
+        execFileSync('git', ['rev-list', '--count', `refs/heads/${headB}..refs/heads/${baseB}`], {
+          cwd: bareRemote,
+          env: gitEnv,
+          encoding: 'utf8'
+        }).trim()
+      )
+      return sendJson(res, 200, { ahead_by: ahead, behind_by: behind })
+    }
+
+    if (url === '/repos/mnrendra/sop-demo/issues' && method === 'POST') {
+      const payload = body as { title: string; body: string }
+      const num = createdIssues.length + 1
+      const issue = {
+        number: num,
+        node_id: `I_SOP_${num}`,
+        title: payload.title,
+        body: payload.body,
+        assignees: [] as string[]
+      }
+      createdIssues.push(issue)
+      return sendJson(res, 201, {
+        ...issue,
+        html_url: `https://github.com/mnrendra/sop-demo/issues/${num}`
+      })
+    }
+
+    const issuePatchMatch = url.match(/^\/repos\/mnrendra\/sop-demo\/issues\/(\d+)$/)
+    if (issuePatchMatch && method === 'PATCH') {
+      const num = Number(issuePatchMatch[1])
+      const payload = body as { body?: string; title?: string }
+      const found = createdIssues.find((it) => it.number === num)
+      if (found) {
+        if (typeof payload.body === 'string') found.body = payload.body
+        if (typeof payload.title === 'string') found.title = payload.title
+      }
+      return sendJson(res, 200, found ?? { number: num })
+    }
+
+    if (url.startsWith('/repos/mnrendra/sop-demo/issues?state=open') && method === 'GET') {
+      return sendJson(
+        res,
+        200,
+        createdIssues.map((it) => ({
+          ...it,
+          state: 'open',
+          html_url: `https://github.com/mnrendra/sop-demo/issues/${it.number}`
+        }))
+      )
+    }
+
+    const assignMatch = url.match(/^\/repos\/mnrendra\/sop-demo\/issues\/(\d+)\/assignees$/)
+    if (assignMatch && method === 'POST') {
+      const num = Number(assignMatch[1])
+      const assignees = ((body as { assignees?: string[] })?.assignees ?? []).slice()
+      const issue = createdIssues.find((it) => it.number === num)
+      if (issue) issue.assignees = assignees
+      return sendJson(res, 201, { number: num, assignees: assignees.map((login) => ({ login })) })
+    }
+
+    if (url.startsWith('/repos/mnrendra/sop-demo/pulls?state=open') && method === 'GET') {
+      return sendJson(res, 200, [])
+    }
+
+    return sendJson(res, 404, { message: 'Not Found' })
+  })
+
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()))
+  const addr = server.address() as { port: number }
+  const apiOrigin = `http://127.0.0.1:${addr.port}`
+
+  try {
+    execFileSync('git', ['init', '--bare', '--initial-branch=main', bareRemote], {
+      env: gitEnv,
+      stdio: 'ignore'
+    })
+    execFileSync('git', ['clone', bareRemote, seedWork], { env: gitEnv, stdio: 'ignore' })
+    mkdirSync(join(seedWork, '.github'), { recursive: true })
+    writeFileSync(
+      join(seedWork, '.github/eggy.json'),
+      JSON.stringify(
+        {
+          mainBranch: 'main',
+          devBranch: 'dev',
+          releaseBranch: 'release/v*',
+          hotfixBranch: 'hotfix/v*'
+        },
+        null,
+        2
+      ),
+      'utf8'
+    )
+    writeFileSync(join(seedWork, 'README.md'), '# SOP Demo\n', 'utf8')
+    execFileSync('git', ['add', '-A'], { cwd: seedWork, env: gitEnv })
+    execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'chore: init commit'], {
+      cwd: seedWork,
+      env: gitEnv
+    })
+    execFileSync('git', ['push', 'origin', 'main'], { cwd: seedWork, env: gitEnv, stdio: 'ignore' })
+    const mainSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: seedWork,
+      env: gitEnv,
+      encoding: 'utf8'
+    }).trim()
+
+    execFileSync('git', ['checkout', '-b', 'dev'], { cwd: seedWork, env: gitEnv, stdio: 'ignore' })
+    writeFileSync(join(seedWork, 'DEV_ONLY.md'), 'unreleased dev work\n', 'utf8')
+    execFileSync('git', ['add', '-A'], { cwd: seedWork, env: gitEnv })
+    execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'feat: initial dev work'], {
+      cwd: seedWork,
+      env: gitEnv
+    })
+    execFileSync('git', ['push', 'origin', 'dev'], { cwd: seedWork, env: gitEnv, stdio: 'ignore' })
+    const devSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: seedWork,
+      env: gitEnv,
+      encoding: 'utf8'
+    }).trim()
+
+    // Cut `release/v0.2.0` from `mainSha` (so `release/v0.2.0` is distinct from `devSha`!) and `hotfix/v0.2.1` from `mainSha`
+    execFileSync('git', ['update-ref', 'refs/heads/release/v0.2.0', mainSha], {
+      cwd: bareRemote,
+      env: gitEnv
+    })
+    execFileSync('git', ['update-ref', 'refs/heads/hotfix/v0.2.1', mainSha], {
+      cwd: bareRemote,
+      env: gitEnv
+    })
+
+    execFileSync('git', ['clone', bareRemote, localRepo], { env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Rendra'], { cwd: localRepo, env: gitEnv })
+    execFileSync('git', ['config', 'user.email', 'mnrendra@eggy.sh'], { cwd: localRepo, env: gitEnv })
+    execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: localRepo, env: gitEnv })
+    execFileSync('git', ['checkout', '-b', 'dev', '--track', 'origin/dev'], {
+      cwd: localRepo,
+      env: gitEnv,
+      stdio: 'ignore'
+    })
+
+    const taskEnv: NodeJS.ProcessEnv = {
+      ...gitEnv,
+      GITHUB_API_URL: apiOrigin,
+      GITHUB_GRAPHQL_URL: `${apiOrigin}/graphql`,
+      GITHUB_STATUS_URL: ''
+    }
+
+    // 1. `--dev-branch` targeting `release/v0.2.0`, `hotfix/v0.2.1`, `main`, or `chore/dependabot` MUST be rejected!
+    for (const forbiddenDev of ['release/v0.2.0', 'hotfix/v0.2.1', 'main', 'chore/dependabot']) {
+      const badDevErr: string[] = []
+      const badDevCode = await runCli(
+        ['task', 'feat', 'sneak onto staging', '--dev-branch', forbiddenDev, '--repo', 'mnrendra/sop-demo'],
+        {
+          cwd: localRepo,
+          env: taskEnv,
+          exec: realGitExec,
+          readGhCliToken: () => TOKEN,
+          stdout: () => {},
+          stderr: (l) => badDevErr.push(l)
+        }
+      )
+      assert.equal(badDevCode, 1, `Expected --dev-branch '${forbiddenDev}' to be rejected`)
+      assert.match(badDevErr.join('\n'), /Invalid --dev-branch/)
+    }
+
+    // 2. Single-string Conventional Commit header (`eggy task "feat(ui): build billing page"`) WHILE checked out on `release/v0.2.0`:
+    //    - Routes to `dev` (`devSha`, NOT `release/v0.2.0`!),
+    //    - Creates 1:1 Issue `feat(ui): build billing page`,
+    //    - Checks out `feat/ui/build-billing-page` from `origin/dev`,
+    //    - Prunes local `release/v0.2.0`!
+    execFileSync('git', ['checkout', '-b', 'release/v0.2.0', '--track', 'origin/release/v0.2.0'], {
+      cwd: localRepo,
+      env: gitEnv,
+      stdio: 'ignore'
+    })
+    const featFromRelOut: string[] = []
+    const featFromRelErr: string[] = []
+    const featFromRelCode = await runCli(
+      ['task', 'feat(ui): build billing page', '--repo', 'mnrendra/sop-demo', '--json'],
+      {
+        cwd: localRepo,
+        env: taskEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: (l) => featFromRelOut.push(l),
+        stderr: (l) => featFromRelErr.push(l)
+      }
+    )
+    assert.equal(featFromRelCode, 0, featFromRelErr.join('\n'))
+    const featFromRelRes = JSON.parse(featFromRelOut.join('\n')) as {
+      baseBranch: string
+      baseSource: string
+      branchName: string
+      issueTitle: string
+      devSha: string
+      deletedLocalBranches: string[]
+    }
+    assert.equal(featFromRelRes.baseSource, 'dev')
+    assert.equal(featFromRelRes.baseBranch, 'dev')
+    assert.equal(featFromRelRes.branchName, 'feat/ui/build-billing-page')
+    assert.equal(featFromRelRes.issueTitle, 'feat(ui): build billing page')
+    assert.equal(featFromRelRes.devSha, devSha)
+    assert.equal(existsSync(join(localRepo, 'DEV_ONLY.md')), true)
+    assert.ok(
+      featFromRelRes.deletedLocalBranches.includes('release/v0.2.0'),
+      'Local release/v0.2.0 must be pruned after switching to feat/ui/build-billing-page'
+    )
+
+    // 3. `eggy task "feat!: redesign auth"` WHILE checked out on `hotfix/v0.2.1` -> routes to `dev` and prunes local `hotfix/v0.2.1`!
+    execFileSync('git', ['checkout', '-b', 'hotfix/v0.2.1', '--track', 'origin/hotfix/v0.2.1'], {
+      cwd: localRepo,
+      env: gitEnv,
+      stdio: 'ignore'
+    })
+    const breakingFromHfOut: string[] = []
+    const breakingFromHfCode = await runCli(
+      ['task', 'feat!: redesign auth', '--repo', 'mnrendra/sop-demo', '--json'],
+      {
+        cwd: localRepo,
+        env: taskEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: (l) => breakingFromHfOut.push(l),
+        stderr: () => {}
+      }
+    )
+    assert.equal(breakingFromHfCode, 0)
+    const breakingFromHfRes = JSON.parse(breakingFromHfOut.join('\n')) as {
+      baseBranch: string
+      branchName: string
+      issueTitle: string
+      breaking: boolean
+      deletedLocalBranches: string[]
+    }
+    assert.equal(breakingFromHfRes.baseBranch, 'dev')
+    assert.equal(breakingFromHfRes.breaking, true)
+    assert.equal(breakingFromHfRes.branchName, 'feat-breaking/redesign-auth')
+    assert.equal(breakingFromHfRes.issueTitle, 'feat!: redesign auth')
+    assert.ok(
+      breakingFromHfRes.deletedLocalBranches.includes('hotfix/v0.2.1'),
+      'Local hotfix/v0.2.1 must be pruned after switching to feat-breaking/redesign-auth'
+    )
+
+    // 4. 2-arg redundant matching prefix (`eggy task feat "feat: add audit export"`) + Idempotent re-run when `feat/add-audit-export` ALREADY exists remotely!
+    const twoArgOut1: string[] = []
+    assert.equal(
+      await runCli(
+        ['task', 'feat', 'feat: add audit export', '--repo', 'mnrendra/sop-demo', '--json'],
+        {
+          cwd: localRepo,
+          env: taskEnv,
+          exec: realGitExec,
+          readGhCliToken: () => TOKEN,
+          stdout: (l) => twoArgOut1.push(l),
+          stderr: () => {}
+        }
+      ),
+      0
+    )
+    const twoArgRes1 = JSON.parse(twoArgOut1.join('\n')) as {
+      branchName: string
+      issueTitle: string
+      issue: { number: number }
+    }
+    assert.equal(twoArgRes1.branchName, 'feat/add-audit-export')
+    assert.equal(twoArgRes1.issueTitle, 'feat: add audit export')
+
+    // Switch back to `dev`, then run `eggy task "feat: add audit export"` AGAIN -> idempotently reuses Issue and checks out `feat/add-audit-export` without crashing!
+    execFileSync('git', ['checkout', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+    const idempOut: string[] = []
+    const idempErr: string[] = []
+    assert.equal(
+      await runCli(['task', 'feat: add audit export', '--repo', 'mnrendra/sop-demo', '--json'], {
+        cwd: localRepo,
+        env: taskEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: (l) => idempOut.push(l),
+        stderr: (l) => idempErr.push(l)
+      }),
+      0,
+      idempErr.join('\n')
+    )
+    const idempRes = JSON.parse(idempOut.join('\n')) as {
+      branchName: string
+      branchReused?: boolean
+      issueReused: boolean
+      issue: { number: number }
+    }
+    assert.equal(idempRes.branchName, 'feat/add-audit-export')
+    assert.equal(idempRes.branchReused, true)
+    assert.equal(idempRes.issueReused, true)
+    assert.equal(idempRes.issue.number, twoArgRes1.issue.number)
+
+    // 5. `eggy task fix "..." --release` embeds `<!-- eggy-task-base: release/v0.2.0 -->` in Issue body AND recovers if a 200ms webhook raced and branched from `dev`!
+    simulateWebhookRaceToDev = true
+    const relFixOut: string[] = []
+    const relFixErr: string[] = []
+    assert.equal(
+      await runCli(
+        [
+          'task',
+          'fix',
+          'patch uat safari crash',
+          '--release',
+          '--desc',
+          'Guard Safari NullPointer',
+          '--repo',
+          'mnrendra/sop-demo',
+          '--json'
+        ],
+        {
+          cwd: localRepo,
+          env: taskEnv,
+          exec: realGitExec,
+          readGhCliToken: () => TOKEN,
+          stdout: (l) => relFixOut.push(l),
+          stderr: (l) => relFixErr.push(l)
+        }
+      ),
+      0,
+      relFixErr.join('\n')
+    )
+    simulateWebhookRaceToDev = false
+    const relFixRes = JSON.parse(relFixOut.join('\n')) as {
+      baseBranch: string
+      branchName: string
+      issue: { number: number }
+    }
+    assert.equal(relFixRes.baseBranch, 'release/v0.2.0')
+    const relFixIssue = createdIssues.find((it) => it.number === relFixRes.issue.number)!
+    assert.equal(
+      relFixIssue.body,
+      '<!-- eggy-task-base: release/v0.2.0 -->\nGuard Safari NullPointer'
+    )
+    const checkedOutHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: localRepo,
+      env: gitEnv,
+      encoding: 'utf8'
+    }).trim()
+    assert.equal(
+      checkedOutHeadSha,
+      mainSha,
+      'Must align raced remote fix/* branch from devSha back to release/v0.2.0 SHA (mainSha)'
+    )
+    assert.equal(
+      execFileSync('git', ['config', '--get', 'branch.fix/patch-uat-safari-crash.eggyBase'], {
+        cwd: localRepo,
+        env: gitEnv,
+        encoding: 'utf8'
+      }).trim(),
+      'release/v0.2.0'
+    )
+
+    // 6. Context-aware `fix`: standing directly on `release/v0.2.0` and running `eggy task "fix: fix uat button"` WITHOUT `--release` auto-targets `release/v0.2.0` and prunes local `release/v0.2.0`!
+    execFileSync('git', ['checkout', '-b', 'release/v0.2.0', '--track', 'origin/release/v0.2.0'], {
+      cwd: localRepo,
+      env: gitEnv,
+      stdio: 'ignore'
+    })
+    const autoRelFixOut: string[] = []
+    assert.equal(
+      await runCli(['task', 'fix: fix uat button', '--repo', 'mnrendra/sop-demo', '--json'], {
+        cwd: localRepo,
+        env: taskEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: (l) => autoRelFixOut.push(l),
+        stderr: () => {}
+      }),
+      0
+    )
+    const autoRelFixRes = JSON.parse(autoRelFixOut.join('\n')) as {
+      baseBranch: string
+      baseSource: string
+      deletedLocalBranches: string[]
+      issue: { number: number }
+    }
+    assert.equal(autoRelFixRes.baseSource, 'release')
+    assert.equal(autoRelFixRes.baseBranch, 'release/v0.2.0')
+    assert.ok(autoRelFixRes.deletedLocalBranches.includes('release/v0.2.0'))
+    const autoRelIssue = createdIssues.find((it) => it.number === autoRelFixRes.issue.number)!
+    assert.match(autoRelIssue.body, /^<!-- eggy-task-base: release\/v0\.2\.0 -->\n/)
+
+    // 7. `--cherry-pick` escape hatch: rejects dev target, rejects `feat:` commits, and cleanly backports a non-breaking `fix:` commit onto `release/v0.2.0`!
+    execFileSync('git', ['checkout', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+    writeFileSync(join(localRepo, 'patch-only.txt'), 'patched\n', 'utf8')
+    execFileSync('git', ['add', 'patch-only.txt'], { cwd: localRepo, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'fix: isolated release patch'], { cwd: localRepo, env: gitEnv })
+    const fixOnlySha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: localRepo,
+      env: gitEnv,
+      encoding: 'utf8'
+    }).trim()
+    execFileSync('git', ['push', 'origin', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+
+    const devCpErr: string[] = []
+    assert.equal(
+      await runCli(
+        ['task', 'fix', 'bad dev cherry pick', '--cherry-pick', fixOnlySha, '--repo', 'mnrendra/sop-demo'],
+        {
+          cwd: localRepo,
+          env: taskEnv,
+          exec: realGitExec,
+          readGhCliToken: () => TOKEN,
+          stdout: () => {},
+          stderr: (l) => devCpErr.push(l)
+        }
+      ),
+      1
+    )
+    assert.match(devCpErr.join('\n'), /--cherry-pick.*strictly restricted/i)
+
+    const featCpErr: string[] = []
+    assert.equal(
+      await runCli(
+        ['task', 'fix', 'sneak feat cherry pick', '--release', '--cherry-pick', devSha, '--repo', 'mnrendra/sop-demo'],
+        {
+          cwd: localRepo,
+          env: taskEnv,
+          exec: realGitExec,
+          readGhCliToken: () => TOKEN,
+          stdout: () => {},
+          stderr: (l) => featCpErr.push(l)
+        }
+      ),
+      1
+    )
+    assert.match(featCpErr.join('\n'), /Refusing '--cherry-pick' of commit.*strictly accepts non-breaking 'fix' commits only/i)
+
+    const validCpOut: string[] = []
+    const validCpErr: string[] = []
+    assert.equal(
+      await runCli(
+        [
+          'task',
+          'fix',
+          'backport isolated patch',
+          '--release',
+          '--cherry-pick',
+          fixOnlySha,
+          '--repo',
+          'mnrendra/sop-demo',
+          '--json'
+        ],
+        {
+          cwd: localRepo,
+          env: taskEnv,
+          exec: realGitExec,
+          readGhCliToken: () => TOKEN,
+          stdout: (l) => validCpOut.push(l),
+          stderr: (l) => validCpErr.push(l)
+        }
+      ),
+      0,
+      validCpErr.join('\n')
+    )
+    const validCpRes = JSON.parse(validCpOut.join('\n')) as {
+      baseBranch: string
+      branchName: string
+      cherryPickedCommits?: string[]
+      warnings: string[]
+    }
+    assert.equal(validCpRes.baseBranch, 'release/v0.2.0')
+    assert.equal(validCpRes.branchName, 'fix/backport-isolated-patch')
+    assert.deepEqual(validCpRes.cherryPickedCommits, [fixOnlySha])
+    assert.ok(validCpRes.warnings.some((w) => w.includes('NOT RECOMMENDED')))
+    assert.equal(existsSync(join(localRepo, 'patch-only.txt')), true)
+    assert.equal(existsSync(join(localRepo, 'DEV_ONLY.md')), false, 'Cherry-pick must NOT bring unreleased dev features')
+  } finally {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    rmSync(root, { recursive: true, force: true })
   }
 })

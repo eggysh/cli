@@ -158,8 +158,170 @@ const TROJAN_SOURCE_BIDI_RE = /[\u202A-\u202E\u2066-\u2069]/
 export interface RepoEggyTaskConfig {
   mainBranch: string
   devBranch: string
+  releaseBranch: string
   hotfixBranch: string | null
+  dependabotPoolBranch: string
   allowedTypes: string[]
+}
+
+const TASK_TYPE_ALIASES: Record<string, string> = {
+  feature: 'feat',
+  features: 'feat',
+  bugfix: 'fix',
+  bug: 'fix',
+  sec: 'security',
+  doc: 'docs',
+  documentation: 'docs',
+  tests: 'test',
+  testing: 'test',
+  maintenance: 'chore',
+  deps: 'chore',
+  dep: 'chore'
+}
+
+export interface ParsedTaskHeaderShorthand {
+  taskType: string
+  scope?: string
+  breaking: boolean
+  taskTitle: string
+}
+
+function findLinearCommentMarkerSpan(
+  body: string,
+  markerName: string
+): { start: number; end: number; value: string } | null {
+  const needle = markerName.toLowerCase()
+  let pos = 0
+  while (pos < body.length) {
+    const start = body.indexOf('<!--', pos)
+    if (start === -1) return null
+    const end = body.indexOf('-->', start + 4)
+    if (end === -1) return null
+    const inner = body.slice(start + 4, end).trim()
+    const colonIdx = inner.indexOf(':')
+    if (colonIdx > 0 && inner.slice(0, colonIdx).trim().toLowerCase() === needle) {
+      const value = inner.slice(colonIdx + 1).trim()
+      if (value && !/\s|>/.test(value)) {
+        return { start, end: end + 3, value }
+      }
+    }
+    pos = end + 3
+  }
+  return null
+}
+
+export function embedEggyTaskBaseMarker(
+  body: string,
+  targetBaseBranch: string,
+  devBranch: string
+): string {
+  if (!targetBaseBranch || targetBaseBranch === devBranch) {
+    return body
+  }
+  const marker = `<!-- eggy-task-base: ${targetBaseBranch} -->`
+  const existing = findLinearCommentMarkerSpan(body, 'eggy-task-base')
+  if (existing) {
+    return `${body.slice(0, existing.start)}${marker}${body.slice(existing.end)}`
+  }
+  return `${marker}\n${body}`
+}
+
+export function extractEggyTaskBaseMarker(body: string | null | undefined): string | null {
+  if (!body) return null
+  return findLinearCommentMarkerSpan(body, 'eggy-task-base')?.value ?? null
+}
+
+function escapeRegExpLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function parseTaskHeaderShorthand(
+  rawHeader: string,
+  allowedTypes: readonly string[] = DEFAULT_TASK_TYPES
+): ParsedTaskHeaderShorthand | null {
+  const clean = String(rawHeader ?? '').trim()
+  if (!clean || clean.length > 512 || CONTROL_CHARS_RE.test(clean)) return null
+  const colonIdx = clean.indexOf(':')
+  if (colonIdx <= 0) return null
+  const prefixPart = clean.slice(0, colonIdx)
+  const summaryPart = clean.slice(colonIdx + 1).trim()
+  if (!summaryPart) return null
+
+  const isBreaking = prefixPart.endsWith('!')
+  const withoutBang = isBreaking ? prefixPart.slice(0, -1) : prefixPart
+  let rawTypeToken = withoutBang
+  let scopePart: string | undefined
+  const openParen = withoutBang.indexOf('(')
+  if (openParen !== -1) {
+    if (!withoutBang.endsWith(')') || openParen === 0) return null
+    rawTypeToken = withoutBang.slice(0, openParen)
+    const innerScope = withoutBang.slice(openParen + 1, -1)
+    if (!innerScope || innerScope.includes(')') || innerScope.includes('\n') || innerScope.includes('\r')) {
+      return null
+    }
+    scopePart = innerScope.trim()
+  }
+  if (!/^[A-Za-z][A-Za-z0-9-]{0,31}$/.test(rawTypeToken)) return null
+  const rawTypeLower = rawTypeToken.toLowerCase()
+  const mappedType =
+    allowedTypes.includes(rawTypeLower)
+      ? rawTypeLower
+      : TASK_TYPE_ALIASES[rawTypeLower] && allowedTypes.includes(TASK_TYPE_ALIASES[rawTypeLower]!)
+        ? TASK_TYPE_ALIASES[rawTypeLower]!
+        : ''
+  if (!mappedType || RESERVED_CLI_COMMANDS.has(mappedType)) return null
+  return {
+    taskType: mappedType,
+    ...(scopePart !== undefined ? { scope: scopePart } : {}),
+    breaking: isBreaking,
+    taskTitle: summaryPart
+  }
+}
+
+export function stripRedundantTaskTitlePrefix(options: {
+  taskType: string
+  taskTitle: string
+  scope?: string
+  breaking?: boolean
+  allowedTypes?: readonly string[]
+}): { taskTitle: string; scope?: string; breaking: boolean } {
+  const allowedTypes =
+    options.allowedTypes && options.allowedTypes.length > 0
+      ? options.allowedTypes
+      : [...DEFAULT_TASK_TYPES]
+  const rawTypeLower = String(options.taskType ?? '').trim().toLowerCase()
+  const canonicalType =
+    allowedTypes.includes(rawTypeLower)
+      ? rawTypeLower
+      : TASK_TYPE_ALIASES[rawTypeLower] && allowedTypes.includes(TASK_TYPE_ALIASES[rawTypeLower]!)
+        ? TASK_TYPE_ALIASES[rawTypeLower]!
+        : rawTypeLower
+  const parsed = parseTaskHeaderShorthand(options.taskTitle, allowedTypes)
+  if (!parsed || parsed.taskType !== canonicalType) {
+    return {
+      taskTitle: options.taskTitle,
+      scope: options.scope,
+      breaking: Boolean(options.breaking)
+    }
+  }
+  let mergedScope = options.scope
+  if (parsed.scope !== undefined) {
+    if (
+      options.scope !== undefined &&
+      options.scope.trim() &&
+      options.scope.trim().toLowerCase() !== parsed.scope.toLowerCase()
+    ) {
+      throw new CliError(
+        `Conflicting --scope '${options.scope.trim()}' and title prefix scope '(${parsed.scope})' in '${options.taskTitle}'.`
+      )
+    }
+    mergedScope = options.scope !== undefined && options.scope.trim() ? options.scope : parsed.scope
+  }
+  return {
+    taskTitle: parsed.taskTitle,
+    scope: mergedScope,
+    breaking: Boolean(options.breaking || parsed.breaking)
+  }
 }
 
 export interface ValidatedTaskSpec {
@@ -184,6 +346,9 @@ export interface TaskWorkflowOptions {
   breaking?: boolean
   hotfix?: boolean
   release?: boolean | string
+  releaseBranch?: string
+  /** [NOT RECOMMENDED] Backport specific non-breaking `fix` commit SHA(s) onto a governed `fix/* -> release/v*|hotfix/v*` branch. */
+  cherryPick?: string | string[]
   carryChanges?: boolean
   dryRun?: boolean
   description?: string
@@ -213,6 +378,8 @@ export interface TaskWorkflowResult {
   devBranch: string
   devSha: string
   branchName: string
+  branchReused?: boolean
+  cherryPickedCommits?: string[]
   previousBranch: string | null
   stashed: boolean
   stashCarried: boolean
@@ -286,11 +453,10 @@ export function loadRepoEggyTaskConfig(
     typeof rawObj.mainBranch === 'string' && rawObj.mainBranch.trim()
       ? validateBranchNameInput(rawObj.mainBranch, 'mainBranch')
       : 'main'
-  const devBranch = explicitDevBranch
-    ? validateBranchNameInput(explicitDevBranch, 'dev-branch')
-    : typeof rawObj.devBranch === 'string' && rawObj.devBranch.trim()
-      ? validateBranchNameInput(rawObj.devBranch, 'devBranch')
-      : 'dev'
+  const releaseBranch =
+    typeof rawObj.releaseBranch === 'string' && rawObj.releaseBranch.trim()
+      ? extractVersionedBranchStemInput(rawObj.releaseBranch, 'releaseBranch') || 'release'
+      : 'release'
   const hotfixBranch =
     rawObj.hotfixBranch === null ||
     (typeof rawObj.hotfixBranch === 'string' &&
@@ -299,11 +465,43 @@ export function loadRepoEggyTaskConfig(
       : typeof rawObj.hotfixBranch === 'string' && rawObj.hotfixBranch.trim()
         ? extractVersionedBranchStemInput(rawObj.hotfixBranch, 'hotfixBranch')
         : 'hotfix'
+  const dependabotPoolBranch =
+    typeof rawObj.dependabotPoolBranch === 'string' && rawObj.dependabotPoolBranch.trim()
+      ? validateBranchNameInput(rawObj.dependabotPoolBranch, 'dependabotPoolBranch')
+      : 'chore/dependabot'
+  const devBranch = explicitDevBranch
+    ? validateBranchNameInput(explicitDevBranch, 'dev-branch')
+    : typeof rawObj.devBranch === 'string' && rawObj.devBranch.trim()
+      ? validateBranchNameInput(rawObj.devBranch, 'devBranch')
+      : 'dev'
+
+  const hotfixStemForCheck = hotfixBranch || 'hotfix'
+  const isForbiddenDevTarget =
+    devBranch === mainBranch ||
+    devBranch === 'main' ||
+    devBranch === 'master' ||
+    devBranch === 'release' ||
+    devBranch === releaseBranch ||
+    devBranch.startsWith('release/') ||
+    devBranch.startsWith(`${releaseBranch}/`) ||
+    devBranch === 'hotfix' ||
+    devBranch === hotfixStemForCheck ||
+    devBranch.startsWith('hotfix/') ||
+    devBranch.startsWith(`${hotfixStemForCheck}/`) ||
+    devBranch === 'chore/dependabot' ||
+    devBranch === dependabotPoolBranch
+  if (isForbiddenDevTarget) {
+    throw new CliError(
+      `Invalid --dev-branch '${devBranch}': development integration branch cannot target production ('${mainBranch}'/'main'/'master'), ephemeral release/hotfix staging branches ('${releaseBranch}/*', '${hotfixStemForCheck}/*'), or dependency pool branch ('${dependabotPoolBranch}').`
+    )
+  }
 
   return {
     mainBranch,
     devBranch,
+    releaseBranch,
     hotfixBranch,
+    dependabotPoolBranch,
     allowedTypes: parseRepoAllowedTypes(rawObj.allowedTypes)
   }
 }
@@ -323,7 +521,9 @@ export function resolveCandidateTaskConfig(cwd?: string): RepoEggyTaskConfig {
   return {
     mainBranch: 'main',
     devBranch: 'dev',
+    releaseBranch: 'release',
     hotfixBranch: 'hotfix',
+    dependabotPoolBranch: 'chore/dependabot',
     allowedTypes: [...DEFAULT_TASK_TYPES]
   }
 }
@@ -786,11 +986,17 @@ export async function runTaskWorkflow(
   }
 
   const repoCfg = loadRepoEggyTaskConfig(repoRoot, options.devBranch)
-  if (options.hotfix && options.release) {
+  const releaseStem = repoCfg.releaseBranch || 'release'
+  const hotfixStem = repoCfg.hotfixBranch || 'hotfix'
+  const explicitReleaseInput =
+    typeof options.releaseBranch === 'string' && options.releaseBranch.trim()
+      ? options.releaseBranch.trim()
+      : options.release
+  if (options.hotfix && explicitReleaseInput) {
     throw new CliError('Cannot specify both --hotfix and --release on the same task.')
   }
 
-  const taskSpec = validateTaskTitleAndScope({
+  const strippedInput = stripRedundantTaskTitlePrefix({
     taskType: options.taskType,
     taskTitle: options.taskTitle,
     scope: options.scope,
@@ -798,7 +1004,15 @@ export async function runTaskWorkflow(
     allowedTypes: repoCfg.allowedTypes
   })
 
-  if (options.hotfix || options.release) {
+  const taskSpec = validateTaskTitleAndScope({
+    taskType: options.taskType,
+    taskTitle: strippedInput.taskTitle,
+    scope: strippedInput.scope,
+    breaking: strippedInput.breaking,
+    allowedTypes: repoCfg.allowedTypes
+  })
+
+  if (options.hotfix || explicitReleaseInput) {
     const targetKindLabel = options.hotfix ? 'hotfix' : 'release'
     if (taskSpec.taskType !== 'fix') {
       throw new CliError(
@@ -811,6 +1025,131 @@ export async function runTaskWorkflow(
       )
     }
   }
+
+  let previousBranch: string | null = null
+  try {
+    previousBranch =
+      exec('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      }).trim() || null
+  } catch {
+    previousBranch = null
+  }
+
+  let previousBranchEggyBase = ''
+  if (previousBranch) {
+    try {
+      previousBranchEggyBase = exec(
+        'git',
+        ['config', '--get', `branch.${previousBranch}.eggyBase`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      ).trim()
+    } catch {
+      previousBranchEggyBase = ''
+    }
+  }
+
+  const semverTagReSource =
+    'v(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-(alpha|beta|rc)\\.(0|[1-9]\\d*))?'
+  const releaseBranchRe = new RegExp(
+    `^(?:release|${escapeRegExpLiteral(releaseStem)})/${semverTagReSource}$`
+  )
+  const hotfixBranchRe = new RegExp(
+    `^(?:hotfix|${escapeRegExpLiteral(hotfixStem)})/${semverTagReSource}$`
+  )
+  const isStagingOrHotfixFamilyBranch = (name: string): boolean => {
+    if (!name) return false
+    return (
+      name === 'release' ||
+      name.startsWith('release/') ||
+      name === releaseStem ||
+      name.startsWith(`${releaseStem}/`) ||
+      name === 'hotfix' ||
+      name.startsWith('hotfix/') ||
+      name === hotfixStem ||
+      name.startsWith(`${hotfixStem}/`)
+    )
+  }
+
+  let effectiveHotfix = Boolean(options.hotfix)
+  let effectiveRelease: boolean | string | undefined = explicitReleaseInput
+  let autoContextHotfixBranch: string | null = null
+  let autoContextReleaseBranch: string | null = null
+
+  if (taskSpec.taskType !== 'fix' || taskSpec.breaking) {
+    if (
+      (previousBranch && isStagingOrHotfixFamilyBranch(previousBranch)) ||
+      (previousBranchEggyBase && isStagingOrHotfixFamilyBranch(previousBranchEggyBase))
+    ) {
+      const activeCtxLabel =
+        previousBranchEggyBase && isStagingOrHotfixFamilyBranch(previousBranchEggyBase)
+          ? `'${previousBranch}' (targeting '${previousBranchEggyBase}')`
+          : `'${previousBranch}'`
+      log(
+        `Active context ${activeCtxLabel} strictly accepts non-breaking 'fix/*' tasks only; routing '${taskSpec.branchName}' onto '${repoCfg.devBranch}'.`
+      )
+    }
+  } else if (!options.devBranch && !effectiveHotfix && !effectiveRelease && previousBranch) {
+    if (releaseBranchRe.test(previousBranch)) {
+      autoContextReleaseBranch = previousBranch
+      effectiveRelease = previousBranch
+      log(
+        `Detected active release branch '${previousBranch}' at HEAD; auto-routing '${taskSpec.branchName}' onto '${previousBranch}' (pass '--dev-branch ${repoCfg.devBranch}' to target '${repoCfg.devBranch}' instead).`
+      )
+    } else if (repoCfg.hotfixBranch && hotfixBranchRe.test(previousBranch)) {
+      autoContextHotfixBranch = previousBranch
+      effectiveHotfix = true
+      log(
+        `Detected active hotfix branch '${previousBranch}' at HEAD; auto-routing '${taskSpec.branchName}' onto '${previousBranch}' (pass '--dev-branch ${repoCfg.devBranch}' to target '${repoCfg.devBranch}' instead).`
+      )
+    }
+  }
+
+  const normalizeReleaseBranchCandidate = (rawRelInput: string): string => {
+    const rawRel = rawRelInput.trim()
+    if (rawRel.startsWith('release/') || rawRel.startsWith(`${releaseStem}/`)) {
+      return rawRel
+    }
+    if (rawRel.startsWith('v')) {
+      return `${releaseStem}/${rawRel}`
+    }
+    return `${releaseStem}/v${rawRel}`
+  }
+
+  const cherryPickShas: string[] = (() => {
+    if (!options.cherryPick) return []
+    const rawItems = Array.isArray(options.cherryPick)
+      ? options.cherryPick
+      : [options.cherryPick]
+    const out: string[] = []
+    for (const item of rawItems) {
+      for (const token of String(item ?? '')
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)) {
+        if (!/^[0-9a-f]{7,64}$/i.test(token)) {
+          throw new CliError(
+            `Invalid '--cherry-pick' commit SHA '${token}'. Expected 7-64 hexadecimal characters.`
+          )
+        }
+        if (!out.includes(token)) out.push(token)
+      }
+    }
+    return out
+  })()
+
+  if (cherryPickShas.length > 0) {
+    if (taskSpec.taskType !== 'fix' || taskSpec.breaking || (!effectiveHotfix && !effectiveRelease)) {
+      throw new CliError(
+        "'--cherry-pick' is a [NOT RECOMMENDED] escape hatch strictly restricted to non-breaking 'eggy task fix ... --release' or 'eggy task fix ... --hotfix'."
+      )
+    }
+    const cherryWarn = `NOT RECOMMENDED: '--cherry-pick' backports commit(s) (${cherryPickShas.join(', ')}) across frozen release/hotfix boundaries. Verify no hidden dependencies on unreleased '${repoCfg.devBranch}' features exist, run full tests, and merge via 'eggy push'.`
+    warnings.push(cherryWarn)
+    log(`Warning: ${cherryWarn}`)
+  }
+
   const resolvedDesc = resolveTaskDescription({
     description: options.description,
     descriptionFile: options.descriptionFile,
@@ -850,26 +1189,22 @@ export async function runTaskWorkflow(
   const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
 
   if (options.dryRun) {
-    if (options.hotfix && !repoCfg.hotfixBranch) {
+    if (effectiveHotfix && !repoCfg.hotfixBranch) {
       throw new CliError(
         "Hotfix branch is disabled ('hotfixBranch: null' in .github/eggy.json). Configure 'hotfixBranch' before using '--hotfix'."
       )
     }
-    const dryBaseSource: 'dev' | 'hotfix' | 'release' = options.hotfix
+    const dryBaseSource: 'dev' | 'hotfix' | 'release' = effectiveHotfix
       ? 'hotfix'
-      : options.release
+      : effectiveRelease
         ? 'release'
         : 'dev'
-    const dryBaseBranch = options.hotfix
-      ? `${repoCfg.hotfixBranch!}/v*`
-      : options.release
-        ? typeof options.release === 'string' && options.release.trim()
-          ? options.release.trim().startsWith('release/')
-            ? options.release.trim()
-            : options.release.trim().startsWith('v')
-              ? `release/${options.release.trim()}`
-              : `release/v${options.release.trim()}`
-          : 'release/v*'
+    const dryBaseBranch = effectiveHotfix
+      ? autoContextHotfixBranch ?? `${repoCfg.hotfixBranch!}/v*`
+      : effectiveRelease
+        ? typeof effectiveRelease === 'string' && effectiveRelease.trim()
+          ? normalizeReleaseBranchCandidate(effectiveRelease)
+          : `${releaseStem}/v*`
         : repoCfg.devBranch
     return {
       dryRun: true,
@@ -885,7 +1220,7 @@ export async function runTaskWorkflow(
       devBranch: repoCfg.devBranch,
       devSha: '0000000',
       branchName: taskSpec.branchName,
-      previousBranch: null,
+      previousBranch,
       stashed: false,
       stashCarried: false,
       stashMessage: null,
@@ -933,82 +1268,105 @@ export async function runTaskWorkflow(
   let baseSource: 'dev' | 'hotfix' | 'release' = 'dev'
   let targetBaseBranch = repoCfg.devBranch
 
-  if (options.hotfix) {
+  if (effectiveHotfix) {
     if (!repoCfg.hotfixBranch) {
       throw new CliError(
         "Hotfix branch is disabled ('hotfixBranch: null' in .github/eggy.json). Configure 'hotfixBranch' before using '--hotfix'."
       )
     }
     baseSource = 'hotfix'
-    const mainSha = await client.getBranchSha!(owner, repo, repoCfg.mainBranch)
-    const resolvedHotfixTarget = await resolveRemoteHotfixBranchTarget({
-      client,
-      owner,
-      repo,
-      mainBranch: repoCfg.mainBranch,
-      mainSha,
-      hotfixConfigValue: repoCfg.hotfixBranch,
-      repoRoot,
-      exec,
-      localGitEnv: gitLocalEnv
-    })
-    targetBaseBranch = resolvedHotfixTarget.branchName
-    for (const staleRef of resolvedHotfixTarget.staleBranchesToPrune) {
-      if (staleRef !== targetBaseBranch) {
-        await client
-          .request(`${repoPath}/git/refs/heads/${encodeRefPath(staleRef)}`, { method: 'DELETE' })
-          .catch(() => undefined)
+    if (autoContextHotfixBranch) {
+      const ctxHotfixRef = await client.request<{ object?: { sha?: unknown } }>(
+        `${repoPath}/git/ref/heads/${encodeRefPath(autoContextHotfixBranch)}`
+      )
+      if (ctxHotfixRef.ok && typeof ctxHotfixRef.data?.object?.sha === 'string') {
+        targetBaseBranch = autoContextHotfixBranch
+      } else {
+        autoContextHotfixBranch = null
       }
     }
-    const hotfixRefRes = await client.request<{ object?: { sha?: unknown } }>(
-      `${repoPath}/git/ref/heads/${encodeRefPath(targetBaseBranch)}`
-    )
-    if (hotfixRefRes.status === 404) {
-      log(
-        `Creating remote '${targetBaseBranch}' branch from '${repoCfg.mainBranch}' (${mainSha.slice(0, 7)})...`
-      )
-      await client.createRemoteBranch!(owner, repo, targetBaseBranch, mainSha)
-    } else if (hotfixRefRes.ok && typeof hotfixRefRes.data?.object?.sha === 'string') {
-      const existingHotfixSha = hotfixRefRes.data.object.sha
-      if (existingHotfixSha !== mainSha) {
-        const cmpMain = await client.request<{ behind_by?: unknown; ahead_by?: unknown }>(
-          `${repoPath}/compare/${encodeURIComponent(targetBaseBranch)}...${encodeURIComponent(repoCfg.mainBranch)}`
-        )
-        const hotfixAheadOfMain = Number(cmpMain.data?.behind_by ?? -1)
-        const mainAheadOfHotfix = Number(cmpMain.data?.ahead_by ?? 0)
-        if (cmpMain.ok && hotfixAheadOfMain === 0 && mainAheadOfHotfix > 0) {
-          log(
-            `Fast-forwarding remote '${targetBaseBranch}' to latest '${repoCfg.mainBranch}' (${mainSha.slice(0, 7)})...`
-          )
-          await client.updateRemoteBranch!(owner, repo, targetBaseBranch, mainSha, false)
-        } else if (cmpMain.ok && hotfixAheadOfMain > 0 && mainAheadOfHotfix > 0) {
-          warnings.push(
-            `Remote '${targetBaseBranch}' has ${hotfixAheadOfMain} unreleased commit(s) while '${repoCfg.mainBranch}' advanced by ${mainAheadOfHotfix} commit(s). Use 'eggy production --hotfix --sync-main' when shipping '${targetBaseBranch}' to Production.`
-          )
+    if (!autoContextHotfixBranch) {
+      const mainSha = await client.getBranchSha!(owner, repo, repoCfg.mainBranch)
+      const resolvedHotfixTarget = await resolveRemoteHotfixBranchTarget({
+        client,
+        owner,
+        repo,
+        mainBranch: repoCfg.mainBranch,
+        mainSha,
+        hotfixConfigValue: repoCfg.hotfixBranch,
+        repoRoot,
+        exec,
+        localGitEnv: gitLocalEnv
+      })
+      targetBaseBranch = resolvedHotfixTarget.branchName
+      for (const staleRef of resolvedHotfixTarget.staleBranchesToPrune) {
+        if (staleRef !== targetBaseBranch) {
+          await client
+            .request(`${repoPath}/git/refs/heads/${encodeRefPath(staleRef)}`, { method: 'DELETE' })
+            .catch(() => undefined)
         }
       }
-    } else {
-      throw new CliError(
-        `Failed to inspect remote '${targetBaseBranch}' branch (${hotfixRefRes.errorMessage}).`
+      const hotfixRefRes = await client.request<{ object?: { sha?: unknown } }>(
+        `${repoPath}/git/ref/heads/${encodeRefPath(targetBaseBranch)}`
       )
-    }
-  } else if (options.release) {
-    baseSource = 'release'
-    const releaseBranchRe = /^release\/v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(alpha|beta|rc)\.(0|[1-9]\d*))?$/
-    if (typeof options.release === 'string' && options.release.trim()) {
-      const rawRel = options.release.trim()
-      const normalizedRelBranch = rawRel.startsWith('release/')
-        ? rawRel
-        : rawRel.startsWith('v')
-          ? `release/${rawRel}`
-          : `release/v${rawRel}`
-      if (!releaseBranchRe.test(normalizedRelBranch)) {
+      if (hotfixRefRes.status === 404) {
+        log(
+          `Creating remote '${targetBaseBranch}' branch from '${repoCfg.mainBranch}' (${mainSha.slice(0, 7)})...`
+        )
+        await client.createRemoteBranch!(owner, repo, targetBaseBranch, mainSha)
+      } else if (hotfixRefRes.ok && typeof hotfixRefRes.data?.object?.sha === 'string') {
+        const existingHotfixSha = hotfixRefRes.data.object.sha
+        if (existingHotfixSha !== mainSha) {
+          const cmpMain = await client.request<{ behind_by?: unknown; ahead_by?: unknown }>(
+            `${repoPath}/compare/${encodeURIComponent(targetBaseBranch)}...${encodeURIComponent(repoCfg.mainBranch)}`
+          )
+          const hotfixAheadOfMain = Number(cmpMain.data?.behind_by ?? -1)
+          const mainAheadOfHotfix = Number(cmpMain.data?.ahead_by ?? 0)
+          if (cmpMain.ok && hotfixAheadOfMain === 0 && mainAheadOfHotfix > 0) {
+            log(
+              `Fast-forwarding remote '${targetBaseBranch}' to latest '${repoCfg.mainBranch}' (${mainSha.slice(0, 7)})...`
+            )
+            await client.updateRemoteBranch!(owner, repo, targetBaseBranch, mainSha, false)
+          } else if (cmpMain.ok && hotfixAheadOfMain > 0 && mainAheadOfHotfix > 0) {
+            warnings.push(
+              `Remote '${targetBaseBranch}' has ${hotfixAheadOfMain} unreleased commit(s) while '${repoCfg.mainBranch}' advanced by ${mainAheadOfHotfix} commit(s). Use 'eggy production --hotfix --sync-main' when shipping '${targetBaseBranch}' to Production.`
+            )
+          }
+        }
+      } else {
         throw new CliError(
-          `Invalid --release target '${rawRel}'. Expected a SemVer release branch such as 'release/v0.1.0' or 'v0.1.0'.`
+          `Failed to inspect remote '${targetBaseBranch}' branch (${hotfixRefRes.errorMessage}).`
         )
       }
-      await client.getBranchSha!(owner, repo, normalizedRelBranch)
-      targetBaseBranch = normalizedRelBranch
+    }
+  } else if (effectiveRelease) {
+    baseSource = 'release'
+    if (typeof effectiveRelease === 'string' && effectiveRelease.trim()) {
+      const rawRel = effectiveRelease.trim()
+      const normalizedRelBranch = normalizeReleaseBranchCandidate(rawRel)
+      if (!releaseBranchRe.test(normalizedRelBranch)) {
+        throw new CliError(
+          `Invalid --release target '${rawRel}'. Expected a SemVer release branch such as '${releaseStem}/v0.1.0' or 'v0.1.0'.`
+        )
+      }
+      if (autoContextReleaseBranch) {
+        const ctxRelRef = await client.request<{ object?: { sha?: unknown } }>(
+          `${repoPath}/git/ref/heads/${encodeRefPath(normalizedRelBranch)}`
+        )
+        if (!ctxRelRef.ok) {
+          log(
+            `Local branch '${normalizedRelBranch}' no longer exists on '${fullRepo}'; falling back to '${repoCfg.devBranch}'.`
+          )
+          baseSource = 'dev'
+          targetBaseBranch = repoCfg.devBranch
+          await client.getBranchSha!(owner, repo, targetBaseBranch)
+        } else {
+          targetBaseBranch = normalizedRelBranch
+        }
+      } else {
+        await client.getBranchSha!(owner, repo, normalizedRelBranch)
+        targetBaseBranch = normalizedRelBranch
+      }
     } else {
       const candidateSet = new Set<string>()
       const openMainPrs = await client.request<
@@ -1032,17 +1390,20 @@ export async function runTaskWorkflow(
         }
       }
       if (candidateSet.size === 0) {
-        const matchingRefs = await client.request<Array<{ ref?: unknown }>>(
-          `${repoPath}/git/matching-refs/heads/release/v`
-        )
-        if (matchingRefs.ok && Array.isArray(matchingRefs.data)) {
-          for (const item of matchingRefs.data) {
-            const refStr = typeof item?.ref === 'string' ? item.ref.trim() : ''
-            const shortName = refStr.startsWith('refs/heads/')
-              ? refStr.slice('refs/heads/'.length)
-              : ''
-            if (releaseBranchRe.test(shortName)) {
-              candidateSet.add(shortName)
+        const releasePrefixes = [...new Set(['release', releaseStem])]
+        for (const stemCandidate of releasePrefixes) {
+          const matchingRefs = await client.request<Array<{ ref?: unknown }>>(
+            `${repoPath}/git/matching-refs/heads/${encodeRefPath(stemCandidate)}/v`
+          )
+          if (matchingRefs.ok && Array.isArray(matchingRefs.data)) {
+            for (const item of matchingRefs.data) {
+              const refStr = typeof item?.ref === 'string' ? item.ref.trim() : ''
+              const shortName = refStr.startsWith('refs/heads/')
+                ? refStr.slice('refs/heads/'.length)
+                : ''
+              if (releaseBranchRe.test(shortName)) {
+                candidateSet.add(shortName)
+              }
             }
           }
         }
@@ -1050,12 +1411,12 @@ export async function runTaskWorkflow(
       const candidates = [...candidateSet]
       if (candidates.length === 0) {
         throw new CliError(
-          `No active 'release/v*' branch was found on '${fullRepo}'. Run 'eggy release --stage' first to cut a release branch from '${repoCfg.devBranch}'.`
+          `No active '${releaseStem}/v*' branch was found on '${fullRepo}'. Run 'eggy release --stage' first to cut a release branch from '${repoCfg.devBranch}'.`
         )
       }
       if (candidates.length > 1) {
         throw new CliError(
-          `Multiple active release branches exist on '${fullRepo}' (${candidates.join(', ')}). Specify which one to target with '--release-branch <release/vX.Y.Z>'.`
+          `Multiple active release branches exist on '${fullRepo}' (${candidates.join(', ')}). Specify which one to target with '--release-branch <${releaseStem}/vX.Y.Z>'.`
         )
       }
       targetBaseBranch = candidates[0]!
@@ -1064,19 +1425,71 @@ export async function runTaskWorkflow(
     await client.getBranchSha!(owner, repo, targetBaseBranch)
   }
 
-  // Pre-verify target `<branchName>` does not already exist on GitHub
-  const existingRemoteBranch = await client.request(
+  // Check if `<branchName>` already exists on GitHub (idempotent create-or-checkout)
+  const existingRemoteBranch = await client.request<{ object?: { sha?: unknown } }>(
     `${repoPath}/git/ref/heads/${encodeRefPath(taskSpec.branchName)}`
   )
-  if (existingRemoteBranch.ok) {
-    throw new CliError(
-      `Remote branch '${taskSpec.branchName}' already exists on '${fullRepo}'. Choose a distinct task title or finish the existing '${taskSpec.branchName}' branch.`
-    )
-  }
-  if (existingRemoteBranch.status !== 404) {
+  if (!existingRemoteBranch.ok && existingRemoteBranch.status !== 404) {
     throw new CliError(
       `Failed to check remote branch '${taskSpec.branchName}' on '${fullRepo}' (${existingRemoteBranch.errorMessage}).`
     )
+  }
+  const remoteBranchAlreadyExists = existingRemoteBranch.ok
+  const existingRemoteBranchSha =
+    existingRemoteBranch.ok && typeof existingRemoteBranch.data?.object?.sha === 'string'
+      ? existingRemoteBranch.data.object.sha
+      : ''
+
+  if (remoteBranchAlreadyExists) {
+    const existingTaskPrsRes = await client.request<
+      Array<{
+        number?: unknown
+        base?: { ref?: unknown } | null
+        head?: {
+          ref?: unknown
+          label?: unknown
+          repo?: { full_name?: unknown; fork?: unknown } | null
+        } | null
+      }>
+    >(
+      `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${taskSpec.branchName}`)}&per_page=10`
+    )
+    if (existingTaskPrsRes.ok && Array.isArray(existingTaskPrsRes.data)) {
+      const sameRepoTaskPr = existingTaskPrsRes.data.find(
+        (pr) =>
+          typeof pr?.number === 'number' &&
+          isSameRepoPullRequestHead(pr.head, fullRepo, owner) &&
+          pr.head?.ref === taskSpec.branchName
+      )
+      if (sameRepoTaskPr && typeof sameRepoTaskPr.number === 'number') {
+        const openPrBase =
+          typeof sameRepoTaskPr.base?.ref === 'string' ? sameRepoTaskPr.base.ref.trim() : ''
+        if (
+          (taskSpec.taskType !== 'fix' || taskSpec.breaking) &&
+          isStagingOrHotfixFamilyBranch(openPrBase)
+        ) {
+          throw new CliError(
+            `Existing branch '${taskSpec.branchName}' has open Pull Request #${sameRepoTaskPr.number} targeting '${openPrBase}', which strictly accepts non-breaking 'fix/*' branches only. Close or retarget PR #${sameRepoTaskPr.number} to '${repoCfg.devBranch}', or choose a distinct task title.`
+          )
+        }
+        if (
+          taskSpec.taskType === 'fix' &&
+          !taskSpec.breaking &&
+          !options.devBranch &&
+          !options.hotfix &&
+          !explicitReleaseInput &&
+          openPrBase
+        ) {
+          if (releaseBranchRe.test(openPrBase)) {
+            baseSource = 'release'
+            targetBaseBranch = openPrBase
+          } else if (repoCfg.hotfixBranch && hotfixBranchRe.test(openPrBase)) {
+            baseSource = 'hotfix'
+            targetBaseBranch = openPrBase
+          }
+        }
+      }
+    }
   }
 
   if (taskSpec.scope) {
@@ -1118,65 +1531,20 @@ export async function runTaskWorkflow(
   const credArgs = gitCredentialArgs(safeOriginUrl)
 
   let hasPreExistingLocalTargetBranch = false
+  let preExistingLocalBranchSha = ''
   try {
-    exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${taskSpec.branchName}`], {
-      cwd: repoRoot,
-      env: gitLocalEnv
-    })
-    hasPreExistingLocalTargetBranch = true
+    preExistingLocalBranchSha = exec(
+      'git',
+      ['rev-parse', '--verify', '--quiet', `refs/heads/${taskSpec.branchName}`],
+      {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      }
+    ).trim()
+    hasPreExistingLocalTargetBranch = Boolean(preExistingLocalBranchSha)
   } catch {
     hasPreExistingLocalTargetBranch = false
-  }
-  if (hasPreExistingLocalTargetBranch) {
-    try {
-      exec(
-        'git',
-        [
-          ...credArgs,
-          'fetch',
-          'origin',
-          `+refs/heads/${targetBaseBranch}:refs/remotes/origin/${targetBaseBranch}`
-        ],
-        { cwd: repoRoot, env: gitNetEnv }
-      )
-    } catch {
-      // Best-effort refresh before ancestry guard
-    }
-    let guardBaseRef = `refs/remotes/origin/${targetBaseBranch}`
-    try {
-      exec('git', ['show-ref', '--verify', '--quiet', guardBaseRef], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-    } catch {
-      guardBaseRef = targetBaseBranch
-    }
-    let isMergedIntoBase = false
-    try {
-      exec('git', ['merge-base', '--is-ancestor', taskSpec.branchName, guardBaseRef], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      isMergedIntoBase = true
-    } catch {
-      isMergedIntoBase = false
-    }
-    if (!isMergedIntoBase) {
-      throw new CliError(
-        `Local branch '${taskSpec.branchName}' already exists with unmerged local commits. Rename, push, or delete it before creating a new '${taskSpec.branchName}' task.`
-      )
-    }
-  }
-
-  let previousBranch: string | null = null
-  try {
-    previousBranch =
-      exec('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      }).trim() || null
-  } catch {
-    previousBranch = null
+    preExistingLocalBranchSha = ''
   }
 
   // Step #2: Stash local working tree if there are unstaged / uncommitted changes
@@ -1314,15 +1682,27 @@ export async function runTaskWorkflow(
     }
 
     // Step #4: Reuse orphaned open Issue with identical title (idempotent retry across paginated open issues) or create new GitHub Issue
+    const desiredIssueBody = embedEggyTaskBaseMarker(
+      resolvedDesc.description,
+      targetBaseBranch,
+      repoCfg.devBranch
+    )
     const openIssuesRes = await listOpenRepositoryIssues(client, repoPath)
 
     if (openIssuesRes.ok) {
-      const existingOpen = openIssuesRes.items.find(
-        (it) =>
-          typeof it.number === 'number' &&
-          typeof it.title === 'string' &&
-          it.title.trim() === taskSpec.issueTitle
-      )
+      const existingOpen =
+        openIssuesRes.items.find(
+          (it) =>
+            typeof it.number === 'number' &&
+            typeof it.title === 'string' &&
+            it.title.trim() === taskSpec.issueTitle
+        ) ??
+        openIssuesRes.items.find(
+          (it) =>
+            typeof it.number === 'number' &&
+            typeof it.title === 'string' &&
+            it.title.trim().toLowerCase() === taskSpec.issueTitle.toLowerCase()
+        )
       if (existingOpen && typeof existingOpen.number === 'number') {
         createdIssue = {
           number: existingOpen.number,
@@ -1333,13 +1713,16 @@ export async function runTaskWorkflow(
         }
         issueReused = true
         log(`Reusing existing open GitHub Issue #${createdIssue.number} ('${createdIssue.title}')...`)
-        if (
-          (options.description !== undefined || options.descriptionFile !== undefined) &&
-          resolvedDesc.description !== String(existingOpen.body ?? '')
-        ) {
+        const existingBody = String(existingOpen.body ?? '')
+        const hasExplicitDescOverride =
+          options.description !== undefined || options.descriptionFile !== undefined
+        const nextIssueBody = hasExplicitDescOverride
+          ? desiredIssueBody
+          : embedEggyTaskBaseMarker(existingBody, targetBaseBranch, repoCfg.devBranch)
+        if (nextIssueBody !== existingBody) {
           await client.request(`${repoPath}/issues/${createdIssue.number}`, {
             method: 'PATCH',
-            body: { body: resolvedDesc.description }
+            body: { body: nextIssueBody }
           })
         }
       }
@@ -1351,7 +1734,7 @@ export async function runTaskWorkflow(
         owner,
         repo,
         taskSpec.issueTitle,
-        resolvedDesc.description
+        desiredIssueBody
       )
     }
 
@@ -1368,19 +1751,67 @@ export async function runTaskWorkflow(
     }
 
     // Step #6: Create new branch on GitHub from `<targetBaseBranch>` strictly linked to the created Issue
+    // (or idempotently reuse/align existing remote branch if it already exists or raced via webhook)
     const baseRemoteSha = await client.getBranchSha!(owner, repo, targetBaseBranch)
-    log(
-      `Creating branch '${taskSpec.branchName}' from '${targetBaseBranch}' (${baseRemoteSha.slice(0, 7)}) and linking to Issue #${createdIssue.number}...`
-    )
-    await client.createLinkedBranch!({
-      owner,
-      repo,
-      issueNodeId: createdIssue.nodeId || undefined,
-      issueNumber: createdIssue.number,
-      baseSha: baseRemoteSha,
-      branchName: taskSpec.branchName,
-      requireIssueLink: true
-    })
+
+    const alignRacedStagingRemoteBranchIfZeroAheadOfDev = async (
+      knownRemoteSha?: string
+    ): Promise<void> => {
+      if (targetBaseBranch === repoCfg.devBranch) return
+      let currentRemoteTaskSha = knownRemoteSha || ''
+      if (!currentRemoteTaskSha) {
+        const refCheck = await client.request<{ object?: { sha?: unknown } }>(
+          `${repoPath}/git/ref/heads/${encodeRefPath(taskSpec.branchName)}`
+        )
+        if (refCheck.ok && typeof refCheck.data?.object?.sha === 'string') {
+          currentRemoteTaskSha = refCheck.data.object.sha
+        }
+      }
+      if (!currentRemoteTaskSha || currentRemoteTaskSha === baseRemoteSha) return
+      let zeroAheadOfDev = false
+      try {
+        const devRemoteSha = await client.getBranchSha!(owner, repo, repoCfg.devBranch)
+        if (currentRemoteTaskSha === devRemoteSha) {
+          zeroAheadOfDev = true
+        } else {
+          const cmpDev = await client.request<{ ahead_by?: unknown }>(
+            `${repoPath}/compare/${encodeURIComponent(repoCfg.devBranch)}...${encodeURIComponent(taskSpec.branchName)}`
+          )
+          if (cmpDev.ok && Number(cmpDev.data?.ahead_by ?? -1) === 0) {
+            zeroAheadOfDev = true
+          }
+        }
+      } catch {
+        zeroAheadOfDev = false
+      }
+      if (zeroAheadOfDev) {
+        log(
+          `Aligning remote '${taskSpec.branchName}' from '${repoCfg.devBranch}' to '${targetBaseBranch}' (${baseRemoteSha.slice(0, 7)})...`
+        )
+        await client.updateRemoteBranch!(owner, repo, taskSpec.branchName, baseRemoteSha, true)
+      }
+    }
+
+    if (!remoteBranchAlreadyExists) {
+      log(
+        `Creating branch '${taskSpec.branchName}' from '${targetBaseBranch}' (${baseRemoteSha.slice(0, 7)}) and linking to Issue #${createdIssue.number}...`
+      )
+      await client.createLinkedBranch!({
+        owner,
+        repo,
+        issueNodeId: createdIssue.nodeId || undefined,
+        issueNumber: createdIssue.number,
+        baseSha: baseRemoteSha,
+        branchName: taskSpec.branchName,
+        requireIssueLink: true
+      })
+      await alignRacedStagingRemoteBranchIfZeroAheadOfDev()
+    } else {
+      log(
+        `Remote branch '${taskSpec.branchName}' already exists on '${fullRepo}'; checking out and binding to Issue #${createdIssue.number}...`
+      )
+      await alignRacedStagingRemoteBranchIfZeroAheadOfDev(existingRemoteBranchSha)
+    }
 
   // Step #7: Run `git fetch --all --prune` (falling back to `origin` if secondary remotes are unreachable) and `git pull --ff-only`
   log("Fetching and pulling latest refs across remotes ('fetch --all --prune' & 'pull --all --prune')...")
@@ -1519,15 +1950,17 @@ export async function runTaskWorkflow(
   }
 
   let hasFetchedCreatedBranch = false
-  try {
-    exec(
-      'git',
-      ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${taskSpec.branchName}`],
-      { cwd: repoRoot, env: gitLocalEnv }
-    )
-    hasFetchedCreatedBranch = true
-  } catch {
-    hasFetchedCreatedBranch = false
+  if (!remoteBranchAlreadyExists) {
+    try {
+      exec(
+        'git',
+        ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${taskSpec.branchName}`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+      hasFetchedCreatedBranch = true
+    } catch {
+      hasFetchedCreatedBranch = false
+    }
   }
 
   if (!hasFetchedCreatedBranch) {
@@ -1549,12 +1982,125 @@ export async function runTaskWorkflow(
       )
     } catch (err) {
       throw new CliError(
-        `Created remote branch '${taskSpec.branchName}' could not be fetched locally: ${formatGitExecError(err)}`
+        `Remote branch '${taskSpec.branchName}' could not be fetched locally: ${formatGitExecError(err)}`
       )
     }
   }
 
-  // Step #9: Delete local ephemeral (`release/v*`, `hotfix/v*`, `chore/dependabot`) and remote-deleted merged branches so local stays clean (`main` & `dev` + active task only)
+  // Step #9 (Checkout BEFORE pruning): Checkout `<taskSpec.branchName>` locally and bind Eggy branch metadata
+  // (`eggyTitle`, `eggyIssue`, `eggyBase`) first so local ephemeral `release/v*` / `hotfix/v*` branches are no longer HEAD and get pruned cleanly!
+  log(`Checking out '${taskSpec.branchName}'...`)
+  try {
+    let hasLocalTargetNow = false
+    try {
+      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${taskSpec.branchName}`], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+      hasLocalTargetNow = true
+    } catch {
+      hasLocalTargetNow = false
+    }
+
+    const remoteTaskTipSha = exec(
+      'git',
+      ['rev-parse', `refs/remotes/origin/${taskSpec.branchName}`],
+      { cwd: repoRoot, env: gitLocalEnv }
+    ).trim()
+
+    if (
+      hasLocalTargetNow &&
+      hasPreExistingLocalTargetBranch &&
+      preExistingLocalBranchSha &&
+      preExistingLocalBranchSha !== remoteTaskTipSha
+    ) {
+      let remoteIsAncestorOfLocal = false
+      try {
+        exec(
+          'git',
+          ['merge-base', '--is-ancestor', remoteTaskTipSha, preExistingLocalBranchSha],
+          { cwd: repoRoot, env: gitLocalEnv }
+        )
+        remoteIsAncestorOfLocal = true
+      } catch {
+        remoteIsAncestorOfLocal = false
+      }
+
+      if (remoteIsAncestorOfLocal) {
+        exec('git', ['checkout', taskSpec.branchName], { cwd: repoRoot, env: gitLocalEnv })
+        exec(
+          'git',
+          ['branch', `--set-upstream-to=origin/${taskSpec.branchName}`, taskSpec.branchName],
+          { cwd: repoRoot, env: gitLocalEnv }
+        )
+      } else {
+        let localSafeToReset = false
+        for (const safeTarget of [remoteTaskTipSha, `refs/remotes/origin/${targetBaseBranch}`]) {
+          try {
+            exec(
+              'git',
+              ['merge-base', '--is-ancestor', preExistingLocalBranchSha, safeTarget],
+              { cwd: repoRoot, env: gitLocalEnv }
+            )
+            localSafeToReset = true
+            break
+          } catch {
+            // Try next safe target
+          }
+        }
+        if (!localSafeToReset) {
+          throw new CliError(
+            `Local branch '${taskSpec.branchName}' has unmerged local commits that diverged from 'origin/${taskSpec.branchName}'. Rebase, push, or delete local '${taskSpec.branchName}' first.`
+          )
+        }
+        exec(
+          'git',
+          ['checkout', '-B', taskSpec.branchName, '--track', `origin/${taskSpec.branchName}`],
+          { cwd: repoRoot, env: gitLocalEnv }
+        )
+      }
+    } else if (hasLocalTargetNow) {
+      exec(
+        'git',
+        ['checkout', '-B', taskSpec.branchName, '--track', `origin/${taskSpec.branchName}`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+    } else {
+      exec(
+        'git',
+        ['checkout', '-b', taskSpec.branchName, '--track', `origin/${taskSpec.branchName}`],
+        { cwd: repoRoot, env: gitLocalEnv }
+      )
+    }
+    checkedOutRecoveryBranch = taskSpec.branchName
+
+    exec('git', ['config', `branch.${taskSpec.branchName}.eggyTitle`, taskSpec.issueTitle], {
+      cwd: repoRoot,
+      env: gitLocalEnv
+    })
+    exec(
+      'git',
+      ['config', `branch.${taskSpec.branchName}.eggyIssue`, String(createdIssue.number)],
+      { cwd: repoRoot, env: gitLocalEnv }
+    )
+    exec('git', ['config', `branch.${taskSpec.branchName}.eggyBase`, targetBaseBranch], {
+      cwd: repoRoot,
+      env: gitLocalEnv
+    })
+    if (taskSpec.scope) {
+      exec('git', ['config', `branch.${taskSpec.branchName}.eggyScope`, taskSpec.scope], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+    }
+  } catch (err) {
+    if (err instanceof CliError) throw err
+    throw new CliError(
+      `Failed to check out '${taskSpec.branchName}' locally: ${formatGitExecError(err)}`
+    )
+  }
+
+  // Step #10: Delete local ephemeral (`release/v*`, `hotfix/v*`, `chore/dependabot`) and remote-deleted merged branches so local stays clean (`main` & `dev` + active task only)
   log('Pruning stale and ephemeral local branches...')
   pruneWorktreesAndReleaseCleanLocks({
     repoRoot,
@@ -1570,7 +2116,16 @@ export async function runTaskWorkflow(
     ].filter(Boolean)
   )
   const isEphemeralStagingOrPoolBranch = (name: string): boolean => {
-    if (name === 'release' || name.startsWith('release/v') || name === 'chore/dependabot') {
+    if (
+      name === 'release' ||
+      name.startsWith('release/') ||
+      name === releaseStem ||
+      name.startsWith(`${releaseStem}/`) ||
+      name === 'chore/dependabot' ||
+      name === repoCfg.dependabotPoolBranch ||
+      name === 'hotfix' ||
+      name.startsWith('hotfix/')
+    ) {
       return true
     }
     if (
@@ -1625,6 +2180,24 @@ export async function runTaskWorkflow(
       hasRemoteUpstream && (upstreamTrack.includes('gone') || !remoteRefsSet.has(upstreamShort))
     if (!upstreamGone && !isEphemeralLocal) continue
 
+    if (isEphemeralLocal && !remoteRefsSet.has(`origin/${branch}`)) {
+      try {
+        exec(
+          'git',
+          [
+            ...credArgs,
+            'fetch',
+            'origin',
+            `+refs/heads/${branch}:refs/remotes/origin/${branch}`
+          ],
+          { cwd: repoRoot, env: gitNetEnv }
+        )
+        remoteRefsSet.add(`origin/${branch}`)
+      } catch {
+        // Remote ephemeral branch may already be deleted
+      }
+    }
+
     const comparisonBases = [
       ...(remoteRefsSet.has(`origin/${branch}`) ? [`origin/${branch}`] : []),
       ...(remoteRefsSet.has(`origin/${repoCfg.devBranch}`) ? [`origin/${repoCfg.devBranch}`] : []),
@@ -1669,59 +2242,6 @@ export async function runTaskWorkflow(
     }
   }
 
-  // Step #10: Checkout the newly created branch locally and bind Eggy branch metadata (`eggyTitle`, `eggyIssue`, `eggyBase`)
-  log(`Checking out '${taskSpec.branchName}'...`)
-  try {
-    let hasLocalTargetNow = false
-    try {
-      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${taskSpec.branchName}`], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      hasLocalTargetNow = true
-    } catch {
-      hasLocalTargetNow = false
-    }
-
-    if (hasLocalTargetNow) {
-      exec(
-        'git',
-        ['checkout', '-B', taskSpec.branchName, '--track', `origin/${taskSpec.branchName}`],
-        { cwd: repoRoot, env: gitLocalEnv }
-      )
-    } else {
-      exec(
-        'git',
-        ['checkout', '-b', taskSpec.branchName, '--track', `origin/${taskSpec.branchName}`],
-        { cwd: repoRoot, env: gitLocalEnv }
-      )
-    }
-
-    exec('git', ['config', `branch.${taskSpec.branchName}.eggyTitle`, taskSpec.issueTitle], {
-      cwd: repoRoot,
-      env: gitLocalEnv
-    })
-    exec(
-      'git',
-      ['config', `branch.${taskSpec.branchName}.eggyIssue`, String(createdIssue.number)],
-      { cwd: repoRoot, env: gitLocalEnv }
-    )
-    exec('git', ['config', `branch.${taskSpec.branchName}.eggyBase`, targetBaseBranch], {
-      cwd: repoRoot,
-      env: gitLocalEnv
-    })
-    if (taskSpec.scope) {
-      exec('git', ['config', `branch.${taskSpec.branchName}.eggyScope`, taskSpec.scope], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-    }
-  } catch (err) {
-    throw new CliError(
-      `Failed to check out '${taskSpec.branchName}' locally: ${formatGitExecError(err)}`
-    )
-  }
-
     const shouldCarryChanges = options.carryChanges ?? true
     if (stashed && shouldCarryChanges) {
       log(`Restoring stashed working tree changes onto '${taskSpec.branchName}'...`)
@@ -1729,9 +2249,68 @@ export async function runTaskWorkflow(
         exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
         stashCarried = true
       } catch (err) {
+        try {
+          exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv })
+        } catch {
+          // Best-effort cleanup of half-applied conflict markers on the freshly checked-out branch
+        }
         warnings.push(
           `Could not auto-apply stashed changes cleanly onto '${taskSpec.branchName}' (${formatGitExecError(err)}). Your changes remain safe in 'git stash list' ('${stashMessage}').`
         )
+      }
+    }
+
+    const cherryPickedCommits: string[] = []
+    if (cherryPickShas.length > 0) {
+      for (const sha of cherryPickShas) {
+        try {
+          exec('git', ['cat-file', '-e', `${sha}^{commit}`], { cwd: repoRoot, env: gitLocalEnv })
+        } catch {
+          throw new CliError(
+            `Cannot '--cherry-pick' commit '${sha}': commit object not found in local Git history after fetch.`
+          )
+        }
+        const rawCommitInfo = exec('git', ['show', '-s', '--format=%P%n%s%n%b', sha], {
+          cwd: repoRoot,
+          env: gitLocalEnv
+        })
+        const infoLines = rawCommitInfo.split(/\r?\n/)
+        const parentTokens = (infoLines[0] ?? '').trim().split(/\s+/).filter(Boolean)
+        const subjectLine = (infoLines[1] ?? '').trim()
+        const fullMessage = infoLines.slice(1).join('\n')
+        if (parentTokens.length > 1) {
+          throw new CliError(
+            `Refusing '--cherry-pick' of merge commit '${sha}' ('${subjectLine}'). Only single-parent non-breaking 'fix' commits may be backported onto '${targetBaseBranch}'.`
+          )
+        }
+        if (
+          !/^fix(?:\([a-z0-9._-]{1,32}\))?:\s+\S/i.test(subjectLine) ||
+          /BREAKING[ -]CHANGE:/i.test(fullMessage)
+        ) {
+          throw new CliError(
+            `Refusing '--cherry-pick' of commit '${sha}' ('${subjectLine}'): '${targetBaseBranch}' strictly accepts non-breaking 'fix' commits only.`
+          )
+        }
+      }
+      for (const sha of cherryPickShas) {
+        log(`Cherry-picking non-breaking fix commit '${sha}' onto '${taskSpec.branchName}'...`)
+        try {
+          exec('git', ['cherry-pick', '-x', sha], { cwd: repoRoot, env: gitLocalEnv })
+          cherryPickedCommits.push(sha)
+        } catch (err) {
+          try {
+            exec('git', ['cherry-pick', '--abort'], { cwd: repoRoot, env: gitLocalEnv })
+          } catch {
+            try {
+              exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv })
+            } catch {
+              // Best-effort cleanup
+            }
+          }
+          throw new CliError(
+            `Cherry-pick conflict applying '${sha}' onto '${targetBaseBranch}' (${formatGitExecError(err)}). This commit likely depends on unreleased '${repoCfg.devBranch}' code — apply the targeted fix manually on '${taskSpec.branchName}' and run 'eggy commit --check'.`
+          )
+        }
       }
     }
 
@@ -1748,6 +2327,10 @@ export async function runTaskWorkflow(
       devBranch: repoCfg.devBranch,
       devSha: remoteTrackingBaseSha,
       branchName: taskSpec.branchName,
+      ...(remoteBranchAlreadyExists || hasPreExistingLocalTargetBranch
+        ? { branchReused: true }
+        : {}),
+      ...(cherryPickedCommits.length > 0 ? { cherryPickedCommits } : {}),
       previousBranch,
       stashed,
       stashCarried,
