@@ -51,6 +51,11 @@ import {
 } from '../templates.js'
 import { parseRepoTarget, validateBranchNameInput, validateEggyAppInput } from './create.js'
 import {
+  isLocalBranchSafelyMerged,
+  pruneRemoteGarbageBranches,
+  pruneWorktreesAndReleaseCleanLocks
+} from '../branch-hygiene.js'
+import {
   detectInProgressGitOperation,
   detectLocalConflicts,
   loadRepoEggyPushConfig,
@@ -847,6 +852,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     '   - If merge conflicts (`<<<<<<< / ======= / >>>>>>>`) occur, resolve every conflict semantically preserving both upstream and branch intent, then re-run `eggy commit --check`.',
     '   - Runs fast uncommitted checks and creates **1 new local Conventional Commit** without pushing.',
     '4. **Never Auto-Push, Release, or Deploy:** Never execute `eggy push`, `git push`, `eggy release`, `eggy production`, or ad-hoc deployments unless explicitly requested by the user.',
+    `5. **Zero-Garbage-Branch & Worktree Hygiene:** After explicit pushes/releases/syncs (\`eggy push\`, \`eggy production\`, \`eggy sync --clean\`), ensure idle local clones keep strictly \`${mainBranch}\` and \`${devBranch}\` with zero leftover merged branches or abandoned linked \`git worktree\` directories (\`git worktree prune\`).`,
     ''
   ].join('\n')
 
@@ -858,6 +864,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     '',
     `- **Strict Eggy GitFlow (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`):** Never commit directly on protected branches (\`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, \`hotfix/*\`), and never push, tag, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.`,
     `- **Mandatory \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) and **100%** of tests/checks pass: sync \`origin/<baseBranch>\` first (e.g. \`origin/${devBranch}\` for ordinary development, falling back to local \`<baseBranch>\` when offline, and resolving any conflicts semantically), run fast uncommitted checks, and **before ending your reply**, auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`, without pushing).`,
+    `- **Zero-Garbage-Branch & Worktree Hygiene:** When idle after explicit \`eggy push\` / \`eggy production\` / \`eggy sync --clean\`, keep only \`${mainBranch}\` and \`${devBranch}\` locally with zero stale merged branches or abandoned \`git worktree\` locks.`,
     ''
   ].join('\n')
 
@@ -1260,6 +1267,8 @@ export interface SyncWorkflowOptions {
   repo?: string
   devBranch?: string
   carry?: boolean
+  clean?: boolean
+  pruneRemote?: boolean
   dryRun?: boolean
   env?: NodeJS.ProcessEnv
   exec?: ExecRunner
@@ -1276,6 +1285,7 @@ export interface SyncWorkflowResult {
   stashed: boolean
   stashRestored: boolean
   deletedLocalBranches: string[]
+  deletedRemoteBranches?: string[]
   preservedLocalBranches: Array<{ branch: string; reason: string }>
   reactivatedRulesets?: string[]
   warnings: string[]
@@ -1449,26 +1459,42 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     })
   } catch {
     try {
-      warnings.push(
-        "Secondary remote fetch failed; synchronized strictly against primary 'origin' remote."
-      )
-      exec('git', [...credArgs, 'fetch', 'origin', '--prune', '--tags'], {
+      exec('git', [...credArgs, 'fetch', '--all', '--prune', '--tags', '--force'], {
         cwd: repoRoot,
         env: gitNetEnv
       })
-    } catch (originFetchErr) {
-      if (stashed) {
-        try {
-          exec('git', ['stash', 'pop'], { cwd: repoRoot, env: localGitEnv })
-        } catch {
-          // Leave stash entry intact if pop fails
+    } catch {
+      try {
+        warnings.push(
+          "Secondary remote fetch failed; synchronized strictly against primary 'origin' remote."
+        )
+        exec('git', [...credArgs, 'fetch', 'origin', '--prune', '--tags', '--force'], {
+          cwd: repoRoot,
+          env: gitNetEnv
+        })
+      } catch (originFetchErr) {
+        if (stashed) {
+          try {
+            exec('git', ['stash', 'pop'], { cwd: repoRoot, env: localGitEnv })
+          } catch {
+            // Leave stash entry intact if pop fails
+          }
         }
+        throw originFetchErr
       }
-      throw originFetchErr
     }
   }
 
+  // Prune stale worktree entries & release clean secondary worktrees locking standing branches
+  pruneWorktreesAndReleaseCleanLocks({
+    repoRoot,
+    targetBranches: [cfg.mainBranch, cfg.devBranch],
+    exec,
+    env: localGitEnv
+  })
+
   const deletedLocalBranches: string[] = []
+  const deletedRemoteBranches: string[] = []
   const preservedLocalBranches: Array<{ branch: string; reason: string }> = []
 
   for (const branchToFf of [cfg.mainBranch, cfg.devBranch]) {
@@ -1559,6 +1585,59 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     env: localGitEnv
   }).trim()
 
+  let reactivatedRulesets: string[] = []
+  let mergedPrHeadShaByRef = new Map<string, Set<string>>()
+  const originGhRepo = parseGitHubRepoFromRemoteUrl(safeOriginUrl)
+  if (resolvedSyncToken && (options.fetch || (env.GITHUB_API_URL ?? '').trim() || Boolean(originGhRepo))) {
+    try {
+      const parsedGhRepo = options.repo
+        ? (() => {
+            const t = parseRepoTarget(options.repo)
+            return t.owner ? { owner: t.owner, repo: t.name } : null
+          })()
+        : originGhRepo
+      if (parsedGhRepo) {
+        const ghClient = createGitHubClient({
+          token: resolvedSyncToken,
+          apiUrl: env.GITHUB_API_URL,
+          timeoutMs: 3_500,
+          fetch: options.fetch
+        })
+        const ghRepoPath = `/repos/${encodeURIComponent(parsedGhRepo.owner)}/${encodeURIComponent(parsedGhRepo.repo)}`
+        if (options.pruneRemote !== false) {
+          const remotePrune = await pruneRemoteGarbageBranches({
+            client: ghClient,
+            repoPath: ghRepoPath,
+            repoRoot,
+            mainBranch: cfg.mainBranch,
+            devBranch: cfg.devBranch,
+            hotfixBranch: cfg.hotfixBranch,
+            dependabotPoolBranch: cfg.dependabotPoolBranch,
+            activeLocalBranch: currentBranch,
+            exec,
+            env: localGitEnv,
+            log
+          })
+          deletedRemoteBranches.push(...remotePrune.deletedRemoteBranches)
+          mergedPrHeadShaByRef = remotePrune.mergedPrHeadShaByRef
+        }
+        reactivatedRulesets = await selfHealDisabledEggyRulesets({
+          client: ghClient,
+          repoPath: ghRepoPath,
+          mainBranch: cfg.mainBranch,
+          devBranch: cfg.devBranch
+        })
+        if (reactivatedRulesets.length > 0) {
+          warnings.push(
+            `Self-healed ${reactivatedRulesets.length} disabled Eggy governance ruleset(s) back to active: ${reactivatedRulesets.join(', ')}.`
+          )
+        }
+      }
+    } catch {
+      // Non-fatal offline / limited-scope token fallback
+    }
+  }
+
   const isEphemeralStagingOrPoolBranch = (name: string): boolean => {
     if (
       name === 'release' ||
@@ -1578,11 +1657,17 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
   }
 
   let effectiveCurrentBranch = currentBranch
-  if (
+  const currentMergedShas = mergedPrHeadShaByRef.get(effectiveCurrentBranch)
+  const shouldLeaveCurrentBranch =
     effectiveCurrentBranch !== cfg.mainBranch &&
     effectiveCurrentBranch !== cfg.devBranch &&
-    isEphemeralStagingOrPoolBranch(effectiveCurrentBranch)
-  ) {
+    (isEphemeralStagingOrPoolBranch(effectiveCurrentBranch) ||
+      Boolean(
+        currentMergedShas &&
+          currentMergedShas.size > 0 &&
+          !existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${effectiveCurrentBranch}`)
+      ))
+  if (shouldLeaveCurrentBranch) {
     try {
       exec('git', ['checkout', cfg.devBranch, '--'], { cwd: repoRoot, env: localGitEnv })
       effectiveCurrentBranch = cfg.devBranch
@@ -1597,58 +1682,60 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
 
   const rawBranches = exec(
     'git',
-    ['for-each-ref', '--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)', 'refs/heads'],
+    [
+      'for-each-ref',
+      '--format=%(refname:short)\t%(objectname)\t%(upstream:short)\t%(upstream:track)',
+      'refs/heads'
+    ],
     { cwd: repoRoot, env: localGitEnv }
   )
   for (const line of rawBranches.split(/\r?\n/)) {
     if (!line.trim()) continue
-    const [localName = '', upstream = '', track = ''] = line.split('\t')
+    const [localName = '', localSha = '', upstream = '', track = ''] = line.split('\t')
     if (!localName || protectedSet.has(localName)) continue
     const isEphemeralLocal = isEphemeralStagingOrPoolBranch(localName)
+    const remoteCounterpartExists = existsRemoteRef(
+      exec,
+      repoRoot,
+      localGitEnv,
+      `origin/${localName}`
+    )
     const isGone =
-      track.includes('[gone]') || (upstream && !existsRemoteRef(exec, repoRoot, localGitEnv, upstream))
-    if (!isGone && !isEphemeralLocal) continue
+      track.includes('[gone]') ||
+      (Boolean(upstream) && !existsRemoteRef(exec, repoRoot, localGitEnv, upstream))
+    const mergedShasForBranch = mergedPrHeadShaByRef.get(localName)
+    const confirmedMergedOnRemote = Boolean(
+      mergedShasForBranch && mergedShasForBranch.size > 0 && !remoteCounterpartExists
+    )
+    const cleanUntrackedCandidate = Boolean(options.clean && !remoteCounterpartExists)
+
+    if (!isGone && !isEphemeralLocal && !confirmedMergedOnRemote && !cleanUntrackedCandidate) {
+      continue
+    }
 
     const cmpBases = [
-      ...(existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${localName}`)
-        ? [`origin/${localName}`]
-        : []),
+      ...(remoteCounterpartExists ? [`origin/${localName}`] : []),
       `origin/${cfg.devBranch}`,
       ...(existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${cfg.mainBranch}`)
         ? [`origin/${cfg.mainBranch}`]
         : [])
     ]
-    let safelyMerged = false
-    for (const cmpBase of cmpBases) {
-      try {
-        exec('git', ['merge-base', '--is-ancestor', localName, cmpBase], {
-          cwd: repoRoot,
-          env: localGitEnv
-        })
-        safelyMerged = true
-        break
-      } catch {
-        try {
-          const localMerges = exec('git', ['rev-list', '--merges', `${cmpBase}..${localName}`], {
-            cwd: repoRoot,
-            env: localGitEnv
-          }).trim()
-          if (localMerges.length === 0) {
-            const cherryOut = exec('git', ['cherry', cmpBase, localName], {
-              cwd: repoRoot,
-              env: localGitEnv
-            }).trim()
-            if (!cherryOut.split(/\r?\n/).some((l) => l.trim().startsWith('+ '))) {
-              safelyMerged = true
-              break
-            }
-          }
-        } catch {
-          // Try next base
-        }
-      }
-    }
+    const safelyMerged = isLocalBranchSafelyMerged({
+      repoRoot,
+      branch: localName,
+      branchSha: localSha,
+      comparisonBases: cmpBases,
+      mergedRemoteShas: mergedShasForBranch,
+      exec,
+      env: localGitEnv
+    })
     if (safelyMerged) {
+      pruneWorktreesAndReleaseCleanLocks({
+        repoRoot,
+        targetBranches: [localName],
+        exec,
+        env: localGitEnv
+      })
       try {
         exec('git', ['branch', '-D', '--', localName], { cwd: repoRoot, env: localGitEnv })
         deletedLocalBranches.push(localName)
@@ -1658,7 +1745,7 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
           reason: `could not remove local branch '${localName}'`
         })
       }
-    } else {
+    } else if (isGone || isEphemeralLocal || confirmedMergedOnRemote) {
       preservedLocalBranches.push({
         branch: localName,
         reason: `contains unmerged local commits not yet in 'origin/${cfg.devBranch}'`
@@ -1678,40 +1765,6 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     }
   }
 
-  let reactivatedRulesets: string[] = []
-  const originGhRepo = parseGitHubRepoFromRemoteUrl(safeOriginUrl)
-  if (resolvedSyncToken && (options.fetch || (env.GITHUB_API_URL ?? '').trim() || Boolean(originGhRepo))) {
-    try {
-      const parsedGhRepo = options.repo
-        ? (() => {
-            const t = parseRepoTarget(options.repo)
-            return t.owner ? { owner: t.owner, repo: t.name } : null
-          })()
-        : originGhRepo
-      if (parsedGhRepo) {
-        const ghClient = createGitHubClient({
-          token: resolvedSyncToken,
-          apiUrl: env.GITHUB_API_URL,
-          timeoutMs: 3_500,
-          fetch: options.fetch
-        })
-        reactivatedRulesets = await selfHealDisabledEggyRulesets({
-          client: ghClient,
-          repoPath: `/repos/${encodeURIComponent(parsedGhRepo.owner)}/${encodeURIComponent(parsedGhRepo.repo)}`,
-          mainBranch: cfg.mainBranch,
-          devBranch: cfg.devBranch
-        })
-        if (reactivatedRulesets.length > 0) {
-          warnings.push(
-            `Self-healed ${reactivatedRulesets.length} disabled Eggy governance ruleset(s) back to active: ${reactivatedRulesets.join(', ')}.`
-          )
-        }
-      }
-    } catch {
-      // Non-fatal offline / limited-scope token fallback
-    }
-  }
-
   return {
     currentBranch: effectiveCurrentBranch,
     devBranch: cfg.devBranch,
@@ -1719,6 +1772,7 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     stashed,
     stashRestored,
     deletedLocalBranches,
+    ...(deletedRemoteBranches.length > 0 ? { deletedRemoteBranches } : {}),
     preservedLocalBranches,
     ...(reactivatedRulesets.length > 0 ? { reactivatedRulesets } : {}),
     warnings

@@ -16,6 +16,10 @@ import {
   type CreatedIssue
 } from '../github.js'
 import {
+  isLocalBranchSafelyMerged,
+  pruneWorktreesAndReleaseCleanLocks
+} from '../branch-hygiene.js'
+import {
   assertNoLocalConflictsOrInProgressGitOp,
   DEFAULT_PUSH_ALLOWED_TYPES,
   deriveCommitTitleFromBranch,
@@ -2870,8 +2874,35 @@ export async function runPushWorkflow(
       postMergeCheckoutBranch = targetBaseBranch
     }
 
+    pruneWorktreesAndReleaseCleanLocks({
+      repoRoot,
+      targetBranches: [repoCfg.devBranch, repoCfg.mainBranch, currentBranch],
+      exec,
+      env: gitLocalEnv
+    })
+
+    let checkedOutPostMerge = false
     if (hasLocalRef(postMergeCheckoutBranch)) {
-      exec('git', ['checkout', postMergeCheckoutBranch, '--'], { cwd: repoRoot, env: gitLocalEnv })
+      try {
+        exec('git', ['checkout', postMergeCheckoutBranch, '--'], { cwd: repoRoot, env: gitLocalEnv })
+        checkedOutPostMerge = true
+      } catch (checkoutErr) {
+        // If another dirty worktree still holds `postMergeCheckoutBranch`, detach at `origin/<postMergeCheckoutBranch>`
+        // so we can still delete the just-merged `currentBranch` cleanly instead of leaving it behind.
+        if (hasRemoteRef(postMergeCheckoutBranch)) {
+          exec('git', ['checkout', '--detach', `refs/remotes/origin/${postMergeCheckoutBranch}`], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+          warnings.push(
+            `Detached HEAD at 'origin/${postMergeCheckoutBranch}' because '${postMergeCheckoutBranch}' is locked by another worktree (${formatGitExecError(checkoutErr)}).`
+          )
+          postMergeCheckoutBranch = 'HEAD'
+          checkedOutPostMerge = true
+        } else {
+          throw checkoutErr
+        }
+      }
     } else {
       exec(
         'git',
@@ -2884,11 +2915,12 @@ export async function runPushWorkflow(
         ],
         { cwd: repoRoot, env: gitLocalEnv }
       )
+      checkedOutPostMerge = true
     }
     activeBranchOnSyncFailure = postMergeCheckoutBranch
 
     // Pull `origin/<postMergeCheckoutBranch>` (--ff-only) FIRST before deleting `<currentBranch>` so zero work can be lost!
-    if (hasRemoteRef(postMergeCheckoutBranch)) {
+    if (checkedOutPostMerge && postMergeCheckoutBranch !== 'HEAD' && hasRemoteRef(postMergeCheckoutBranch)) {
       try {
         exec('git', [...credArgs, 'pull', '--ff-only', 'origin', postMergeCheckoutBranch], {
           cwd: repoRoot,
@@ -3073,41 +3105,22 @@ export async function runPushWorkflow(
         ...(remoteRefsSet.has(`origin/${repoCfg.mainBranch}`) ? [`origin/${repoCfg.mainBranch}`] : [])
       ]
 
-      let safelyApplied = false
-      for (const cmpBase of comparisonBases) {
-        try {
-          exec('git', ['merge-base', '--is-ancestor', branchName, cmpBase], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          })
-          safelyApplied = true
-          break
-        } catch {
-          try {
-            const localMerges = exec('git', ['rev-list', '--merges', `${cmpBase}..${branchName}`], {
-              cwd: repoRoot,
-              env: gitLocalEnv
-            }).trim()
-            if (localMerges.length === 0) {
-              const cherryOut = exec('git', ['cherry', cmpBase, branchName], {
-                cwd: repoRoot,
-                env: gitLocalEnv
-              }).trim()
-              const hasUnappliedCommit = cherryOut
-                .split(/\r?\n/)
-                .some((line) => line.trim().startsWith('+ '))
-              if (!hasUnappliedCommit) {
-                safelyApplied = true
-                break
-              }
-            }
-          } catch {
-            // Try next base
-          }
-        }
-      }
+      const safelyApplied = isLocalBranchSafelyMerged({
+        repoRoot,
+        branch: branchName,
+        branchSha,
+        comparisonBases,
+        exec,
+        env: gitLocalEnv
+      })
 
       if (safelyApplied) {
+        pruneWorktreesAndReleaseCleanLocks({
+          repoRoot,
+          targetBranches: [branchName],
+          exec,
+          env: gitLocalEnv
+        })
         try {
           exec('git', ['branch', '-D', '--', branchName], { cwd: repoRoot, env: gitLocalEnv })
           deletedLocalBranches.push(branchName)

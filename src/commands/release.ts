@@ -25,6 +25,10 @@ import {
   type AuthenticatedIdentity,
   type CreatedIssue
 } from '../github.js'
+import {
+  isLocalBranchSafelyMerged,
+  pruneWorktreesAndReleaseCleanLocks
+} from '../branch-hygiene.js'
 import { selfHealDisabledEggyRulesets } from './ops.js'
 
 export { assertPublicDnsResolution, isPrivateOrReservedIpAddress }
@@ -2765,10 +2769,17 @@ export async function runReleaseWorkflow(
           const m = shortName.match(RELEASE_BRANCH_RE) ?? shortName.match(configuredReleaseRe)
           const oldVer = m?.[1]
           if (oldVer && compareReleaseSemver(oldVer, latestTagBeforeStage) <= 0) {
-            const msg = `Existing release branch '${shortName}' has version 'v${oldVer}' <= latest tag 'v${latestTagBeforeStage.version}'; cutting next monotonic release branch instead.`
+            const msg = `Existing release branch '${shortName}' has version 'v${oldVer}' <= latest tag 'v${latestTagBeforeStage.version}'; pruning stale branch and cutting next monotonic release branch instead.`
             if (!warnings.includes(msg)) {
               warnings.push(msg)
               log(`Warning: ${msg}`)
+            }
+            if (!options.dryRun) {
+              await client
+                .request(`${repoPath}/git/refs/heads/${encodeRefPath(shortName)}`, {
+                  method: 'DELETE'
+                })
+                .catch(() => undefined)
             }
           }
         }
@@ -2983,10 +2994,51 @@ export async function runReleaseWorkflow(
             explicitVersion: options.explicitVersion ?? null
           })
           if (devCalculatedPlan.nextVersion !== existingStagedPr.version) {
-            throw new CliError(
-              `New commits on '${devBranch}' change the required release SemVer from 'v${existingStagedPr.version}' to '${devCalculatedPlan.nextTag}' (${devCalculatedPlan.reason}). Close Pull Request #${existingStagedPr.number} ('${existingStagedPr.headRef}') first, then run 'eggy release' to stage '${devCalculatedPlan.nextTag}'.`
-            )
+            if (devBehindStaged === 0 && !options.dryRun) {
+              const oldPrNum = existingStagedPr.number
+              const oldRef = existingStagedPr.headRef
+              const oldTitle = `release: v${existingStagedPr.version}`
+              log(
+                `Superseding staged Release PR #${oldPrNum} ('${oldRef}') -> '${devCalculatedPlan.nextTag}' (${devCalculatedPlan.reason}) with 0 unmerged UAT commits...`
+              )
+              await client
+                .request(`${repoPath}/pulls/${oldPrNum}`, {
+                  method: 'PATCH',
+                  body: { state: 'closed' }
+                })
+                .catch(() => undefined)
+              const openIssuesForSupersede = await listOpenRepositoryIssues(client, repoPath, 3)
+              if (openIssuesForSupersede.ok) {
+                const supersededIssue = openIssuesForSupersede.items.find(
+                  (it) =>
+                    typeof it.number === 'number' &&
+                    typeof it.title === 'string' &&
+                    it.title.trim() === oldTitle
+                )
+                if (supersededIssue && typeof supersededIssue.number === 'number') {
+                  await client
+                    .request(`${repoPath}/issues/${supersededIssue.number}`, {
+                      method: 'PATCH',
+                      body: { state: 'closed', state_reason: 'not_planned' }
+                    })
+                    .catch(() => undefined)
+                }
+              }
+              await client
+                .request(`${repoPath}/git/refs/heads/${encodeRefPath(oldRef)}`, {
+                  method: 'DELETE'
+                })
+                .catch(() => undefined)
+              existingStagedPr = null
+              sourceBranch = devBranch
+              sourceBranchSha = await client.getBranchSha!(owner, repo, devBranch)
+            } else {
+              throw new CliError(
+                `New commits on '${devBranch}' change the required release SemVer from 'v${existingStagedPr.version}' to '${devCalculatedPlan.nextTag}' (${devCalculatedPlan.reason}). Close Pull Request #${existingStagedPr.number} ('${existingStagedPr.headRef}') first, then run 'eggy release' to stage '${devCalculatedPlan.nextTag}'.`
+              )
+            }
           }
+          if (existingStagedPr) {
           const latestDevSha = await client.getBranchSha!(owner, repo, devBranch)
           if (devBehindStaged === 0) {
             log(
@@ -3030,6 +3082,7 @@ export async function runReleaseWorkflow(
             sourceBranchSha = syncDevRes.sha
             existingStagedPr.headSha = syncDevRes.sha
             didSyncReleaseBranch = true
+          }
           }
         } else {
           warnings.push(
@@ -5062,6 +5115,13 @@ export async function runReleaseWorkflow(
       env: gitNetEnv
     })
 
+    pruneWorktreesAndReleaseCleanLocks({
+      repoRoot,
+      targetBranches: [mainBranch, devBranch, releaseBranch],
+      exec,
+      env: gitLocalEnv
+    })
+
     const hasUnpushedLocalPatches = (localRef: string, remoteRef: string): boolean => {
       try {
         exec('git', ['merge-base', '--is-ancestor', localRef, remoteRef], {
@@ -5192,20 +5252,20 @@ export async function runReleaseWorkflow(
           (localName === repoCfg.hotfixBranch || localName.startsWith(`${repoCfg.hotfixBranch}/`)))
       const isGone = track.includes('[gone]') || (upstream.startsWith('origin/') && track.includes('gone'))
       if (!isEphemeral && !isGone) continue
-      let safeToDelete = false
-      for (const cmpBase of [`refs/remotes/origin/${devBranch}`, `refs/remotes/origin/${mainBranch}`]) {
-        try {
-          exec('git', ['merge-base', '--is-ancestor', localName, cmpBase], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          })
-          safeToDelete = true
-          break
-        } catch {
-          // Try next standing base
-        }
-      }
+      const safeToDelete = isLocalBranchSafelyMerged({
+        repoRoot,
+        branch: localName,
+        comparisonBases: [`refs/remotes/origin/${devBranch}`, `refs/remotes/origin/${mainBranch}`],
+        exec,
+        env: gitLocalEnv
+      })
       if (safeToDelete) {
+        pruneWorktreesAndReleaseCleanLocks({
+          repoRoot,
+          targetBranches: [localName],
+          exec,
+          env: gitLocalEnv
+        })
         try {
           exec('git', ['branch', '-D', '--', localName], { cwd: repoRoot, env: gitLocalEnv })
           deletedLocalBranches.push(localName)
