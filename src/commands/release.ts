@@ -26,7 +26,9 @@ import {
   type CreatedIssue
 } from '../github.js'
 import {
+  inspectRepositoryStashes,
   isLocalBranchSafelyMerged,
+  pruneRedundantStashes,
   pruneWorktreesAndReleaseCleanLocks
 } from '../branch-hygiene.js'
 import { selfHealDisabledEggyRulesets } from './ops.js'
@@ -148,6 +150,8 @@ export interface ReleaseWorkflowOptions {
   calledFromProduction?: boolean
   /** Auto-confirm computed release version when `--yes` was explicitly supplied by caller. */
   autoConfirmWhenYes?: boolean
+  /** Allow proceeding with `eggy release` / `eggy production` even when unapplied `[conflict]` Eggy auto-stashes remain in `git stash list`. */
+  ignoreStashes?: boolean
   waitTimeoutMs?: number
   pollIntervalMs?: number
   timeoutMs?: string | number
@@ -2491,6 +2495,54 @@ export async function runReleaseWorkflow(
       devBranch,
       actionLabel: options.calledFromProduction ? 'production' : 'release'
     })
+
+    // Pre-flight Zero-Orphan-Stash sweep & unapplied `[conflict]` Eggy auto-stash gate
+    try {
+      exec('git', [...credArgs, 'fetch', 'origin', mainBranch, devBranch], {
+        cwd: repoRoot,
+        env: gitNetEnv
+      })
+    } catch {
+      // Best-effort offline/mock fetch; inspectRepositoryStashes evaluates existing standing remote refs
+    }
+    const stashSweep = pruneRedundantStashes({
+      repoRoot,
+      mainBranch,
+      devBranch,
+      includeManual: false,
+      exec,
+      env: gitLocalEnv,
+      log
+    })
+    const remainingStashes =
+      stashSweep.remaining.length > 0
+        ? stashSweep.remaining
+        : inspectRepositoryStashes({ repoRoot, mainBranch, devBranch, exec, env: gitLocalEnv })
+    const unappliedConflictStashes = remainingStashes.filter(
+      (s) => s.originKind === 'eggy-conflict' || s.originKind === 'eggy-auto'
+    )
+    const parkedNoCarryStashes = remainingStashes.filter((s) => s.originKind === 'eggy-parked')
+    if (unappliedConflictStashes.length > 0 && !options.ignoreStashes) {
+      const first = unappliedConflictStashes[0]!
+      const fileHint =
+        first.changedFiles.length > 0
+          ? ` touching ${first.changedFiles.slice(0, 4).join(', ')}${first.changedFiles.length > 4 ? ` (+${first.changedFiles.length - 4} more)` : ''}`
+          : ''
+      if (options.hotfix) {
+        warnings.push(
+          `Emergency hotfix proceeding with ${unappliedConflictStashes.length} unapplied Eggy auto-stash(es) in 'git stash list' (${first.selector}: '${first.subject}'${fileHint}). Inspect later with 'eggy stash list'.`
+        )
+      } else {
+        throw new CliError(
+          `Pre-flight blocked: ${unappliedConflictStashes.length} unapplied Eggy auto-stash(es) remain in 'git stash list' (${first.selector}: '${first.subject}'${fileHint}). Inspect/resolve with 'eggy stash list', 'eggy stash apply ${first.selector}', or 'eggy stash drop ${first.selector}', or pass '--ignore-stashes' to proceed.`
+        )
+      }
+    }
+    if (parkedNoCarryStashes.length > 0) {
+      warnings.push(
+        `Reminder: ${parkedNoCarryStashes.length} intentionally parked '--no-carry' stash(es) remain in 'git stash list' (inspect anytime with 'eggy stash list').`
+      )
+    }
   }
 
   async function fetchPaginatedArray<T>(
@@ -5698,6 +5750,7 @@ export interface ProductionWorkflowOptions {
   confirmToken?: string
   yes?: boolean
   dryRun?: boolean
+  ignoreStashes?: boolean
   waitTimeoutMs?: number
   pollIntervalMs?: number
   timeoutMs?: string | number
@@ -5993,6 +6046,7 @@ export async function runProductionWorkflow(
     confirmToken: resolvedConfirmToken,
     autoConfirmWhenYes: Boolean(options.yes),
     dryRun: options.dryRun,
+    ignoreStashes: Boolean(options.ignoreStashes),
     mergeToMain: true,
     calledFromProduction: true,
     waitTimeoutMs: options.waitTimeoutMs,

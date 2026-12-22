@@ -65,6 +65,8 @@ export {
   getScaffoldingPaths,
   renderInitialReadme,
   renderLicenseText,
+  renderPostCheckoutHook,
+  renderPostMergeHook,
   renderPreCommitHook,
   renderPreMergeCommitHook,
   renderPrePushHook,
@@ -78,6 +80,35 @@ export {
   type LicenseKind,
   type ScaffoldingOptions
 } from './templates.js'
+export {
+  classifyStashOriginKind,
+  dropStashVerifiedByOid,
+  findStashSelectorByOid,
+  inspectRepositoryStashes,
+  isLocalBranchSafelyMerged,
+  isStashMathematicallyRedundant,
+  markManagedStashConflict,
+  pruneRedundantStashes,
+  pruneRemoteGarbageBranches,
+  pruneWorktreesAndReleaseCleanLocks,
+  pushManagedEggyStash,
+  restoreManagedEggyStash,
+  summarizeRepositoryStashes,
+  type InspectedStashEntry,
+  type PruneRedundantStashesOptions,
+  type PruneRedundantStashesResult,
+  type RepositoryStashSummary,
+  type RestoreManagedStashOutcome,
+  type RestoreManagedStashResult,
+  type StashOriginKind
+} from './branch-hygiene.js'
+export {
+  normalizeStashSelectorInput,
+  runStashWorkflow,
+  type StashSubcommand,
+  type StashWorkflowOptions,
+  type StashWorkflowResult
+} from './commands/stash.js'
 export {
   createReadlinePrompter,
   createStaticPrompter,

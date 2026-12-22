@@ -41,6 +41,7 @@ Daily Governed Delivery:
   push [options]             Run 'eggy commit', push, open Draft PR, gate Codecov & CodeRabbit (or --async cloud handoff), & squash-merge
   status [options]           Show current branch, linked Issue, dev queue lock state, ahead/behind counts, & next calculated SemVer tag
   sync [options]             Fetch & prune remotes/tags, fast-forward main & dev, prune merged local branches, & carry uncommitted work
+  stash [action] [options]   Inspect, clean 100%-redundant stashes, apply/pop/drop, or promote a stash to a governed Issue+branch
 
 Staging, Production & Recovery:
   release [options]          Calculate SemVer, confirm repo+version, cut linked 'release/v<ver>' -> Staging (stg), & gate checks/CodeRabbit
@@ -548,6 +549,7 @@ Options:
       --sync-dev               [NOT RECOMMENDED] Sync newer non-breaking 'fix' commits from <dev-branch> into active 'release/v*' (breaks release freeze; forbidden on --hotfix; re-runs CI & CodeRabbit)
       --sync-main              Merge <main-branch> server-side into candidate branch when behind <main-branch>
       --allow-failing-source   Allow cutting a release branch even if <dev-branch> HEAD has a failing CI check
+      --ignore-stashes         Proceed even if unapplied [conflict] Eggy auto-stashes remain in 'git stash list'
       --merge                  Immediately Merge Commit into <main-branch> after checks & review pass
       --stage                  Pause right after Draft CI/Codecov pass before CodeRabbit review
       --draft-only             Open/update Draft Release PR and exit immediately
@@ -590,6 +592,7 @@ Options:
       --hotfix                 Force production promotion from <hotfix-branch> -> <main-branch>
       --sync-main              Merge <main-branch> server-side into staged branch when behind <main-branch> (e.g. after hotfix)
       --allow-draft            Allow promoting a Draft 'release/v*' PR directly into <main-branch>
+      --ignore-stashes         Proceed even if unapplied [conflict] Eggy auto-stashes remain in 'git stash list'
       --wait-deploy            Wait for post-release CD & package GitHub Actions workflows to finish green
       --health-check           Verify live HTTPS '<production-url>/api/health' returns 2xx after promotion
       --health-path <path>     Custom relative path for HTTPS Production health probe (implies --health-check)
@@ -1038,7 +1041,7 @@ Options:
   --dev-branch <name>    Integration branch to fast-forward & check out (default: dev)
   --carry                Auto-stash and re-apply uncommitted changes (default: true)
   --no-carry             Keep uncommitted changes stashed without re-applying
-  --clean                Also prune never-pushed local branches with 0 unmerged changes
+  --clean                Also prune never-pushed local branches with 0 unmerged changes and 100% redundant manual stashes
   --resolve              Check out active Tier-3 chore/sync-<main>-* branch and linearly cherry-pick remaining dev commits (--empty=drop)
   --prune-remote         Prune stale merged/orphan remote branches on origin (default: true when online)
   --no-prune-remote      Skip remote garbage-branch pruning on origin
@@ -1053,6 +1056,38 @@ Examples:
   eggy sync --no-carry
   eggy sync --no-prune-remote
   eggy sync --dry-run
+`
+
+export const STASH_HELP = `Usage:
+  eggy stash [list|show|clean|apply|pop|drop|branch] [options]
+
+Description:
+  Pure non-AI local stash hygiene and Zero-Orphan-Stash manager:
+    - list                  Classify all stashes (REDUNDANT, EGGY-CONFLICT, EGGY-PARKED, MANUAL)
+                            using read-only 3-parent (S, S^2, S^3) cryptographic merge-tree proof
+    - show [index|ref]      Inspect tracked diff and untracked (S^3) files inside a stash
+    - clean                 Drop ONLY stashes proven 100% redundant in origin/<dev> or origin/<main>
+                            (0% chance of touching any stash with unique unmerged work)
+    - apply / pop [index]   Apply (and OID-verified drop on pop) onto an active work branch
+    - drop <index|ref>      OID-verified drop (requires --force or confirmation for manual WIP)
+    - branch <type> "<t>"   Create a governed 1:1 Issue + remote work branch and apply stash onto it
+
+Options:
+  --stash <index|ref>    Target stash index or selector for 'branch' (default: stash@{0})
+  --eggy-only            With 'clean': prune only Eggy auto-stashes (leave redundant manual stashes)
+  --force                With 'drop': allow dropping a non-redundant manual stash non-interactively
+  --scope <scope>        With 'branch': optional Conventional Commit scope
+  --breaking             With 'branch': mark governed task branch as breaking (!)
+  --dry-run              With 'clean': preview redundant stashes without dropping them
+  --json                 Emit machine-readable JSON output
+  -h, --help             Show this help message
+
+Examples:
+  eggy stash
+  eggy stash list
+  eggy stash clean
+  eggy stash show 0
+  eggy stash branch fix "restore stashed hotfix" --stash 0
 `
 
 export const ROLLBACK_HELP = `Usage:
@@ -1327,6 +1362,13 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
     usage: 'eggy sync [options]',
     summary: 'Fetch & prune remotes/tags, fast-forward main & dev, prune merged branches, & carry uncommitted work',
     aliases: ['pull']
+  },
+  {
+    command: 'stash',
+    category: 'delivery',
+    usage: 'eggy stash [list|show|clean|apply|pop|drop|branch] [options]',
+    summary: 'Inspect, auto-clean 100% redundant stashes, apply/pop/drop, or promote a stash to a governed Issue+branch',
+    aliases: ['stashes']
   },
   {
     command: 'deps',
@@ -1611,6 +1653,8 @@ export function renderTopicHelpByCanonicalName(canonical: string): string {
       return STATUS_HELP.trimEnd()
     case 'sync':
       return SYNC_HELP.trimEnd()
+    case 'stash':
+      return STASH_HELP.trimEnd()
     case 'deps':
     case 'dependabot':
       return DEPS_HELP.trimEnd()

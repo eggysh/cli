@@ -37,6 +37,11 @@ import {
   validateBranchNameInput
 } from './create.js'
 import {
+  dropStashVerifiedByOid,
+  findStashSelectorByOid,
+  pruneRedundantStashes
+} from '../branch-hygiene.js'
+import {
   EGGY_REPLAYED_COMMIT_TRAILER,
   EGGY_ZERO_DIFF_RESOLVED_TRAILER,
   isSystemMainToDevSyncBranch,
@@ -4395,14 +4400,30 @@ export async function runCommitWorkflow(
       return res
     } finally {
       process.off('SIGINT', onSigint)
-      if (createdStash) {
+      if (createdStash && stashAfter) {
+        const targetSelector =
+          findStashSelectorByOid({ repoRoot, oid: stashAfter, exec, env: gitLocalEnv }) ??
+          'stash@{0}'
         if (syncSucceeded || !detectInProgressGitOperation({ repoRoot, exec, env: gitLocalEnv })) {
           try {
             try {
-              exec('git', ['stash', 'pop', '--index'], { cwd: repoRoot, env: gitLocalEnv })
+              exec('git', ['stash', 'apply', '--index', targetSelector], {
+                cwd: repoRoot,
+                env: gitLocalEnv
+              })
             } catch {
-              exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
+              exec('git', ['stash', 'apply', targetSelector], {
+                cwd: repoRoot,
+                env: gitLocalEnv
+              })
             }
+            dropStashVerifiedByOid({
+              repoRoot,
+              selector: targetSelector,
+              expectedOid: stashAfter,
+              exec,
+              env: gitLocalEnv
+            })
           } catch (popErr) {
             assertNoLocalConflictsOrInProgressGitOp({
               repoRoot,
@@ -4414,12 +4435,12 @@ export async function runCommitWorkflow(
               localChangesAlreadyCommitted: commitCreated
             })
             throw new CliError(
-              `Failed to restore unstaged changes after ${stageDesc} (your work is safe in 'stash@{0}'; run 'git stash pop'): ${formatGitExecError(popErr)}`
+              `Failed to restore unstaged changes after ${stageDesc} (your work is safe in '${targetSelector}'; run 'eggy stash pop ${targetSelector}'): ${formatGitExecError(popErr)}`
             )
           }
         } else {
           warnings.push(
-            `Remaining unstaged/untracked changes were safely stashed in 'stash@{0}' (eggy-commit-post-sync) due to conflict during ${stageDesc}. Run 'git stash pop' after resolving.`
+            `Remaining unstaged/untracked changes were safely stashed in '${targetSelector}' (eggy-commit-post-sync) due to conflict during ${stageDesc}. Run 'eggy stash pop ${targetSelector}' after resolving.`
           )
         }
       }
@@ -4764,6 +4785,20 @@ export async function runCommitWorkflow(
 
   const needsForceWithLease =
     rebasedOntoReplayedBase && Boolean(remoteBranchSha) && !isCommitAncestorOfHead(remoteBranchSha)
+
+  // Opportunistically sweep any Eggy auto-stashes already 100% committed in standing remotes
+  try {
+    pruneRedundantStashes({
+      repoRoot,
+      mainBranch: repoCfg.mainBranch,
+      devBranch: repoCfg.devBranch,
+      includeManual: false,
+      exec,
+      env: gitLocalEnv
+    })
+  } catch {
+    // Non-fatal
+  }
 
   return {
     status: commitCreated ? 'committed' : 'no-changes',

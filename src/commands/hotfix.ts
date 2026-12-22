@@ -30,6 +30,13 @@ import {
   isSameRepoPullRequestHead,
   resolveRemoteHotfixBranchTarget
 } from './release.js'
+import {
+  dropStashVerifiedByOid,
+  findStashSelectorByOid,
+  pruneRedundantStashes,
+  pushManagedEggyStash,
+  restoreManagedEggyStash
+} from '../branch-hygiene.js'
 import { embedEggyTaskBaseMarker, MAX_TASK_TITLE_LENGTH } from './task.js'
 
 export interface NormalizedHotfixTarget {
@@ -668,28 +675,28 @@ export async function runHotfixWorkflow(
   }
 
   let stashed = false
+  let stashOid = ''
+  let stashMessage = ''
   let stashCarried = false
   if (dirtyStatus.length > 0 && carry) {
     log('Stashing uncommitted local changes before switching to hotfix branch...')
-    exec(
-      'git',
-      [
-        'stash',
-        'push',
-        '--include-untracked',
-        '-m',
-        `eggy: hotfix auto-stash for ${normalized.fixBranch}`
-      ],
-      { cwd: repoRoot, env: localGitEnv }
-    )
-    stashed = true
+    stashMessage = `eggy: hotfix auto-stash for ${normalized.fixBranch}`
+    const pushed = pushManagedEggyStash({
+      repoRoot,
+      message: stashMessage,
+      exec,
+      env: localGitEnv
+    })
+    stashed = pushed.created
+    stashOid = pushed.oid
   }
 
   const gitNetEnv: NodeJS.ProcessEnv = {
     ...localGitEnv,
     GH_TOKEN: auth.token,
     GH_HOST: auth.hostname || 'github.com',
-    GIT_TERMINAL_PROMPT: '0'
+    GIT_TERMINAL_PROMPT: '0',
+    EGGY_INTERNAL_GIT_OP: '1'
   }
   const credArgs = gitCredentialArgs(safeOriginUrl)
 
@@ -823,11 +830,21 @@ export async function runHotfixWorkflow(
       { cwd: repoRoot, env: localGitEnv }
     )
   } catch (err) {
-    if (stashed) {
-      try {
-        exec('git', ['stash', 'pop'], { cwd: repoRoot, env: localGitEnv })
-      } catch {
-        // Leave stash safely stored in git stash list
+    if (stashed && stashOid) {
+      const sel = findStashSelectorByOid({ repoRoot, oid: stashOid, exec, env: localGitEnv })
+      if (sel) {
+        try {
+          exec('git', ['stash', 'apply', sel], { cwd: repoRoot, env: localGitEnv })
+          dropStashVerifiedByOid({
+            repoRoot,
+            selector: sel,
+            expectedOid: stashOid,
+            exec,
+            env: localGitEnv
+          })
+        } catch {
+          // Leave stash safely stored in git stash list
+        }
       }
     }
     throw new CliError(
@@ -835,22 +852,37 @@ export async function runHotfixWorkflow(
     )
   }
 
-  if (stashed) {
-    try {
-      exec('git', ['stash', 'pop'], { cwd: repoRoot, env: localGitEnv })
+  if (stashed && stashOid) {
+    const restoreRes = await restoreManagedEggyStash({
+      repoRoot,
+      oid: stashOid,
+      message: stashMessage,
+      mainBranch,
+      devBranch: repoCfg.devBranch,
+      targetBranch: normalized.fixBranch,
+      exec,
+      env: localGitEnv,
+      log
+    })
+    if (restoreRes.outcome === 'applied' || restoreRes.outcome === 'dropped-redundant') {
       stashCarried = true
-    } catch {
+    } else if (restoreRes.outcome === 'parked-conflict') {
       stashCarried = false
-      try {
-        exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: localGitEnv })
-      } catch {
-        // Best-effort cleanup of half-applied conflict markers on the freshly checked-out branch
-      }
       warnings.push(
-        `Stashed changes conflicted onto '${normalized.fixBranch}'; your work remains safely preserved in 'git stash list'.`
+        `Stashed changes conflicted onto '${normalized.fixBranch}'; your work remains safely preserved in 'git stash list' as '${restoreRes.selector ?? 'stash@{0}'}' (inspect via 'eggy stash list').`
       )
     }
   }
+
+  pruneRedundantStashes({
+    repoRoot,
+    mainBranch,
+    devBranch: repoCfg.devBranch,
+    includeManual: false,
+    exec,
+    env: localGitEnv,
+    log
+  })
 
   return {
     repository: fullRepo,
