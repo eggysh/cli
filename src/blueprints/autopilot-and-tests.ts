@@ -229,8 +229,12 @@ export function buildEggyGitflowStrictMarkdown(params: {
   } | null
 }): string {
   const hotfixPattern = formatGitflowHotfixPattern(params.hotfixBranch)
+  const hotfixProtected = hotfixPattern ? `${hotfixPattern.slice(0, -3)}/*` : null
   const releasePattern = formatGitflowReleasePattern(params.releaseBranch)
   const releaseProtected = `${releasePattern.slice(0, -3)}/*`
+  const ephemeralLocalPatterns = hotfixProtected
+    ? `\`${releaseProtected}\`, \`${hotfixProtected}\`, \`chore/dependabot\``
+    : `\`${releaseProtected}\`, \`chore/dependabot\``
   const taskBaseBranches = hotfixPattern
     ? `\`${params.devBranch}\`, \`${hotfixPattern}\`, or \`${releasePattern}\``
     : `\`${params.devBranch}\` or \`${releasePattern}\``
@@ -315,6 +319,9 @@ ${hotfixStagingRow}     - **Production (\`${params.mainBranch}\` -> ${prodTarget
 3. **100% Cloud-Signed Release Tags & Tokenless OIDC Publishing (Zero Local GPG / Zero Manual \`/access\`):**
    - Never instruct users to generate local GPG keys for release tags (Eggy signs annotated tags in the cloud on \`api.eggy.sh\`).
    - For public npm packages (\`npm-library\` / \`cli\`), never instruct users to manually toggle checkboxes in \`npmjs.com/package/<pkg>/access\` or paste static \`NPM_TOKEN\` secrets; instruct them to run \`eggy npm trust\` once on Day 0 (hands-free direct OIDC + Sigstore Provenance forever, protected by Eggy's 0-bypass signed \`${params.mainBranch}\` Ruleset and 40-char SHA-pinned workflows; optional \`--staged-only\` + \`eggy npm approve\` for regulated teams).
+4. **Zero-Garbage-Branch & Worktree Hygiene (Local & Remote):**
+   - **Idle Local Clone Invariant:** Once a task branch is squash-merged into \`${params.devBranch}\` or a release/hotfix is promoted to \`${params.mainBranch}\`, an idle local clone **MUST** retain **only \`${params.mainBranch}\` and \`${params.devBranch}\`** (checked out on \`${params.devBranch}\` synced with \`origin/${params.devBranch}\`), with **zero** leftover merged topic branches, **zero** local ephemeral branches (${ephemeralLocalPatterns}), and **zero** abandoned linked \`git worktree\` directories (\`git worktree prune\`).
+   - **Remote Branch Hygiene Invariant:** On \`origin\`, only standing branches (\`${params.mainBranch}\`, \`${params.devBranch}\`, and \`chore/dependabot\` when \`dependabotMode: "branch-pool"\`) plus branches backed by an active **open** Pull Request or **open** linked Issue may remain; merged PR branches, closed-orphan 0-ahead branches, and already-released ephemeral branches **MUST** be pruned automatically via \`eggy push\`, \`eggy production\`, or \`eggy sync --clean\`.
 `
 }
 
@@ -360,6 +367,8 @@ ${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
        2. **Immediate Semantic Conflict Resolution:** \`eggy commit\` and \`eggy push\` intentionally fail closed (exit code \`1\`) if \`git merge origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`) encounters conflicts. Whenever conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) appear, immediately resolve every conflict semantically preserving **both** upstream \`origin/<baseBranch>\` changes and the active branch's feature intent (never blindly drop code with \`--ours\`/\`--theirs\`).
        3. **Fast Re-Check of Uncommitted Changes Only (100% Pass):** Re-run **non-committing** checks scoped to **only the uncommitted / newly affected files** (incremental lint, security, typecheck, and targeted unit tests) so re-verification runs fast and passes **100%**. Do **not** run \`eggy commit --check\` here: it stages and commits the changes once its checks pass.
        4. **Auto-Commit Locally via \`eggy commit\` (Never Auto-Push):** Commit locally on the task branch by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message, which re-runs the checks before committing (or \`npx --yes @eggysh/cli commit --check ...\` when \`eggy\` is not globally in \`PATH\`; inheriting the task's \`(<scope>)\` when the edited code belongs to that scope, or omitting scope when unscoped or unrelated — all per-prompt commits squash cleanly when the PR merges into \`${params.devBranch}\`). Do **not** run \`eggy push\` unless the user explicitly asks to push.
+6. **Zero-Garbage-Branch & Worktree Hygiene (After Explicit Push/Merge or Sync):**
+   - Whenever the user explicitly asks to push/merge (\`eggy push\`), release (\`eggy production\`), or sync (\`eggy sync --clean\`), ensure all merged/squash-merged local work branches, remote merged/orphan garbage branches (with 0 open PRs and 0 open linked Issues), and abandoned linked \`git worktree\` directories (\`git worktree prune\`) are cleaned up so an idle local workspace stays on \`${params.devBranch}\` with **only \`${params.mainBranch}\` and \`${params.devBranch}\`** locally.
 `
 }
 

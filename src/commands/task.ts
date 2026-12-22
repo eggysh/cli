@@ -21,6 +21,10 @@ import {
   validateBranchNameInput
 } from './create.js'
 import {
+  isLocalBranchSafelyMerged,
+  pruneWorktreesAndReleaseCleanLocks
+} from '../branch-hygiene.js'
+import {
   detectInProgressGitOperation,
   detectLocalConflicts,
   parseGitHubRepoFromRemoteUrl
@@ -1552,6 +1556,12 @@ export async function runTaskWorkflow(
 
   // Step #9: Delete local ephemeral (`release/v*`, `hotfix/v*`, `chore/dependabot`) and remote-deleted merged branches so local stays clean (`main` & `dev` + active task only)
   log('Pruning stale and ephemeral local branches...')
+  pruneWorktreesAndReleaseCleanLocks({
+    repoRoot,
+    targetBranches: [repoCfg.devBranch, repoCfg.mainBranch],
+    exec,
+    env: gitLocalEnv
+  })
   const protectedBranches = new Set(
     [
       repoCfg.mainBranch,
@@ -1621,41 +1631,21 @@ export async function runTaskWorkflow(
       ...(remoteRefsSet.has(`origin/${repoCfg.mainBranch}`) ? [`origin/${repoCfg.mainBranch}`] : [])
     ]
 
-    let safelyApplied = false
-    for (const cmpBase of comparisonBases) {
-      try {
-        exec('git', ['merge-base', '--is-ancestor', branch, cmpBase], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        })
-        safelyApplied = true
-        break
-      } catch {
-        try {
-          const localMerges = exec('git', ['rev-list', '--merges', `${cmpBase}..${branch}`], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          }).trim()
-          if (localMerges.length === 0) {
-            const cherryOut = exec('git', ['cherry', cmpBase, branch], {
-              cwd: repoRoot,
-              env: gitLocalEnv
-            }).trim()
-            const hasUnappliedCommit = cherryOut
-              .split(/\r?\n/)
-              .some((line) => line.trim().startsWith('+ '))
-            if (!hasUnappliedCommit) {
-              safelyApplied = true
-              break
-            }
-          }
-        } catch {
-          // Try next comparison base
-        }
-      }
-    }
+    const safelyApplied = isLocalBranchSafelyMerged({
+      repoRoot,
+      branch,
+      comparisonBases,
+      exec,
+      env: gitLocalEnv
+    })
 
     if (safelyApplied) {
+      pruneWorktreesAndReleaseCleanLocks({
+        repoRoot,
+        targetBranches: [branch],
+        exec,
+        env: gitLocalEnv
+      })
       try {
         exec('git', ['branch', '-D', '--', branch], { cwd: repoRoot, env: gitLocalEnv })
         deletedLocalBranches.push(branch)
