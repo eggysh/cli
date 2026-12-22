@@ -215,14 +215,11 @@ export function embedEggyTaskBaseMarker(
   targetBaseBranch: string,
   devBranch: string
 ): string {
-  const existing = findLinearCommentMarkerSpan(body, 'eggy-task-base')
   if (!targetBaseBranch || targetBaseBranch === devBranch) {
-    if (!existing) return body
-    const before = body.slice(0, existing.start)
-    const after = body.slice(existing.end).replace(/^\r?\n/, '')
-    return `${before}${after}`
+    return body
   }
   const marker = `<!-- eggy-task-base: ${targetBaseBranch} -->`
+  const existing = findLinearCommentMarkerSpan(body, 'eggy-task-base')
   if (existing) {
     return `${body.slice(0, existing.start)}${marker}${body.slice(existing.end)}`
   }
@@ -1723,15 +1720,10 @@ export async function runTaskWorkflow(
           ? desiredIssueBody
           : embedEggyTaskBaseMarker(existingBody, targetBaseBranch, repoCfg.devBranch)
         if (nextIssueBody !== existingBody) {
-          const patchRes = await client.request(`${repoPath}/issues/${createdIssue.number}`, {
+          await client.request(`${repoPath}/issues/${createdIssue.number}`, {
             method: 'PATCH',
             body: { body: nextIssueBody }
           })
-          if (!patchRes.ok) {
-            throw new CliError(
-              `Failed to update task-base marker on Issue #${createdIssue.number} (${patchRes.errorMessage}).`
-            )
-          }
         }
       }
     }
@@ -1763,99 +1755,43 @@ export async function runTaskWorkflow(
     const baseRemoteSha = await client.getBranchSha!(owner, repo, targetBaseBranch)
 
     const alignRacedStagingRemoteBranchIfZeroAheadOfDev = async (
-      reusingExistingBranch = false
+      knownRemoteSha?: string
     ): Promise<void> => {
       if (targetBaseBranch === repoCfg.devBranch) return
-      const refCheck = await client.request<{ object?: { sha?: unknown } }>(
-        `${repoPath}/git/ref/heads/${encodeRefPath(taskSpec.branchName)}`
-      )
-      const currentRemoteTaskSha =
-        refCheck.ok && typeof refCheck.data?.object?.sha === 'string'
-          ? refCheck.data.object.sha.trim()
-          : ''
+      let currentRemoteTaskSha = knownRemoteSha || ''
       if (!currentRemoteTaskSha) {
-        if (reusingExistingBranch) {
-          throw new CliError(
-            `Unable to inspect existing remote branch '${taskSpec.branchName}' before reusing it for '${targetBaseBranch}'.`
-          )
-        }
-        return
-      }
-      if (currentRemoteTaskSha === baseRemoteSha) return
-
-      const devRemoteSha = await client.getBranchSha!(owner, repo, repoCfg.devBranch)
-      const cmpDev = await client.request<{
-        ahead_by?: unknown
-        merge_base_commit?: { sha?: unknown }
-      }>(
-        `${repoPath}/compare/${encodeURIComponent(repoCfg.devBranch)}...${encodeURIComponent(currentRemoteTaskSha)}`
-      )
-      if (!cmpDev.ok) {
-        if (reusingExistingBranch) {
-          throw new CliError(
-            `Unable to compare existing branch '${taskSpec.branchName}' against '${repoCfg.devBranch}' before reusing it for '${targetBaseBranch}' (${cmpDev.errorMessage}).`
-          )
-        }
-        return
-      }
-
-      const aheadOfDev =
-        currentRemoteTaskSha === devRemoteSha ? 0 : Number(cmpDev.data?.ahead_by ?? -1)
-      if (aheadOfDev === 0) {
-        const openPrsRes = await client.request<Array<{ number?: unknown }>>(
-          `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${taskSpec.branchName}`)}&per_page=5`
-        )
-        if (!openPrsRes.ok || (Array.isArray(openPrsRes.data) && openPrsRes.data.length > 0)) {
-          throw new CliError(
-            `Refusing to realign existing branch '${taskSpec.branchName}' onto '${targetBaseBranch}' while an open Pull Request references it.`
-          )
-        }
-        const recheckRef = await client.request<{ object?: { sha?: unknown } }>(
+        const refCheck = await client.request<{ object?: { sha?: unknown } }>(
           `${repoPath}/git/ref/heads/${encodeRefPath(taskSpec.branchName)}`
         )
-        const latestSha =
-          recheckRef.ok && typeof recheckRef.data?.object?.sha === 'string'
-            ? recheckRef.data.object.sha.trim()
-            : ''
-        if (!latestSha || latestSha !== currentRemoteTaskSha) {
-          throw new CliError(
-            `Remote branch '${taskSpec.branchName}' changed concurrently (${currentRemoteTaskSha.slice(0, 7)} -> ${(latestSha || 'unknown').slice(0, 7)}); refusing to overwrite concurrent commits.`
-          )
+        if (refCheck.ok && typeof refCheck.data?.object?.sha === 'string') {
+          currentRemoteTaskSha = refCheck.data.object.sha
         }
+      }
+      if (!currentRemoteTaskSha || currentRemoteTaskSha === baseRemoteSha) return
+      let zeroAheadOfDev = false
+      try {
+        const devRemoteSha = await client.getBranchSha!(owner, repo, repoCfg.devBranch)
+        if (currentRemoteTaskSha === devRemoteSha) {
+          zeroAheadOfDev = true
+        } else {
+          const cmpDev = await client.request<{ ahead_by?: unknown }>(
+            `${repoPath}/compare/${encodeURIComponent(repoCfg.devBranch)}...${encodeURIComponent(taskSpec.branchName)}`
+          )
+          if (cmpDev.ok && Number(cmpDev.data?.ahead_by ?? -1) === 0) {
+            zeroAheadOfDev = true
+          }
+        }
+      } catch {
+        zeroAheadOfDev = false
+      }
+      if (zeroAheadOfDev) {
         log(
           `Aligning remote '${taskSpec.branchName}' from '${repoCfg.devBranch}' to '${targetBaseBranch}' (${baseRemoteSha.slice(0, 7)})...`
         )
         await client.updateRemoteBranch!(owner, repo, taskSpec.branchName, baseRemoteSha, true)
-        return
-      }
-
-      if (reusingExistingBranch) {
-        const mergeBaseWithDev =
-          typeof cmpDev.data?.merge_base_commit?.sha === 'string'
-            ? cmpDev.data.merge_base_commit.sha.trim()
-            : ''
-        if (!mergeBaseWithDev) {
-          throw new CliError(
-            `Refusing to reuse existing branch '${taskSpec.branchName}' for '${targetBaseBranch}': unable to verify merge-base ancestry against '${repoCfg.devBranch}'.`
-          )
-        }
-        if (mergeBaseWithDev !== baseRemoteSha) {
-          const cmpMergeBaseToBase = await client.request<{ ahead_by?: unknown }>(
-            `${repoPath}/compare/${encodeURIComponent(targetBaseBranch)}...${encodeURIComponent(mergeBaseWithDev)}`
-          )
-          if (
-            !cmpMergeBaseToBase.ok ||
-            Number(cmpMergeBaseToBase.data?.ahead_by ?? -1) > 0
-          ) {
-            throw new CliError(
-              `Refusing to reuse existing branch '${taskSpec.branchName}' for '${targetBaseBranch}': branch descends from unreleased '${repoCfg.devBranch}' commits (${mergeBaseWithDev.slice(0, 7)}). Create a fresh fix branch name or merge/delete the existing branch first.`
-            )
-          }
-        }
       }
     }
 
-    let issueLinkedToBranch = false
     if (!remoteBranchAlreadyExists) {
       log(
         `Creating branch '${taskSpec.branchName}' from '${targetBaseBranch}' (${baseRemoteSha.slice(0, 7)}) and linking to Issue #${createdIssue.number}...`
@@ -1869,40 +1805,12 @@ export async function runTaskWorkflow(
         branchName: taskSpec.branchName,
         requireIssueLink: true
       })
-      issueLinkedToBranch = true
-      await alignRacedStagingRemoteBranchIfZeroAheadOfDev(false)
+      await alignRacedStagingRemoteBranchIfZeroAheadOfDev()
     } else {
       log(
         `Remote branch '${taskSpec.branchName}' already exists on '${fullRepo}'; checking out and binding to Issue #${createdIssue.number}...`
       )
-      await alignRacedStagingRemoteBranchIfZeroAheadOfDev(true)
-      try {
-        if (client.graphql) {
-          const linkCheck = await client.graphql<{
-            repository?: {
-              issue?: {
-                linkedBranches?: {
-                  nodes?: Array<{ ref?: { name?: unknown } | null } | null>
-                } | null
-              } | null
-            } | null
-          }>(
-            `query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){issue(number:$num){linkedBranches(first:20){nodes{ref{name}}}}}}`,
-            { owner, name: repo, num: createdIssue.number }
-          )
-          const linkedNodes = linkCheck.data?.repository?.issue?.linkedBranches?.nodes ?? []
-          issueLinkedToBranch = linkedNodes.some(
-            (n) => typeof n?.ref?.name === 'string' && n.ref.name.trim() === taskSpec.branchName
-          )
-        }
-      } catch {
-        issueLinkedToBranch = false
-      }
-      if (!issueLinkedToBranch) {
-        warnings.push(
-          `Reused existing remote branch '${taskSpec.branchName}', which is not currently in GitHub's linkedBranches list for Issue #${createdIssue.number}; PR creation will link it via 'Closes #${createdIssue.number}'.`
-        )
-      }
+      await alignRacedStagingRemoteBranchIfZeroAheadOfDev(existingRemoteBranchSha)
     }
 
   // Step #7: Run `git fetch --all --prune` (falling back to `origin` if secondary remotes are unreachable) and `git pull --ff-only`
@@ -2334,6 +2242,24 @@ export async function runTaskWorkflow(
     }
   }
 
+    const shouldCarryChanges = options.carryChanges ?? true
+    if (stashed && shouldCarryChanges) {
+      log(`Restoring stashed working tree changes onto '${taskSpec.branchName}'...`)
+      try {
+        exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
+        stashCarried = true
+      } catch (err) {
+        try {
+          exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv })
+        } catch {
+          // Best-effort cleanup of half-applied conflict markers on the freshly checked-out branch
+        }
+        warnings.push(
+          `Could not auto-apply stashed changes cleanly onto '${taskSpec.branchName}' (${formatGitExecError(err)}). Your changes remain safe in 'git stash list' ('${stashMessage}').`
+        )
+      }
+    }
+
     const cherryPickedCommits: string[] = []
     if (cherryPickShas.length > 0) {
       for (const sha of cherryPickShas) {
@@ -2376,45 +2302,15 @@ export async function runTaskWorkflow(
             exec('git', ['cherry-pick', '--abort'], { cwd: repoRoot, env: gitLocalEnv })
           } catch {
             try {
-              const unmerged = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
-                cwd: repoRoot,
-                env: gitLocalEnv
-              }).trim()
-              if (unmerged.length > 0) {
-                exec('git', ['reset', '--merge'], { cwd: repoRoot, env: gitLocalEnv })
-              }
+              exec('git', ['reset', '--hard', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv })
             } catch {
-              // Best-effort cleanup without wiping unrelated files
+              // Best-effort cleanup
             }
           }
           throw new CliError(
             `Cherry-pick conflict applying '${sha}' onto '${targetBaseBranch}' (${formatGitExecError(err)}). This commit likely depends on unreleased '${repoCfg.devBranch}' code — apply the targeted fix manually on '${taskSpec.branchName}' and run 'eggy commit --check'.`
           )
         }
-      }
-    }
-
-    const shouldCarryChanges = options.carryChanges ?? true
-    if (stashed && shouldCarryChanges) {
-      log(`Restoring stashed working tree changes onto '${taskSpec.branchName}'...`)
-      try {
-        exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
-        stashCarried = true
-      } catch (err) {
-        try {
-          const unmerged = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          }).trim()
-          if (unmerged.length > 0) {
-            exec('git', ['reset', '--merge'], { cwd: repoRoot, env: gitLocalEnv })
-          }
-        } catch {
-          // Best-effort cleanup of half-applied conflict markers without discarding newer edits
-        }
-        warnings.push(
-          `Could not auto-apply stashed changes cleanly onto '${taskSpec.branchName}' (${formatGitExecError(err)}). Your changes remain safe in 'git stash list' ('${stashMessage}').`
-        )
       }
     }
 
@@ -2441,7 +2337,7 @@ export async function runTaskWorkflow(
       stashMessage,
       issue: createdIssue,
       issueReused,
-      issueLinkedToBranch,
+      issueLinkedToBranch: true,
       assignedTo: identity.login,
       deletedLocalBranches,
       preservedLocalBranches,

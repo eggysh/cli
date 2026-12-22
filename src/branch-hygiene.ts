@@ -227,7 +227,43 @@ function normalizeTitleKey(raw: string): string {
   return String(raw ?? '')
     .trim()
     .toLowerCase()
-    .replace(/\s+/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
+function deriveExpectedBranchesFromIssueTitle(
+  rawTitle: string,
+  issueNumber?: number
+): string[] {
+  const title = String(rawTitle ?? '').trim()
+  const out: string[] = []
+  const m = title.match(/^([a-z][a-z0-9-]*)(?:\(([a-z0-9._-]{1,32})\))?(!)?:\s+(.+)$/i)
+  if (!m) return out
+  const type = (m[1] ?? '').toLowerCase()
+  const scope = (m[2] ?? '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
+  const breaking = Boolean(m[3])
+  const description = (m[4] ?? '').trim()
+  const slug = description
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 56)
+    .replace(/-+$/g, '')
+  if (!type || !slug) return out
+
+  const prefix = breaking ? `${type}-breaking` : type
+  const candidates = [
+    `${prefix}/${slug}`,
+    ...(scope ? [`${prefix}/${scope}/${slug}`] : []),
+    `${type}/${slug}`
+  ]
+  for (const base of candidates) {
+    out.push(base)
+    if (typeof issueNumber === 'number' && Number.isSafeInteger(issueNumber) && issueNumber >= 1) {
+      out.push(`${base}-${issueNumber}`)
+    }
+  }
+  return out
 }
 
 /**
@@ -280,14 +316,20 @@ export async function pruneRemoteGarbageBranches(
   }
 
   const openIssueTitles = new Set<string>()
+  const openIssueProtectedBranches = new Set<string>()
   const openIssuesRes = await listOpenRepositoryIssues(client, repoPath, 3)
   if (!openIssuesRes.ok) {
     // Fail closed if open Issues cannot be inspected
     return { deletedRemoteBranches, mergedPrHeadShaByRef }
   }
   for (const issue of openIssuesRes.items) {
-    const t = typeof issue?.title === 'string' ? normalizeTitleKey(issue.title) : ''
+    const rawTitle = typeof issue?.title === 'string' ? issue.title : ''
+    const t = normalizeTitleKey(rawTitle)
     if (t) openIssueTitles.add(t)
+    const issueNum = typeof issue?.number === 'number' ? issue.number : undefined
+    for (const candidateBranch of deriveExpectedBranchesFromIssueTitle(rawTitle, issueNum)) {
+      openIssueProtectedBranches.add(candidateBranch)
+    }
   }
 
   const closedPrsRes = await client.request<
@@ -393,7 +435,9 @@ export async function pruneRemoteGarbageBranches(
     }
 
     const derivedTitle = normalizeTitleKey(deriveCommitTitleFromBranch(branchName))
-    const hasMatchingOpenIssue = Boolean(derivedTitle && openIssueTitles.has(derivedTitle))
+    const hasMatchingOpenIssue =
+      openIssueProtectedBranches.has(branchName) ||
+      Boolean(derivedTitle && openIssueTitles.has(derivedTitle))
     if (hasMatchingOpenIssue && !isMergedPrTip) {
       continue
     }
