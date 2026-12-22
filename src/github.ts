@@ -24,6 +24,8 @@ export const EGGY_DOCS_DOMAINS = {
   development: 'docs-dev.eggy.sh'
 } as const
 
+export const EGGY_LOCAL_DOCS_ORIGIN = 'http://localhost:3002' as const
+
 export type EggyDocsStage = 'PROD' | 'STG' | 'HOT' | 'DEV' | 'LOCAL'
 
 function extractDocsHostnameCandidate(raw: string): string {
@@ -115,7 +117,7 @@ export function resolveEggyDocsOrigin(
   if (stage === 'HOT') return `https://${EGGY_DOCS_DOMAINS.hotfix}`
   if (stage === 'DEV') return `https://${EGGY_DOCS_DOMAINS.development}`
   if (stage === 'LOCAL') {
-    return sanitizeDocsOrigin(explicit || `https://${EGGY_DOCS_DOMAINS.development}`)
+    return sanitizeDocsOrigin(explicit || EGGY_LOCAL_DOCS_ORIGIN, EGGY_LOCAL_DOCS_ORIGIN)
   }
   return `https://${EGGY_DOCS_DOMAINS.production}`
 }

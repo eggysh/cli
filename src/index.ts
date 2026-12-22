@@ -15,6 +15,7 @@ export {
   createGitHubClient,
   DEFAULT_EGGY_APP_SLUG,
   EGGY_DOCS_DOMAINS,
+  EGGY_LOCAL_DOCS_ORIGIN,
   encodeRefPath,
   formatUnsupportedPrivateRepoRulesetsMessage,
   GITHUB_ACTIONS_INTEGRATION_ID,

@@ -2155,6 +2155,7 @@ test('github-app scaffolding emits 5-stage GitHub App manifests (1 Public + 4 Pr
 test('stage-aware Eggy docs URL helpers and 3-pane Docs UI design system spec', async () => {
   const {
     EGGY_DOCS_DOMAINS,
+    EGGY_LOCAL_DOCS_ORIGIN,
     resolveEggyDocsStage,
     resolveEggyDocsOrigin,
     buildEggyDocsUrl,
@@ -2171,6 +2172,8 @@ test('stage-aware Eggy docs URL helpers and 3-pane Docs UI design system spec', 
   assert.equal(resolveEggyDocsStage('https://api-stg.eggy.sh'), 'STG')
   assert.equal(resolveEggyDocsStage('hotfix/v0.1.2'), 'HOT')
   assert.equal(resolveEggyDocsStage('dev.eggy.sh'), 'DEV')
+  assert.equal(EGGY_LOCAL_DOCS_ORIGIN, 'http://localhost:3002')
+  assert.equal(resolveEggyDocsOrigin('localhost', {}), 'http://localhost:3002')
   assert.equal(resolveEggyDocsOrigin(undefined, { EGGY_API_URL: 'https://api-dev.eggy.sh' }), 'https://docs-dev.eggy.sh')
   assert.equal(resolveEggyDocsOrigin(undefined, { EGGY_API_URL: 'https://api-stg.eggy.sh' }), 'https://docs-stg.eggy.sh')
   assert.equal(resolveEggyDocsOrigin(undefined, { EGGY_API_URL: 'https://api-hot.eggy.sh' }), 'https://docs-hot.eggy.sh')
