@@ -51,6 +51,7 @@ Staging, Production & Recovery:
 Cloud & Self-Hosted Provisioning:
   vercel [options]           Link Vercel Serverless project, sync Supabase/Neon + NestJS Devtools/Observe/Mau + 3rd-party APIs, & auto-open URL
   coolify [options]          Provision & harden a self-hosted Coolify v4 VPS over Ed25519 SSH (Tailscale, Resend, R2, & auto-deploy on main release)
+  npm <trust|status|approve> Link 1-time tokenless npmjs.com OIDC Trusted Publishing for hands-free forever releases (zero manual /access setup)
 
 Eggy Studio Workspaces, Graph, Config & Observability:
   spaces [options]           Show 2-level Repository Owner (Personal / Team) -> Repository hierarchy & active repo
@@ -1187,6 +1188,43 @@ Examples:
   eggy clone mnrendra/my-app --ssh --skip-install
 `
 
+export const NPM_HELP = `Usage:
+  eggy npm [trust|status|approve] [options]
+
+Description:
+  1-time CLI setup for 100% hands-free forever npmjs.com OIDC Trusted Publishing
+  with Sigstore Provenance (zero manual npmjs.com/package/<pkg>/access browser
+  visits and zero long-lived NPM_TOKEN secrets):
+    • trust (default)  Checks npm >= 11.15.0 & npm login, bootstraps initial
+                       v0.0.1 publish if package returns 404 on registry.npmjs.org,
+                       upgrades any stage-only trust config, and runs
+                       'npm trust github ... --allow-publish --allow-stage-publish -y'.
+                       Safe under Eggy's 0-bypass signed 'main' Ruleset & 40-char
+                       SHA-pinned workflows.
+    • status           Shows live registry version, npm login, Trusted Publisher
+                       permissions, and any pending staged releases.
+    • approve [id]     Approves pending staged releases ('npm stage approve <id>')
+                       when '--staged-only' policy is intentionally enabled.
+
+Options:
+  --package <name>         Override package name (default: package.json "name")
+  --repo <owner/repo>      Override GitHub repository (default: origin remote)
+  --file <workflow.yml>    Override GitHub Actions workflow filename (default: auto-detected release.yml)
+  --environment <name>     Optional GitHub Actions Environment bound to the OIDC trust
+  --registry <url>         npm registry URL (default: https://registry.npmjs.org)
+  --staged-only            Restrict Trusted Publisher to 'npm stage publish' (requires manual 2FA per release)
+  --no-bootstrap           Do not run initial 'npm publish --access public' if package is 404 on npmjs.com
+  --dry-run                Preview trust configuration commands without modifying npmjs.com
+  --json                   Output structured JSON result
+  -h, --help               Show this help message
+
+Examples:
+  eggy npm trust
+  eggy npm trust --dry-run
+  eggy npm status
+  eggy npm approve
+`
+
 export const HELP_HELP = `Usage:
   eggy help [command] [options]
   eggy <command> --help
@@ -1328,6 +1366,13 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
     usage: 'eggy coolify [options]',
     summary: 'Provision & harden a self-hosted Coolify v4 VPS over Ed25519 SSH with Zero-Trust Tailscale, Resend, & R2',
     aliases: ['self-host', 'selfhost', 'vps']
+  },
+  {
+    command: 'npm',
+    category: 'provisioning',
+    usage: 'eggy npm [trust|status|approve] [options]',
+    summary: 'Configure 1-time tokenless npmjs.com OIDC Trusted Publishing for hands-free forever releases',
+    aliases: ['npmjs', 'trust-npm']
   },
   {
     command: 'spaces',
@@ -1567,6 +1612,8 @@ export function renderTopicHelpByCanonicalName(canonical: string): string {
       return COOLIFY_HELP.trimEnd()
     case 'vercel':
       return VERCEL_HELP.trimEnd()
+    case 'npm':
+      return NPM_HELP.trimEnd()
     case 'spaces':
       return SPACES_HELP.trimEnd()
     case 'org':
