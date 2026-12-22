@@ -1,7 +1,7 @@
 {
   "name": "@eggysh/cli",
   "version": "0.0.0-development",
-  "description": "Command-line tool to create, manage, and release GitHub projects effortlessly.",
+  "description": "Eggy CLI to create, manage, and release projects effortlessly.",
   "type": "module",
   "license": "MIT",
   "author": {
