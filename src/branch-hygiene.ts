@@ -1047,7 +1047,13 @@ export function markManagedStashConflict(options: {
   env: NodeJS.ProcessEnv
 }): { selector: string | null; message: string } {
   const { repoRoot, oid, originalMessage, exec, env } = options
-  const cleanMsg = originalMessage.replace(/\s*\[(?:conflict|no-carry)\]\s*$/i, '').trim()
+  let cleanMsg = originalMessage.trim()
+  const lowerCleanMsg = cleanMsg.toLowerCase()
+  if (lowerCleanMsg.endsWith('[conflict]')) {
+    cleanMsg = cleanMsg.slice(0, -'[conflict]'.length).trimEnd()
+  } else if (lowerCleanMsg.endsWith('[no-carry]')) {
+    cleanMsg = cleanMsg.slice(0, -'[no-carry]'.length).trimEnd()
+  }
   const conflictMsg = `${cleanMsg} [conflict]`
   const currentSelector = findStashSelectorByOid({ repoRoot, oid, exec, env })
   if (!currentSelector) {
