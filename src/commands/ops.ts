@@ -11,6 +11,15 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
+import {
+  EGGY_REPLAYED_COMMIT_TRAILER,
+  EGGY_ZERO_DIFF_RESOLVED_TRAILER,
+  extractReplayedCommitTrailers,
+  hasZeroDiffResolvedTrailer,
+  readLocalSyncReplayLedger,
+  recordLocalSyncReplayShas,
+  sanitizeReplayedCommitBody
+} from '../sync-linear.js'
 import { buildEggyGitflowStrictMarkdown } from '../eggy-blueprint.js'
 import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import {
@@ -1825,7 +1834,37 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     effectiveCurrentBranch = targetSyncBranch
     resolvedSyncBranch = targetSyncBranch
 
-    // Identify un-replayed commits in `origin/<main>..origin/<dev>` via patch equivalence (`git cherry HEAD origin/<dev>`)
+    // Identify un-replayed commits in `origin/<main>..origin/<dev>` via both durable replay ledger/trailers
+    // (for semantically conflict-resolved commits whose patch changed) and patch equivalence (`git cherry`).
+    const originMainSha = exec('git', ['rev-parse', `origin/${cfg.mainBranch}`], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+    const completedShas = readLocalSyncReplayLedger({
+      repoRoot,
+      branch: targetSyncBranch,
+      mainSha: originMainSha,
+      exec,
+      env: localGitEnv
+    })
+    const historyTrailers = new Set<string>()
+    let hasZeroDiffMarkerInHistory = false
+    try {
+      const historyLog = exec('git', ['log', '--format=%B', `origin/${cfg.mainBranch}..HEAD`], {
+        cwd: repoRoot,
+        env: localGitEnv
+      })
+      for (const tSha of extractReplayedCommitTrailers(historyLog)) {
+        historyTrailers.add(tSha)
+        completedShas.add(tSha)
+      }
+      if (hasZeroDiffResolvedTrailer(historyLog)) {
+        hasZeroDiffMarkerInHistory = true
+      }
+    } catch {
+      // Ignore if HEAD equals origin/<main>
+    }
+
     const cherryLines = exec('git', ['cherry', 'HEAD', `origin/${cfg.devBranch}`], {
       cwd: repoRoot,
       env: localGitEnv
@@ -1833,9 +1872,15 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     const pendingShas: string[] = []
     for (const line of cherryLines.split(/\r?\n/)) {
       const trimmed = line.trim()
+      if (trimmed.startsWith('-')) {
+        const eqSha = (trimmed.slice(1).trim().split(/\s+/)[0] || '').toLowerCase()
+        if (eqSha) completedShas.add(eqSha)
+        continue
+      }
       if (!trimmed.startsWith('+')) continue
-      const sha = trimmed.slice(1).trim().split(/\s+/)[0] || ''
+      const sha = (trimmed.slice(1).trim().split(/\s+/)[0] || '').toLowerCase()
       if (!sha) continue
+      if (completedShas.has(sha)) continue
       try {
         const parentsRaw = exec('git', ['show', '-s', '--format=%P', sha], {
           cwd: repoRoot,
@@ -1858,12 +1903,46 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     for (const sha of pendingShas) {
       const shortSha = sha.slice(0, 7)
       log(`Replaying '${shortSha}' linearly onto '${targetSyncBranch}' (--empty=drop)...`)
+      const headBeforePick = exec('git', ['rev-parse', 'HEAD'], {
+        cwd: repoRoot,
+        env: localGitEnv
+      }).trim()
       try {
         exec('git', ['cherry-pick', '--empty=drop', sha], {
           cwd: repoRoot,
           env: localGitEnv
         })
         replayedCommits.push(sha)
+        completedShas.add(sha)
+        recordLocalSyncReplayShas({
+          repoRoot,
+          branch: targetSyncBranch,
+          mainSha: originMainSha,
+          shas: [...completedShas],
+          exec,
+          env: localGitEnv
+        })
+        const headAfterPick = exec('git', ['rev-parse', 'HEAD'], {
+          cwd: repoRoot,
+          env: localGitEnv
+        }).trim()
+        if (headAfterPick !== headBeforePick) {
+          try {
+            const pickedMsg = exec('git', ['log', '-1', '--format=%B'], {
+              cwd: repoRoot,
+              env: localGitEnv
+            })
+            const cleanedPicked = sanitizeReplayedCommitBody(pickedMsg)
+            const msgWithTrailer = `${cleanedPicked}\n\n${EGGY_REPLAYED_COMMIT_TRAILER}: ${sha}`
+            exec('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '--amend', '-m', msgWithTrailer], {
+              cwd: repoRoot,
+              env: localGitEnv
+            })
+            historyTrailers.add(sha)
+          } catch {
+            // Keep clean cherry-pick commit if amend fails
+          }
+        }
       } catch {
         const conflictedFiles = detectLocalConflicts({ repoRoot, exec, env: localGitEnv })
         throw new CliError(
@@ -1877,6 +1956,56 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
           ].join('\n')
         )
       }
+    }
+
+    // Record durable replay completion proof in branch history for any dropped/0-diff commits
+    const untraileredCompleted = [...completedShas].filter((s) => !historyTrailers.has(s))
+    let isZeroDiffVsMain = false
+    try {
+      exec('git', ['diff', '--quiet', `origin/${cfg.mainBranch}`, 'HEAD'], {
+        cwd: repoRoot,
+        env: localGitEnv
+      })
+      isZeroDiffVsMain = true
+    } catch {
+      isZeroDiffVsMain = false
+    }
+    if (
+      untraileredCompleted.length > 0 ||
+      (isZeroDiffVsMain && !hasZeroDiffMarkerInHistory && (completedShas.size > 0 || replayedCommits.length > 0))
+    ) {
+      const receiptLines: string[] = [
+        ...(isZeroDiffVsMain ? [`${EGGY_ZERO_DIFF_RESOLVED_TRAILER}: true`] : []),
+        ...untraileredCompleted.map((s) => `${EGGY_REPLAYED_COMMIT_TRAILER}: ${s}`)
+      ]
+      if (receiptLines.length > 0) {
+        try {
+          exec(
+            'git',
+            [
+              '-c',
+              'core.hooksPath=/dev/null',
+              'commit',
+              '--allow-empty',
+              '-m',
+              `chore: confirm sync replay completion\n\n${receiptLines.join('\n')}`
+            ],
+            { cwd: repoRoot, env: localGitEnv }
+          )
+        } catch {
+          // Best-effort receipt commit
+        }
+      }
+    }
+    if (completedShas.size > 0) {
+      recordLocalSyncReplayShas({
+        repoRoot,
+        branch: targetSyncBranch,
+        mainSha: originMainSha,
+        shas: [...completedShas],
+        exec,
+        env: localGitEnv
+      })
     }
     log(
       replayedCommits.length > 0
