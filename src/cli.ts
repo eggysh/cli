@@ -4992,7 +4992,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'dev-branch': { type: 'string' },
             carry: { type: 'boolean' },
             'no-carry': { type: 'boolean' },
+            clean: { type: 'boolean' },
             resolve: { type: 'boolean' },
+            'prune-remote': { type: 'boolean' },
+            'no-prune-remote': { type: 'boolean' },
             'dry-run': { type: 'boolean' },
             json: { type: 'boolean' },
             help: { type: 'boolean', short: 'h' }
@@ -5004,11 +5007,16 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       if (parsed.values.carry && parsed.values['no-carry']) {
         throw new CliError('Cannot specify both --carry and --no-carry.')
       }
+      if (parsed.values['prune-remote'] && parsed.values['no-prune-remote']) {
+        throw new CliError('Cannot specify both --prune-remote and --no-prune-remote.')
+      }
       const result = await runSyncWorkflow({
         cwd: io?.cwd,
         devBranch: parsed.values['dev-branch'] as string | undefined,
         carry: parsed.values['no-carry'] ? false : true,
+        clean: Boolean(parsed.values.clean),
         resolve: Boolean(parsed.values.resolve),
+        pruneRemote: parsed.values['no-prune-remote'] ? false : true,
         dryRun: Boolean(parsed.values['dry-run']),
         env,
         exec: io?.exec,
@@ -5026,8 +5034,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         )
         return 0
       }
+      const prunedRemoteCount = result.deletedRemoteBranches?.length ?? 0
       stdout(
-        `✅ Synced '${stripControlChars(result.devBranch)}' (${result.devSha.slice(0, 7)}) and pruned ${result.deletedLocalBranches.length} merged local branch(es)!`
+        `✅ Synced '${stripControlChars(result.devBranch)}' (${result.devSha.slice(0, 7)}) and pruned ${result.deletedLocalBranches.length} merged local branch(es)${prunedRemoteCount > 0 ? ` + ${prunedRemoteCount} stale remote branch(es)` : ''}!`
       )
       for (const preserved of result.preservedLocalBranches) {
         stdout(

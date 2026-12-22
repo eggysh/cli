@@ -17,6 +17,124 @@ export interface DependabotPoolLabelSpec {
   description: string
 }
 
+export const EGGY_DOCS_DOMAINS = {
+  production: 'docs.eggy.sh',
+  staging: 'docs-stg.eggy.sh',
+  hotfix: 'docs-hot.eggy.sh',
+  development: 'docs-dev.eggy.sh'
+} as const
+
+export const EGGY_LOCAL_DOCS_ORIGIN = 'http://localhost:3002' as const
+
+export type EggyDocsStage = 'PROD' | 'STG' | 'HOT' | 'DEV' | 'LOCAL'
+
+function extractDocsHostnameCandidate(raw: string): string {
+  const trimmed = raw.trim().toLowerCase()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    try {
+      return new URL(trimmed).hostname.toLowerCase()
+    } catch {
+      return trimmed
+    }
+  }
+  const slashIdx = trimmed.indexOf('/')
+  const hostPort = slashIdx === -1 ? trimmed : trimmed.slice(0, slashIdx)
+  const colonIdx = hostPort.indexOf(':')
+  return colonIdx === -1 ? hostPort : hostPort.slice(0, colonIdx)
+}
+
+export function resolveEggyDocsStage(stageOrHostOrUrl?: string): EggyDocsStage {
+  const raw = String(stageOrHostOrUrl ?? '').trim().toLowerCase()
+  if (!raw) return 'PROD'
+  if (raw === 'local' || raw === 'localhost' || raw === '127.0.0.1' || raw === '[::1]') {
+    return 'LOCAL'
+  }
+  if (raw === 'hot' || raw === 'hotfix' || raw.startsWith('hotfix/')) return 'HOT'
+  if (raw === 'stg' || raw === 'staging' || raw.startsWith('release/')) return 'STG'
+  if (raw === 'dev' || raw === 'development') return 'DEV'
+  if (raw === 'prod' || raw === 'production' || raw === 'main') return 'PROD'
+
+  const host = extractDocsHostnameCandidate(raw)
+  if (!host) return 'PROD'
+  if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host.endsWith('.localhost')) {
+    return 'LOCAL'
+  }
+  if (
+    host === EGGY_DOCS_DOMAINS.hotfix ||
+    host === 'hot.eggy.sh' ||
+    host === 'api-hot.eggy.sh' ||
+    host.startsWith('hot.') ||
+    host.includes('-hot.')
+  ) {
+    return 'HOT'
+  }
+  if (
+    host === EGGY_DOCS_DOMAINS.staging ||
+    host === 'stg.eggy.sh' ||
+    host === 'api-stg.eggy.sh' ||
+    host.startsWith('stg.') ||
+    host.includes('-stg.')
+  ) {
+    return 'STG'
+  }
+  if (
+    host === EGGY_DOCS_DOMAINS.development ||
+    host === 'dev.eggy.sh' ||
+    host === 'api-dev.eggy.sh' ||
+    host.startsWith('dev.') ||
+    host.includes('-dev.')
+  ) {
+    return 'DEV'
+  }
+  return 'PROD'
+}
+
+function sanitizeDocsOrigin(rawOrigin: string, fallback = `https://${EGGY_DOCS_DOMAINS.development}`): string {
+  const trimmed = rawOrigin.trim()
+  if (!trimmed) return fallback
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return fallback
+    if (parsed.username || parsed.password) return fallback
+    return parsed.origin
+  } catch {
+    return fallback
+  }
+}
+
+export function resolveEggyDocsOrigin(
+  stageOrHostOrUrl?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const explicit = String(env.EGGY_DOCS_URL ?? '').trim()
+  if (explicit && !stageOrHostOrUrl) {
+    return sanitizeDocsOrigin(explicit, `https://${EGGY_DOCS_DOMAINS.production}`)
+  }
+  const source = stageOrHostOrUrl ?? env.EGGY_API_URL ?? ''
+  const stage = resolveEggyDocsStage(source)
+  if (stage === 'STG') return `https://${EGGY_DOCS_DOMAINS.staging}`
+  if (stage === 'HOT') return `https://${EGGY_DOCS_DOMAINS.hotfix}`
+  if (stage === 'DEV') return `https://${EGGY_DOCS_DOMAINS.development}`
+  if (stage === 'LOCAL') {
+    return sanitizeDocsOrigin(explicit || EGGY_LOCAL_DOCS_ORIGIN, EGGY_LOCAL_DOCS_ORIGIN)
+  }
+  return `https://${EGGY_DOCS_DOMAINS.production}`
+}
+
+export function buildEggyDocsUrl(
+  pathAndHash = '/',
+  stageOrHostOrUrl?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const origin = resolveEggyDocsOrigin(stageOrHostOrUrl, env)
+  const raw = String(pathAndHash ?? '').trim()
+  if (!raw || raw === '/') return origin
+  if (raw.startsWith('#')) return `${origin}/${raw}`
+  const normalized = raw.startsWith('/') ? raw : `/${raw}`
+  return `${origin}${normalized}`
+}
+
 export const DEFAULT_DEPENDABOT_POOL_PRIORITY = 'Low' as const
 
 export const DEFAULT_DEPENDABOT_POOL_LABEL_SPECS: readonly DependabotPoolLabelSpec[] = [
