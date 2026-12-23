@@ -951,7 +951,7 @@ test('eggy init scaffolds per-prompt eggy commit AI .md rules and non-destructiv
     assert.match(mergedAgents, /Custom Rust Team Guidelines/, 'Must preserve existing brownfield AGENTS.md rules')
     assert.match(mergedAgents, /1 Prompt Completed = 1 New Local Commit/, 'Must inject per-prompt eggy commit rule')
     assert.match(mergedAgents, /eggy commit --check/)
-    assert.match(mergedAgents, /npx --yes @eggysh\/cli commit --check/)
+    assert.match(mergedAgents, /npx --yes @eggysh\/cli@latest commit --check/)
 
     assert.equal(existsSync(join(brownfieldDir, 'eggy/GITFLOW_STRICT.md')), true)
     assert.equal(existsSync(join(brownfieldDir, 'eggy/AI_AUTOPILOT.md')), true)

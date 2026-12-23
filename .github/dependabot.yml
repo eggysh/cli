@@ -18,12 +18,17 @@ updates:
       exclude:
         - "eggysh/*"
     groups:
+      eggysh:
+        patterns:
+          - "eggysh/*"
       codeql-action:
         patterns:
           - "github/codeql-action*"
       github-actions:
         patterns:
           - "*"
+        exclude-patterns:
+          - "eggysh/*"
         update-types:
           - "minor"
           - "patch"
@@ -43,9 +48,14 @@ updates:
       exclude:
         - "@eggysh/*"
     groups:
+      eggysh:
+        patterns:
+          - "@eggysh/*"
       npm-minor-and-patch:
         patterns:
           - "*"
+        exclude-patterns:
+          - "@eggysh/*"
         update-types:
           - "minor"
           - "patch"

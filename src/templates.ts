@@ -479,7 +479,7 @@ if [ -n "$added_lines" ] && command -v node >/dev/null 2>&1; then
   fi
 fi
 
-sensitive_files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT | grep -Ei '(^|/)(\\.env(\\..+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$' | grep -Eiv '(^|/)(\\.env|[^/]+\\.env)\\.(example|sample|template)$' || true)
+sensitive_files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT | grep -Ei '(^|/)(\\.env(\\..+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json|\\.eggy-platform-telemetry\\.json|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$' | grep -Eiv '(^|/)(\\.env|[^/]+\\.env)\\.(example|sample|template)$' || true)
 if [ -n "$sensitive_files" ]; then
   echo "eggy: refusing to commit sensitive files:" >&2
   echo "$sensitive_files" >&2
@@ -817,6 +817,7 @@ This document defines the **immutable, zero-exception GitHub Supply-Chain, Repos
    - Never interpolate untrusted GitHub event expressions (\`github.event.issue.title\`, \`github.event.issue.body\`, \`github.event.pull_request.title\`, \`github.event.pull_request.body\`, \`github.event.comment.body\`, \`github.head_ref\`) directly inside \`run:\` shell scripts. Pass values exclusively through \`env:\` variables or verified Node 24 actions.
 4. **Automated SAST (\`CodeQL\`), Dependency Review, & Dependabot:**
    - Keep \`.github/workflows/codeql.yml\` (CodeQL static analysis), PR \`dependency-review\` in \`.github/workflows/ci.yml\`, and weekly \`.github/dependabot.yml\` updates with a 7-day supply-chain cooldown targeting \`${dependabotTarget}\` active.
+   - **Official Eggy First-Party Latest-Version Auto-Update (\`https://github.com/eggysh\`):** Exempt \`eggysh/*\` (GitHub Actions) and \`@eggysh/*\` (npm \`package.json\` dependencies) from third-party cooldown via \`cooldown.exclude\` and isolate them in dedicated \`groups.eggysh\` entries so official stable Eggy updates fast-track automatically; always invoke \`npx --yes @eggysh/cli@latest\` when \`eggy\` is not installed globally.
 5. **Repository Governance, Zero-Untested-Code QA, ESLint, & Zero-Risk Security Discipline:**
    - Protect critical paths (including \`/scripts/verify-security.mjs\` and \`/scripts/verify-production-readiness.mjs\`) via \`.github/CODEOWNERS\`, maintain private vulnerability reporting instructions in \`SECURITY.md\`, enforce signed commits + branch/tag rulesets across \`${options.devBranch}\` and \`${options.mainBranch}\`, enforce **100% unit test coverage** (zero untested code) + integration + E2E + UI component tests + \`README.md\` sync + \`eslint --max-warnings=0\` + zero-risk security checks (\`scripts/verify-security.mjs\` + \`scripts/verify-production-readiness.mjs\`), and run \`.githooks/pre-commit\` locally (\`git config core.hooksPath .githooks\`).
 
@@ -924,6 +925,40 @@ if (existsSync(envExampleFull)) {
   }
 }
 
+const dependabotFull = join(ROOT_DIR, ".github/dependabot.yml");
+if (existsSync(dependabotFull)) {
+  const depTxt = readFileSync(dependabotFull, "utf8");
+  if (
+    !/cooldown:[\\s\\S]*?exclude:/m.test(depTxt) ||
+    !depTxt.includes('"eggysh/*"') ||
+    !depTxt.includes('"@eggysh/*"') ||
+    !/^\\s+eggysh:\\s*$/m.test(depTxt)
+  ) {
+    fail('.github/dependabot.yml: must exempt "eggysh/*" and "@eggysh/*" from cooldown and isolate them in dedicated eggysh groups so official Eggy releases auto-update immediately.');
+  }
+}
+
+const pkgJsonFull = join(ROOT_DIR, "package.json");
+if (existsSync(pkgJsonFull)) {
+  try {
+    const pkg = JSON.parse(readFileSync(pkgJsonFull, "utf8"));
+    for (const section of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
+      const map = pkg?.[section];
+      if (!map || typeof map !== "object") continue;
+      for (const [depName, depVer] of Object.entries(map)) {
+        if (!depName.startsWith("@eggysh/")) continue;
+        const verStr = String(depVer ?? "").trim();
+        if (verStr === "workspace:*" || verStr === "latest") continue;
+        if (/^[~^>=<\\s]*0\\.[0-2]\\./.test(verStr) || /-/.test(verStr)) {
+          fail(\`package.json (\${section}.\${depName}): '\${verStr}' is stale or pre-release; official @eggysh/* dependencies must track the latest stable version.\`);
+        }
+      }
+    }
+  } catch {
+    fail("package.json: invalid JSON.");
+  }
+}
+
 const workflowsDir = join(ROOT_DIR, ".github/workflows");
 if (!existsSync(join(workflowsDir, "ci.yml"))) {
   fail("Missing required .github/workflows/ci.yml.");
@@ -1022,6 +1057,8 @@ yarn-error.log*
 .env*
 !.env.example
 .eggy-local-session.enc
+.eggy-backoffice-staff.json
+.eggy-platform-telemetry.json
 
 # Editor & IDE Directories
 .idea/
@@ -1703,7 +1740,7 @@ ${governanceLines}
 
 1. **Supply-chain, GitHub, & zero-risk production safety (\`eggy/PRODUCTION_READINESS.md\` & \`eggy/THIRD_PARTY_STACK.md\`).** Never commit secrets (\`.env*\`, \`*.pem\`), never log credentials, never bypass \`.githooks/pre-commit\` with \`--no-verify\`, pin third-party GitHub Actions to full 40-char commit SHAs with \`persist-credentials: false\`, keep CodeQL & Dependency Review active, reuse zero-bloat blueprints in \`eggy/scaffolding/*\`, and pass zero-risk security checks (\`node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs\`).
 2. **Strict Eggy GitFlow, \`release/*\` & \`hotfix/v*\` \`fix/*\`-Only Rule, Auto-\`eggy task <non-fix>\` Onto \`${devBranch}\`, 1:1 Issue<->Branch Parity, Clean Standing Local Branches, Cloud-Signed Tags, & Zero Out-of-Band Deployments (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`).** Direct commits and local merges on ${protectedBranches.map((b) => `\`${b}\``).join(', ')} are blocked, and manual \`git checkout -b\` / \`git switch -c\` is strictly forbidden; always use \`eggy task\` so the 1:1 matching GitHub Issue (\`<type>: <summary>\` <-> \`<type>/<slug>\`) and linked remote branch are created immediately, and keep **only standing \`${mainBranch}\` and \`${devBranch}\` branches locally** once tasks/releases merge. **\`${releaseBranch}\` (\`release/*\`)${hotfixStem ? ` and \`${hotfixBranch}\`` : ''} strictly accept ONLY non-breaking \`fix/*\` (\`fix: <summary>\`) branches** (\`eggy task fix "<summary>" --release\`${hotfixStem ? ` or \`eggy hotfix <slug>\` / \`eggy task fix "<summary>" --hotfix\`` : ''}); whenever the user requests **ANY non-\`fix\` task** (\`feat\`, \`docs\`, \`refactor\`, \`perf\`, \`chore\`, \`test\`, \`ci\`, \`build\`, \`style\`, \`security\`, \`revert\`, or any breaking \`!\` change) — **even while checked out on \`release/*\`${hotfixStem ? `, \`${hotfixBranch}\`` : ''}, \`${mainBranch}\`, \`${devBranch}\`, or an active \`fix/*\` staging/hotfix branch** — immediately run \`eggy task <type> "<summary>"\` (onto \`${devBranch}\`, never \`--release\`/\`--hotfix\`) to create the 1:1 GitHub Issue immediately and create-or-checkout \`<type>/<slug>\` from \`origin/${devBranch}\`. Never ask users for local GPG keys (Eggy signs release & floating tags in the cloud on \`api.eggy.sh\`), and use 1-time \`eggy npm trust\` (never manual browser \`/access\` clicks) for public npm packages. NEVER deploy uncommitted or unmerged code to \`dev\`, \`stg\`, \`hot\`, or \`prod\` via ad-hoc CLI commands (\`vercel deploy\`, \`vercel --prod\`, \`npm publish\`, \`docker push\`, etc.) before governed PR merge & SemVer release, and NEVER tag, push, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.
-3. **Mandatory Per-Prompt Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`) + 5 Strict Eggy Task Rules.** Every new task started via \`eggy task\` or Eggy Studio **MUST**: (1) always add/update **100% unit test coverage** across all code modules (**zero untested code**), plus **integration tests**, **E2E tests**, and **UI component tests for every UI component**; (2) always update **\`README.md\`** whenever the task relates to documented behavior or affects repository users/readers; (3) always run **unit, integration, UI component, and E2E test suites** at task completion (100% pass); (4) always run **code lint checks** (\`eslint --max-warnings=0\` by default, zero errors and zero warnings); and (5) always run **zero-risk security checks** (\`node scripts/verify-security.mjs\` + \`node scripts/verify-production-readiness.mjs\` / \`pnpm check:security\`, secret & Trojan-Source \`CVE-2021-42574\` scan). Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) on a governed work branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`; if dirty edits occurred on a protected branch, rescue them first via \`eggy task <type> "<short-task-title>" --carry\`) and **100%** of all 5 checks pass: (a) always sync/pull from the task's actual base branch first — prioritizing remote \`origin/<baseBranch>\` (falling back to local \`<baseBranch>\` only when offline), e.g. \`origin/${devBranch}\` for ordinary development tasks, while release-fix tasks sync from their \`${releaseBranch}\` base${hotfixStem ? ` and hotfix tasks from their \`${hotfixBranch}\` base` : ''}; (b) if any conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) occur, immediately resolve all conflicts semantically preserving both upstream \`origin/<baseBranch>\` changes and the branch's intent (never blindly drop code with \`--ours\`/\`--theirs\`); (c) re-run **non-committing** checks scoped strictly to **only the uncommitted / newly affected files** (incremental lint/security/typecheck and targeted tests — do **not** run \`eggy commit --check\` here because it stages and commits once checks pass) so checking stays fast while guaranteeing **100% pass**; and (d) **before ending your reply**, auto-commit locally by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`; following the task's scope when applicable or omitting scope when unscoped/unrelated, without pushing — **1 completed prompt = 1 new local commit**, all squashing cleanly when merged into \`${devBranch}\`).${agentsDesignRule}
+3. **Mandatory Per-Prompt Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`) + 5 Strict Eggy Task Rules.** Every new task started via \`eggy task\` or Eggy Studio **MUST**: (1) always add/update **100% unit test coverage** across all code modules (**zero untested code**), plus **integration tests**, **E2E tests**, and **UI component tests for every UI component**; (2) always update **\`README.md\`** whenever the task relates to documented behavior or affects repository users/readers; (3) always run **unit, integration, UI component, and E2E test suites** at task completion (100% pass); (4) always run **code lint checks** (\`eslint --max-warnings=0\` by default, zero errors and zero warnings); and (5) always run **zero-risk security checks** (\`node scripts/verify-security.mjs\` + \`node scripts/verify-production-readiness.mjs\` / \`pnpm check:security\`, secret & Trojan-Source \`CVE-2021-42574\` scan). Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) on a governed work branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`; if dirty edits occurred on a protected branch, rescue them first via \`eggy task <type> "<short-task-title>" --carry\`) and **100%** of all 5 checks pass: (a) always sync/pull from the task's actual base branch first — prioritizing remote \`origin/<baseBranch>\` (falling back to local \`<baseBranch>\` only when offline), e.g. \`origin/${devBranch}\` for ordinary development tasks, while release-fix tasks sync from their \`${releaseBranch}\` base${hotfixStem ? ` and hotfix tasks from their \`${hotfixBranch}\` base` : ''}; (b) if any conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) occur, immediately resolve all conflicts semantically preserving both upstream \`origin/<baseBranch>\` changes and the branch's intent (never blindly drop code with \`--ours\`/\`--theirs\`); (c) re-run **non-committing** checks scoped strictly to **only the uncommitted / newly affected files** (incremental lint/security/typecheck and targeted tests — do **not** run \`eggy commit --check\` here because it stages and commits once checks pass) so checking stays fast while guaranteeing **100% pass**; and (d) **before ending your reply**, auto-commit locally by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message (or \`npx --yes @eggysh/cli@latest commit --check ...\` if \`eggy\` is not globally in \`PATH\`; following the task's scope when applicable or omitting scope when unscoped/unrelated, without pushing — **1 completed prompt = 1 new local commit**, all squashing cleanly when merged into \`${devBranch}\`).${agentsDesignRule}
 `
 
   const contributingPresetParts = [
@@ -1845,7 +1882,7 @@ ${copilotDesignSee}
 - Never log or hardcode tokens, credentials, or private keys.
 - Pin all GitHub Actions in \`.github/workflows/*.yml\` to full 40-char commit SHAs with minimal \`permissions\` and \`persist-credentials: false\`.
 - Follow governed GitFlow branch rules (\`eggy/GITFLOW_STRICT.md\`): never run \`git checkout -b\` / \`git switch -c\` manually (always use \`eggy task\` so the 1:1 Issue and remote branch are created immediately); squash-merge \`<type>: <summary>\` PRs into \`${devBranch}\` and keep only standing \`${mainBranch}\` and \`${devBranch}\` branches locally once tasks merge; \`${releaseBranch}\` (\`release/*\`)${hotfixStem ? ` and \`${hotfixBranch}\`` : ''} **strictly accept non-breaking \`fix/*\` branches only** (\`eggy task fix "<summary>" --release\`${hotfixStem ? ` or \`eggy hotfix <slug>\` / \`eggy task fix "<summary>" --hotfix\`` : ''}), so whenever the user requests any non-\`fix\` task — even while on \`release/*\`${hotfixStem ? `, \`${hotfixBranch}\`` : ''}, \`${mainBranch}\`, \`${devBranch}\`, or a \`fix/*\` staging/hotfix branch — automatically run \`eggy task <type> "<summary>"\` onto \`${devBranch}\` (creating the 1:1 Issue immediately); merge-commit \`release: v<version>\` PRs into \`${mainBranch}\` (auto-syncing all \`${mainBranch}\` commit hashes into \`${devBranch}\`), and never run ad-hoc CLI deployments or push/release without explicit user instruction.
-- **Per-Prompt Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`) + 5 Strict Eggy Task Rules**: For every task started via \`eggy task\` or Eggy Studio, ALWAYS: (1) add/update 100% unit test coverage across all code modules (zero untested code), plus integration tests, E2E tests, and UI component tests for every UI component, (2) update \`README.md\` when related to documented behavior or affecting users/readers, (3) run unit, integration, UI component, and E2E test suites at task completion (100% pass), (4) run code lint (\`eslint --max-warnings=0\` by default, zero warnings/errors), and (5) run zero-risk security checks (\`node scripts/verify-security.mjs\` + \`node scripts/verify-production-readiness.mjs\` / \`pnpm check:security\`). Every single time you finish executing **any** user prompt that changes files (\`git status --porcelain\` non-empty) and passes 100% of all checks, always sync from the task's actual base branch first — \`origin/<baseBranch>\` (falling back to local \`<baseBranch>\` only when offline), e.g. \`origin/${devBranch}\` for ordinary development tasks, while release-fix tasks use their \`${releaseBranch}\` base${hotfixStem ? ` and hotfix tasks their \`${hotfixBranch}\` base` : ''} — resolving any conflicts semantically while preserving both \`origin/<baseBranch>\` and branch intent, re-run fast **non-committing** checks scoped to uncommitted changes (lint, security, typecheck, and targeted tests) until 100% pass, and auto-commit locally before ending your reply by running \`eggy commit --check\` **exactly once** with the final message (or \`npx --yes @eggysh/cli commit --check\` if \`eggy\` is not globally installed; following task scope when relevant or omitting unrelated scope, without pushing unless requested).${copilotDesignBullet}${reviewerLine}
+- **Per-Prompt Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`) + 5 Strict Eggy Task Rules**: For every task started via \`eggy task\` or Eggy Studio, ALWAYS: (1) add/update 100% unit test coverage across all code modules (zero untested code), plus integration tests, E2E tests, and UI component tests for every UI component, (2) update \`README.md\` when related to documented behavior or affecting users/readers, (3) run unit, integration, UI component, and E2E test suites at task completion (100% pass), (4) run code lint (\`eslint --max-warnings=0\` by default, zero warnings/errors), and (5) run zero-risk security checks (\`node scripts/verify-security.mjs\` + \`node scripts/verify-production-readiness.mjs\` / \`pnpm check:security\`). Every single time you finish executing **any** user prompt that changes files (\`git status --porcelain\` non-empty) and passes 100% of all checks, always sync from the task's actual base branch first — \`origin/<baseBranch>\` (falling back to local \`<baseBranch>\` only when offline), e.g. \`origin/${devBranch}\` for ordinary development tasks, while release-fix tasks use their \`${releaseBranch}\` base${hotfixStem ? ` and hotfix tasks their \`${hotfixBranch}\` base` : ''} — resolving any conflicts semantically while preserving both \`origin/<baseBranch>\` and branch intent, re-run fast **non-committing** checks scoped to uncommitted changes (lint, security, typecheck, and targeted tests) until 100% pass, and auto-commit locally before ending your reply by running \`eggy commit --check\` **exactly once** with the final message (or \`npx --yes @eggysh/cli@latest commit --check\` if \`eggy\` is not globally installed; following task scope when relevant or omitting unrelated scope, without pushing unless requested).${copilotDesignBullet}${reviewerLine}
 `
 
   const issueTemplate = `---
@@ -1911,12 +1948,17 @@ updates:
       exclude:
         - "eggysh/*"
     groups:
+      eggysh:
+        patterns:
+          - "eggysh/*"
       codeql-action:
         patterns:
           - "github/codeql-action*"
       github-actions:
         patterns:
           - "*"
+        exclude-patterns:
+          - "eggysh/*"
         update-types:
           - "minor"
           - "patch"
@@ -1936,9 +1978,14 @@ updates:
       exclude:
         - "@eggysh/*"
     groups:
+      eggysh:
+        patterns:
+          - "@eggysh/*"
       npm-minor-and-patch:
         patterns:
           - "*"
+        exclude-patterns:
+          - "@eggysh/*"
         update-types:
           - "minor"
           - "patch"
@@ -2725,11 +2772,11 @@ ${ciPresetBlock}
       filesToWrite.push(
         [
           'apps/web/AGENTS.md',
-          `${webAgentsImports}\n\n# Web Application UI Rule (\`apps/web\`)\n\nAll pages, layouts, charts, and components in \`apps/web\` MUST strictly follow \`eggy/DESIGN_SYSTEM.md\` (official \`shadcn\` preset \`${validShadcn.presetCode}\`, \`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`)${webAgentsNextClause} Whenever a completed prompt modifies any file, finish by running \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\`) from the repository root without pushing (\`1 prompt completed = 1 new local commit\`).\n`
+          `${webAgentsImports}\n\n# Web Application UI Rule (\`apps/web\`)\n\nAll pages, layouts, charts, and components in \`apps/web\` MUST strictly follow \`eggy/DESIGN_SYSTEM.md\` (official \`shadcn\` preset \`${validShadcn.presetCode}\`, \`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`)${webAgentsNextClause} Whenever a completed prompt modifies any file, finish by running \`eggy commit --check\` (or \`npx --yes @eggysh/cli@latest commit --check\`) from the repository root without pushing (\`1 prompt completed = 1 new local commit\`).\n`
         ],
         [
           'packages/ui/AGENTS.md',
-          `@../../AGENTS.md\n@../../eggy/DESIGN_SYSTEM.md\n\n# Shared UI Package Rule (\`packages/ui\`)\n\n\`packages/ui\` is locked to official \`shadcn\` preset \`${validShadcn.presetCode}\` (\`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`). Never drift from \`eggy/DESIGN_SYSTEM.md\`, always verify with \`node scripts/verify-design-system.mjs\`, and finish every prompt that changes files with \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\`) without pushing (\`1 prompt completed = 1 new local commit\`).\n`
+          `@../../AGENTS.md\n@../../eggy/DESIGN_SYSTEM.md\n\n# Shared UI Package Rule (\`packages/ui\`)\n\n\`packages/ui\` is locked to official \`shadcn\` preset \`${validShadcn.presetCode}\` (\`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`). Never drift from \`eggy/DESIGN_SYSTEM.md\`, always verify with \`node scripts/verify-design-system.mjs\`, and finish every prompt that changes files with \`eggy commit --check\` (or \`npx --yes @eggysh/cli@latest commit --check\`) without pushing (\`1 prompt completed = 1 new local commit\`).\n`
         ]
       )
     }
@@ -2760,7 +2807,7 @@ ${ciPresetBlock}
     if (validBackend.monorepo) {
       filesToWrite.push([
         'apps/api/AGENTS.md',
-        `@../../AGENTS.md\n@../../eggy/BACKEND_ARCHITECTURE.md\n\n# NestJS Monorepo Backend Rule (\`apps/api\`)\n\nAll modules, controllers, services, database schemas, and serverless entrypoints in \`apps/api\` MUST strictly follow \`eggy/BACKEND_ARCHITECTURE.md\` (\`${validBackend.framework}\`, \`${validBackend.packageManager}\`, \`${validBackend.database}/${validBackend.orm}/${validBackend.databaseProvider}\`, \`${validBackend.deployment}\`), pass \`node scripts/verify-backend-architecture.mjs\`, and finish every prompt that changes files with \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\`) without pushing (\`1 prompt completed = 1 new local commit\`).\n`
+        `@../../AGENTS.md\n@../../eggy/BACKEND_ARCHITECTURE.md\n\n# NestJS Monorepo Backend Rule (\`apps/api\`)\n\nAll modules, controllers, services, database schemas, and serverless entrypoints in \`apps/api\` MUST strictly follow \`eggy/BACKEND_ARCHITECTURE.md\` (\`${validBackend.framework}\`, \`${validBackend.packageManager}\`, \`${validBackend.database}/${validBackend.orm}/${validBackend.databaseProvider}\`, \`${validBackend.deployment}\`), pass \`node scripts/verify-backend-architecture.mjs\`, and finish every prompt that changes files with \`eggy commit --check\` (or \`npx --yes @eggysh/cli@latest commit --check\`) without pushing (\`1 prompt completed = 1 new local commit\`).\n`
       ])
     }
     if (validBackend.database !== 'none' && validBackend.orm === 'prisma') {
@@ -2915,7 +2962,7 @@ ${ciPresetBlock}
   if (options.aiPromptConfig && options.aiPromptConfig.prompt.trim()) {
     filesToWrite.push([
       'eggy/INITIAL_AI_PROMPT.md',
-      `# Initial AI Product Prompt — ${repoName}\n\n- **Recommended Model**: \`${options.aiPromptConfig.model}\`\n- **Thinking Level**: \`${options.aiPromptConfig.thinkingLevel}\`\n\n---\n\n${options.aiPromptConfig.prompt.trim()}\n\n---\n\n## Mandatory Completion Rule (\`1 Prompt Completed = 1 Local Commit\`)\n\nObey \`AGENTS.md\`, \`eggy/GITFLOW_STRICT.md\`, and \`eggy/AI_AUTOPILOT.md\`: never create branches manually via \`git checkout -b\` / \`git switch -c\` (always use \`eggy task\` so the 1:1 GitHub Issue and remote branch are created immediately; \`release/*\` and \`hotfix/v*\` strictly accept non-breaking \`fix/*\` branches only, so automatically run \`eggy task <type> "<summary>"\` onto \`${devBranch}\` whenever any non-\`fix\` task is requested, keeping only standing \`${mainBranch}\` and \`${devBranch}\` branches locally once tasks merge). After completing this prompt (and after every subsequent prompt that modifies any file), ensure 100% of checks pass and run \`eggy commit --check\` (or \`npx --yes @eggysh/cli commit --check\` if \`eggy\` is not globally installed) before ending your reply — producing **1 new local commit per completed prompt** without pushing.\n`
+      `# Initial AI Product Prompt — ${repoName}\n\n- **Recommended Model**: \`${options.aiPromptConfig.model}\`\n- **Thinking Level**: \`${options.aiPromptConfig.thinkingLevel}\`\n\n---\n\n${options.aiPromptConfig.prompt.trim()}\n\n---\n\n## Mandatory Completion Rule (\`1 Prompt Completed = 1 Local Commit\`)\n\nObey \`AGENTS.md\`, \`eggy/GITFLOW_STRICT.md\`, and \`eggy/AI_AUTOPILOT.md\`: never create branches manually via \`git checkout -b\` / \`git switch -c\` (always use \`eggy task\` so the 1:1 GitHub Issue and remote branch are created immediately; \`release/*\` and \`hotfix/v*\` strictly accept non-breaking \`fix/*\` branches only, so automatically run \`eggy task <type> "<summary>"\` onto \`${devBranch}\` whenever any non-\`fix\` task is requested, keeping only standing \`${mainBranch}\` and \`${devBranch}\` branches locally once tasks merge). After completing this prompt (and after every subsequent prompt that modifies any file), ensure 100% of checks pass and run \`eggy commit --check\` (or \`npx --yes @eggysh/cli@latest commit --check\` if \`eggy\` is not globally installed) before ending your reply — producing **1 new local commit per completed prompt** without pushing.\n`
     ])
   }
 

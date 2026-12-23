@@ -185,8 +185,35 @@ if (existsSync(workflowsDir)) {
   const dependabotFull = join(ROOT_DIR, ".github/dependabot.yml");
   if (existsSync(dependabotFull)) {
     const depTxt = readFileSync(dependabotFull, "utf8");
-    if (!/cooldown:[\s\S]*?exclude:/m.test(depTxt) || !depTxt.includes('"eggysh/*"') || !depTxt.includes('"@eggysh/*"')) {
-      fail('.github/dependabot.yml: must exclude "eggysh/*" and "@eggysh/*" from cooldown (see eggy/EGGYSH_LATEST_VERSION_POLICY.md).');
+    if (
+      !/cooldown:[\s\S]*?exclude:/m.test(depTxt) ||
+      !depTxt.includes('"eggysh/*"') ||
+      !depTxt.includes('"@eggysh/*"') ||
+      !/^\s+eggysh:\s*$/m.test(depTxt) ||
+      !depTxt.includes("exclude-patterns:")
+    ) {
+      fail('.github/dependabot.yml: must exclude "eggysh/*" and "@eggysh/*" from cooldown and isolate them in dedicated eggysh groups (see eggy/EGGYSH_LATEST_VERSION_POLICY.md).');
+    }
+  }
+
+  const pkgJsonFull = join(ROOT_DIR, "package.json");
+  if (existsSync(pkgJsonFull)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgJsonFull, "utf8"));
+      for (const section of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
+        const map = pkg?.[section];
+        if (!map || typeof map !== "object") continue;
+        for (const [depName, depVer] of Object.entries(map)) {
+          if (!depName.startsWith("@eggysh/")) continue;
+          const verStr = String(depVer ?? "").trim();
+          if (verStr === "workspace:*" || verStr === "latest") continue;
+          if (/^[~^>=<\s]*0\.[0-2]\./.test(verStr) || /-/.test(verStr)) {
+            fail(`package.json (${section}.${depName}): '${verStr}' is stale or pre-release; official @eggysh/* dependencies must track the latest stable version.`);
+          }
+        }
+      }
+    } catch {
+      fail("package.json: invalid JSON.");
     }
   }
 

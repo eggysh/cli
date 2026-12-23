@@ -461,6 +461,18 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "@eggysh\/\*"/
     )
     assert.match(
+      readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
+      /groups:\n\s+eggysh:\n\s+patterns:\n\s+- "eggysh\/\*"/
+    )
+    assert.match(
+      readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
+      /groups:\n\s+eggysh:\n\s+patterns:\n\s+- "@eggysh\/\*"/
+    )
+    assert.match(
+      readFileSync(join(rootApp, '.github/copilot-instructions.md'), 'utf8'),
+      /npx --yes @eggysh\/cli@latest commit --check/
+    )
+    assert.match(
       readFileSync(join(rootApp, 'eggy/PRODUCTION_READINESS.md'), 'utf8'),
       /updates with a 7-day supply-chain cooldown targeting `chore\/dependabot` active\./
     )
@@ -1459,14 +1471,25 @@ test('All 7 Primary Project Types generate 100% runnable apps passing all verifi
         assert.ok(cookieComp.includes('eggy:cookie-consent-open'))
         assert.ok(cookieComp.includes('fallbackOnly'))
 
+        const siteLegalFooterComp = readFileSync(
+          join(projDir, 'apps/web/components/site-legal-footer.tsx'),
+          'utf8'
+        )
+        assert.ok(siteLegalFooterComp.includes('openCookieConsentPreferencesDialog'))
+        assert.ok(siteLegalFooterComp.includes('aria-label="Cookie preferences"'))
+        assert.match(siteLegalFooterComp, />\s*Cookie\s*<\/a>/)
+        assert.match(siteLegalFooterComp, />\s*Docs\s*<\/a>/)
+        assert.match(siteLegalFooterComp, />\s*Support\s*<\/a>/)
+        assert.match(siteLegalFooterComp, />\s*Status\s*<\/a>/)
+        assert.ok(siteLegalFooterComp.includes('FeedbackActionLink'))
+        assert.equal(siteLegalFooterComp.includes('Cookie Preferences'), false)
+        assert.equal(siteLegalFooterComp.includes('>Studio<'), false)
+
         const legalFooterComp = readFileSync(
           join(projDir, 'apps/web/components/legal-footer.tsx'),
           'utf8'
         )
-        assert.ok(legalFooterComp.includes('openCookieConsentPreferencesDialog'))
-        assert.ok(legalFooterComp.includes('aria-label="Cookie preferences"'))
-        assert.match(legalFooterComp, />\s*Cookie\s*<\/a>/)
-        assert.equal(legalFooterComp.includes('Cookie Preferences'), false)
+        assert.ok(legalFooterComp.includes('SiteLegalFooter'))
 
         const profileView = readFileSync(
           join(projDir, 'apps/web/components/profile-view.tsx'),
