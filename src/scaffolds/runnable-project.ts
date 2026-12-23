@@ -583,14 +583,51 @@ export function detectSecondaryOAuthProviderFromUserAgent(
 }
 
 export function hashPasswordScrypt(password: string): string {
-  const salt = randomBytes(16).toString('hex')
-  const derived = scryptSync(password, salt, 64).toString('hex')
-  return \`scrypt$\${salt}$\${derived}\`
+  const saltBuf = randomBytes(16)
+  const derived = scryptSync(password, saltBuf, 64, {
+    N: 16384,
+    r: 8,
+    p: 1,
+    maxmem: 32 * 1024 * 1024,
+  }).toString('hex')
+  return \`scrypt$16384$8$1$\${saltBuf.toString('hex')}$\${derived}\`
 }
 
 export function verifyPasswordScrypt(password: string, storedHash: string): boolean {
   const parts = String(storedHash ?? '').split('$')
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false
+  if (parts[0] !== 'scrypt') return false
+  if (parts.length === 6) {
+    const N = Number(parts[1])
+    const r = Number(parts[2])
+    const p = Number(parts[3])
+    const saltHex = parts[4] ?? ''
+    const expectedHex = parts[5] ?? ''
+    if (
+      !Number.isSafeInteger(N) ||
+      N < 1024 ||
+      N > 65_536 ||
+      !Number.isSafeInteger(r) ||
+      r < 1 ||
+      r > 32 ||
+      !Number.isSafeInteger(p) ||
+      p < 1 ||
+      p > 16 ||
+      saltHex.length < 16 ||
+      saltHex.length % 2 !== 0 ||
+      expectedHex.length !== 128
+    ) {
+      return false
+    }
+    const actual = scryptSync(password, Buffer.from(saltHex, 'hex'), 64, {
+      N,
+      r,
+      p,
+      maxmem: 32 * 1024 * 1024,
+    })
+    const expected = Buffer.from(expectedHex, 'hex')
+    return actual.length === expected.length && timingSafeEqual(actual, expected)
+  }
+  if (parts.length !== 3) return false
   const [, salt = '', expectedHex = ''] = parts
   if (!salt || !expectedHex) return false
   const actual = scryptSync(password, salt, 64)

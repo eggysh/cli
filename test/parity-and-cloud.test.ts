@@ -911,4 +911,35 @@ test('eggy create defaults Backoffice ON for fullstack (web+backend) and OFF for
   )
   assert.equal(frontendOptIn.surfaces.backoffice, true)
   assert.equal(frontendOptIn.domainConfig.enableBackoffice, true)
+
+  // Verify scaffolded @workspace/core verifyPasswordScrypt accepts 6-part binary-salt scrypt hashes
+  // written by scripts/bootstrap-backoffice-owner.mjs (regression guard for salt Buffer parity)
+  const tempRoot = mkdtempSync(join(tmpdir(), 'eggy-bo-scrypt-parity-'))
+  try {
+    writeRunnableProjectFiles({
+      localPath: tempRoot,
+      owner: 'mnrendra',
+      repoName: 'scrypt-parity-app',
+      description: 'Backoffice scrypt parity check.',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      projectType: 'fullstack',
+      surfaces: {
+        landingPage: true,
+        authPages: true,
+        dashboard: true,
+        profile: true,
+        cookieDialog: true,
+        backoffice: true
+      }
+    })
+    const coreIdxSrc = readFileSync(join(tempRoot, 'packages/core/src/index.ts'), 'utf8')
+    const bootstrapSrc = readFileSync(join(tempRoot, 'scripts/bootstrap-backoffice-owner.mjs'), 'utf8')
+    assert.match(coreIdxSrc, /Buffer\.from\(saltHex, 'hex'\)/)
+    assert.match(coreIdxSrc, /if \(parts\.length === 6\)/)
+    assert.match(bootstrapSrc, /const saltBuf = randomBytes\(16\)/)
+    assert.match(bootstrapSrc, /scryptSync\(password, saltBuf, 64/)
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
 })

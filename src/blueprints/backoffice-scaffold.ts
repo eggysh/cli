@@ -93,9 +93,14 @@ function generateSecurePassword(length = 20) {
 }
 
 function hashPasswordScrypt(password) {
-  const salt = randomBytes(16).toString('hex')
-  const derived = scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex')
-  return \`scrypt$16384$8$1$\${salt}$\${derived}\`
+  const saltBuf = randomBytes(16)
+  const derived = scryptSync(password, saltBuf, 64, {
+    N: 16384,
+    r: 8,
+    p: 1,
+    maxmem: 32 * 1024 * 1024,
+  }).toString('hex')
+  return \`scrypt$16384$8$1$\${saltBuf.toString('hex')}$\${derived}\`
 }
 
 function readDotEnv() {
