@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { CliError } from './auth.js'
 import {
   EGGY_PRIMARY_PROJECT_TYPES,

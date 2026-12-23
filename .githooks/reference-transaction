@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 Eggy
+# Author: Muhammad Rendra (https://github.com/mnrendra)
 # Eggy reference-transaction guard (locks local 'dev hotfix' branch(es) against fast-forward, non-fast-forward, and --no-verify merges from anywhere; allows only atomic/fast-forward sync from 'origin/<branch>').
 set -eu
 

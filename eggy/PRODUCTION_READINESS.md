@@ -1,6 +1,6 @@
 # GitHub & Production Readiness Specification (Non-Negotiable)
 
-This document defines the **immutable, zero-exception GitHub Supply-Chain, Repository Governance, Security, and Production Readiness specification** for **@eggysh/cli**. Every AI coding agent and human contributor **MUST** obey every rule in this specification and pass `node scripts/verify-production-readiness.mjs`.
+This document defines the **immutable, zero-exception GitHub Supply-Chain, Repository Governance, Security, and Production Readiness specification** for **@eggysh/cli**. Every AI coding agent and human contributor **MUST** obey every rule in this specification and pass `pnpm check:security` (`node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs`), `pnpm lint` (`eslint --max-warnings=0`), and **100% automated test coverage** (`pnpm test`, zero untested `src/**/*.ts` modules).
 
 ---
 
@@ -14,8 +14,8 @@ This document defines the **immutable, zero-exception GitHub Supply-Chain, Repos
    - Never interpolate untrusted GitHub event expressions (`github.event.issue.title`, `github.event.issue.body`, `github.event.pull_request.title`, `github.event.pull_request.body`, `github.event.comment.body`, `github.head_ref`) directly inside `run:` shell scripts. Pass values exclusively through `env:` variables or verified Node 24 actions.
 4. **Automated SAST (`CodeQL`), Dependency Review, & Dependabot:**
    - Keep `.github/workflows/codeql.yml` (CodeQL static analysis), PR `dependency-review` in `.github/workflows/ci.yml`, and weekly `.github/dependabot.yml` updates active.
-5. **Repository Governance & Signed GitOps Discipline:**
-   - Protect critical paths (`/eggy/`, `/.github/`, `/.githooks/`, `/scripts/verify-production-readiness.mjs`) via `.github/CODEOWNERS`, maintain private vulnerability reporting instructions in `SECURITY.md`, enforce signed commits + branch/tag rulesets across `dev` and `main`, and run `.githooks/pre-commit` locally (`git config core.hooksPath .githooks`).
+5. **Repository Governance, Zero-Untested-Code QA, ESLint, & Zero-Risk Security Discipline:**
+   - Protect critical paths (`/eggy/`, `/.github/`, `/.githooks/`, `/scripts/verify-security.mjs`, `/scripts/verify-production-readiness.mjs`, `/eslint.config.mjs`) via `.github/CODEOWNERS`, maintain private vulnerability reporting instructions in `SECURITY.md`, enforce signed commits + branch/tag rulesets across `dev` and `main`, enforce **100% unit test coverage** across all `src/**/*.ts` modules (zero untested code) + integration tests + E2E tests + ESLint (`--max-warnings=0`) + zero-risk security checks (`pnpm check:security`), and run `.githooks/pre-commit` locally (`git config core.hooksPath .githooks`).
 
 ---
 

@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Canonical Public Project Architecture, Multi-Engine Database, Cloud Hosting, & Domain Enums.
  *
  * Single Source of Truth (`@eggysh/core/enums`) — tuple element order is strictly locked
@@ -74,6 +79,7 @@ export const BACKEND_DATABASES = [
   'mongodb',
   'cockroachdb',
   'sqlserver',
+  'redis',
   'none',
 ] as const
 export type BackendDatabase = (typeof BACKEND_DATABASES)[number]
@@ -83,6 +89,9 @@ export const BACKEND_ORMS = [
   'typeorm',
   'drizzle',
   'mongoose',
+  'ioredis',
+  'upstash-sdk',
+  'node-redis',
   'none',
 ] as const
 export type BackendOrm = (typeof BACKEND_ORMS)[number]
@@ -91,6 +100,8 @@ export const BACKEND_DATABASE_PROVIDERS = [
   'supabase',
   'neon',
   'mongodb-atlas',
+  'upstash-redis',
+  'redis-cloud',
   'railway',
   'rds',
   'cloud-sql',

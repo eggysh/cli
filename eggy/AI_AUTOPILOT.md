@@ -11,9 +11,11 @@
    - Invoke `git` and `gh` exclusively via `execFileSync` with fixed argument arrays (`shell: false`), enforce HTTPS on `GITHUB_API_URL` (except loopback for local tests), and set `redirect: "error"` + `AbortSignal.timeout(...)` on every `fetch`.
 2. **Keep `eggy/` Blueprint Parity Across `@eggysh/core`, `@eggysh/cli`, and `@eggysh/platform`:**
    - Whenever updating `src/eggy-blueprint.ts`, `src/features-preset.ts`, `src/shadcn-preset.ts`, `src/backend-preset.ts`, or `src/templates.ts`, ensure all generated `.md` specifications and code blueprints live inside `eggy/*` with thin `@eggy/...` root pointers.
-3. **Run Mandatory Verification Before Declaring Done:**
+3. **Enforce Eggy's 5 Strict Mandatory Task Rules (Zero Untested Code, ESLint, & Zero-Risk Security) & Run Mandatory Verification Before Declaring Done:**
+   Every task started via `eggy task` or Eggy Studio MUST: (1) maintain **100% unit test coverage** across all `src/**/*.ts` modules (**zero untested code**), plus **integration tests** (`test/integration/`), **E2E tests** (`test/e2e/`), and **UI component tests for every UI component** in scaffolded blueprints; (2) update `README.md` when changes relate to documented behavior or affect users/readers; (3) run unit, integration, component, and E2E test suites at task completion (100% pass via `pnpm test`); (4) run code lint checks (`pnpm lint` / `eslint --max-warnings=0`, zero errors and zero warnings); and (5) run zero-risk security checks (`pnpm check:security` — `node scripts/verify-security.mjs` + `node scripts/verify-production-readiness.mjs` + secret/Trojan-Source `CVE-2021-42574` scan).
    ```sh
-   node scripts/verify-production-readiness.mjs
+   pnpm check:security
+   pnpm lint
    pnpm verify
    ```
 4. **Strict `release/*` & `hotfix/v*` `fix/*`-Only Routing & Mandatory `eggy task` Issue/Branch Provisioning:**

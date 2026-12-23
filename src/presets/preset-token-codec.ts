@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -1330,11 +1335,19 @@ function unpackV6DistGhBrand(
     CREATE_GITHUB_ACTION_BRANDING_COLORS[colIdx] ?? g.actionBrandingColor
 }
 
+function createLegacyPreBackofficeDefaultState(): EggyCreatePresetState {
+  const state = createDefaultEggyCreatePresetState()
+  state.domainConfig.enableBackoffice = false
+  state.surfaces.backoffice = false
+  return state
+}
+
 function buildInitialV6AtomDefaults(): number[] {
   const base42 = buildInitialV5AtomDefaults()
   const def = createDefaultEggyCreatePresetState()
   const defDist = createDefaultDistributionConfig()
-  base42[21] = 1 | 2 | 4 | 16 | 32
+  base42[21] = 1 | 2 | 4 | 8 | 16 | 32
+  base42[26] = 63
   return [
     ...base42,
     0b000011100011,
@@ -2503,7 +2516,7 @@ function applyPresetFreeTextExt(
 }
 
 function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
-  const state = createDefaultEggyCreatePresetState()
+  const state = createLegacyPreBackofficeDefaultState()
   const reader = new BitReader(payloadV4)
   const firstBit = reader.read(1)
   if (firstBit === 0) {
@@ -2927,7 +2940,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
 }
 
 function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
-  const state = createDefaultEggyCreatePresetState()
+  const state = createLegacyPreBackofficeDefaultState()
   const mode3 = Number(payloadV5 % 3n)
 
   if (mode3 === 0 || mode3 === 1) {
@@ -3915,6 +3928,22 @@ function resolveSafePresetRegistryEndpointBase(rawBaseUrl?: string): string {
   ) {
     throw new CliError('Eggy Preset Registry URL must use HTTPS.')
   }
+  if (!isLoopback) {
+    const bare = host.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    if (
+      !bare ||
+      bare === 'localhost' ||
+      bare.endsWith('.localhost') ||
+      bare.endsWith('.local') ||
+      bare.endsWith('.localdomain') ||
+      bare.endsWith('.internal') ||
+      /\.(?:nip|sslip|xip|localtest|lvh)\.me$|\.(?:nip|sslip|xip)\.io$/i.test(bare) ||
+      /^(?:0|10|127|169\.254|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(bare) ||
+      bare.includes(':')
+    ) {
+      throw new CliError('Eggy Preset Registry URL points to a disallowed private or rebinding host.')
+    }
+  }
   return parsed.origin.replace(/\/+$/, '')
 }
 
@@ -4149,14 +4178,14 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       payloadV2 >= 1n &&
       checksum16 === computeFnv1a16(`e2:${payloadV2.toString(36)}`)
     ) {
-      return createDefaultEggyCreatePresetState()
+      return createLegacyPreBackofficeDefaultState()
     }
     throw new CliError(
       'Invalid Eggy preset token checksum. The token appears truncated or modified.'
     )
   }
 
-  const state = createDefaultEggyCreatePresetState()
+  const state = createLegacyPreBackofficeDefaultState()
   const reader = new BitReader(payloadV3)
   const isAllDefault = reader.read(1) === 1
   if (isAllDefault) {

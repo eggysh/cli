@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -40,9 +45,9 @@ test('eggy clone E2E: clones repository, tracks dev, checks out feat/init-feat, 
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Eggy Bot',
-    GIT_AUTHOR_EMAIL: 'bot@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'bot@eggy.example',
     GIT_COMMITTER_NAME: 'Eggy Bot',
-    GIT_COMMITTER_EMAIL: 'bot@eggy.sh',
+    GIT_COMMITTER_EMAIL: 'bot@eggy.example',
     GIT_CONFIG_NOSYSTEM: '1'
   }
   try {

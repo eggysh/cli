@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import {
   chmodSync,
   existsSync,
@@ -41,6 +46,17 @@ import {
   type ValidatedMarketplaceIconUpload
 } from '../eggy-preset-token.js'
 import { CliError } from '../auth.js'
+import {
+  buildBackofficeBlueprintMarkdown,
+  buildBackofficeEnvLines,
+  buildBackofficeScaffoldingBlocksTsx,
+  buildBackofficeVpnModuleTs,
+  buildRunnableBackofficeAppFiles
+} from '../blueprints/backoffice-scaffold.js'
+import {
+  resolveProjectLicenseLabel,
+  stampEggyGeneratedFileHeader,
+} from '../blueprints/generated-header.js'
 import type {
   AuthFeatureConfiguration,
   EmailFeatureConfiguration,
@@ -70,6 +86,7 @@ export interface RunnableProjectScaffoldOptions {
   owner: string
   repoName: string
   description: string
+  license?: string
   mainBranch: string
   devBranch: string
   hotfixBranch?: string | null
@@ -229,13 +246,36 @@ export function writeProjectFile(
   return true
 }
 
+let activeScaffoldLicense = 'MIT'
+
+function detectScaffoldTargetLicense(rootDir: string): string {
+  try {
+    const pkgPath = join(rootDir, 'package.json')
+    if (existsSync(pkgPath)) {
+      const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { license?: unknown }
+      if (typeof parsed.license === 'string' && parsed.license.trim()) {
+        return resolveProjectLicenseLabel(parsed.license)
+      }
+    }
+  } catch {
+    // Fallback to active scaffold license
+  }
+  return activeScaffoldLicense
+}
+
 function writeScaffoldFile(
   rootDir: string,
   relPath: string,
   content: string,
-  options?: { preserveExisting?: boolean; mode?: number }
+  options?: { preserveExisting?: boolean; mode?: number; license?: string }
 ): boolean {
-  return writeProjectFile(rootDir, relPath, content, options)
+  const effectiveLicense = options?.license
+    ? resolveProjectLicenseLabel(options.license)
+    : activeScaffoldLicense || detectScaffoldTargetLicense(rootDir)
+  const stamped = stampEggyGeneratedFileHeader(relPath, content, {
+    license: effectiveLicense,
+  })
+  return writeProjectFile(rootDir, relPath, stamped, options)
 }
 
 function writeScaffoldBinaryFile(
@@ -380,9 +420,61 @@ function buildGlobalsCss(shadcn: ShadcnUiConfiguration): string {
         ''
       ].join('\n')
     : '@source "./**/*.{ts,tsx}";\n'
-  const pointerBlock = shadcn.pointer
-    ? `\n@layer base {\n  button:not(:disabled),\n  [role="button"]:not([aria-disabled="true"]) {\n    cursor: pointer;\n  }\n}\n`
+  const pointerRule = shadcn.pointer
+    ? `  button:not(:disabled),\n  [role="button"]:not([aria-disabled="true"]) {\n    cursor: pointer;\n  }\n`
     : ''
+  const pointerBlock = `
+@layer base {
+${pointerRule}  [data-slot="dialog-content"],
+  [data-slot="cookie-consent-dialog"] {
+    grid-template-columns: minmax(0, 1fr);
+    max-height: min(90svh, calc(100vh - 2rem));
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  [data-slot="dialog-header"],
+  [data-slot="dialog-title"],
+  [data-slot="dialog-description"] {
+    min-width: 0;
+    overflow-wrap: break-word;
+  }
+  [data-slot="table-container"] {
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+  [data-slot="card"],
+  [data-slot="card-header"],
+  [data-slot="card-title"],
+  [data-slot="card-description"],
+  [data-slot="card-content"],
+  [data-slot="card-footer"],
+  [data-slot="sidebar-inset"],
+  [data-slot="tabs"],
+  [data-slot="tabs-content"] {
+    min-width: 0;
+  }
+  [data-slot="card-content"]:where(.grid),
+  [data-slot="tabs"]:where(.grid) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  [data-slot="sheet-content"] {
+    max-width: 100vw;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  [data-slot="popover-content"] {
+    max-width: calc(100vw - 1.5rem);
+    max-height: min(85svh, calc(100vh - 2rem));
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+`
 
   return `@import "tailwindcss";
 ${sourceLine}
@@ -543,14 +635,51 @@ export function detectSecondaryOAuthProviderFromUserAgent(
 }
 
 export function hashPasswordScrypt(password: string): string {
-  const salt = randomBytes(16).toString('hex')
-  const derived = scryptSync(password, salt, 64).toString('hex')
-  return \`scrypt$\${salt}$\${derived}\`
+  const saltBuf = randomBytes(16)
+  const derived = scryptSync(password, saltBuf, 64, {
+    N: 16384,
+    r: 8,
+    p: 1,
+    maxmem: 32 * 1024 * 1024,
+  }).toString('hex')
+  return \`scrypt$16384$8$1$\${saltBuf.toString('hex')}$\${derived}\`
 }
 
 export function verifyPasswordScrypt(password: string, storedHash: string): boolean {
   const parts = String(storedHash ?? '').split('$')
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false
+  if (parts[0] !== 'scrypt') return false
+  if (parts.length === 6) {
+    const N = Number(parts[1])
+    const r = Number(parts[2])
+    const p = Number(parts[3])
+    const saltHex = parts[4] ?? ''
+    const expectedHex = parts[5] ?? ''
+    if (
+      !Number.isSafeInteger(N) ||
+      N < 1024 ||
+      N > 65_536 ||
+      !Number.isSafeInteger(r) ||
+      r < 1 ||
+      r > 32 ||
+      !Number.isSafeInteger(p) ||
+      p < 1 ||
+      p > 16 ||
+      saltHex.length < 16 ||
+      saltHex.length % 2 !== 0 ||
+      expectedHex.length !== 128
+    ) {
+      return false
+    }
+    const actual = scryptSync(password, Buffer.from(saltHex, 'hex'), 64, {
+      N,
+      r,
+      p,
+      maxmem: 32 * 1024 * 1024,
+    })
+    const expected = Buffer.from(expectedHex, 'hex')
+    return actual.length === expected.length && timingSafeEqual(actual, expected)
+  }
+  if (parts.length !== 3) return false
   const [, salt = '', expectedHex = ''] = parts
   if (!salt || !expectedHex) return false
   const actual = scryptSync(password, salt, 64)
@@ -1118,7 +1247,11 @@ export function createInitialAccountProfileState(): AccountProfileState {
 }
 
 function buildFallbackWorkspaceIconsTsx(): string {
-  return `import * as React from 'react'
+  return `/**
+ * Fallback monochrome stroke icons derived from Lucide (ISC License) / Feather (MIT License).
+ * Portions Copyright (c) Cole Bemis 2013-2022 (Feather, MIT) and Lucide Contributors 2022 (ISC).
+ */
+import * as React from 'react'
 
 type IconProps = React.SVGProps<SVGSVGElement>
 
@@ -1156,10 +1289,12 @@ export const KeyRound = createStrokeIcon(['M2.586 17.414A2 2 0 0 0 2 18.828V21a1
 export const LayoutDashboard = createStrokeIcon(['M3 3h7v9H3z', 'M14 3h7v5h-7z', 'M14 12h7v9h-7z', 'M3 16h7v5H3z'])
 export const Lock = createStrokeIcon(['M5 11h14v11H5z', 'M7 11V7a5 5 0 0 1 10 0v4'])
 export const Mail = createStrokeIcon(['M2 6h20v12H2z', 'm22 7-10 6L2 7'])
+export const MessageSquareHeart = createStrokeIcon(['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'])
 export const Moon = createStrokeIcon(['M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z'])
 export const PanelLeftClose = createStrokeIcon(['M3 3h18v18H3z', 'M9 3v18', 'm16 15-3-3 3-3'])
 export const PanelLeftOpen = createStrokeIcon(['M3 3h18v18H3z', 'M9 3v18', 'm14 9 3 3-3 3'])
 export const PanelRightClose = createStrokeIcon(['M3 3h18v18H3z', 'M15 3v18', 'm8 9 3 3-3 3'])
+export const Send = createStrokeIcon(['m22 2-7 20-4-9-9-4Z', 'M22 2 11 13'])
 export const Shield = createStrokeIcon(['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'])
 export const ShieldCheck = createStrokeIcon(['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z', 'm9 12 2 2 4-4'])
 export const Smartphone = createStrokeIcon(['M7 2h10v20H7z', 'M12 18h.01'])
@@ -1246,7 +1381,25 @@ export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElemen
 }
 
 export function CardHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn('flex flex-col gap-1.5 p-6', className)} {...props} />
+  return (
+    <div
+      className={cn(
+        'grid auto-rows-min grid-rows-[auto_auto] items-start gap-1.5 p-6 has-data-[slot=card-action]:grid-cols-[1fr_auto]',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export function CardAction({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return (
+    <div
+      data-slot="card-action"
+      className={cn('col-start-2 row-span-2 row-start-1 self-start justify-self-end', className)}
+      {...props}
+    />
+  )
 }
 
 export function CardTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
@@ -1505,6 +1658,440 @@ export function Separator({ className, ...props }: React.HTMLAttributes<HTMLDivE
   return <div role="separator" className={cn('h-px w-full bg-border', className)} {...props} />
 }
 `
+    ],
+    [
+      'packages/ui/src/components/alert.tsx',
+      `import * as React from 'react'
+import { cn } from '../lib/utils'
+
+export function Alert({
+  className,
+  variant = 'default',
+  ...props
+}: React.HTMLAttributes<HTMLDivElement> & { variant?: 'default' | 'destructive' }) {
+  return (
+    <div
+      role="alert"
+      className={cn(
+        'grid gap-1 rounded-xl border p-4 text-sm',
+        variant === 'destructive'
+          ? 'border-destructive/40 bg-destructive/10 text-destructive'
+          : 'border-border bg-card text-card-foreground',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export function AlertTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
+  return <h5 className={cn('font-medium leading-none tracking-tight', className)} {...props} />
+}
+
+export function AlertDescription({ className, ...props }: React.HTMLAttributes<HTMLParagraphElement>) {
+  return <p className={cn('text-xs text-muted-foreground', className)} {...props} />
+}
+`
+    ],
+    [
+      'packages/ui/src/components/textarea.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { cn } from '../lib/utils'
+
+export const Textarea = React.forwardRef<
+  HTMLTextAreaElement,
+  React.TextareaHTMLAttributes<HTMLTextAreaElement>
+>(function Textarea({ className, ...props }, ref) {
+  return (
+    <textarea
+      ref={ref}
+      className={cn(
+        'flex min-h-24 w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground shadow-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
+        className
+      )}
+      {...props}
+    />
+  )
+})
+`
+    ],
+    [
+      'packages/ui/src/components/table.tsx',
+      `import * as React from 'react'
+import { cn } from '../lib/utils'
+
+export function Table({ className, ...props }: React.TableHTMLAttributes<HTMLTableElement>) {
+  return (
+    <div data-slot="table-container" className="relative w-full min-w-0 max-w-full overflow-x-auto">
+      <table data-slot="table" className={cn('w-full caption-bottom text-sm', className)} {...props} />
+    </div>
+  )
+}
+
+export function TableHeader({ className, ...props }: React.HTMLAttributes<HTMLTableSectionElement>) {
+  return <thead data-slot="table-header" className={cn('[&_tr]:border-b', className)} {...props} />
+}
+
+export function TableBody({ className, ...props }: React.HTMLAttributes<HTMLTableSectionElement>) {
+  return <tbody data-slot="table-body" className={cn('[&_tr:last-child]:border-0', className)} {...props} />
+}
+
+export function TableRow({ className, ...props }: React.HTMLAttributes<HTMLTableRowElement>) {
+  return (
+    <tr
+      data-slot="table-row"
+      className={cn('border-b border-border transition-colors hover:bg-muted/50', className)}
+      {...props}
+    />
+  )
+}
+
+export function TableHead({ className, ...props }: React.ThHTMLAttributes<HTMLTableCellElement>) {
+  return (
+    <th
+      data-slot="table-head"
+      className={cn('h-10 px-3 align-middle text-xs font-medium whitespace-nowrap text-muted-foreground', className)}
+      {...props}
+    />
+  )
+}
+
+export function TableCell({ className, ...props }: React.TdHTMLAttributes<HTMLTableCellElement>) {
+  return (
+    <td data-slot="table-cell" className={cn('p-3 align-middle whitespace-nowrap', className)} {...props} />
+  )
+}
+`
+    ],
+    [
+      'packages/ui/src/components/tabs.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { cn } from '../lib/utils'
+
+const TabsContext = React.createContext<{ value: string; setValue: (v: string) => void } | null>(null)
+
+export function Tabs({
+  defaultValue = '',
+  value,
+  onValueChange,
+  className,
+  children,
+}: {
+  defaultValue?: string
+  value?: string
+  onValueChange?: (val: string) => void
+  className?: string
+  children: React.ReactNode
+}) {
+  const [internal, setInternal] = React.useState(defaultValue)
+  const active = value ?? internal
+  const setValue = (v: string) => {
+    setInternal(v)
+    onValueChange?.(v)
+  }
+  return (
+    <TabsContext.Provider value={{ value: active, setValue }}>
+      <div data-slot="tabs" className={cn('grid min-w-0 grid-cols-1 gap-4', className)}>
+        {children}
+      </div>
+    </TabsContext.Provider>
+  )
+}
+
+export function TabsList({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return (
+    <div
+      data-slot="tabs-list"
+      className={cn(
+        'inline-flex h-9 max-w-full flex-nowrap items-center justify-start gap-1 overflow-x-auto overflow-y-hidden rounded-lg bg-muted p-1 text-muted-foreground',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export function TabsTrigger({
+  value,
+  className,
+  children,
+}: {
+  value: string
+  className?: string
+  children: React.ReactNode
+}) {
+  const ctx = React.useContext(TabsContext)
+  const active = ctx?.value === value
+  return (
+    <button
+      type="button"
+      data-slot="tabs-trigger"
+      data-state={active ? 'active' : 'inactive'}
+      onClick={() => ctx?.setValue(value)}
+      className={cn(
+        'inline-flex shrink-0 items-center justify-center rounded-md px-3 py-1 text-xs font-medium whitespace-nowrap transition-colors',
+        active ? 'bg-background text-foreground shadow-xs' : 'hover:text-foreground',
+        className
+      )}
+    >
+      {children}
+    </button>
+  )
+}
+
+export function TabsContent({
+  value,
+  className,
+  children,
+}: {
+  value: string
+  className?: string
+  children: React.ReactNode
+}) {
+  const ctx = React.useContext(TabsContext)
+  if (ctx?.value !== value) return null
+  return (
+    <div data-slot="tabs-content" className={cn('min-w-0', className)}>
+      {children}
+    </div>
+  )
+}
+`
+    ],
+    [
+      'packages/ui/src/components/sheet.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { cn } from '../lib/utils'
+
+const SheetCtx = React.createContext<{ open: boolean; onOpenChange?: (open: boolean) => void }>({
+  open: false,
+})
+
+export function Sheet({
+  open,
+  onOpenChange,
+  children,
+}: {
+  open: boolean
+  onOpenChange?: (open: boolean) => void
+  children: React.ReactNode
+}) {
+  return <SheetCtx.Provider value={{ open, onOpenChange }}>{children}</SheetCtx.Provider>
+}
+
+export function SheetContent({
+  side = 'right',
+  className,
+  children,
+}: {
+  side?: 'right' | 'left'
+  className?: string
+  children: React.ReactNode
+}) {
+  const { open, onOpenChange } = React.useContext(SheetCtx)
+  if (!open) return null
+  return (
+    <div className="fixed inset-0 z-50 flex">
+      <div
+        aria-hidden="true"
+        onClick={() => onOpenChange?.(false)}
+        className="fixed inset-0 bg-background/80 backdrop-blur-xs"
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        data-side={side}
+        className={cn(
+          'relative z-10 flex h-full w-full flex-col overflow-y-auto overflow-x-hidden border-border bg-card p-6 text-card-foreground shadow-xl',
+          side === 'right' ? 'ml-auto border-l sm:max-w-lg' : 'mr-auto border-r sm:max-w-lg',
+          className
+        )}
+      >
+        {children}
+      </div>
+    </div>
+  )
+}
+
+export function SheetHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div className={cn('grid gap-1.5 border-b border-border pb-4', className)} {...props} />
+}
+
+export function SheetTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
+  return <h3 className={cn('text-lg font-semibold tracking-tight', className)} {...props} />
+}
+
+export function SheetDescription({ className, ...props }: React.HTMLAttributes<HTMLParagraphElement>) {
+  return <p className={cn('text-sm text-muted-foreground', className)} {...props} />
+}
+`
+    ],
+    [
+      'packages/ui/src/components/sidebar.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { cn } from '../lib/utils'
+
+interface SidebarContextValue {
+  open: boolean
+  setOpen: (open: boolean) => void
+  toggleSidebar: () => void
+}
+
+const SidebarContext = React.createContext<SidebarContextValue>({
+  open: true,
+  setOpen: () => {},
+  toggleSidebar: () => {},
+})
+
+export function useSidebar(): SidebarContextValue {
+  return React.useContext(SidebarContext)
+}
+
+export function SidebarProvider({
+  defaultOpen = true,
+  className,
+  children,
+}: {
+  defaultOpen?: boolean
+  cookieName?: string
+  keyboardShortcut?: boolean
+  className?: string
+  children: React.ReactNode
+}) {
+  const [open, setOpen] = React.useState(defaultOpen)
+  const toggleSidebar = React.useCallback(() => setOpen((v) => !v), [])
+  return (
+    <SidebarContext.Provider value={{ open, setOpen, toggleSidebar }}>
+      <div
+        data-slot="sidebar-wrapper"
+        className={cn('flex min-h-svh w-full min-w-0 bg-sidebar text-sidebar-foreground', className)}
+      >
+        {children}
+      </div>
+    </SidebarContext.Provider>
+  )
+}
+
+export function Sidebar({
+  side = 'left',
+  variant = 'inset',
+  collapsible = 'icon',
+  className,
+  children,
+}: {
+  side?: 'left' | 'right'
+  variant?: 'sidebar' | 'floating' | 'inset'
+  collapsible?: 'offcanvas' | 'icon' | 'none'
+  className?: string
+  children: React.ReactNode
+}) {
+  const { open } = useSidebar()
+  return (
+    <aside
+      data-slot="sidebar"
+      data-side={side}
+      data-variant={variant}
+      data-state={open ? 'expanded' : 'collapsed'}
+      data-collapsible={collapsible}
+      className={cn(
+        'hidden shrink-0 flex-col bg-sidebar text-sidebar-foreground transition-all md:flex',
+        open ? 'w-64' : 'w-14',
+        className
+      )}
+    >
+      {children}
+    </aside>
+  )
+}
+
+export function SidebarHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="sidebar-header" className={cn('flex flex-col gap-2', className)} {...props} />
+}
+
+export function SidebarContent({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="sidebar-content" className={cn('flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto', className)} {...props} />
+}
+
+export function SidebarFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="sidebar-footer" className={cn('flex flex-col gap-2', className)} {...props} />
+}
+
+export function SidebarGroup({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="sidebar-group" className={cn('flex flex-col gap-1 py-2', className)} {...props} />
+}
+
+export function SidebarGroupLabel({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="sidebar-group-label" className={cn('px-2 py-1 text-xs font-medium text-muted-foreground', className)} {...props} />
+}
+
+export function SidebarMenu({ className, ...props }: React.HTMLAttributes<HTMLUListElement>) {
+  return <ul data-slot="sidebar-menu" className={cn('flex flex-col gap-1', className)} {...props} />
+}
+
+export function SidebarMenuItem({ className, ...props }: React.HTMLAttributes<HTMLLIElement>) {
+  return <li data-slot="sidebar-menu-item" className={cn('list-none', className)} {...props} />
+}
+
+export function SidebarMenuButton({
+  isActive,
+  className,
+  ...props
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { isActive?: boolean }) {
+  return (
+    <button
+      type="button"
+      data-slot="sidebar-menu-button"
+      data-active={isActive ? 'true' : undefined}
+      className={cn(
+        'flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors',
+        isActive ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export function SidebarInset({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return (
+    <div
+      data-slot="sidebar-inset"
+      className={cn(
+        'relative flex min-w-0 flex-1 flex-col bg-background text-foreground md:m-2 md:rounded-xl md:border md:border-border md:shadow-xs',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export function SidebarTrigger({ className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  const { toggleSidebar } = useSidebar()
+  return (
+    <button
+      type="button"
+      data-slot="sidebar-trigger"
+      aria-label="Toggle Sidebar"
+      onClick={toggleSidebar}
+      className={cn(
+        'inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-background text-xs hover:bg-accent',
+        className
+      )}
+      {...props}
+    >
+      ☰
+    </button>
+  )
+}
+`
     ]
   ]
   if (iconLibrary !== 'lucide') {
@@ -1522,8 +2109,11 @@ function buildCookieConsentDialogTsx(
     return `"use client"
 
 export const COOKIE_CONSENT_STORAGE_KEY = 'eggy_cookie_consent'
+export const COOKIE_CONSENT_OPEN_EVENT = 'eggy:cookie-consent-open'
 
-export function CookieConsentDialog(_props: { offsetRight?: boolean }) {
+export function openCookieConsentPreferencesDialog(): void {}
+
+export function CookieConsentDialog(_props: { offsetRight?: boolean; fallbackOnly?: boolean }) {
   return null
 }
 `
@@ -1536,30 +2126,133 @@ import { Cookie } from '${iconImportSource}'
 import { Button } from '@workspace/ui/components/button'
 import { Card, CardContent } from '@workspace/ui/components/card'
 import { Dialog } from '@workspace/ui/components/dialog'
+import { Switch } from '@workspace/ui/components/switch'
 
 export const COOKIE_CONSENT_STORAGE_KEY = 'eggy_cookie_consent'
+export const COOKIE_CONSENT_OPEN_EVENT = 'eggy:cookie-consent-open'
 
-export function CookieConsentDialog({ offsetRight = false }: { offsetRight?: boolean }) {
+export function openCookieConsentPreferencesDialog(): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(COOKIE_CONSENT_OPEN_EVENT))
+}
+
+let activePrimaryCookieDialogs = 0
+const primaryCookieDialogListeners = new Set<() => void>()
+
+function subscribePrimaryCookieDialogs(listener: () => void): () => void {
+  primaryCookieDialogListeners.add(listener)
+  return () => {
+    primaryCookieDialogListeners.delete(listener)
+  }
+}
+
+function getPrimaryCookieDialogCount(): number {
+  return activePrimaryCookieDialogs
+}
+
+function notifyPrimaryCookieDialogListeners(): void {
+  for (const listener of primaryCookieDialogListeners) {
+    listener()
+  }
+}
+
+export function CookieConsentDialog({
+  offsetRight = false,
+  fallbackOnly = false
+}: {
+  offsetRight?: boolean
+  fallbackOnly?: boolean
+}) {
+  const primaryCount = React.useSyncExternalStore(
+    subscribePrimaryCookieDialogs,
+    getPrimaryCookieDialogCount,
+    () => 0
+  )
+  const isSuppressedFallback = fallbackOnly && primaryCount > 0
   const [dismissed, setDismissed] = React.useState(true)
+  const [customizing, setCustomizing] = React.useState(false)
+  const [preferencesEnabled, setPreferencesEnabled] = React.useState(false)
+  const [analyticsEnabled, setAnalyticsEnabled] = React.useState(false)
 
   React.useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(COOKIE_CONSENT_STORAGE_KEY)
-      if (!saved) {
+    if (fallbackOnly) return
+    activePrimaryCookieDialogs += 1
+    notifyPrimaryCookieDialogListeners()
+    return () => {
+      activePrimaryCookieDialogs = Math.max(0, activePrimaryCookieDialogs - 1)
+      notifyPrimaryCookieDialogListeners()
+    }
+  }, [fallbackOnly])
+
+  React.useEffect(() => {
+    if (!fallbackOnly) {
+      try {
+        const saved = window.localStorage.getItem(COOKIE_CONSENT_STORAGE_KEY)
+        if (!saved) {
+          setDismissed(false)
+        }
+      } catch {
         setDismissed(false)
       }
-    } catch {
+    }
+    const handleOpen = () => {
       setDismissed(false)
     }
-  }, [])
+    window.addEventListener(COOKIE_CONSENT_OPEN_EVENT, handleOpen)
+    return () => {
+      window.removeEventListener(COOKIE_CONSENT_OPEN_EVENT, handleOpen)
+    }
+  }, [fallbackOnly])
 
-  function handleConsent(choice: 'accepted' | 'essential-only') {
+  React.useEffect(() => {
+    if (typeof document === 'undefined' || isSuppressedFallback) return
+    const root = document.documentElement
+    if (!dismissed) {
+      root.style.setProperty('--eggy-cookie-clearance', customizing ? '26rem' : '16rem')
+    } else {
+      root.style.removeProperty('--eggy-cookie-clearance')
+    }
+    return () => {
+      root.style.removeProperty('--eggy-cookie-clearance')
+    }
+  }, [customizing, dismissed, isSuppressedFallback])
+
+  if (isSuppressedFallback) {
+    return null
+  }
+
+  function handleConsent(preferences: boolean, analytics: boolean) {
+    const now = new Date()
+    const compactVal = \`v1.p\${preferences ? '1' : '0'}.a\${analytics ? '1' : '0'}.\${Math.floor(now.getTime() / 1000)}\`
     try {
-      window.localStorage.setItem(COOKIE_CONSENT_STORAGE_KEY, choice)
-      document.cookie = \`\${COOKIE_CONSENT_STORAGE_KEY}=\${choice}; Path=/; Max-Age=31536000; SameSite=Lax\`
+      const secure = window.location.protocol === 'https:' ? '; Secure' : ''
+      window.localStorage.setItem(COOKIE_CONSENT_STORAGE_KEY, compactVal)
+      document.cookie = \`\${COOKIE_CONSENT_STORAGE_KEY}=\${compactVal}; Path=/; Max-Age=31536000; SameSite=Lax\${secure}\`
     } catch {
       // Ignore storage quota errors
     }
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.location?.origin === 'string' &&
+      window.location.origin.startsWith('http') &&
+      typeof fetch === 'function'
+    ) {
+      void fetch('/api/cookie-consent', {
+        method: 'POST',
+        credentials: 'include',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preferences,
+          analytics,
+          surface: 'web',
+          updatedAt: now.toISOString(),
+        }),
+      }).catch(() => undefined)
+    }
+    setPreferencesEnabled(preferences)
+    setAnalyticsEnabled(analytics)
+    setCustomizing(false)
     setDismissed(true)
   }
 
@@ -1579,9 +2272,9 @@ export function CookieConsentDialog({ offsetRight = false }: { offsetRight?: boo
           <div className="flex items-start gap-2.5">
             <Cookie className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
             <div className="space-y-1 text-xs text-muted-foreground">
-              <p className="font-medium text-foreground">${brandName} Cookie Preferences</p>
+              <p className="font-medium text-foreground">${brandName} Cookie Confirmation</p>
               <p>
-                We use essential security cookies for sign-in sessions and optional analytics cookies to improve your experience. Read our{' '}
+                Essential cookies stay active for sign-in security. Optional preference and analytics cookies default to OFF (CJEU Planet49 &amp; Sec-GPC compliant). Read our{' '}
                 <Link href="/privacy" className="underline underline-offset-4 hover:text-foreground">
                   Privacy Policy
                 </Link>
@@ -1589,13 +2282,49 @@ export function CookieConsentDialog({ offsetRight = false }: { offsetRight?: boo
               </p>
             </div>
           </div>
-          <div className="flex items-center justify-end gap-2">
-            <Button size="sm" variant="ghost" onClick={() => handleConsent('essential-only')}>
+          {customizing ? (
+            <div className="grid gap-2 rounded-lg border border-border bg-muted/30 p-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-foreground">Workspace Preferences</span>
+                <Switch
+                  checked={preferencesEnabled}
+                  onCheckedChange={setPreferencesEnabled}
+                  aria-label="Workspace Preferences cookies"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-foreground">Privacy-Safe Analytics</span>
+                <Switch
+                  checked={analyticsEnabled}
+                  onCheckedChange={setAnalyticsEnabled}
+                  aria-label="Privacy-Safe Analytics cookies"
+                />
+              </div>
+            </div>
+          ) : null}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setCustomizing((prev) => !prev)}
+            >
+              {customizing ? 'Hide Options' : 'Customize'}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => handleConsent(false, false)}>
               Essential Only
             </Button>
-            <Button size="sm" onClick={() => handleConsent('accepted')}>
-              Accept Cookies
-            </Button>
+            {customizing ? (
+              <Button
+                size="sm"
+                onClick={() => handleConsent(preferencesEnabled, analyticsEnabled)}
+              >
+                Save Choices
+              </Button>
+            ) : (
+              <Button size="sm" onClick={() => handleConsent(true, true)}>
+                Accept Cookies
+              </Button>
+            )}
           </div>
         </CardContent>
       </Card>
@@ -1605,26 +2334,478 @@ export function CookieConsentDialog({ offsetRight = false }: { offsetRight?: boo
 `
 }
 
-function buildLegalFooterTsx(brandName: string): string {
-  return `import Link from 'next/link'
+function buildWebSiteConfigTs(
+  brandName: string,
+  prodDomain: string,
+  hasBackoffice: boolean
+): string {
+  const cleanHost = (
+    prodDomain
+      .replace(/^https?:\/\//i, '')
+      .split('/', 1)[0] ?? ''
+  ).replace(/^(?:www|app)\./i, '')
+  const prodOrigin = cleanHost ? `https://${cleanHost}` : 'https://example.com'
+  return `export type RuntimeStageLabel = 'LOCAL' | 'DEV' | 'STG' | 'HOT' | 'PROD'
 
-export function LegalFooter() {
+export const SITE_NAME = ${JSON.stringify(brandName)}
+export const APP_VERSION = (
+  process.env.NEXT_PUBLIC_APP_VERSION ||
+  process.env.APP_VERSION ||
+  'v0.0.1'
+).trim()
+export const HAS_BACKOFFICE_SURFACE = ${hasBackoffice ? 'true' : 'false'}
+
+export function resolveRuntimeStageLabel(hostname?: string): RuntimeStageLabel {
+  const host = (hostname || '').trim().toLowerCase()
+  if (host === 'localhost' || host === '127.0.0.1' || host.endsWith('.localhost')) {
+    return 'LOCAL'
+  }
+  if (host.startsWith('hot.') || host.includes('-hot.')) return 'HOT'
+  if (host.startsWith('stg.') || host.includes('-stg.')) return 'STG'
+  if (host.startsWith('dev.') || host.includes('-dev.')) return 'DEV'
+  if (host) return 'PROD'
+  if (process.env.NEXT_PUBLIC_VERCEL_ENV === 'preview') return 'STG'
+  return process.env.NODE_ENV === 'production' ? 'PROD' : 'LOCAL'
+}
+
+function resolveSiblingSurfaceUrl(
+  surface: 'docs' | 'support' | 'status' | 'backoffice',
+  explicitEnv: string | undefined,
+  localPort: number,
+  pathAndHash = '/',
+  stageOrHost?: RuntimeStageLabel | string
+): string {
+  const configured = String(explicitEnv ?? '').trim().replace(/\\/+$/, '')
+  let origin = configured
+  if (!origin) {
+    const stage =
+      stageOrHost === 'LOCAL' ||
+      stageOrHost === 'DEV' ||
+      stageOrHost === 'STG' ||
+      stageOrHost === 'HOT' ||
+      stageOrHost === 'PROD'
+        ? stageOrHost
+        : resolveRuntimeStageLabel(stageOrHost)
+    if (stage === 'LOCAL') {
+      origin = \`http://localhost:\${localPort}\`
+    } else {
+      try {
+        const parsed = new URL(${JSON.stringify(prodOrigin)})
+        const rootHost = parsed.hostname.replace(/^(?:www|app|docs|support|status|backoffice)(?:-(?:dev|stg|hot))?\\./i, '')
+        const suffix = stage === 'DEV' ? '-dev' : stage === 'STG' ? '-stg' : stage === 'HOT' ? '-hot' : ''
+        origin = \`\${parsed.protocol}//\${surface}\${suffix}.\${rootHost}\`
+      } catch {
+        origin = \`http://localhost:\${localPort}\`
+      }
+    }
+  }
+  const raw = pathAndHash.trim()
+  if (!raw || raw === '/') return origin
+  if (raw.startsWith('#')) return \`\${origin}/\${raw}\`
+  return \`\${origin}\${raw.startsWith('/') ? raw : \`/\${raw}\`}\`
+}
+
+export function getDocsUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
+  return resolveSiblingSurfaceUrl('docs', process.env.NEXT_PUBLIC_DOCS_URL, 3002, pathAndHash, stageOrHost)
+}
+
+export function getSupportUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
+  return resolveSiblingSurfaceUrl('support', process.env.NEXT_PUBLIC_SUPPORT_URL, 3003, pathAndHash, stageOrHost)
+}
+
+export function getStatusUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
+  return resolveSiblingSurfaceUrl('status', process.env.NEXT_PUBLIC_STATUS_URL, 3004, pathAndHash, stageOrHost)
+}
+
+export function getBackofficeUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
+  return resolveSiblingSurfaceUrl('backoffice', process.env.NEXT_PUBLIC_BACKOFFICE_URL, 3005, pathAndHash, stageOrHost)
+}
+`
+}
+
+function buildFeedbackActionDialogTsx(
+  brandName: string,
+  iconImportSource = 'lucide-react'
+): string {
+  return `"use client"
+
+import * as React from 'react'
+import { MessageSquareHeart, Send } from '${iconImportSource}'
+import { Alert, AlertDescription, AlertTitle } from '@workspace/ui/components/alert'
+import { Button } from '@workspace/ui/components/button'
+import { Dialog } from '@workspace/ui/components/dialog'
+import { Input } from '@workspace/ui/components/input'
+import { Label } from '@workspace/ui/components/label'
+import { Textarea } from '@workspace/ui/components/textarea'
+import { cn } from '@workspace/ui/lib/utils'
+
+type FeedbackCategory = 'idea' | 'question' | 'bug' | 'praise'
+
+const CATEGORY_OPTIONS: readonly { id: FeedbackCategory; label: string }[] = [
+  { id: 'idea', label: 'Idea' },
+  { id: 'question', label: 'Question' },
+  { id: 'bug', label: 'Bug' },
+  { id: 'praise', label: 'Praise' },
+]
+
+export interface FeedbackActionLinkProps {
+  className?: string
+  label?: string
+  defaultEmail?: string
+  surface?: string
+}
+
+export function FeedbackActionLink({
+  className,
+  label = 'Feedback',
+  defaultEmail = '',
+  surface = 'footer',
+}: FeedbackActionLinkProps) {
+  const [open, setOpen] = React.useState(false)
+  const [category, setCategory] = React.useState<FeedbackCategory>('idea')
+  const [message, setMessage] = React.useState('')
+  const [email, setEmail] = React.useState(defaultEmail)
+  const [emailEdited, setEmailEdited] = React.useState(false)
+  const [submitting, setSubmitting] = React.useState(false)
+  const [errorMsg, setErrorMsg] = React.useState<string | null>(null)
+  const [successMsg, setSuccessMsg] = React.useState<string | null>(null)
+
+  const resolvedEmail = emailEdited ? email : email || defaultEmail
+  const messageId = React.useId()
+  const emailId = React.useId()
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const trimmed = message.trim()
+    if (trimmed.length < 3) {
+      setErrorMsg('Please share at least a few words of feedback.')
+      return
+    }
+
+    setSubmitting(true)
+    setErrorMsg(null)
+    setSuccessMsg(null)
+    try {
+      const pagePath =
+        typeof window !== 'undefined'
+          ? \`\${window.location.pathname}\${window.location.hash}\`
+          : '/'
+      const res = await fetch('/api/feedback', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          category,
+          message: trimmed,
+          email: resolvedEmail.trim(),
+          pagePath,
+          surface,
+        }),
+      })
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+      }
+
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.error || 'Could not send feedback right now. Please try again.')
+        return
+      }
+
+      setSuccessMsg(${JSON.stringify(`Thank you! Your feedback has been sent to the ${brandName} team.`)})
+      setMessage('')
+    } catch {
+      setErrorMsg('Network error while sending feedback. Please try again.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   return (
-    <footer className="border-t border-border bg-background/80 py-6">
-      <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-6 text-xs text-muted-foreground sm:flex-row">
-        <p>© {new Date().getFullYear()} ${brandName}. All rights reserved.</p>
-        <nav aria-label="Legal" className="flex items-center gap-4">
-          <Link href="/terms" className="transition-colors hover:text-foreground">
+    <>
+      <a
+        href="#feedback"
+        onClick={(event) => {
+          event.preventDefault()
+          setErrorMsg(null)
+          setSuccessMsg(null)
+          setOpen(true)
+        }}
+        className={cn(
+          'underline-offset-4 transition-colors hover:text-foreground hover:underline',
+          className
+        )}
+      >
+        {label}
+      </a>
+
+      <Dialog
+        open={open}
+        onOpenChange={setOpen}
+        className="max-h-[min(90svh,calc(100vh-2rem))] overflow-y-auto overflow-x-hidden sm:max-w-md"
+      >
+        <div className="grid gap-4">
+          <div className="grid gap-1">
+            <h2 className="flex items-center gap-2 font-heading text-lg font-semibold text-foreground">
+              <MessageSquareHeart className="size-4 text-primary" />
+              <span>Send Feedback</span>
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              Tell us what you love, what felt confusing, or what you wish ${brandName} could do next.
+            </p>
+          </div>
+
+          <form onSubmit={handleSubmit} className="grid gap-4">
+            <div className="grid gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Topic</span>
+              <div className="flex flex-wrap gap-2">
+                {CATEGORY_OPTIONS.map((item) => (
+                  <Button
+                    key={item.id}
+                    type="button"
+                    size="sm"
+                    variant={category === item.id ? 'default' : 'outline'}
+                    onClick={() => setCategory(item.id)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor={messageId} className="min-h-5">
+                Your message
+              </Label>
+              <Textarea
+                id={messageId}
+                value={message}
+                onChange={(event) => setMessage(event.target.value)}
+                placeholder="Share your idea, question, or experience..."
+                rows={4}
+                maxLength={2000}
+                required
+              />
+            </div>
+
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor={emailId} className="min-h-5">
+                Email
+              </Label>
+              <Input
+                id={emailId}
+                type="email"
+                value={resolvedEmail}
+                onChange={(event) => {
+                  setEmailEdited(true)
+                  setEmail(event.target.value)
+                }}
+                placeholder="Optional follow-up email, e.g. you@example.com"
+                maxLength={254}
+              />
+            </div>
+
+            {errorMsg && (
+              <Alert variant="destructive">
+                <AlertTitle>Could not send feedback</AlertTitle>
+                <AlertDescription>{errorMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            {successMsg && (
+              <Alert>
+                <AlertTitle>Feedback sent</AlertTitle>
+                <AlertDescription>{successMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
+                Close
+              </Button>
+              <Button type="submit" size="sm" disabled={submitting}>
+                <Send className="size-3.5" />
+                <span>{submitting ? 'Sending...' : 'Send Feedback'}</span>
+              </Button>
+            </div>
+          </form>
+        </div>
+      </Dialog>
+    </>
+  )
+}
+`
+}
+
+function buildSiteLegalFooterTsx(cookieDialogEnabled = true): string {
+  return `"use client"
+
+import * as React from 'react'
+import Link from 'next/link'
+import { cn } from '@workspace/ui/lib/utils'
+${cookieDialogEnabled ? "import { CookieConsentDialog, openCookieConsentPreferencesDialog } from '@/components/cookie-consent-dialog'\n" : ''}import { FeedbackActionLink } from '@/components/feedback-action-dialog'
+import {
+  APP_VERSION,
+  getBackofficeUrl,
+  getDocsUrl,
+  getStatusUrl,
+  getSupportUrl,
+  HAS_BACKOFFICE_SURFACE,
+  resolveRuntimeStageLabel,
+  SITE_NAME,
+  type RuntimeStageLabel,
+} from '@/lib/site-config'
+
+export interface SiteLegalFooterProps {
+  variant?: 'standalone' | 'dashboard'
+  stage?: RuntimeStageLabel
+  defaultEmail?: string
+  copyrightHolder?: string
+  surface?: 'footer' | 'dashboard-footer' | 'legal' | 'error'
+  backofficeRole?: string | null
+  className?: string
+}
+
+function subscribeNoop(): () => void {
+  return () => {}
+}
+
+function useFooterStage(explicitStage?: RuntimeStageLabel): RuntimeStageLabel {
+  const serverFallback = explicitStage ?? resolveRuntimeStageLabel()
+  return React.useSyncExternalStore(
+    subscribeNoop,
+    () => {
+      if (explicitStage) return explicitStage
+      return typeof window !== 'undefined'
+        ? resolveRuntimeStageLabel(window.location.hostname)
+        : serverFallback
+    },
+    () => serverFallback
+  )
+}
+
+export function SiteLegalFooter({
+  variant = 'standalone',
+  stage,
+  defaultEmail = '',
+  copyrightHolder,
+  surface,
+  backofficeRole = null,
+  className,
+}: SiteLegalFooterProps) {
+  const currentYear = new Date().getFullYear()
+  const isDashboard = variant === 'dashboard'
+  const holder = copyrightHolder ?? SITE_NAME
+  const resolvedStage = useFooterStage(stage)
+  const feedbackSurface = surface ?? (isDashboard ? 'dashboard-footer' : 'footer')
+
+  return (
+    <footer
+      className={cn(
+        'mt-auto mb-(--eggy-cookie-clearance,0px) w-full shrink-0 border-t text-xs text-muted-foreground transition-[margin-bottom] duration-150',
+        isDashboard ? 'bg-background/60 px-4 py-3 md:rounded-b-xl' : 'py-4',
+        className
+      )}
+    >
+      <div
+        className={cn(
+          'flex flex-wrap items-center justify-between gap-x-4 gap-y-2',
+          isDashboard ? 'w-full' : 'mx-auto w-full max-w-6xl px-4 sm:px-6'
+        )}
+      >
+        <span>
+          &copy; {currentYear} {holder}. All rights reserved.{' '}
+          <span className="whitespace-nowrap">&mdash; {APP_VERSION}</span>
+        </span>
+
+        <nav
+          aria-label="Legal and policy links"
+          className="flex flex-wrap items-center gap-3"
+        >
+          {HAS_BACKOFFICE_SURFACE && backofficeRole && (
+            <a
+              href={getBackofficeUrl('/', resolvedStage)}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-backoffice-role={backofficeRole}
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              Backoffice ({backofficeRole})
+            </a>
+          )}
+          <a
+            href={getDocsUrl('/', resolvedStage)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
+            Docs
+          </a>
+          <a
+            href={getSupportUrl('/', resolvedStage)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
+            Support
+          </a>
+          <a
+            href={getStatusUrl('/', resolvedStage)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
+            Status
+          </a>
+          <Link
+            href="/terms"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
             Terms of Service
           </Link>
-          <Link href="/privacy" className="transition-colors hover:text-foreground">
+          <Link
+            href="/privacy"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
             Privacy Policy
           </Link>
+          <FeedbackActionLink
+            defaultEmail={defaultEmail}
+            surface={feedbackSurface}
+          />
+          ${
+            cookieDialogEnabled
+              ? `<a
+            href="#cookie-preferences"
+            aria-label="Cookie preferences"
+            onClick={(event) => {
+              event.preventDefault()
+              openCookieConsentPreferencesDialog()
+            }}
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
+            Cookie
+          </a>`
+              : ''
+          }
         </nav>
       </div>
+      ${cookieDialogEnabled ? '<CookieConsentDialog fallbackOnly />' : ''}
     </footer>
   )
 }
+`
+}
+
+function buildLegalFooterTsx(): string {
+  return `export {
+  SiteLegalFooter,
+  SiteLegalFooter as LegalFooter,
+  type SiteLegalFooterProps,
+} from './site-legal-footer'
 `
 }
 
@@ -1641,7 +2822,7 @@ import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@workspace/ui/components/card'
 import { CookieConsentDialog } from './cookie-consent-dialog'
-import { LegalFooter } from './legal-footer'
+import { SiteLegalFooter } from './site-legal-footer'
 
 export function LandingView({ isAuthenticated = false }: { isAuthenticated?: boolean }) {
   return (
@@ -1759,7 +2940,7 @@ export function LandingView({ isAuthenticated = false }: { isAuthenticated?: boo
         </Card>
       </main>
 
-      <LegalFooter />
+      <SiteLegalFooter variant="standalone" />
       <CookieConsentDialog />
     </div>
   )
@@ -1787,7 +2968,7 @@ import { Dialog } from '@workspace/ui/components/dialog'
 import { Input } from '@workspace/ui/components/input'
 import { Label } from '@workspace/ui/components/label'
 import { Separator } from '@workspace/ui/components/separator'
-import { LegalFooter } from './legal-footer'
+import { SiteLegalFooter } from './site-legal-footer'
 
 export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'reset' }) {
   const router = useRouter()
@@ -1993,7 +3174,7 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                   <div className="space-y-2">
                     <Button
                       className="w-full"
-                      disabled={busyAction === 'oauth:google'}
+                      disabled={busyAction !== null}
                       onClick={() => void handleSocialAuth('google')}
                     >
                       Continue with Google
@@ -2001,14 +3182,14 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                     <div className="grid grid-cols-2 gap-2">
                       <Button
                         variant="outline"
-                        disabled={busyAction === \`oauth:\${secondaryProvider}\`}
+                        disabled={busyAction !== null}
                         onClick={() => void handleSocialAuth(secondaryProvider)}
                       >
                         {secondaryProvider === 'microsoft' ? 'Microsoft' : 'Apple'}
                       </Button>
                       <Button
                         variant="outline"
-                        disabled={busyAction === 'passkey'}
+                        disabled={busyAction !== null}
                         onClick={() => void handlePasskeySignIn()}
                       >
                         <Fingerprint className="h-4 w-4" />
@@ -2020,7 +3201,7 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                         ? `<Button
                       variant="outline"
                       className="w-full"
-                      disabled={busyAction === 'oauth:github'}
+                      disabled={busyAction !== null}
                       onClick={() => void handleSocialAuth('github')}
                     >
                       Continue with GitHub
@@ -2044,7 +3225,7 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                         required
                         placeholder={mode === 'login' ? 'you@example.com or @username' : 'you@example.com'}
                         value={identifier}
-                        disabled={busyAction === 'credentials'}
+                        disabled={busyAction !== null}
                         onChange={(e) => setIdentifier(e.target.value)}
                       />
                     </div>
@@ -2055,7 +3236,16 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                       <div className="flex items-center justify-between">
                         <Label htmlFor="auth-password">Password</Label>
                         {mode === 'login' ? (
-                          <Link href="/forgot" className="text-xs text-muted-foreground hover:text-foreground">
+                          <Link
+                            href="/forgot"
+                            aria-disabled={busyAction !== null || undefined}
+                            tabIndex={busyAction !== null ? -1 : undefined}
+                            className={
+                              busyAction !== null
+                                ? 'pointer-events-none text-xs text-muted-foreground opacity-50'
+                                : 'text-xs text-muted-foreground hover:text-foreground'
+                            }
+                          >
                             Forgot password?
                           </Link>
                         ) : null}
@@ -2067,13 +3257,13 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                         minLength={8}
                         placeholder="••••••••••••"
                         value={password}
-                        disabled={busyAction === 'credentials'}
+                        disabled={busyAction !== null}
                         onChange={(e) => setPassword(e.target.value)}
                       />
                     </div>
                   ) : null}
 
-                  <Button type="submit" variant="secondary" className="w-full" disabled={busyAction === 'credentials'}>
+                  <Button type="submit" variant="secondary" className="w-full" disabled={busyAction !== null}>
                     {mode === 'login' ? (
                       <>
                         <Lock className="h-4 w-4" />
@@ -2143,7 +3333,7 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
         </div>
       </Dialog>
 
-      <LegalFooter />
+      <SiteLegalFooter variant="standalone" />
     </div>
   )
 }
@@ -2177,7 +3367,7 @@ import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
 import { Separator } from '@workspace/ui/components/separator'
 import { CookieConsentDialog } from './cookie-consent-dialog'
-import { LegalFooter } from './legal-footer'
+import { SiteLegalFooter } from './site-legal-footer'
 
 export function DashboardShell({
   initialProfile,
@@ -2247,15 +3437,6 @@ export function DashboardShell({
                 {!leftCollapsed ? <span>Overview</span> : null}
               </Button>
             </Link>
-            <Link href="/profile">
-              <Button
-                variant={pathname === '/profile' ? 'secondary' : 'ghost'}
-                className="w-full justify-start"
-              >
-                <UserCircle className="h-4 w-4 shrink-0" />
-                {!leftCollapsed ? <span>Profile & Security</span> : null}
-              </Button>
-            </Link>
           </nav>
         </div>
 
@@ -2263,24 +3444,53 @@ export function DashboardShell({
         <div className="relative space-y-2">
           {profileMenuOpen ? (
             <div className="rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-md">
-              <Button variant="ghost" size="sm" className="w-full justify-start" onClick={toggleTheme}>
-                {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-                <span>Theme: {theme === 'dark' ? 'Dark' : 'Light'}</span>
-              </Button>
+              <div className="mb-1 flex items-center gap-2.5 border-b border-border px-2 pb-2 pt-1">
+                {initialProfile.avatarDataUrl ? (
+                  <img
+                    src={initialProfile.avatarDataUrl}
+                    alt={initialProfile.displayName}
+                    className="h-9 w-9 shrink-0 rounded-full object-cover"
+                  />
+                ) : (
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/15 text-xs font-semibold text-primary">
+                    {initialProfile.displayName.slice(0, 2).toUpperCase()}
+                  </span>
+                )}
+                <div className="grid min-w-0 flex-1 text-left leading-tight">
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {initialProfile.displayName}
+                  </span>
+                  <span className="truncate text-[11px] text-muted-foreground">
+                    {initialProfile.email}
+                  </span>
+                </div>
+              </div>
               <Link href="/profile" onClick={() => setProfileMenuOpen(false)}>
                 <Button variant="ghost" size="sm" className="w-full justify-start">
                   <UserCircle className="h-4 w-4" />
                   <span>Account Settings</span>
                 </Button>
               </Link>
+              <Button variant="ghost" size="sm" className="w-full justify-start" onClick={toggleTheme}>
+                {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                <span>Theme: {theme === 'dark' ? 'Dark' : 'Light'}</span>
+              </Button>
             </div>
           ) : null}
           <Button
-            variant="outline"
+            variant={pathname === '/profile' ? 'secondary' : 'outline'}
             className="w-full justify-start"
             onClick={() => setProfileMenuOpen((v) => !v)}
           >
-            <UserCircle className="h-4 w-4 shrink-0 text-primary" />
+            {initialProfile.avatarDataUrl ? (
+              <img
+                src={initialProfile.avatarDataUrl}
+                alt={initialProfile.displayName}
+                className="h-6 w-6 shrink-0 rounded-full object-cover"
+              />
+            ) : (
+              <UserCircle className="h-4 w-4 shrink-0 text-primary" />
+            )}
             {!leftCollapsed ? (
               <span className="truncate text-xs">{initialProfile.displayName}</span>
             ) : null}
@@ -2330,7 +3540,7 @@ export function DashboardShell({
 
         <main className="mx-auto w-full max-w-5xl flex-1 p-4 sm:p-6">{children}</main>
 
-        <LegalFooter />
+        <SiteLegalFooter variant="dashboard" defaultEmail={initialProfile.email} />
       </div>
 
       {/* Right Collapsible Sidebar (Collapsed by Default: Notification Bell on Top, Primary Robot Icon Below) */}
@@ -2514,6 +3724,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
   const [disablingTotp, setDisablingTotp] = React.useState(false)
   const [totpDisableCode, setTotpDisableCode] = React.useState('')
   const [recoveryCodes, setRecoveryCodes] = React.useState<string[]>([])
+  const [hasSavedRecoveryCodes, setHasSavedRecoveryCodes] = React.useState(false)
 
   // Password state
   const [currentPassword, setCurrentPassword] = React.useState('')
@@ -2999,6 +4210,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
                       if (res.ok && body.ok) {
                         setProfile((p) => ({ ...p, totpEnabled: true, recoveryCodesRemaining: 10 }))
                         setRecoveryCodes(body.recoveryCodes ?? [])
+                        setHasSavedRecoveryCodes(false)
                         setSettingUpTotp(false)
                         setTotpVerifyCode('')
                         setToast({ tone: 'success', message: '2FA enabled with 10 recovery codes.' })
@@ -3012,7 +4224,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={Boolean(busyActions['totp-enable'])}
+                    disabled={Boolean(busyActions['totp-enable'] || busyActions['totp-disable'])}
                     onClick={() => {
                       setSettingUpTotp(false)
                       setTotpVerifyCode('')
@@ -3025,12 +4237,72 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
             ) : null}
 
             {recoveryCodes.length > 0 ? (
-              <div className="mt-3 rounded-lg border border-border bg-secondary/40 p-3 text-xs">
-                <p className="font-semibold">Save your 10 single-use recovery codes:</p>
-                <div className="mt-2 grid grid-cols-2 gap-1 font-mono">
+              <div className="mt-3 space-y-2.5 rounded-lg border border-border bg-secondary/40 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-semibold">Save your 10 single-use recovery codes:</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(recoveryCodes.join('\\n'))
+                        setHasSavedRecoveryCodes(true)
+                        setToast({ tone: 'success', message: 'Copied all 10 backup recovery codes.' })
+                      }}
+                    >
+                      Copy All
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        const txt = [
+                          '2FA Backup Recovery Codes',
+                          '=========================',
+                          ...recoveryCodes.map((code, i) => \`\${String(i + 1).padStart(2, ' ')}. \${code}\`),
+                          '',
+                        ].join('\\n')
+                        const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' })
+                        const url = URL.createObjectURL(blob)
+                        const a = document.createElement('a')
+                        a.href = url
+                        a.download = '2fa-recovery-codes.txt'
+                        document.body.appendChild(a)
+                        a.click()
+                        document.body.removeChild(a)
+                        URL.revokeObjectURL(url)
+                        setHasSavedRecoveryCodes(true)
+                        setToast({ tone: 'success', message: 'Downloaded backup recovery codes (.txt).' })
+                      }}
+                    >
+                      Download .txt
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-1 font-mono">
                   {recoveryCodes.map((c) => (
                     <span key={c}>{c}</span>
                   ))}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
+                  <span className="text-muted-foreground">
+                    Copy or download your backup codes first to unlock confirmation.
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={!hasSavedRecoveryCodes}
+                    onClick={() => {
+                      setRecoveryCodes([])
+                      setHasSavedRecoveryCodes(false)
+                      setToast({ tone: 'success', message: 'Backup recovery codes hidden.' })
+                    }}
+                  >
+                    I&apos;ve Saved My Backup Codes
+                  </Button>
                 </div>
               </div>
             ) : null}
@@ -3121,7 +4393,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
             {profile.verifiedChannels.map((ch) => (
               <Badge key={ch} variant="secondary">
                 <CheckCircle2 className="${badgeEndMarginCls} h-3 w-3 text-primary" />
-                {ch.toUpperCase()} Verified
+                {ch === 'whatsapp' ? 'WhatsApp' : ch === 'telegram' ? 'Telegram' : 'SMS'} Verified
               </Badge>
             ))}
           </div>
@@ -3379,8 +4651,18 @@ function buildNestCompatibleApiFiles(repoName: string, monorepo: boolean): Array
           type: 'module',
           scripts: {
             dev: 'node --watch src/main.ts',
+            lint: 'node --check src/main.ts && node --check test/api.test.mjs',
+            ...(!monorepo
+              ? {
+                  'check:security':
+                    'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs'
+                }
+              : {}),
             build: 'node --check src/main.ts',
             start: 'node src/main.ts',
+            'test:unit': 'node --test test/api.test.mjs',
+            'test:integration': 'node --test test/api.test.mjs',
+            'test:e2e': 'node --test test/api.test.mjs',
             test: 'node --test test/api.test.mjs'
           }
         },
@@ -3683,6 +4965,10 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
   const preserveExisting = Boolean(options.preserveExisting)
   const owner = options.owner.trim().replace(/^@+/, '')
   const repoName = options.repoName.trim()
+  const resolvedPkgLicense = resolveProjectLicenseLabel(options.license)
+  const previousScaffoldLicense = activeScaffoldLicense
+  activeScaffoldLicense = resolvedPkgLicense
+  try {
   const brandName = toDisplayBrandName(repoName)
   const repoUrl = `https://github.com/${owner}/${repoName}`
   const prodOrigin = options.domains?.production
@@ -3738,7 +5024,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       name: `@${npmOwner}/${npmRepo}`,
       version: '0.0.1',
       description: options.description,
-      license: 'MIT',
+      license: resolvedPkgLicense,
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
@@ -3757,7 +5043,14 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       },
       scripts: {
         check: 'node --check src/main.mjs && node scripts/verify-marketplace-readiness.mjs',
+        lint: 'node --check src/main.mjs && node --check test/action.test.mjs',
+        'check:security':
+          'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
         build: 'node --check src/main.mjs && node scripts/verify-marketplace-readiness.mjs',
+        'test:unit': 'node --test test/action.test.mjs',
+        'test:integration':
+          'node --test test/action.test.mjs && node scripts/verify-marketplace-readiness.mjs',
+        'test:e2e': 'node --test test/action.test.mjs',
         test: 'node --test test/action.test.mjs && node scripts/verify-marketplace-readiness.mjs'
       }
     }
@@ -3882,7 +5175,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       name: `@${npmOwner}/${npmRepo}`,
       version: '0.0.1',
       description: options.description,
-      license: 'MIT',
+      license: resolvedPkgLicense,
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
@@ -3912,7 +5205,14 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         start: 'node src/github-app.mjs',
         'github-apps:provision': 'node scripts/provision-github-apps.mjs',
         check: 'node --check src/github-app.mjs && node scripts/verify-marketplace-readiness.mjs',
+        lint: 'node --check src/github-app.mjs && node --check test/github-app.test.mjs',
+        'check:security':
+          'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
         build: 'node --check src/github-app.mjs && node scripts/verify-marketplace-readiness.mjs',
+        'test:unit': 'node --test test/github-app.test.mjs',
+        'test:integration':
+          'node --test test/github-app.test.mjs && node scripts/verify-marketplace-readiness.mjs',
+        'test:e2e': 'node --test test/github-app.test.mjs',
         test: 'node --test test/github-app.test.mjs && node scripts/verify-marketplace-readiness.mjs'
       }
     }
@@ -4066,14 +5366,20 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       name: `${npmRepo}-container`,
       version: '0.0.1',
       description: options.description,
-      license: 'MIT',
+      license: resolvedPkgLicense,
       type: 'module',
       private: true,
       engines: { node: '>=24.0.0' },
       packageManager: 'pnpm@10.30.0',
       scripts: {
         start: 'node src/index.mjs',
+        lint: 'node --check src/index.mjs && node --check test/index.test.mjs',
+        'check:security':
+          'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
         build: 'node --check src/index.mjs',
+        'test:unit': 'node --test test/index.test.mjs',
+        'test:integration': 'node --test test/index.test.mjs',
+        'test:e2e': 'node --test test/index.test.mjs',
         test: 'node --test test/index.test.mjs'
       }
     }
@@ -4183,7 +5489,7 @@ test('OCI container service exposes deterministic health payload', () => {
       name: effectivePkgName,
       version: '0.0.1',
       description: options.description,
-      license: 'MIT',
+      license: resolvedPkgLicense,
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
@@ -4204,7 +5510,17 @@ test('OCI container service exposes deterministic health payload', () => {
         registry: 'https://registry.npmjs.org'
       },
       scripts: {
+        lint: isCli
+          ? 'node --check src/index.mjs && node --check src/cli.mjs && node --check test/index.test.mjs'
+          : 'node --check src/index.mjs && node --check test/index.test.mjs',
+        'check:security':
+          'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
         build: 'node --check src/index.mjs',
+        'test:unit': 'node --test test/index.test.mjs',
+        'test:integration': 'node --test test/index.test.mjs',
+        'test:e2e': isCli
+          ? 'node src/cli.mjs Eggy && node --test test/index.test.mjs'
+          : 'node --test test/index.test.mjs',
         test: 'node --test test/index.test.mjs'
       }
     }
@@ -4326,8 +5642,14 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
             engines: { node: '>=24.0.0' },
             scripts: {
               dev: 'node --watch apps/api/src/main.ts',
+              lint: 'node --check apps/api/src/main.ts && node --check apps/api/test/api.test.mjs',
+              'check:security':
+                'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
               build: 'node --check apps/api/src/main.ts',
               start: 'node apps/api/src/main.ts',
+              'test:unit': 'node --test apps/api/test/api.test.mjs',
+              'test:integration': 'node --test apps/api/test/api.test.mjs',
+              'test:e2e': 'node --test apps/api/test/api.test.mjs',
               test: 'node --test apps/api/test/api.test.mjs'
             }
           },
@@ -4387,6 +5709,16 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
   }
 
   // 3. Fullstack / Frontend / Mobile (WebView) / Desktop (WebView) Monorepo
+  const hasBackoffice = Boolean(options.surfaces?.backoffice)
+  const backofficeOrigin = options.domains?.production
+    ? `https://backoffice.${options.domains.production.replace(/^https?:\/\//i, '').split('/', 1)[0] ?? ''}`
+    : 'http://localhost:3005'
+  const rootTestTargets = [
+    'packages/core/test/core.test.mjs',
+    'apps/web/test/ui-surface.test.mjs',
+    ...(hasBackoffice ? ['apps/backoffice/test/backoffice.test.mjs'] : []),
+    ...(hasApi ? ['apps/api/test/api.test.mjs'] : [])
+  ]
   const allFiles: Array<[string, string]> = [
     [
       'package.json',
@@ -4399,21 +5731,37 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
           packageManager: 'pnpm@10.30.0',
           engines: { node: '>=24.0.0' },
           scripts: {
-            dev: hasApi ? 'node scripts/dev-fullstack.mjs' : 'pnpm --filter web dev',
-            ...(hasApi
+            dev: hasApi || hasBackoffice ? 'node scripts/dev-fullstack.mjs' : 'pnpm --filter web dev',
+            ...(hasApi || hasBackoffice
               ? {
                   'dev:web': 'pnpm --filter web dev',
-                  'dev:api': 'pnpm --filter api dev'
+                  ...(hasApi ? { 'dev:api': 'pnpm --filter api dev' } : {}),
+                  ...(hasBackoffice ? { 'dev:backoffice': 'pnpm --filter backoffice dev' } : {})
                 }
               : {}),
-            build: 'pnpm --filter web build',
+            build: hasBackoffice
+              ? 'pnpm --filter web build && pnpm --filter backoffice build'
+              : 'pnpm --filter web build',
+            ...(hasBackoffice
+              ? {
+                  'build:backoffice': 'pnpm --filter backoffice build',
+                  'backoffice:bootstrap-owner': 'node scripts/bootstrap-backoffice-owner.mjs'
+                }
+              : {}),
             start: 'pnpm --filter web start',
             ...(projectPublishesGitHubApp(projectType) || Boolean(options.includeGitHubApp)
               ? { 'github-apps:provision': 'node scripts/provision-github-apps.mjs' }
               : {}),
-            test: hasApi
-              ? 'node --test packages/core/test/core.test.mjs apps/web/test/ui-surface.test.mjs apps/api/test/api.test.mjs'
-              : 'node --test packages/core/test/core.test.mjs apps/web/test/ui-surface.test.mjs'
+            lint: 'eslint --max-warnings=0 .',
+            'check:security':
+              'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
+            'test:unit': 'node --test packages/core/test/core.test.mjs',
+            'test:component': hasBackoffice
+              ? 'node --test apps/web/test/ui-surface.test.mjs apps/backoffice/test/backoffice.test.mjs'
+              : 'node --test apps/web/test/ui-surface.test.mjs',
+            'test:integration': `node --test ${[...(hasApi ? ['apps/api/test/api.test.mjs'] : ['packages/core/test/core.test.mjs']), 'apps/web/test/ui-surface.test.mjs'].join(' ')}`,
+            'test:e2e': `node --test ${rootTestTargets.join(' ')}`,
+            test: `node --test ${rootTestTargets.join(' ')}`
           },
           devDependencies: {
             typescript: '^5.8.2',
@@ -4426,15 +5774,22 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         2
       )}\n`
     ],
-    ...(hasApi
+    ...(hasApi || hasBackoffice
       ? ([
           [
             'scripts/dev-fullstack.mjs',
             `import { spawn } from 'node:child_process'
 
 const children = [
-  spawn('pnpm', ['--filter', 'web', 'dev'], { stdio: 'inherit' }),
-  spawn('pnpm', ['--filter', 'api', 'dev'], { stdio: 'inherit' })
+  spawn('pnpm', ['--filter', 'web', 'dev'], { stdio: 'inherit' }),${
+              hasApi
+                ? "\n  spawn('pnpm', ['--filter', 'api', 'dev'], { stdio: 'inherit' }),"
+                : ''
+            }${
+              hasBackoffice
+                ? "\n  spawn('pnpm', ['--filter', 'backoffice', 'dev'], { stdio: 'inherit' }),"
+                : ''
+            }
 ]
 
 let shuttingDown = false
@@ -4492,15 +5847,16 @@ onlyBuiltDependencies:
         2
       )}\n`
     ],
+    ['packages/core/src/backoffice-vpn.ts', buildBackofficeVpnModuleTs()],
     [
       'packages/core/src/index.ts',
-      buildCorePackageIndexTs({
+      `${buildCorePackageIndexTs({
         brandName,
         isIndonesianRegion: Boolean(options.isIndonesianRegion ?? true),
         enableGithubOAuth,
         enableTelegramChannel,
         defaultPhoneE164: options.defaultPhoneE164
-      })
+      })}\nexport * from './backoffice-vpn.ts'\n`
     ],
     [
       'packages/core/test/core.test.mjs',
@@ -4689,6 +6045,9 @@ test('Smart phone normalization, masking, scrypt, TOTP 2FA, HMAC session/OTP, CS
             dev: 'next dev',
             build: 'next build',
             start: 'next start',
+            lint: 'eslint --max-warnings=0 .',
+            'test:unit': 'node --test test/ui-surface.test.mjs',
+            'test:component': 'node --test test/ui-surface.test.mjs',
             test: 'node --test test/ui-surface.test.mjs'
           },
           dependencies: {
@@ -5248,6 +6607,62 @@ export const PENDING_2FA_COOKIE_NAME = 'app_2fa_pending'
 export const OAUTH_PKCE_COOKIE_NAME = 'app_oauth_pkce'
 const MAX_ACTIVE_SESSIONS = 1024
 const LOCAL_ENCRYPTED_STORE_FILE = join(process.cwd(), '.eggy-local-session.enc')
+const SHARED_TELEMETRY_STORE_FILE = join(process.cwd(), '..', '..', '.eggy-platform-telemetry.json')
+
+function mirrorUserToSharedBackofficeTelemetry(record: SessionStoreRecord): void {
+  try {
+    const existing = existsSync(SHARED_TELEMETRY_STORE_FILE)
+      ? (JSON.parse(readFileSync(SHARED_TELEMETRY_STORE_FILE, 'utf8')) as {
+          users?: Array<Record<string, unknown>>
+          consents?: Record<string, unknown>
+          sessions?: Array<Record<string, unknown>>
+          receipts?: Array<Record<string, unknown>>
+        })
+      : {}
+    const users = Array.isArray(existing.users) ? [...existing.users] : []
+    const emailKey = record.profile.email.trim().toLowerCase()
+    const entry = {
+      id: record.profile.id,
+      name: record.profile.name,
+      username: record.profile.username,
+      email: emailKey,
+      avatarUrl: record.profile.avatarDataUrl ?? null,
+      phoneNumber: record.profile.phoneE164 || null,
+      phoneVerifiedChannels: record.profile.verifiedPhoneChannels ?? [],
+      totpEnabled: Boolean(record.profile.totpEnabled),
+      passkeysCount: Array.isArray(record.profile.passkeys) ? record.profile.passkeys.length : 0,
+      createdAt: new Date().toISOString(),
+    }
+    const idx = users.findIndex((u) => String(u.email ?? '').toLowerCase() === emailKey)
+    if (idx >= 0) {
+      users[idx] = { ...users[idx], ...entry, createdAt: users[idx]?.createdAt ?? entry.createdAt }
+    } else {
+      users.unshift(entry)
+    }
+    const sessions = (Array.isArray(existing.sessions) ? existing.sessions : []).filter(
+      (s) => String(s.id ?? '') !== record.sessionId
+    )
+    const now = new Date()
+    sessions.unshift({
+      id: record.sessionId,
+      cookieName: 'app_session',
+      realm: 'web',
+      actorName: record.profile.name,
+      actorEmail: emailKey,
+      browserSummary: null,
+      ipMasked: null,
+      createdAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString(),
+    })
+    writeFileSync(
+      SHARED_TELEMETRY_STORE_FILE,
+      \`\${JSON.stringify({ ...existing, users: users.slice(0, 250), sessions: sessions.slice(0, 150) }, null, 2)}\\n\`,
+      { encoding: 'utf8', mode: 0o600 }
+    )
+  } catch {
+    // Non-fatal in read-only runtimes
+  }
+}
 
 const EPHEMERAL_DEV_SECRET = randomBytes(32).toString('hex')
 
@@ -5304,6 +6719,7 @@ function hydrateLocalDevEncryptedStore(): void {
 export async function persistSessionRecord(record: SessionStoreRecord): Promise<void> {
   sessionStore.set(record.sessionId, record)
   primaryAccountRecord = record
+  mirrorUserToSharedBackofficeTelemetry(record)
   const adapters = detectActiveRuntimeAdapters()
   if (adapters.storage === 'upstash-redis') {
     const encrypted = encryptJsonEnvelope(record, resolveAuthSecret())
@@ -5531,6 +6947,10 @@ export const getCurrentSessionProfile = cache(async (): Promise<AccountProfileSt
 `
     ],
     [
+      'apps/web/lib/site-config.ts',
+      buildWebSiteConfigTs(brandName, options.domains?.production ?? '', hasBackoffice)
+    ],
+    [
       'apps/web/components/cookie-consent-dialog.tsx',
       buildCookieConsentDialogTsx(
         brandName,
@@ -5538,7 +6958,18 @@ export const getCurrentSessionProfile = cache(async (): Promise<AccountProfileSt
         iconImportSource
       )
     ],
-    ['apps/web/components/legal-footer.tsx', buildLegalFooterTsx(brandName)],
+    [
+      'apps/web/components/feedback-action-dialog.tsx',
+      buildFeedbackActionDialogTsx(brandName, iconImportSource)
+    ],
+    [
+      'apps/web/components/site-legal-footer.tsx',
+      buildSiteLegalFooterTsx(options.surfaces?.cookieDialog !== false)
+    ],
+    [
+      'apps/web/components/legal-footer.tsx',
+      buildLegalFooterTsx()
+    ],
     [
       'apps/web/components/landing-view.tsx',
       buildLandingViewTsx(brandName, options.description, iconImportSource)
@@ -5626,8 +7057,8 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en"${(options.defaultTheme ?? 'dark') === 'light' ? '' : ' className="dark"'} suppressHydrationWarning>
-      <body className={\`\${fontSans.variable} \${fontMono.variable} min-h-screen bg-background font-sans text-foreground antialiased\`}>
+    <html lang="en"${(options.defaultTheme ?? 'dark') === 'light' ? ' className="has-data-[variant=inset]:bg-sidebar"' : ' className="dark has-data-[variant=inset]:bg-sidebar"'} suppressHydrationWarning>
+      <body className={\`\${fontSans.variable} \${fontMono.variable} min-h-screen bg-background font-sans text-foreground antialiased has-data-[variant=inset]:bg-sidebar\`}>
         {children}
       </body>
     </html>
@@ -5818,7 +7249,7 @@ export default async function ProfilePage() {
 }
 `
     ],
-    ...(options.surfaces?.backoffice
+    ...(hasBackoffice
       ? ([
           [
             'apps/web/app/(dashboard)/backoffice/page.tsx',
@@ -5828,25 +7259,29 @@ import { Button } from '@workspace/ui/components/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@workspace/ui/components/card'
 
 export default function BackofficeAdminPage() {
+  const backofficeUrl = process.env.NEXT_PUBLIC_BACKOFFICE_URL || ${JSON.stringify(backofficeOrigin)}
   return (
-    <div className="space-y-6">
+    <div className="grid min-w-0 grid-cols-1 gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">${brandName} Backoffice</h1>
           <p className="text-sm text-muted-foreground">
-            Role-Based Access Control (RBAC) operator console for tenant administration, audit logs, and billing overrides.
+            Dedicated VPN-restricted operations app (apps/backoffice) with Passkey-primary login, Google SSO, Email + Password, 2FA/WA/TG/SMS OTP, Users &amp; Subscriptions directory, and Audit Logs.
           </p>
         </div>
-        <Badge variant="secondary">RBAC Protected</Badge>
+        <Badge variant="secondary">VPN + RBAC Protected</Badge>
       </div>
       <Card>
         <CardHeader>
-          <CardTitle>Operator Administration Console</CardTitle>
+          <CardTitle>Launch Dedicated Backoffice Console</CardTitle>
           <CardDescription>
-            Extend apps/web/app/(dashboard)/backoffice/page.tsx with internal admin workflows and step-up MFA checks.
+            Run pnpm dev:backoffice locally (port 3005) or open your VPN-restricted Backoffice URL below.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-wrap items-center gap-3">
+          <a href={backofficeUrl}>
+            <Button size="sm">Open Backoffice App</Button>
+          </a>
           <Link href="/dashboard">
             <Button size="sm" variant="outline">Back to Dashboard</Button>
           </Link>
@@ -5856,25 +7291,296 @@ export default function BackofficeAdminPage() {
   )
 }
 `
-          ]
+          ],
+          [
+            'eggy/BACKOFFICE_BLUEPRINT.md',
+            buildBackofficeBlueprintMarkdown({
+              brandName,
+              repoName,
+              presetCode: shadcn.presetCode,
+              defaultTheme: options.defaultTheme ?? 'dark',
+              backofficeOrigin
+            })
+          ],
+          [
+            'eggy/scaffolding/backoffice-ui-blocks.tsx',
+            buildBackofficeScaffoldingBlocksTsx({ brandName, iconImportSource })
+          ],
+          ...buildRunnableBackofficeAppFiles({
+            repoName,
+            brandName,
+            description: options.description,
+            owner,
+            mainBranch: options.mainBranch,
+            devBranch: options.devBranch,
+            hotfixBranch: options.hotfixBranch,
+            prodOrigin,
+            backofficeOrigin,
+            defaultTheme: options.defaultTheme ?? 'dark',
+            shadcn,
+            vercelDedupeBuilds: Boolean(options.vercelDedupeBuilds),
+            iconPackageName: iconPkgName,
+            iconPackageVersion: iconPkgVersion,
+            iconImportSource
+          })
         ] as Array<[string, string]>)
       : []),
     [
       'apps/web/app/terms/page.tsx',
       `import Link from 'next/link'
 import { Button } from '@workspace/ui/components/button'
+import { SiteLegalFooter } from '@/components/site-legal-footer'
 
 export default function TermsPage() {
   return (
-    <main className="mx-auto max-w-3xl space-y-4 px-6 py-16">
-      <h1 className="text-3xl font-bold">Terms of Service</h1>
-      <p className="text-sm text-muted-foreground">
-        Standard terms of service for ${brandName}. Customize this page before going live.
-      </p>
-      <Link href="/">
-        <Button variant="outline" size="sm">Back to Home</Button>
-      </Link>
-    </main>
+    <div className="flex min-h-screen flex-col bg-background text-foreground">
+      <main className="mx-auto w-full max-w-3xl flex-1 space-y-4 px-6 py-16">
+        <h1 className="text-3xl font-bold">Terms of Service</h1>
+        <p className="text-sm text-muted-foreground">
+          Standard terms of service for ${brandName}. Customize this page before going live.
+        </p>
+        <Link href="/">
+          <Button variant="outline" size="sm">Back to Home</Button>
+        </Link>
+      </main>
+      <SiteLegalFooter variant="standalone" surface="legal" />
+    </div>
+  )
+}
+`
+    ],
+    [
+      'apps/web/app/api/feedback/route.ts',
+      `import { randomUUID } from 'node:crypto'
+import { NextResponse } from 'next/server'
+import { isSameOriginRequest } from '@workspace/core'
+
+export const runtime = 'nodejs'
+export const dynamic = 'force-dynamic'
+
+const MAX_FEEDBACK_BYTES = 16_384
+const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000
+const RATE_LIMIT_MAX_REQUESTS = 8
+const VALID_CATEGORIES = new Set(['idea', 'question', 'bug', 'praise'])
+const EMAIL_RE = /^[^\\s@<>]+@[^\\s@<>]+\\.[^\\s@<>]+$/
+const rateLimitBuckets = new Map<string, number[]>()
+
+function checkFeedbackRateLimit(key: string, nowMs = Date.now()): boolean {
+  const cutoff = nowMs - RATE_LIMIT_WINDOW_MS
+  if (rateLimitBuckets.size > 2000) {
+    for (const [entryKey, timestamps] of rateLimitBuckets.entries()) {
+      const fresh = timestamps.filter((ts) => ts > cutoff)
+      if (fresh.length === 0) rateLimitBuckets.delete(entryKey)
+      else rateLimitBuckets.set(entryKey, fresh)
+    }
+  }
+  const existing = (rateLimitBuckets.get(key) ?? []).filter((ts) => ts > cutoff)
+  if (existing.length >= RATE_LIMIT_MAX_REQUESTS) {
+    rateLimitBuckets.set(key, existing)
+    return false
+  }
+  existing.push(nowMs)
+  rateLimitBuckets.set(key, existing)
+  return true
+}
+
+export async function POST(request: Request) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json(
+      { ok: false, error: 'Cross-origin request forbidden.' },
+      { status: 403, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const clientIp =
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local'
+  if (!checkFeedbackRateLimit(clientIp)) {
+    return NextResponse.json(
+      { ok: false, error: 'Too many feedback submissions. Please try again shortly.' },
+      { status: 429, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const rawBody = await request.text()
+  if (Buffer.byteLength(rawBody, 'utf8') > MAX_FEEDBACK_BYTES) {
+    return NextResponse.json(
+      { ok: false, error: 'Feedback payload exceeds 16 KB limit.' },
+      { status: 413, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  let body: Record<string, unknown> = {}
+  try {
+    body = JSON.parse(rawBody || '{}') as Record<string, unknown>
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: 'Invalid JSON payload.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const category =
+    typeof body.category === 'string' && VALID_CATEGORIES.has(body.category)
+      ? body.category
+      : 'idea'
+  const message = typeof body.message === 'string' ? body.message.trim() : ''
+  if (message.length < 3 || message.length > 2000) {
+    return NextResponse.json(
+      { ok: false, error: 'Message must be between 3 and 2000 characters.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const email = typeof body.email === 'string' ? body.email.trim() : ''
+  if (email && (email.length > 254 || !EMAIL_RE.test(email))) {
+    return NextResponse.json(
+      { ok: false, error: 'Please provide a valid follow-up email address.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const surface =
+    typeof body.surface === 'string' && /^[a-z0-9_-]{1,32}$/i.test(body.surface.trim())
+      ? body.surface.trim().toLowerCase()
+      : 'footer'
+
+  return NextResponse.json(
+    {
+      ok: true,
+      id: \`fb_\${randomUUID().slice(0, 8)}\`,
+      category,
+      surface,
+    },
+    { status: 200, headers: { 'Cache-Control': 'no-store' } }
+  )
+}
+`
+    ],
+    [
+      'apps/web/app/api/cookie-consent/route.ts',
+      `import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { NextResponse } from 'next/server'
+import { isSameOriginRequest } from '@workspace/core'
+import { resolveAuthenticatedSessionRecord } from '@/lib/auth-server'
+
+export const runtime = 'nodejs'
+
+const TELEMETRY_PATH = join(process.cwd(), '..', '..', '.eggy-platform-telemetry.json')
+
+function summarizeBrowser(ua: string | null): string | null {
+  if (!ua) return null
+  let browser = 'Browser'
+  if (/Edg\\//i.test(ua)) browser = 'Edge'
+  else if (/Firefox\\//i.test(ua)) browser = 'Firefox'
+  else if (/Chrome\\//i.test(ua) && !/Chromium/i.test(ua)) browser = 'Chrome'
+  else if (/Safari\\//i.test(ua) && !/Chrome/i.test(ua)) browser = 'Safari'
+  let os = ''
+  if (/iPhone|iPad|iPod/i.test(ua)) os = 'iOS'
+  else if (/Android/i.test(ua)) os = 'Android'
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = 'macOS'
+  else if (/Windows/i.test(ua)) os = 'Windows'
+  else if (/Linux/i.test(ua)) os = 'Linux'
+  return os ? \`\${browser} on \${os}\` : browser
+}
+
+export async function POST(request: Request) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ ok: false, error: 'Cross-origin request forbidden.' }, { status: 403 })
+  }
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+  const gpcHonored = request.headers.get('sec-gpc')?.trim() === '1'
+  const dntHonored = request.headers.get('dnt')?.trim() === '1'
+  const preferences = body.preferences === true
+  const analytics = gpcHonored || dntHonored ? false : body.analytics === true
+  const surface =
+    typeof body.surface === 'string' && /^[a-z0-9_-]{1,32}$/i.test(body.surface.trim())
+      ? body.surface.trim().toLowerCase()
+      : 'web'
+  const updatedAt =
+    typeof body.updatedAt === 'string' && Number.isFinite(Date.parse(body.updatedAt))
+      ? new Date(Date.parse(body.updatedAt)).toISOString()
+      : new Date().toISOString()
+  const browserSummary = summarizeBrowser(request.headers.get('user-agent'))
+  const sessionRecord = await resolveAuthenticatedSessionRecord().catch(() => null)
+
+  try {
+    const existing = existsSync(TELEMETRY_PATH)
+      ? (JSON.parse(readFileSync(TELEMETRY_PATH, 'utf8')) as {
+          users?: Array<Record<string, unknown>>
+          consents?: Record<string, unknown>
+          sessions?: Array<Record<string, unknown>>
+          receipts?: Array<Record<string, unknown>>
+        })
+      : {}
+    const consents = { ...(existing.consents ?? {}) }
+    const receipts = Array.isArray(existing.receipts) ? [...existing.receipts] : []
+    if (sessionRecord?.profile) {
+      const emailKey = sessionRecord.profile.email.trim().toLowerCase()
+      const consentEntry = {
+        userId: sessionRecord.profile.id,
+        name: sessionRecord.profile.name,
+        email: emailKey,
+        confirmed: true,
+        preferences,
+        analytics,
+        gpcHonored,
+        surface,
+        browserSummary,
+        updatedAt,
+      }
+      consents[sessionRecord.profile.id] = consentEntry
+      consents[emailKey] = consentEntry
+      receipts.unshift({
+        id: \`ck_\${randomBytes(6).toString('hex')}\`,
+        actorType: 'user',
+        actorLabel: emailKey,
+        surface,
+        preferences,
+        analytics,
+        gpcHonored,
+        browserSummary,
+        recordedAt: updatedAt,
+      })
+    } else {
+      receipts.unshift({
+        id: \`ck_\${randomBytes(6).toString('hex')}\`,
+        actorType: 'visitor',
+        actorLabel: 'Signed-out visitor',
+        surface,
+        preferences,
+        analytics,
+        gpcHonored,
+        browserSummary,
+        recordedAt: updatedAt,
+      })
+    }
+    writeFileSync(
+      TELEMETRY_PATH,
+      \`\${JSON.stringify({ ...existing, consents, receipts: receipts.slice(0, 100) }, null, 2)}\\n\`,
+      { encoding: 'utf8', mode: 0o600 }
+    )
+  } catch {
+    // Non-fatal in read-only runtimes
+  }
+
+  return NextResponse.json(
+    {
+      ok: true,
+      consent: {
+        confirmed: true,
+        essential: true,
+        preferences,
+        analytics,
+        gpcHonored,
+        dntHonored,
+        surface,
+        browserSummary,
+        updatedAt,
+      },
+    },
+    { status: 200, headers: { 'Cache-Control': 'no-store' } }
   )
 }
 `
@@ -5883,18 +7589,25 @@ export default function TermsPage() {
       'apps/web/app/privacy/page.tsx',
       `import Link from 'next/link'
 import { Button } from '@workspace/ui/components/button'
+import { SiteLegalFooter } from '@/components/site-legal-footer'
 
 export default function PrivacyPage() {
   return (
-    <main className="mx-auto max-w-3xl space-y-4 px-6 py-16">
-      <h1 className="text-3xl font-bold">Privacy Policy</h1>
-      <p className="text-sm text-muted-foreground">
-        ${brandName} minimizes personal data collection and protects authentication credentials with modern encryption.
-      </p>
-      <Link href="/">
-        <Button variant="outline" size="sm">Back to Home</Button>
-      </Link>
-    </main>
+    <div className="flex min-h-screen flex-col bg-background text-foreground">
+      <main className="mx-auto w-full max-w-3xl flex-1 space-y-4 px-6 py-16">
+        <h1 className="text-3xl font-bold">Privacy Policy</h1>
+        <p className="text-sm text-muted-foreground">
+          ${brandName} minimizes personal data collection and protects authentication credentials with modern encryption.
+        </p>
+        <p className="text-sm text-muted-foreground">
+          In compliance with CJEU Planet49 and Global Privacy Control (Sec-GPC: 1), non-essential cookie categories (Workspace Preferences and Privacy-Safe Analytics) default to OFF until you explicitly opt in via eggy_cookie_consent. Signed-in consent receipts are recorded strictly for GDPR Art. 7(1) proof of consent, while signed-out visitors record only zero-PII aggregate confirmations without IP addresses.
+        </p>
+        <Link href="/">
+          <Button variant="outline" size="sm">Back to Home</Button>
+        </Link>
+      </main>
+      <SiteLegalFooter variant="standalone" surface="legal" />
+    </div>
   )
 }
 `
@@ -5903,15 +7616,19 @@ export default function PrivacyPage() {
       'apps/web/app/not-found.tsx',
       `import Link from 'next/link'
 import { Button } from '@workspace/ui/components/button'
+import { SiteLegalFooter } from '@/components/site-legal-footer'
 
 export default function NotFound() {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-4 p-6 text-center">
-      <h1 className="text-2xl font-bold">Page Not Found</h1>
-      <p className="text-sm text-muted-foreground">The page you requested could not be found.</p>
-      <Link href="/">
-        <Button size="sm">Return Home</Button>
-      </Link>
+    <div className="flex min-h-screen flex-col bg-background text-foreground">
+      <main className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+        <h1 className="text-2xl font-bold">Page Not Found</h1>
+        <p className="text-sm text-muted-foreground">The page you requested could not be found.</p>
+        <Link href="/">
+          <Button size="sm">Return Home</Button>
+        </Link>
+      </main>
+      <SiteLegalFooter variant="standalone" surface="error" />
     </div>
   )
 }
@@ -5922,14 +7639,18 @@ export default function NotFound() {
       `"use client"
 
 import { Button } from '@workspace/ui/components/button'
+import { SiteLegalFooter } from '@/components/site-legal-footer'
 
 export default function ErrorBoundary({ reset }: { error: Error; reset: () => void }) {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-4 p-6 text-center">
-      <h2 className="text-xl font-semibold">Something went wrong</h2>
-      <Button size="sm" onClick={() => reset()}>
-        Try Again
-      </Button>
+    <div className="flex min-h-screen flex-col bg-background text-foreground">
+      <main className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+        <h2 className="text-xl font-semibold">Something went wrong</h2>
+        <Button size="sm" onClick={() => reset()}>
+          Try Again
+        </Button>
+      </main>
+      <SiteLegalFooter variant="standalone" surface="error" />
     </div>
   )
 }
@@ -5940,15 +7661,19 @@ export default function ErrorBoundary({ reset }: { error: Error; reset: () => vo
       `"use client"
 
 import { Button } from '@workspace/ui/components/button'
+import { SiteLegalFooter } from '@/components/site-legal-footer'
 
 export default function GlobalError({ reset }: { error: Error; reset: () => void }) {
   return (
     <html lang="en">
-      <body className="flex min-h-screen flex-col items-center justify-center gap-4 bg-background p-6 text-foreground">
-        <h2 className="text-xl font-semibold">Unexpected Application Error</h2>
-        <Button size="sm" onClick={() => reset()}>
-          Reload
-        </Button>
+      <body className="flex min-h-screen flex-col bg-background text-foreground">
+        <main className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+          <h2 className="text-xl font-semibold">Unexpected Application Error</h2>
+          <Button size="sm" onClick={() => reset()}>
+            Reload
+          </Button>
+        </main>
+        <SiteLegalFooter variant="standalone" surface="error" />
       </body>
     </html>
   )
@@ -6730,11 +8455,31 @@ test('Generated web app includes Landing, non-blocking Cookie Dialog, Auth, Empt
     'app/manifest.ts',
     'app/opengraph-image.tsx',
     'lib/seo.ts',
+    'lib/site-config.ts',
     'components/cookie-consent-dialog.tsx',
+    'components/feedback-action-dialog.tsx',
+    'components/site-legal-footer.tsx',
+    'components/legal-footer.tsx',
     'components/dashboard-shell.tsx',
-    'components/profile-view.tsx'
+    'components/profile-view.tsx',
+    'app/api/feedback/route.ts',
+    'app/terms/page.tsx',
+    'app/privacy/page.tsx',
+    'app/not-found.tsx',
+    'app/error.tsx',
+    'app/global-error.tsx'
   ]) {
     assert.equal(existsSync(join(WEB_DIR, requiredRoute)), true, \`Missing \${requiredRoute}\`)
+  }
+
+  const footerSrc = readFileSync(join(WEB_DIR, 'components/site-legal-footer.tsx'), 'utf8')
+  for (const label of ['Docs', 'Support', 'Status', 'Terms of Service', 'Privacy Policy', 'FeedbackActionLink']) {
+    assert.ok(footerSrc.includes(label), \`SiteLegalFooter missing \${label}\`)
+  }
+  assert.equal(footerSrc.includes('>Studio<'), false, 'User web footer must not include Studio')
+
+  for (const routeFile of ['app/terms/page.tsx', 'app/privacy/page.tsx', 'app/not-found.tsx', 'app/error.tsx', 'app/global-error.tsx']) {
+    assert.match(readFileSync(join(WEB_DIR, routeFile), 'utf8'), /<SiteLegalFooter/)
   }
 
   const cookieDialog = readFileSync(join(WEB_DIR, 'components/cookie-consent-dialog.tsx'), 'utf8')
@@ -7327,5 +9072,35 @@ fn main() {
     preserveExisting
   )
 
+  if (hasBackoffice) {
+    const boEnvLines = buildBackofficeEnvLines({ backofficeOrigin })
+    const envFull = join(options.localPath, '.env.example')
+    if (existsSync(envFull)) {
+      const prevEnv = readFileSync(envFull, 'utf8')
+      const missingLines = boEnvLines.filter((line) => {
+        if (line.startsWith('#')) return !prevEnv.includes(line)
+        const key = line.split('=')[0]!
+        return !new RegExp(`^${key}=`, 'm').test(prevEnv)
+      })
+      if (missingLines.length > 0) {
+        writeScaffoldFile(
+          options.localPath,
+          '.env.example',
+          `${prevEnv.trimEnd()}\n\n${missingLines.join('\n')}\n`,
+          { preserveExisting: false }
+        )
+      }
+    } else if (
+      writeScaffoldFile(options.localPath, '.env.example', `${boEnvLines.join('\n')}\n`, {
+        preserveExisting
+      })
+    ) {
+      written.push('.env.example')
+    }
+  }
+
   return written
+  } finally {
+    activeScaffoldLicense = previousScaffoldLicense
+  }
 }

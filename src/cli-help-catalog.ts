@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -183,7 +188,7 @@ Options:
   --hotfix-subdomain <pre|none> Hotfix subdomain prefix (default: hot; 'none' or --no-hotfix-subdomain disables)
   --dev-subdomain <prefix|none> Development subdomain prefix (default: dev; 'none' disables)
   --[no-]api-subdomain         Enable/disable dedicated api.<domain> subdomain (default: true when backend enabled)
-  --[no-]backoffice-subdomain  Enable/disable dedicated backoffice.<domain> subdomain (default: false)
+  --[no-]backoffice-subdomain  Enable/disable dedicated backoffice.<domain> subdomain (default: true for fullstack web+backend, false otherwise)
   --[no-]coolify-subdomain     Enable/disable coolify.<domain> dashboard subdomain (default: true on coolify)
   --subdomains <csv>           Additional custom subdomains (e.g. docs,cdn,status,webhooks)
   --surfaces <csv>             Active app surfaces: landing,auth,dashboard,profile,cookie-dialog,backoffice (or all/none)
@@ -192,7 +197,8 @@ Options:
   --[no-]surface-dashboard     Enable/disable Dashboard Shell surface (default: true)
   --[no-]surface-profile       Enable/disable User Profile & Security surface (default: true)
   --[no-]surface-cookie-dialog Enable/disable non-blocking Cookie Consent surface (default: true)
-  --[no-]surface-backoffice    Enable/disable RBAC Backoffice (/backoffice) surface (default: false)
+  --[no-]surface-backoffice    Enable/disable VPN-only Backoffice app (apps/backoffice, alias: --[no-]backoffice; default: true for fullstack web+backend, false otherwise)
+  --[no-]backoffice            Alias for --[no-]surface-backoffice (scaffolds apps/backoffice with Passkey-primary + Google + Password login)
   --social-auth <csv>          Select up to 3 Social OAuth providers (e.g. github,google,apple or none)
   --[no-]auth-password-reset   Enable/disable self-service forgot/reset password flow (default: true)
   --[no-]notif-in-app          Enable/disable In-App Notification Center (default: true)

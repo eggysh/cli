@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Eggy
+# Author: Muhammad Rendra (https://github.com/mnrendra)
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -13,13 +15,20 @@ updates:
       day: monday
     cooldown:
       default-days: 7
+      exclude:
+        - "eggysh/*"
     groups:
+      eggysh:
+        patterns:
+          - "eggysh/*"
       codeql-action:
         patterns:
           - "github/codeql-action*"
       github-actions:
         patterns:
           - "*"
+        exclude-patterns:
+          - "eggysh/*"
         update-types:
           - "minor"
           - "patch"
@@ -36,10 +45,17 @@ updates:
       day: monday
     cooldown:
       default-days: 7
+      exclude:
+        - "@eggysh/*"
     groups:
+      eggysh:
+        patterns:
+          - "@eggysh/*"
       npm-minor-and-patch:
         patterns:
           - "*"
+        exclude-patterns:
+          - "@eggysh/*"
         update-types:
           - "minor"
           - "patch"

@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import {
   CREATE_GITHUB_ACTION_BRANDING_COLORS,
   CREATE_GITHUB_ACTION_BRANDING_ICONS,

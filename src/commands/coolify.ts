@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
@@ -12,6 +17,7 @@ import {
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { CliError } from '../auth.js'
+import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   buildCloudProvisioningScript,
   buildCoolifyCloudInitYaml,
@@ -1149,7 +1155,7 @@ elif command -v firewall-cmd >/dev/null 2>&1; then
   firewall-cmd --reload >/dev/null 2>&1 || true
 elif command -v iptables >/dev/null 2>&1; then
   for blocked_port in 8000 6001 6002; do
-    iptables -C INPUT ! -i lo ! -i tailscale0 -p tcp --dport "$blocked_port" -j DROP 2>/dev/null || \\
+    iptables -C INPUT ! -i lo -p tcp --dport "$blocked_port" -j DROP 2>/dev/null || \\
       iptables -I INPUT 1 ! -i lo -p tcp --dport "$blocked_port" -j DROP 2>/dev/null || true
     if [ -n "$TAILSCALE_IP" ]; then
       iptables -C INPUT -i tailscale0 -p tcp --dport "$blocked_port" -j ACCEPT 2>/dev/null || \\
@@ -1164,12 +1170,21 @@ if [ ! -d /data/coolify/source ]; then
 fi
 if command -v iptables >/dev/null 2>&1 && iptables -L DOCKER-USER >/dev/null 2>&1; then
   for blocked_port in 8000 6001 6002; do
-    iptables -C DOCKER-USER ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp --dport "$blocked_port" -j DROP 2>/dev/null || \\
-      iptables -I DOCKER-USER 1 ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp --dport "$blocked_port" -j DROP || true
-    iptables -C DOCKER-USER -s 127.0.0.0/8 -p tcp --dport "$blocked_port" -j RETURN 2>/dev/null || \\
-      iptables -I DOCKER-USER 1 -s 127.0.0.0/8 -p tcp --dport "$blocked_port" -j RETURN || true
-    iptables -C DOCKER-USER -s 100.64.0.0/10 -p tcp --dport "$blocked_port" -j RETURN 2>/dev/null || \\
-      iptables -I DOCKER-USER 1 -s 100.64.0.0/10 -p tcp --dport "$blocked_port" -j RETURN || true
+    if iptables -m conntrack -h >/dev/null 2>&1; then
+      iptables -C DOCKER-USER ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp -m conntrack --ctorigdstport "$blocked_port" -j DROP 2>/dev/null || \\
+        iptables -I DOCKER-USER 1 ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp -m conntrack --ctorigdstport "$blocked_port" -j DROP || true
+      iptables -C DOCKER-USER -s 127.0.0.0/8 -p tcp -m conntrack --ctorigdstport "$blocked_port" -j RETURN 2>/dev/null || \\
+        iptables -I DOCKER-USER 1 -s 127.0.0.0/8 -p tcp -m conntrack --ctorigdstport "$blocked_port" -j RETURN || true
+      iptables -C DOCKER-USER -s 100.64.0.0/10 -p tcp -m conntrack --ctorigdstport "$blocked_port" -j RETURN 2>/dev/null || \\
+        iptables -I DOCKER-USER 1 -s 100.64.0.0/10 -p tcp -m conntrack --ctorigdstport "$blocked_port" -j RETURN || true
+    else
+      iptables -C DOCKER-USER ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp --dport "$blocked_port" -j DROP 2>/dev/null || \\
+        iptables -I DOCKER-USER 1 ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp --dport "$blocked_port" -j DROP || true
+      iptables -C DOCKER-USER -s 127.0.0.0/8 -p tcp --dport "$blocked_port" -j RETURN 2>/dev/null || \\
+        iptables -I DOCKER-USER 1 -s 127.0.0.0/8 -p tcp --dport "$blocked_port" -j RETURN || true
+      iptables -C DOCKER-USER -s 100.64.0.0/10 -p tcp --dport "$blocked_port" -j RETURN 2>/dev/null || \\
+        iptables -I DOCKER-USER 1 -s 100.64.0.0/10 -p tcp --dport "$blocked_port" -j RETURN || true
+    fi
   done
 fi
 
@@ -3316,7 +3331,25 @@ export async function runCoolifyWorkflow(
       assertNotSymlinkTarget(cloudInitDiskPath, cwd)
       mkdirSync(dirname(cloudInitDiskPath), { recursive: true })
       assertNotSymlinkTarget(cloudInitDiskPath, cwd)
-      writeFileSync(cloudInitDiskPath, bundle.cloudInitYaml, 'utf8')
+      let detectedLicense = 'MIT'
+      try {
+        const pkgPath = join(cwd, 'package.json')
+        if (existsSync(pkgPath)) {
+          const parsedPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { license?: unknown }
+          if (typeof parsedPkg.license === 'string' && parsedPkg.license.trim()) {
+            detectedLicense = parsedPkg.license.trim()
+          }
+        }
+      } catch {
+        // Fallback to MIT
+      }
+      writeFileSync(
+        cloudInitDiskPath,
+        stampEggyGeneratedFileHeader('infra/coolify-cloud-init.yaml', bundle.cloudInitYaml, {
+          license: detectedLicense,
+        }),
+        'utf8'
+      )
       const provisioned = await provisionCloudVmInstance({
         provider: cloudProvider,
         instanceName: cloudInstanceName,
@@ -3856,10 +3889,26 @@ export async function runCoolifyWorkflow(
       }
       mkdirSync(dirname(full), { recursive: true })
       assertNotSymlinkTarget(full, cwd)
-      writeFileSync(full, content, {
-        encoding: 'utf8',
-        ...(relPath.endsWith('.sh') ? { mode: 0o755 } : {})
-      })
+      let detectedLicense = 'MIT'
+      try {
+        const pkgPath = join(cwd, 'package.json')
+        if (existsSync(pkgPath)) {
+          const parsedPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { license?: unknown }
+          if (typeof parsedPkg.license === 'string' && parsedPkg.license.trim()) {
+            detectedLicense = parsedPkg.license.trim()
+          }
+        }
+      } catch {
+        // Fallback to MIT
+      }
+      writeFileSync(
+        full,
+        stampEggyGeneratedFileHeader(relPath, content, { license: detectedLicense }),
+        {
+          encoding: 'utf8',
+          ...(relPath.endsWith('.sh') ? { mode: 0o755 } : {})
+        }
+      )
       writtenFiles.push(relPath)
     }
 

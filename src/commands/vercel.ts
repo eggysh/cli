@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { randomBytes } from 'node:crypto'
 import {
   existsSync,
@@ -11,6 +16,7 @@ import {
 import { isIP } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { CliError } from '../auth.js'
+import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   buildBackendMauDeployWorkflowYaml,
   buildBackendMauJsonContent,
@@ -330,8 +336,21 @@ function writeSafeWorkspaceFile(rootDir: string, relPath: string, content: strin
   ) {
     throw new CliError(`Refusing to write '${relPath}' through a symlink outside workspace root.`)
   }
+  let detectedLicense = 'MIT'
+  try {
+    const pkgPath = join(resolvedRoot, 'package.json')
+    if (existsSync(pkgPath)) {
+      const parsedPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { license?: unknown }
+      if (typeof parsedPkg.license === 'string' && parsedPkg.license.trim()) {
+        detectedLicense = parsedPkg.license.trim()
+      }
+    }
+  } catch {
+    // Fallback to MIT if package.json is absent or invalid
+  }
+  const stamped = stampEggyGeneratedFileHeader(relPath, content, { license: detectedLicense })
   const tmpPath = `${fullPath}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
-  writeFileSync(tmpPath, content, 'utf8')
+  writeFileSync(tmpPath, stamped, 'utf8')
   renameSync(tmpPath, fullPath)
   return relPath
 }

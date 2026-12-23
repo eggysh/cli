@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -123,7 +128,13 @@ COMMANDS
     man [--raw]                Open manual page (or print raw troff source with --raw)
 
 SEE ALSO
-    Run 'eggy help --all', 'eggy help <command>', or 'eggy help --json' for complete flags, workflows, and defaults.`
+    Run 'eggy help --all', 'eggy help <command>', or 'eggy help --json' for complete flags, workflows, and defaults.
+
+AUTHOR
+    Muhammad Rendra (https://github.com/mnrendra)
+
+COPYRIGHT
+    Copyright (c) 2026 Eggy. Licensed under the MIT License.`
 }
 
 export function renderTopicManPage(canonicalCommand: string, topicHelpText: string): string {

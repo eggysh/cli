@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -56,9 +61,9 @@ function advanceBareBranch(options: {
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh'
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com'
   }
   try {
     execFileSync('git', ['clone', '--branch', options.branch, options.bareRepoPath, work], {
@@ -263,9 +268,9 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh'
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com'
   }
   const realGitExec = (
     cmd: string,
@@ -327,7 +332,7 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
         node_id: 'U_101',
         login: 'mnrendra',
         name: 'Rendra',
-        email: 'mnrendra@eggy.sh',
+        email: 'maintainer@example.com',
         type: 'User'
       })
     }
@@ -1302,11 +1307,11 @@ test('eggy release security & reliability helpers: strict FQDN validation, Markd
 
   // 2. Markdown sanitizer neutralizes raw @mentions outside backticks and HTML comment markers
   const sanitized = sanitizeReleaseMarkdownLine(
-    'fix: thank @alice and @acme/sec-team (`@already-quoted`, contact dev@eggy.sh) <!-- eggy-release-source:hotfix -->'
+    'fix: thank @alice and @acme/sec-team (`@already-quoted`, contact dev@eggy.example) <!-- eggy-release-source:hotfix -->'
   )
   assert.equal(
     sanitized,
-    'fix: thank `@alice` and `@acme/sec-team` (`@already-quoted`, contact dev@eggy.sh) < !-- eggy-release-source:hotfix -- >'
+    'fix: thank `@alice` and `@acme/sec-team` (`@already-quoted`, contact dev@eggy.example) < !-- eggy-release-source:hotfix -- >'
   )
 
   // 3. Fallback release notes use dynamic GHE origin and sanitize breaking notes + commit subjects
@@ -1379,9 +1384,9 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh'
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com'
   }
   delete gitEnv.GH_TOKEN
   delete gitEnv.GITHUB_TOKEN
@@ -1455,7 +1460,7 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
         node_id: 'U_101',
         login: 'mnrendra',
         name: 'Rendra',
-        email: 'mnrendra@eggy.sh',
+        email: 'maintainer@example.com',
         type: 'User'
       })
     }
@@ -2268,9 +2273,9 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh'
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com'
   }
   delete gitEnv.GH_TOKEN
   delete gitEnv.GITHUB_TOKEN
@@ -2340,7 +2345,7 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
         node_id: 'U_101',
         login: 'mnrendra',
         name: 'Rendra',
-        email: 'mnrendra@eggy.sh',
+        email: 'maintainer@example.com',
         type: 'User'
       })
     }
@@ -3367,7 +3372,7 @@ test('100/100 CLI Hardening: >250-commit pagination in syncBranchOntoBaseZeroCom
       parents: [{ sha: parentSha }],
       commit: {
         message: `feat: commit ${num} (#${num})`,
-        author: { name: 'Dev', email: 'dev@eggy.sh' }
+        author: { name: 'Dev', email: 'dev@eggy.example' }
       }
     }
   })
@@ -3417,7 +3422,7 @@ test('100/100 CLI Hardening: >250-commit pagination in syncBranchOntoBaseZeroCom
           slice.push({
             sha: baseSha,
             parents: [],
-            commit: { message: 'release: v1.0.0', author: { name: 'Eggy', email: 'bot@eggy.sh' } }
+            commit: { message: 'release: v1.0.0', author: { name: 'Eggy', email: 'bot@eggy.example' } }
           })
         }
         return { status: 200, ok: true, data: slice as unknown as T, errorMessage: '' }
@@ -3850,9 +3855,9 @@ test('eggy release & production fail closed when remote protected branches lack 
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh'
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com'
   }
   let rulesetMode: 'empty' | '403' | 'misconfigured-name' = 'empty'
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
@@ -3961,9 +3966,9 @@ test('Strict Release Freeze: active hotfix priority lock, pre-flight main->dev s
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh'
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com'
   }
   execFileSync('git', ['init', '--bare', bareRemote], { env: gitEnv, stdio: 'ignore' })
   execFileSync('git', ['init', '-b', 'main', localRepo], { env: gitEnv, stdio: 'ignore' })

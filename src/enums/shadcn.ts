@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Canonical Public `shadcn/ui` Visual Design System Preset Enums.
  *
  * 100% index-compatible with `@shadcn/registry` v1 (`a...`) and v2 (`b...`) Base62 preset codes.

@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -39,7 +44,8 @@ test('nine-character legacy V5 tokens still decode through the legacy path', () 
   const decoded = decodeEggyCreatePresetToken('e1dceIwKV')
   // The legacy grouped payload restores its nondefault surface selection.
   assert.equal(decoded.surfaces.backoffice, true)
-  assert.equal(createDefaultEggyCreatePresetState().surfaces.backoffice, false)
+  assert.equal(createDefaultEggyCreatePresetState().surfaces.backoffice, true)
+  assert.equal(createDefaultEggyCreatePresetState().domainConfig.enableBackoffice, true)
   // A corrupted nine-character token that matches neither V6 nor legacy still fails closed.
   assert.throws(
     () => decodeEggyCreatePresetToken('e00000000'),

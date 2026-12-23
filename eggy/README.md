@@ -18,10 +18,14 @@ This `eggy/` directory centralizes **100% of the AI instructions, architecture s
 
 | File | Purpose |
 | --- | --- |
-| `eggy/GITFLOW_STRICT.md` | Strict Eggy GitFlow, post-task base-sync/auto-commit, & zero out-of-band deployment/publish discipline |
-| `eggy/AI_AUTOPILOT.md` | Prompt-Only Feature Autopilot & semantic conflict resolution protocol for AI coding agents |
-| `eggy/PRODUCTION_READINESS.md` | Non-negotiable supply-chain security, 40-char SHA workflows, CodeQL, subprocess & transport allowlist rules |
+| `eggy/GITFLOW_STRICT.md` | Strict Eggy GitFlow, 5 Strict Mandatory Task Rules (100% unit test coverage / zero untested code, integration/E2E/component tests, `README.md` sync, ESLint `--max-warnings=0`, zero-risk security checks), post-task base-sync/auto-commit, & zero out-of-band deployment/publish discipline |
+| `eggy/AI_AUTOPILOT.md` | Prompt-Only Feature Autopilot, zero-untested-code QA gate, & semantic conflict resolution protocol for AI coding agents |
+| `eggy/PRODUCTION_READINESS.md` | Non-negotiable supply-chain security, `scripts/verify-security.mjs` + `scripts/verify-production-readiness.mjs`, ESLint `--max-warnings=0`, 40-char SHA workflows, CodeQL, subprocess & transport allowlist rules |
 | `eggy/THIRD_PARTY_STACK.md` | Zero-upfront (`$0` Free-Tier First) 3rd-party ecosystem catalog scaffolded by `eggy create` |
 | `eggy/FEATURES_SETUP.md` | Quick reference for GitHub OAuth / `gh auth` & zero-cost CI/QA services (`eggy`, `coderabbit`, `codecov`) |
 | `eggy/scaffolding/integrations-blueprint.ts` | Reference zero-dependency Node 24 TypeScript integrations emitted into scaffolded projects |
 | `eggy/scaffolding/playwright.config.ts` | Reference Playwright E2E configuration emitted into scaffolded projects |
+
+- [`LEGAL_COMPLIANCE.md`](./LEGAL_COMPLIANCE.md) — **International Legal, IP, Privacy & Regulatory Compliance Policy** (mandatory Pre-Execution AI Confirmation Gate — STOP and confirm with the user first whenever a prompt could violate any legal rule).
+- [`COPYRIGHT_AND_AUTHOR.md`](./COPYRIGHT_AND_AUTHOR.md) — **Internal Eggy Copyright (`Eggy`), Author (`Muhammad Rendra`), & Zero-Exposed-Email Policy** (mandatory for every AI agent creating or editing Eggy repository files).
+- [`EGGYSH_LATEST_VERSION_POLICY.md`](./EGGYSH_LATEST_VERSION_POLICY.md) — **Mandatory Immediate Latest-Version Policy for All `https://github.com/eggysh` Sources** (`eggysh/*` & `@eggysh/*` latest-version bump + Dependabot `cooldown.exclude`).

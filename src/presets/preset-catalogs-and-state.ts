@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { CliError } from '../auth.js'
 import { getPublicSuffixLabelCount, normalizeHostToAscii } from './public-suffix-list.js'
 import type {
@@ -1276,6 +1281,17 @@ export function createDefaultCustomProjectLayers(
   }
 }
 
+export function architectureContainsFullstack(
+  architecture: EggyCreateArchitecturePresetId,
+  customLayers?: Pick<EggyCreateCustomLayers, 'webFrontend' | 'backendApi'>
+): boolean {
+  return (
+    architecture === 'fullstack' ||
+    (architecture === 'custom' &&
+      Boolean(customLayers?.webFrontend && customLayers?.backendApi))
+  )
+}
+
 export function createDefaultDomainSubdomainConfig(): EggyCreateDomainSubdomainConfig {
   return {
     rootDomain: '',
@@ -1289,7 +1305,7 @@ export function createDefaultDomainSubdomainConfig(): EggyCreateDomainSubdomainC
     devSubdomain: 'dev',
     enableApi: true,
     apiSubdomain: 'api',
-    enableBackoffice: false,
+    enableBackoffice: true,
     backofficeSubdomain: 'backoffice',
     enableCoolify: true,
     coolifySubdomain: 'coolify',
@@ -1304,7 +1320,7 @@ export function createDefaultSurfaceSelection(): EggyCreateSurfaceSelection {
     dashboard: true,
     profile: true,
     cookieDialog: true,
-    backoffice: false
+    backoffice: true
   }
 }
 
@@ -1488,7 +1504,9 @@ export function buildRecommendedInitialAiPrompt(params: {
         params.surfaces.dashboard ? 'Dashboard Shell' : null,
         params.surfaces.profile ? 'User Profile & Security Settings' : null,
         params.surfaces.cookieDialog ? 'Non-blocking Cookie Consent' : null,
-        params.surfaces.backoffice ? 'RBAC Backoffice (/admin)' : null
+        params.surfaces.backoffice
+          ? 'VPN-Only Backoffice App (apps/backoffice — Passkey-primary + Google + Password login, 2FA/WA/TG/SMS OTP, Users/Subscriptions/Repos directory & Audit Logs)'
+          : null
       ]
         .filter(Boolean)
         .join(', ')
