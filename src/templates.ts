@@ -2924,7 +2924,7 @@ ${ciPresetBlock}
             presetCode: validShadcn?.presetCode ?? 'b44FiwNyC',
             defaultTheme: options.defaultTheme ?? 'dark',
             backofficeOrigin: options.domains?.production
-              ? `https://backoffice.${options.domains.production.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')}`
+              ? `https://backoffice.${options.domains.production.replace(/^https?:\/\//i, '').split('/', 1)[0] ?? ''}`
               : 'http://localhost:3005'
           })
         ],
@@ -2971,7 +2971,7 @@ ${ciPresetBlock}
     extraEnvLines.push(
       ...buildBackofficeEnvLines({
         backofficeOrigin: options.domains?.production
-          ? `https://backoffice.${options.domains.production.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')}`
+          ? `https://backoffice.${options.domains.production.replace(/^https?:\/\//i, '').split('/', 1)[0] ?? ''}`
           : 'http://localhost:3005'
       })
     )

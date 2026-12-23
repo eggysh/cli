@@ -2339,10 +2339,11 @@ function buildWebSiteConfigTs(
   prodDomain: string,
   hasBackoffice: boolean
 ): string {
-  const cleanHost = prodDomain
-    .replace(/^https?:\/\//i, '')
-    .replace(/\/.*$/, '')
-    .replace(/^(?:www|app)\./i, '')
+  const cleanHost = (
+    prodDomain
+      .replace(/^https?:\/\//i, '')
+      .split('/', 1)[0] ?? ''
+  ).replace(/^(?:www|app)\./i, '')
   const prodOrigin = cleanHost ? `https://${cleanHost}` : 'https://example.com'
   return `export type RuntimeStageLabel = 'LOCAL' | 'DEV' | 'STG' | 'HOT' | 'PROD'
 
@@ -5710,7 +5711,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
   // 3. Fullstack / Frontend / Mobile (WebView) / Desktop (WebView) Monorepo
   const hasBackoffice = Boolean(options.surfaces?.backoffice)
   const backofficeOrigin = options.domains?.production
-    ? `https://backoffice.${options.domains.production.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')}`
+    ? `https://backoffice.${options.domains.production.replace(/^https?:\/\//i, '').split('/', 1)[0] ?? ''}`
     : 'http://localhost:3005'
   const rootTestTargets = [
     'packages/core/test/core.test.mjs',

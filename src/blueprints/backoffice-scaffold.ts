@@ -128,7 +128,11 @@ export function buildBackofficeOwnerSetupLoginUrl(
   ownerEmail: string,
   tempPassword: string
 ): string {
-  const cleanOrigin = backofficeOrigin.trim().replace(/\/+$/, '') || 'http://localhost:3005'
+  let cleanOrigin = backofficeOrigin.trim()
+  while (cleanOrigin.endsWith('/')) {
+    cleanOrigin = cleanOrigin.slice(0, -1)
+  }
+  cleanOrigin = cleanOrigin || 'http://localhost:3005'
   const params = new URLSearchParams()
   params.set('bo_setup', '1')
   params.set('email', ownerEmail.trim())
