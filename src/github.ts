@@ -378,7 +378,7 @@ export function resolveEggyAppSlugForUrl(rawUrl?: string | null): KnownEggyGitHu
 
 export function resolveKnownEggyAppId(slug?: string | null): number | null {
   const normalized = String(slug ?? '').trim().toLowerCase()
-  if (!normalized || !(normalized in KNOWN_EGGY_GITHUB_APPS)) {
+  if (!normalized || !Object.hasOwn(KNOWN_EGGY_GITHUB_APPS, normalized)) {
     return null
   }
   return KNOWN_EGGY_GITHUB_APPS[normalized as KnownEggyGitHubAppSlug]
@@ -447,38 +447,65 @@ export function isPrivateOrReservedIpAddress(rawIp: string): boolean {
     return false
   }
   if (ver === 6) {
-    if (ip === '::' || ip === '::1') return true
-    if (ip.startsWith('::ffff:')) {
-      const mapped = ip.slice('::ffff:'.length)
-      if (mapped.includes('.')) {
-        return isPrivateOrReservedIpAddress(mapped)
-      }
-      const hexMatch = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
-      if (hexMatch) {
-        const hi = Number.parseInt(hexMatch[1]!, 16)
-        const lo = Number.parseInt(hexMatch[2]!, 16)
-        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
-        return isPrivateOrReservedIpAddress(ipv4)
-      }
+    const noZone = ip.split('%')[0] ?? ''
+    const lastColon = noZone.lastIndexOf(':')
+    const lastPart = noZone.slice(lastColon + 1)
+    let normalized = noZone
+    if (lastPart.includes('.')) {
+      const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lastPart)
+      if (!m) return true
+      const o = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])]
+      if (o.some((n) => n > 255)) return true
+      normalized = `${noZone.slice(0, lastColon + 1)}${((o[0]! << 8) | o[1]!).toString(16)}:${((o[2]! << 8) | o[3]!).toString(16)}`
     }
-    if (
-      ip.startsWith('fc') ||
-      ip.startsWith('fd') ||
-      ip.startsWith('fe8') ||
-      ip.startsWith('fe9') ||
-      ip.startsWith('fea') ||
-      ip.startsWith('feb') ||
-      ip.startsWith('ff')
-    ) {
-      return true
+    const halves = normalized.split('::')
+    if (halves.length > 2) return true
+    const parseHalf = (h: string): number[] | null => {
+      if (!h) return []
+      const res: number[] = []
+      for (const p of h.split(':')) {
+        if (!/^[0-9a-f]{1,4}$/i.test(p)) return null
+        res.push(Number.parseInt(p, 16))
+      }
+      return res
     }
-    return false
+    const head = parseHalf(halves[0]!)
+    const rest = halves.length === 2 ? parseHalf(halves[1]!) : []
+    if (!head || !rest) return true
+    const explicit = head.length + rest.length
+    const groups =
+      halves.length === 1
+        ? explicit === 8
+          ? head
+          : null
+        : explicit <= 7
+          ? [...head, ...new Array<number>(8 - explicit).fill(0), ...rest]
+          : null
+    if (!groups) return true
+    const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0] = groups
+    const checkEmbeddedV4 = (hi: number, lo: number) =>
+      isPrivateOrReservedIpAddress(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && (g5 === 0 || g5 === 0xffff)) {
+      return g5 === 0 && g6 === 0 ? true : checkEmbeddedV4(g6, groups[7] ?? 0)
+    }
+    if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      return checkEmbeddedV4(g6, groups[7] ?? 0)
+    }
+    if (g0 === 0x2002) {
+      return checkEmbeddedV4(g1, g2)
+    }
+    return (
+      (g0 & 0xfe00) === 0xfc00 ||
+      (g0 & 0xffc0) === 0xfe80 ||
+      (g0 & 0xffc0) === 0xfec0 ||
+      (g0 & 0xff00) === 0xff00
+    )
   }
   return true
 }
 
 export function hasPrivateWildcardDnsIp(hostname: string): boolean {
-  const cleanHost = String(hostname ?? '').trim().replace(/^\[|\]$/g, '').toLowerCase()
+  const cleanHost = String(hostname ?? '').trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase()
   if (cleanHost === 'localtest.me' || cleanHost === 'lvh.me') return true
   if (!WILDCARD_REBIND_DOMAINS.some((suf) => cleanHost.endsWith(suf))) return false
   if (cleanHost.endsWith('.localtest.me') || cleanHost.endsWith('.lvh.me')) return true
@@ -488,6 +515,19 @@ export function hasPrivateWildcardDnsIp(hostname: string): boolean {
   if (embeddedIpv4Match) {
     const candidateIp = `${embeddedIpv4Match[1]}.${embeddedIpv4Match[2]}.${embeddedIpv4Match[3]}.${embeddedIpv4Match[4]}`
     if (isIP(candidateIp) === 4 && isPrivateOrReservedIpAddress(candidateIp)) {
+      return true
+    }
+  }
+  const embeddedHexIpv4 = cleanHost.match(/(?:^|[.-])([0-9a-f]{8})(?:[.-]|$)/i)
+  if (embeddedHexIpv4?.[1]) {
+    const hex = embeddedHexIpv4[1]
+    const candidateIp = [
+      Number.parseInt(hex.slice(0, 2), 16),
+      Number.parseInt(hex.slice(2, 4), 16),
+      Number.parseInt(hex.slice(4, 6), 16),
+      Number.parseInt(hex.slice(6, 8), 16)
+    ].join('.')
+    if (isPrivateOrReservedIpAddress(candidateIp)) {
       return true
     }
   }
@@ -745,6 +785,10 @@ export function normalizeApiUrl(raw = 'https://api.github.com', label = 'GITHUB_
     if (
       (isIP(bareHost) !== 0 && isPrivateOrReservedIpAddress(bareHost)) ||
       bareHost === 'metadata.google.internal' ||
+      bareHost.endsWith('.localhost') ||
+      bareHost.startsWith('localhost.') ||
+      bareHost === 'localdomain' ||
+      bareHost.endsWith('.localdomain') ||
       hasPrivateWildcardDnsIp(bareHost)
     ) {
       throw new CliError(

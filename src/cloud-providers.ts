@@ -420,9 +420,15 @@ ${ufwIngressCmds.join('\n')}
   - |
     if command -v iptables >/dev/null 2>&1 && iptables -L DOCKER-USER >/dev/null 2>&1; then
       for p in 8000 6001 6002; do
-        iptables -C DOCKER-USER ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp --dport "$p" -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp --dport "$p" -j DROP || true
-        iptables -C DOCKER-USER -s 127.0.0.0/8 -p tcp --dport "$p" -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -s 127.0.0.0/8 -p tcp --dport "$p" -j RETURN || true
-        iptables -C DOCKER-USER -s 100.64.0.0/10 -p tcp --dport "$p" -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -s 100.64.0.0/10 -p tcp --dport "$p" -j RETURN || true
+        if iptables -m conntrack -h >/dev/null 2>&1; then
+          iptables -C DOCKER-USER ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp -m conntrack --ctorigdstport "$p" -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp -m conntrack --ctorigdstport "$p" -j DROP || true
+          iptables -C DOCKER-USER -s 127.0.0.0/8 -p tcp -m conntrack --ctorigdstport "$p" -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -s 127.0.0.0/8 -p tcp -m conntrack --ctorigdstport "$p" -j RETURN || true
+          iptables -C DOCKER-USER -s 100.64.0.0/10 -p tcp -m conntrack --ctorigdstport "$p" -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -s 100.64.0.0/10 -p tcp -m conntrack --ctorigdstport "$p" -j RETURN || true
+        else
+          iptables -C DOCKER-USER ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp --dport "$p" -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp --dport "$p" -j DROP || true
+          iptables -C DOCKER-USER -s 127.0.0.0/8 -p tcp --dport "$p" -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -s 127.0.0.0/8 -p tcp --dport "$p" -j RETURN || true
+          iptables -C DOCKER-USER -s 100.64.0.0/10 -p tcp --dport "$p" -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -s 100.64.0.0/10 -p tcp --dport "$p" -j RETURN || true
+        fi
       done
     fi
 `

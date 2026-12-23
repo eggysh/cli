@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -425,5 +425,114 @@ test('runNpmTrustWorkflow elevates cold EOTP session on trust list and auto-reco
     assert.equal(calls2[2]?.args[1], 'github')
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Wave 3A hardening: npm trust rejects leading-dash package names, SSRF registries, dirty-tree 404 bootstrap, and restores 0.0.0-development after 0.0.1 bootstrap stamp', async () => {
+  // 1. Leading-dash package name argument-injection defense
+  const badPkgDir = createTempPkgRepo({ name: '--registry=https://evil.example', version: '0.1.0' })
+  try {
+    await assert.rejects(
+      () =>
+        runNpmTrustWorkflow({
+          cwd: badPkgDir,
+          exec: (file, args) => {
+            if (file === 'git' && args[0] === 'rev-parse') return badPkgDir
+            if (file === 'git' && args[0] === 'remote') return 'https://github.com/eggysh/demo.git'
+            if (file === 'npm' && args[0] === '--version') return '11.20.0'
+            return ''
+          },
+          fetchImpl: async () => new Response('{}', { status: 200 }),
+          isInteractiveTty: false
+        }),
+      /must not start with|Invalid npm package name/i
+    )
+  } finally {
+    rmSync(badPkgDir, { recursive: true, force: true })
+  }
+
+  // 2. Private/SSRF registry URL rejection
+  const ssrfDir = createTempPkgRepo({ name: '@acme/ssrf-test', version: '0.1.0' })
+  try {
+    await assert.rejects(
+      () =>
+        runNpmTrustWorkflow({
+          cwd: ssrfDir,
+          registry: 'https://169.254.169.254/latest',
+          exec: (file, args) => {
+            if (file === 'git' && args[0] === 'rev-parse') return ssrfDir
+            if (file === 'git' && args[0] === 'remote') return 'https://github.com/eggysh/demo.git'
+            if (file === 'npm' && args[0] === '--version') return '11.20.0'
+            return ''
+          },
+          fetchImpl: async () => new Response('{}', { status: 200 }),
+          isInteractiveTty: false
+        }),
+      /private|reserved|disallowed|registry/i
+    )
+  } finally {
+    rmSync(ssrfDir, { recursive: true, force: true })
+  }
+
+  // 3. 404 bootstrap refuses dirty git working tree
+  const dirtyDir = createTempPkgRepo({ name: '@acme/dirty-bootstrap', version: '0.0.0-development' })
+  try {
+    await assert.rejects(
+      () =>
+        runNpmTrustWorkflow({
+          cwd: dirtyDir,
+          exec: (file, args) => {
+            if (file === 'git' && args[0] === 'rev-parse') return dirtyDir
+            if (file === 'git' && args[0] === 'remote') return 'https://github.com/eggysh/demo.git'
+            if (file === 'git' && args[0] === 'status') return ' M src/index.ts\n'
+            if (file === 'npm' && args[0] === '--version') return '11.20.0'
+            if (file === 'npm' && args[0] === 'whoami') return 'mnrendra'
+            return ''
+          },
+          interactiveExec: () => ({ status: 0 }),
+          fetchImpl: async () => new Response('Not Found', { status: 404 }),
+          isInteractiveTty: true
+        }),
+      /uncommitted|dirty|clean/i
+    )
+  } finally {
+    rmSync(dirtyDir, { recursive: true, force: true })
+  }
+
+  // 4. Clean 404 bootstrap with "0.0.0-development" temporarily stamps "0.0.1" during npm publish and restores "0.0.0-development" in finally
+  const devVerDir = createTempPkgRepo({ name: '@acme/day0-bootstrap', version: '0.0.0-development' })
+  try {
+    let versionDuringPublish = ''
+    const res = await runNpmTrustWorkflow({
+      cwd: devVerDir,
+      exec: (file, args) => {
+        if (file === 'git' && args[0] === 'rev-parse') return devVerDir
+        if (file === 'git' && args[0] === 'remote') return 'https://github.com/eggysh/demo.git'
+        if (file === 'git' && args[0] === 'status') return ''
+        if (file === 'npm' && args[0] === '--version') return '11.20.0'
+        if (file === 'npm' && args[0] === 'whoami') return 'mnrendra'
+        if (file === 'npm' && args[0] === 'trust' && args[1] === 'list') return ''
+        return ''
+      },
+      interactiveExec: (file, args) => {
+        if (file === 'npm' && args[0] === 'publish') {
+          const pkgNow = JSON.parse(readFileSync(join(devVerDir, 'package.json'), 'utf8')) as {
+            version: string
+          }
+          versionDuringPublish = pkgNow.version
+        }
+        return { status: 0 }
+      },
+      fetchImpl: async () => new Response('Not Found', { status: 404 }),
+      isInteractiveTty: true
+    })
+    assert.equal(res.bootstrappedInitialPublish, true)
+    assert.equal(versionDuringPublish, '0.0.1')
+    const restoredPkg = JSON.parse(readFileSync(join(devVerDir, 'package.json'), 'utf8')) as {
+      version: string
+    }
+    assert.equal(restoredPkg.version, '0.0.0-development')
+  } finally {
+    rmSync(devVerDir, { recursive: true, force: true })
   }
 })

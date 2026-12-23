@@ -1223,7 +1223,14 @@ export async function runCloudParityCommand(
       const cfg = readSafeLocalJson(eggyJsonPath) ?? {}
       const mainBr = typeof cfg.mainBranch === 'string' ? cfg.mainBranch : 'main'
       const devBr = typeof cfg.devBranch === 'string' ? cfg.devBranch : 'dev'
-      const hotfixBr = typeof cfg.hotfixBranch === 'string' ? cfg.hotfixBranch : 'hotfix'
+      const relRaw = typeof cfg.releaseBranch === 'string' ? cfg.releaseBranch : 'release/v*'
+      const releaseStem = relRaw.replace(/\/v\*$/, '').replace(/\/+$/, '') || 'release'
+      const hfRaw = typeof cfg.hotfixBranch === 'string' ? cfg.hotfixBranch : 'hotfix/v*'
+      const hotfixStem = hfRaw.replace(/\/v\*$/, '').replace(/\/+$/, '') || 'hotfix'
+      const poolBranch =
+        typeof cfg.dependabotPoolBranch === 'string' && cfg.dependabotPoolBranch.trim()
+          ? cfg.dependabotPoolBranch.trim()
+          : 'chore/dependabot'
       const head = String(parsed.values.head ?? 'feat/sample-feature').trim()
       const base = String(parsed.values.base ?? devBr).trim()
       const title = String(parsed.values.title ?? 'feat: sample feature').trim()
@@ -1232,25 +1239,31 @@ export async function runCloudParityCommand(
       let requiredMergeMethod: 'squash' | 'merge' = 'squash'
       let reason = ''
 
+      const isReleaseHead = head.startsWith(`${releaseStem}/v`)
+      const isHotfixHead = head === hotfixStem || head.startsWith(`${hotfixStem}/v`)
+      const isReleaseBase = base.startsWith(`${releaseStem}/v`)
+      const isHotfixBase = base === hotfixStem || base.startsWith(`${hotfixStem}/v`)
+
       if (base === mainBr) {
         requiredMergeMethod = 'merge'
-        allowed = head.startsWith('release/v') || head === hotfixBr || head === devBr
+        allowed = isReleaseHead || isHotfixHead
         reason = allowed
           ? `Allowed into '${mainBr}' via Signed Merge Commit.`
-          : `Blocked: '${mainBr}' only accepts 'release/v*' or '${hotfixBr}' (got '${head}').`
-      } else if (base === hotfixBr) {
+          : `Blocked: '${mainBr}' only accepts '${releaseStem}/v*' or '${hotfixStem}/v*' (got '${head}').`
+      } else if (isHotfixBase || isReleaseBase) {
         requiredMergeMethod = 'squash'
-        allowed = head.startsWith('fix/')
+        allowed = head.startsWith('fix/') && !head.startsWith('fix-breaking/')
         reason = allowed
-          ? `Allowed into '${hotfixBr}' via Signed Squash & Merge.`
-          : `Blocked: '${hotfixBr}' only accepts 'fix/*' branches (got '${head}').`
-      } else if (base === devBr || base.startsWith('release/v')) {
+          ? `Allowed into '${base}' via Signed Squash & Merge.`
+          : `Blocked: '${base}' strictly accepts non-breaking 'fix/*' branches only (got '${head}').`
+      } else if (base === devBr) {
         requiredMergeMethod = 'squash'
-        allowed = base.startsWith('release/v')
-          ? head.startsWith('fix/')
-          : /^(?:feat|fix|security|perf|refactor|docs|build|ci|chore|test|style|revert)\//.test(
-              head
-            ) || head === mainBr
+        allowed =
+          /^(?:feat|fix|security|perf|refactor|docs|build|ci|chore|test|style|revert)(?:-breaking)?\//.test(
+            head
+          ) ||
+          head === mainBr ||
+          head === poolBranch
         reason = allowed
           ? `Allowed into '${base}' via Signed Squash & Merge.`
           : `Blocked by branch matrix: '${head}' cannot target '${base}'.`
@@ -1259,12 +1272,13 @@ export async function runCloudParityCommand(
       }
 
       const titleValid =
-        /^(?:release: v\d+\.\d+\.\d+|(?:feat|fix|security|perf|refactor|docs|build|ci|chore|test|style|revert)(?:\([a-z0-9-]+\))?!?: \S+)/.test(
+        /^(?:release: v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?|(?:feat|fix|security|perf|refactor|docs|build|ci|chore|test|style|revert)(?:\([a-z0-9._-]+\))?!?: \S+)/.test(
           title
         )
       const isWorkBranchTarget =
-        (base === devBr || base === hotfixBr || base.startsWith(`${hotfixBr}/`) || base.startsWith('release/v')) &&
+        (base === devBr || isHotfixBase || isReleaseBase) &&
         head !== mainBr &&
+        head !== poolBranch &&
         head !== 'chore/dependabot' &&
         !head.startsWith('chore/sync-')
       const expectedWorkBranch = isWorkBranchTarget

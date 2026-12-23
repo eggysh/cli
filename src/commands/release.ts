@@ -429,6 +429,7 @@ export async function syncBranchOntoBaseZeroCommit(options: {
       return { ok: retried.ok, err: retried.ok ? '' : retried.errorMessage }
     } finally {
       for (const snap of snapshots) {
+        let restoredOk = false
         for (let restoreTry = 0; restoreTry < 3; restoreTry += 1) {
           const restored = await client
             .request(`${repoPath}/rulesets/${snap.id}`, {
@@ -436,7 +437,15 @@ export async function syncBranchOntoBaseZeroCommit(options: {
               body: snap.payload
             })
             .catch(() => ({ ok: false }))
-          if (restored.ok) break
+          if (restored.ok) {
+            restoredOk = true
+            break
+          }
+        }
+        if (!restoredOk) {
+          console.error(
+            `CRITICAL WARNING: Failed to restore GitHub Ruleset #${snap.id} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via \`eggy protect\` or GitHub Repository Rulesets settings.`
+          )
         }
       }
       if (typeof process !== 'undefined' && typeof process.off === 'function') {
@@ -4675,7 +4684,10 @@ export async function runReleaseWorkflow(
     // Best-effort close (Eggy GitHub App also closes linked Issue on pull_request.closed)
   }
 
+  const releaseStem =
+    repoCfg.releaseBranch?.replace(/\/v\*$/, '').replace(/\/+$/, '') || 'release'
   const isEphemeralReleaseOrHotfixBranch =
+    releaseBranch.startsWith(`${releaseStem}/v`) ||
     releaseBranch.startsWith('release/v') ||
     Boolean(
       repoCfg.hotfixBranch &&
@@ -5888,6 +5900,11 @@ export async function runProductionWorkflow(
   }
   const candidates: ProductionCandidatePr[] = []
 
+  const configuredRelStem =
+    repoCfg.releaseBranch?.replace(/\/v\*$/, '').replace(/\/+$/, '') || 'release'
+  const dynamicReleaseBranchRe = new RegExp(
+    `^${configuredRelStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/v(${SEMVER_PART})$`
+  )
   for (const pr of openMainPrItems) {
     if (typeof pr?.number !== 'number') continue
     // Security: Reject fork / cross-repo PRs (`attacker:release/v9.9.9 -> owner:main`)
@@ -5895,7 +5912,7 @@ export async function runProductionWorkflow(
 
     const headRef = typeof pr.head?.ref === 'string' ? pr.head.ref.trim() : ''
     const titleText = typeof pr.title === 'string' ? pr.title.trim() : ''
-    const relMatch = headRef.match(RELEASE_BRANCH_RE)
+    const relMatch = headRef.match(dynamicReleaseBranchRe) || headRef.match(RELEASE_BRANCH_RE)
     if (relMatch?.[1]) {
       if (!options.hotfix) {
         candidates.push({

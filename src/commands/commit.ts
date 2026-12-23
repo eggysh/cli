@@ -1184,7 +1184,9 @@ export function loadRepoEggyPushConfig(
         : 'all'
 
   const gitopsMode: 'app' | 'actions' =
-    rawObj.gitopsMode === 'actions' ? 'actions' : 'app'
+    rawObj.gitopsMode === 'actions' || rawObj.gitopsMode === 'unified-action'
+      ? 'actions'
+      : 'app'
   const dependabotMode: DependabotPoolMode =
     rawObj.dependabotMode === 'auto-merge'
       ? 'auto-merge'

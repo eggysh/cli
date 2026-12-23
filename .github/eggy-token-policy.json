@@ -16,7 +16,9 @@
       "permissions": {
         "contents": "write",
         "issues": "write",
-        "pull_requests": "write"
+        "pull_requests": "write",
+        "checks": "write",
+        "statuses": "read"
       }
     },
     {
@@ -24,7 +26,9 @@
       "branch": "main",
       "events": ["push"],
       "permissions": {
-        "contents": "write"
+        "contents": "write",
+        "issues": "write",
+        "pull_requests": "write"
       }
     }
   ]

@@ -4277,18 +4277,35 @@ export async function runFullCreateWorkflow(
                   method: 'DELETE'
                 })
                 .catch(() => undefined)
-              for (const tagToCreate of syncFloatingTags
-                ? ['v0.0.1', 'v0.0', 'v0']
-                : ['v0.0.1']) {
-                await client
-                  .request(`${repoPath}/git/refs`, {
-                    method: 'POST',
-                    body: {
-                      ref: `refs/tags/${tagToCreate}`,
-                      sha: mainRelSha
-                    }
-                  })
-                  .catch(() => undefined)
+              const shouldWaitForCloudSignedTags =
+                gitopsMode === 'app' && isRealGitHubCom && !options.exec
+              let cloudTagReady = false
+              if (shouldWaitForCloudSignedTags) {
+                for (let attempt = 0; attempt < 6; attempt += 1) {
+                  const tagCheck = await client
+                    .request<{ object?: { type?: unknown } }>(`${repoPath}/git/ref/tags/v0.0.1`)
+                    .catch(() => null)
+                  if (tagCheck?.ok) {
+                    cloudTagReady = true
+                    break
+                  }
+                  await new Promise((r) => setTimeout(r, 1000))
+                }
+              }
+              if (!cloudTagReady) {
+                for (const tagToCreate of syncFloatingTags
+                  ? ['v0.0.1', 'v0.0', 'v0']
+                  : ['v0.0.1']) {
+                  await client
+                    .request(`${repoPath}/git/refs`, {
+                      method: 'POST',
+                      body: {
+                        ref: `refs/tags/${tagToCreate}`,
+                        sha: mainRelSha
+                      }
+                    })
+                    .catch(() => undefined)
+                }
               }
               await client
                 .request(`${repoPath}/releases`, {

@@ -737,7 +737,7 @@ const DEPENDENCY_REVIEW_REF =
 const CODEQL_INIT_REF = 'github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7'
 const CODEQL_ANALYZE_REF =
   'github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7'
-const GITOPS_REF = 'eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2'
+const GITOPS_REF = 'eggysh/gitops@587828086e617cb3d7e6e7f704deca8ca405d4ab # v0.3.0'
 
 export function buildProductionReadinessMarkdown(options: {
   repoName: string

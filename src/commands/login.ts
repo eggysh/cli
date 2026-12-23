@@ -156,12 +156,15 @@ export function normalizeEggyPlatformUrl(rawUrl?: string): string {
     throw new CliError('Eggy SaaS URL must use HTTPS (or http://localhost in development).')
   }
   if (!isLoopback) {
-    const bareHost = lowerHost.replace(/^\[|\]$/g, '')
+    const bareHost = lowerHost.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
     if (
+      !bareHost ||
+      bareHost === 'localhost' ||
       (isIP(bareHost) !== 0 && isPrivateOrReservedIpAddress(bareHost)) ||
       bareHost === 'metadata.google.internal' ||
       bareHost.endsWith('.localhost') ||
       bareHost.endsWith('.local') ||
+      bareHost.endsWith('.localdomain') ||
       bareHost.endsWith('.internal') ||
       hasPrivateWildcardDnsIp(bareHost)
     ) {

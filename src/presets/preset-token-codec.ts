@@ -3915,6 +3915,22 @@ function resolveSafePresetRegistryEndpointBase(rawBaseUrl?: string): string {
   ) {
     throw new CliError('Eggy Preset Registry URL must use HTTPS.')
   }
+  if (!isLoopback) {
+    const bare = host.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    if (
+      !bare ||
+      bare === 'localhost' ||
+      bare.endsWith('.localhost') ||
+      bare.endsWith('.local') ||
+      bare.endsWith('.localdomain') ||
+      bare.endsWith('.internal') ||
+      /\.(?:nip|sslip|xip|localtest|lvh)\.me$|\.(?:nip|sslip|xip)\.io$/i.test(bare) ||
+      /^(?:0|10|127|169\.254|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(bare) ||
+      bare.includes(':')
+    ) {
+      throw new CliError('Eggy Preset Registry URL points to a disallowed private or rebinding host.')
+    }
+  }
   return parsed.origin.replace(/\/+$/, '')
 }
 

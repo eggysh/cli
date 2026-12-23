@@ -1366,3 +1366,49 @@ test('TODO 6 hardening: validateCoolifyUrl, secret CLI flag rejection, symlink o
     rmSync(sb, { recursive: true, force: true })
   }
 })
+
+test('Wave 3A hardening: DOCKER-USER conntrack single-interface firewall, prototype-safe resolveKnownEggyAppId, and IPv6/NAT64/8-hex SSRF guards', async () => {
+  const {
+    hasPrivateWildcardDnsIp,
+    isPrivateOrReservedIpAddress,
+    normalizeApiUrl,
+    resolveKnownEggyAppId
+  } = await import('../src/github.js')
+  const { normalizeEggyPlatformUrl } = await import('../src/commands/login.js')
+
+  // 1. Prototype-key lookup guard
+  assert.equal(resolveKnownEggyAppId('constructor'), null)
+  assert.equal(resolveKnownEggyAppId('__proto__'), null)
+  assert.equal(resolveKnownEggyAppId('toString'), null)
+
+  // 2. IPv6 link-local, NAT64, 6to4, 8-hex nip.io, and .localhost SSRF defenses
+  assert.equal(isPrivateOrReservedIpAddress('fe80::1'), true)
+  assert.equal(isPrivateOrReservedIpAddress('64:ff9b::169.254.169.254'), true)
+  assert.equal(isPrivateOrReservedIpAddress('2002:a9fe:a9fe::1'), true)
+  assert.equal(hasPrivateWildcardDnsIp('7f000001.nip.io'), true)
+  assert.equal(hasPrivateWildcardDnsIp('a9fea9fe.sslip.io'), true)
+  assert.throws(() => normalizeApiUrl('https://evil.localhost'), /localhost|private|disallowed/i)
+  assert.throws(
+    () => normalizeEggyPlatformUrl('https://64:ff9b::169.254.169.254'),
+    /Invalid|private|disallowed/i
+  )
+  assert.throws(
+    () => normalizeEggyPlatformUrl('https://[64:ff9b::169.254.169.254]'),
+    /private|disallowed/i
+  )
+  assert.throws(
+    () => normalizeEggyPlatformUrl('https://7f000001.nip.io'),
+    /private|disallowed|wildcard/i
+  )
+
+  // 3. DOCKER-USER firewall uses conntrack --ctorigdstport and never passes duplicate -i flags
+  const fwSh = buildCoolifyServerBootstrapScript({
+    networkSecurity: 'tailscale',
+    ingress: 'traefik',
+    sshPort: 2222,
+    sshPublicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFwTest eggy@fw'
+  })
+  assert.match(fwSh, /for blocked_port in 8000 6001 6002;/)
+  assert.match(fwSh, /-m conntrack --ctorigdstport "\$blocked_port"/)
+  assert.doesNotMatch(fwSh, /DOCKER-USER[^\n]*-i [^\n]*-i /)
+})
