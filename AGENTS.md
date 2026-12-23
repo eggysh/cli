@@ -1,5 +1,6 @@
 @eggy/COPYRIGHT_AND_AUTHOR.md
 @eggy/LEGAL_COMPLIANCE.md
+@eggy/EGGYSH_LATEST_VERSION_POLICY.md
 @eggy/GITFLOW_STRICT.md
 @eggy/AI_AUTOPILOT.md
 @eggy/PRODUCTION_READINESS.md
@@ -9,7 +10,7 @@
 
 Instructions for AI coding agents working in **@eggysh/cli** (a zero-runtime-dependency, 100% deterministic non-AI Node 24 TypeScript ESM CLI providing the `eggy` command for creating, hardening, protecting, and scaffolding world-class production GitHub repositories).
 
-> **CENTRALIZED EGGY AI & ARCHITECTURE HUB (`eggy/`):** All AI autopilot rules, production readiness invariants, and `$0` Free-Tier 3rd-party scaffolding catalogs live inside [`eggy/`](./eggy/README.md).
+> **CENTRALIZED EGGY AI & ARCHITECTURE HUB (`eggy/`):** All AI autopilot rules, production readiness invariants, mandatory immediate latest-version policy for `https://github.com/eggysh` sources ([eggy/EGGYSH_LATEST_VERSION_POLICY.md](./eggy/EGGYSH_LATEST_VERSION_POLICY.md)), and `$0` Free-Tier 3rd-party scaffolding catalogs live inside [`eggy/`](./eggy/README.md).
 
 ## Repository Layout
 

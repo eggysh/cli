@@ -454,7 +454,11 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     )
     assert.match(
       readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
-      /cooldown:\n\s+default-days: 7/
+      /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "eggysh\/\*"/
+    )
+    assert.match(
+      readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
+      /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "@eggysh\/\*"/
     )
     assert.match(
       readFileSync(join(rootApp, 'eggy/PRODUCTION_READINESS.md'), 'utf8'),

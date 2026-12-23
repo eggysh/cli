@@ -1483,7 +1483,7 @@ export function PasskeysAndMfaSecurityCard({
           Sign in with 1 tap using Touch ID, Face ID, Windows Hello, or a security key, and protect your account with a 6-digit Authenticator App.
         </CardDescription>
         <CardAction className="flex flex-wrap items-center gap-2">
-          <Badge variant={totpEnabled || passkeys.length > 0 ? "default" : "outline"}>
+          <Badge variant={totpEnabled || passkeys.length > 0 ? "secondary" : "outline"}>
             <KeyRoundIcon data-icon="inline-start" />
             {totpEnabled
               ? \`2FA Active (\${recoveryCodesRemaining}/10 Backup Codes)\`

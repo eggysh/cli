@@ -1908,6 +1908,8 @@ updates:
       day: monday
     cooldown:
       default-days: 7
+      exclude:
+        - "eggysh/*"
     groups:
       codeql-action:
         patterns:
@@ -1931,6 +1933,8 @@ updates:
       day: monday
     cooldown:
       default-days: 7
+      exclude:
+        - "@eggysh/*"
     groups:
       npm-minor-and-patch:
         patterns:

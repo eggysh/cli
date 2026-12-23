@@ -28,3 +28,4 @@ This `eggy/` directory centralizes **100% of the AI instructions, architecture s
 
 - [`LEGAL_COMPLIANCE.md`](./LEGAL_COMPLIANCE.md) — **International Legal, IP, Privacy & Regulatory Compliance Policy** (mandatory Pre-Execution AI Confirmation Gate — STOP and confirm with the user first whenever a prompt could violate any legal rule).
 - [`COPYRIGHT_AND_AUTHOR.md`](./COPYRIGHT_AND_AUTHOR.md) — **Internal Eggy Copyright (`Eggy`), Author (`Muhammad Rendra`), & Zero-Exposed-Email Policy** (mandatory for every AI agent creating or editing Eggy repository files).
+- [`EGGYSH_LATEST_VERSION_POLICY.md`](./EGGYSH_LATEST_VERSION_POLICY.md) — **Mandatory Immediate Latest-Version Policy for All `https://github.com/eggysh` Sources** (`eggysh/*` & `@eggysh/*` latest-version bump + Dependabot `cooldown.exclude`).
