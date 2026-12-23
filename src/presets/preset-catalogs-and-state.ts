@@ -676,8 +676,8 @@ export function createDefaultDistributionConfig(): EggyCreateDistributionConfig 
     githubMarketplace: {
       primaryCategory: 'continuous-integration',
       secondaryCategory: 'security',
-      actionBrandingIcon: 'shield',
-      actionBrandingColor: 'purple',
+      actionBrandingIcon: 'send',
+      actionBrandingColor: 'red',
       appPermissionPreset: 'checks-and-prs',
       appWebhookEvents: 'pull_request,issue_comment,push,release',
       syncFloatingMajorMinorTags: true,
