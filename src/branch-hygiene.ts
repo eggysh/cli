@@ -449,7 +449,9 @@ export async function pruneRemoteGarbageBranches(
     const isStaleReleasedEphemeral = isAlreadyReleasedEphemeral(branchName)
     const isEmptyOrMergedAncestor = isAlreadyAncestorOfStanding(`refs/remotes/origin/${branchName}`)
 
-    if (!isMergedPrTip && !isStaleReleasedEphemeral && !isEmptyOrMergedAncestor) {
+    // Preserve any branch (including already-released ephemeral branches) that still has unique unmerged commits not yet contained in standing base.
+    const isContainedReleasedEphemeral = isStaleReleasedEphemeral && isEmptyOrMergedAncestor
+    if (!isMergedPrTip && !isContainedReleasedEphemeral && !isEmptyOrMergedAncestor) {
       continue
     }
 
