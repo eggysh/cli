@@ -295,7 +295,10 @@ export async function pruneRemoteGarbageBranches(
     env
   } = options
   const log = options.log ?? (() => {})
-  const releaseStem = (options.releaseStem || 'release').replace(/\/+$/, '')
+  let releaseStem = options.releaseStem || 'release'
+  while (releaseStem.endsWith('/')) {
+    releaseStem = releaseStem.slice(0, -1)
+  }
   const deletedRemoteBranches: string[] = []
   const mergedPrHeadShaByRef = new Map<string, Set<string>>()
 
