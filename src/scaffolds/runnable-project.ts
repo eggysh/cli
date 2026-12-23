@@ -2107,8 +2107,11 @@ function buildCookieConsentDialogTsx(
     return `"use client"
 
 export const COOKIE_CONSENT_STORAGE_KEY = 'eggy_cookie_consent'
+export const COOKIE_CONSENT_OPEN_EVENT = 'eggy:cookie-consent-open'
 
-export function CookieConsentDialog(_props: { offsetRight?: boolean }) {
+export function openCookieConsentPreferencesDialog(): void {}
+
+export function CookieConsentDialog(_props: { offsetRight?: boolean; fallbackOnly?: boolean }) {
   return null
 }
 `
@@ -2123,20 +2126,81 @@ import { Card, CardContent } from '@workspace/ui/components/card'
 import { Dialog } from '@workspace/ui/components/dialog'
 
 export const COOKIE_CONSENT_STORAGE_KEY = 'eggy_cookie_consent'
+export const COOKIE_CONSENT_OPEN_EVENT = 'eggy:cookie-consent-open'
 
-export function CookieConsentDialog({ offsetRight = false }: { offsetRight?: boolean }) {
+export function openCookieConsentPreferencesDialog(): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(COOKIE_CONSENT_OPEN_EVENT))
+}
+
+let activePrimaryCookieDialogs = 0
+const primaryCookieDialogListeners = new Set<() => void>()
+
+function subscribePrimaryCookieDialogs(listener: () => void): () => void {
+  primaryCookieDialogListeners.add(listener)
+  return () => {
+    primaryCookieDialogListeners.delete(listener)
+  }
+}
+
+function getPrimaryCookieDialogCount(): number {
+  return activePrimaryCookieDialogs
+}
+
+function notifyPrimaryCookieDialogListeners(): void {
+  for (const listener of primaryCookieDialogListeners) {
+    listener()
+  }
+}
+
+export function CookieConsentDialog({
+  offsetRight = false,
+  fallbackOnly = false
+}: {
+  offsetRight?: boolean
+  fallbackOnly?: boolean
+}) {
+  const primaryCount = React.useSyncExternalStore(
+    subscribePrimaryCookieDialogs,
+    getPrimaryCookieDialogCount,
+    () => 0
+  )
+  const isSuppressedFallback = fallbackOnly && primaryCount > 0
   const [dismissed, setDismissed] = React.useState(true)
 
   React.useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(COOKIE_CONSENT_STORAGE_KEY)
-      if (!saved) {
+    if (fallbackOnly) return
+    activePrimaryCookieDialogs += 1
+    notifyPrimaryCookieDialogListeners()
+    return () => {
+      activePrimaryCookieDialogs = Math.max(0, activePrimaryCookieDialogs - 1)
+      notifyPrimaryCookieDialogListeners()
+    }
+  }, [fallbackOnly])
+
+  React.useEffect(() => {
+    if (!fallbackOnly) {
+      try {
+        const saved = window.localStorage.getItem(COOKIE_CONSENT_STORAGE_KEY)
+        if (!saved) {
+          setDismissed(false)
+        }
+      } catch {
         setDismissed(false)
       }
-    } catch {
+    }
+    const handleOpen = () => {
       setDismissed(false)
     }
-  }, [])
+    window.addEventListener(COOKIE_CONSENT_OPEN_EVENT, handleOpen)
+    return () => {
+      window.removeEventListener(COOKIE_CONSENT_OPEN_EVENT, handleOpen)
+    }
+  }, [fallbackOnly])
+
+  if (isSuppressedFallback) {
+    return null
+  }
 
   function handleConsent(choice: 'accepted' | 'essential-only') {
     try {
@@ -2164,7 +2228,7 @@ export function CookieConsentDialog({ offsetRight = false }: { offsetRight?: boo
           <div className="flex items-start gap-2.5">
             <Cookie className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
             <div className="space-y-1 text-xs text-muted-foreground">
-              <p className="font-medium text-foreground">${brandName} Cookie Preferences</p>
+              <p className="font-medium text-foreground">${brandName} Cookie Confirmation</p>
               <p>
                 We use essential security cookies for sign-in sessions and optional analytics cookies to improve your experience. Read our{' '}
                 <Link href="/privacy" className="underline underline-offset-4 hover:text-foreground">
@@ -2190,8 +2254,9 @@ export function CookieConsentDialog({ offsetRight = false }: { offsetRight?: boo
 `
 }
 
-function buildLegalFooterTsx(brandName: string): string {
-  return `import Link from 'next/link'
+function buildLegalFooterTsx(brandName: string, cookieDialogEnabled = true): string {
+  if (!cookieDialogEnabled) {
+    return `import Link from 'next/link'
 
 export function LegalFooter() {
   return (
@@ -2207,6 +2272,42 @@ export function LegalFooter() {
           </Link>
         </nav>
       </div>
+    </footer>
+  )
+}
+`
+  }
+  return `"use client"
+
+import Link from 'next/link'
+import { CookieConsentDialog, openCookieConsentPreferencesDialog } from './cookie-consent-dialog'
+
+export function LegalFooter() {
+  return (
+    <footer className="border-t border-border bg-background/80 py-6">
+      <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-6 text-xs text-muted-foreground sm:flex-row">
+        <p>© {new Date().getFullYear()} ${brandName}. All rights reserved.</p>
+        <nav aria-label="Legal" className="flex items-center gap-4">
+          <Link href="/terms" className="transition-colors hover:text-foreground">
+            Terms of Service
+          </Link>
+          <Link href="/privacy" className="transition-colors hover:text-foreground">
+            Privacy Policy
+          </Link>
+          <a
+            href="#cookie-preferences"
+            aria-label="Cookie preferences"
+            onClick={(event) => {
+              event.preventDefault()
+              openCookieConsentPreferencesDialog()
+            }}
+            className="transition-colors hover:text-foreground"
+          >
+            Cookie
+          </a>
+        </nav>
+      </div>
+      <CookieConsentDialog fallbackOnly />
     </footer>
   )
 }
@@ -2841,15 +2942,6 @@ export function DashboardShell({
                 {!leftCollapsed ? <span>Overview</span> : null}
               </Button>
             </Link>
-            <Link href="/profile">
-              <Button
-                variant={pathname === '/profile' ? 'secondary' : 'ghost'}
-                className="w-full justify-start"
-              >
-                <UserCircle className="h-4 w-4 shrink-0" />
-                {!leftCollapsed ? <span>Profile & Security</span> : null}
-              </Button>
-            </Link>
           </nav>
         </div>
 
@@ -2857,24 +2949,53 @@ export function DashboardShell({
         <div className="relative space-y-2">
           {profileMenuOpen ? (
             <div className="rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-md">
-              <Button variant="ghost" size="sm" className="w-full justify-start" onClick={toggleTheme}>
-                {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-                <span>Theme: {theme === 'dark' ? 'Dark' : 'Light'}</span>
-              </Button>
+              <div className="mb-1 flex items-center gap-2.5 border-b border-border px-2 pb-2 pt-1">
+                {initialProfile.avatarDataUrl ? (
+                  <img
+                    src={initialProfile.avatarDataUrl}
+                    alt={initialProfile.displayName}
+                    className="h-9 w-9 shrink-0 rounded-full object-cover"
+                  />
+                ) : (
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/15 text-xs font-semibold text-primary">
+                    {initialProfile.displayName.slice(0, 2).toUpperCase()}
+                  </span>
+                )}
+                <div className="grid min-w-0 flex-1 text-left leading-tight">
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {initialProfile.displayName}
+                  </span>
+                  <span className="truncate text-[11px] text-muted-foreground">
+                    {initialProfile.email}
+                  </span>
+                </div>
+              </div>
               <Link href="/profile" onClick={() => setProfileMenuOpen(false)}>
                 <Button variant="ghost" size="sm" className="w-full justify-start">
                   <UserCircle className="h-4 w-4" />
                   <span>Account Settings</span>
                 </Button>
               </Link>
+              <Button variant="ghost" size="sm" className="w-full justify-start" onClick={toggleTheme}>
+                {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                <span>Theme: {theme === 'dark' ? 'Dark' : 'Light'}</span>
+              </Button>
             </div>
           ) : null}
           <Button
-            variant="outline"
+            variant={pathname === '/profile' ? 'secondary' : 'outline'}
             className="w-full justify-start"
             onClick={() => setProfileMenuOpen((v) => !v)}
           >
-            <UserCircle className="h-4 w-4 shrink-0 text-primary" />
+            {initialProfile.avatarDataUrl ? (
+              <img
+                src={initialProfile.avatarDataUrl}
+                alt={initialProfile.displayName}
+                className="h-6 w-6 shrink-0 rounded-full object-cover"
+              />
+            ) : (
+              <UserCircle className="h-4 w-4 shrink-0 text-primary" />
+            )}
             {!leftCollapsed ? (
               <span className="truncate text-xs">{initialProfile.displayName}</span>
             ) : null}
@@ -6281,7 +6402,10 @@ export const getCurrentSessionProfile = cache(async (): Promise<AccountProfileSt
         iconImportSource
       )
     ],
-    ['apps/web/components/legal-footer.tsx', buildLegalFooterTsx(brandName)],
+    [
+      'apps/web/components/legal-footer.tsx',
+      buildLegalFooterTsx(brandName, options.surfaces?.cookieDialog !== false)
+    ],
     [
       'apps/web/components/landing-view.tsx',
       buildLandingViewTsx(brandName, options.description, iconImportSource)

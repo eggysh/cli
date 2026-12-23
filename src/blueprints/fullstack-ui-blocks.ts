@@ -661,8 +661,10 @@ export function SiteLegalFooter({
           <Link href="/privacy" className="underline-offset-4 transition-colors hover:text-foreground hover:underline">
             Privacy Policy
           </Link>
+          <CookiePreferencesActionLink />
         </nav>
       </div>
+      <CookieConsentDialog fallbackOnly />
     </footer>
   )
 }
@@ -1955,13 +1957,62 @@ export function writeBrowserCookieConsent(input: {
   return saved
 }
 
+export function openCookieConsentPreferencesDialog(): void {
+  if (typeof window === "undefined") return
+  window.dispatchEvent(new CustomEvent(COOKIE_CONSENT_OPEN_EVENT))
+}
+
+export function CookiePreferencesActionLink() {
+  return (
+    <a
+      href="#cookie-preferences"
+      aria-label="Cookie preferences"
+      onClick={(event) => {
+        event.preventDefault()
+        openCookieConsentPreferencesDialog()
+      }}
+      className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+    >
+      Cookie
+    </a>
+  )
+}
+
+let activePrimaryScaffoldCookieDialogs = 0
+const primaryScaffoldCookieDialogListeners = new Set<() => void>()
+
+function subscribePrimaryScaffoldCookieDialogs(listener: () => void): () => void {
+  primaryScaffoldCookieDialogListeners.add(listener)
+  return () => {
+    primaryScaffoldCookieDialogListeners.delete(listener)
+  }
+}
+
+function getPrimaryScaffoldCookieDialogCount(): number {
+  return activePrimaryScaffoldCookieDialogs
+}
+
+function notifyPrimaryScaffoldCookieDialogListeners(): void {
+  for (const listener of primaryScaffoldCookieDialogListeners) {
+    listener()
+  }
+}
+
 export function CookieConsentDialog({
   initialConsent = null,
   surface = "landing",
+  fallbackOnly = false,
 }: {
   initialConsent?: ScaffoldCookieConsentPreferences | null
   surface?: "landing" | "dashboard"
+  fallbackOnly?: boolean
 }) {
+  const primaryDialogCount = React.useSyncExternalStore(
+    subscribePrimaryScaffoldCookieDialogs,
+    getPrimaryScaffoldCookieDialogCount,
+    () => 0
+  )
+  const isSuppressedFallback = fallbackOnly && primaryDialogCount > 0
   const [consent, setConsent] = React.useState<ScaffoldCookieConsentPreferences | null>(
     initialConsent
   )
@@ -1974,6 +2025,19 @@ export function CookieConsentDialog({
   const [analyticsEnabled, setAnalyticsEnabled] = React.useState(
     initialConsent?.analytics ?? false
   )
+
+  React.useEffect(() => {
+    if (fallbackOnly) return
+    activePrimaryScaffoldCookieDialogs += 1
+    notifyPrimaryScaffoldCookieDialogListeners()
+    return () => {
+      activePrimaryScaffoldCookieDialogs = Math.max(
+        0,
+        activePrimaryScaffoldCookieDialogs - 1
+      )
+      notifyPrimaryScaffoldCookieDialogListeners()
+    }
+  }, [fallbackOnly])
 
   React.useEffect(() => {
     const live = readBrowserCookieConsent()
@@ -1995,6 +2059,12 @@ export function CookieConsentDialog({
       }
     }
     const onOpen = () => {
+      const current = readBrowserCookieConsent()
+      if (current) {
+        setConsent(current)
+        setPreferencesEnabled(current.preferences)
+        setAnalyticsEnabled(current.analytics)
+      }
       setCustomizing(true)
       setReopened(true)
     }
@@ -2007,7 +2077,10 @@ export function CookieConsentDialog({
   }, [])
 
   const needsInitialConfirmation = consent === null
-  const isOpen = hydrated && (needsInitialConfirmation || reopened)
+  const isOpen =
+    !isSuppressedFallback &&
+    hydrated &&
+    (fallbackOnly ? reopened : needsInitialConfirmation || reopened)
   if (!isOpen) return null
 
   function save(preferences: boolean, analytics: boolean) {
@@ -2023,9 +2096,9 @@ export function CookieConsentDialog({
     <Dialog
       open={isOpen}
       modal={false}
-      disablePointerDismissal={needsInitialConfirmation}
+      disablePointerDismissal
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && !needsInitialConfirmation) {
+        if (!nextOpen) {
           setReopened(false)
           setCustomizing(false)
         }
@@ -2033,7 +2106,7 @@ export function CookieConsentDialog({
     >
       <DialogContent
         showOverlay={false}
-        showCloseButton={!needsInitialConfirmation}
+        showCloseButton
         data-surface={surface}
         data-position="bottom-right"
         data-blocking="false"
@@ -2119,7 +2192,7 @@ export function CookieConsentDialog({
                 variant="ghost"
                 size="sm"
                 onClick={() => {
-                  if (reopened && !needsInitialConfirmation) {
+                  if (fallbackOnly || (reopened && !needsInitialConfirmation)) {
                     setReopened(false)
                     setCustomizing(false)
                   } else {
@@ -2127,7 +2200,9 @@ export function CookieConsentDialog({
                   }
                 }}
               >
-                {reopened && !needsInitialConfirmation ? "Cancel" : "Back"}
+                {fallbackOnly || (reopened && !needsInitialConfirmation)
+                  ? "Cancel"
+                  : "Back"}
               </Button>
               <Button
                 type="button"

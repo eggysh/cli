@@ -895,25 +895,28 @@ Even if you have never used a VPN before, connecting to Backoffice takes less th
 
 ---
 
-## 5. Standardized Eggy UI Shell, Universal Scrollability & 8 Operational Tabs
+## 5. Standardized Eggy UI Shell, Universal Scrollability & Operational Views
 
 - **Design System Lock:** \`shadcn/ui\` preset \`${params.presetCode}\`, default theme \`${params.defaultTheme}\`, zero raw HTML controls or hardcoded Tailwind palettes.
 - **Shell Invariants:**
   - Root \`apps/backoffice/app/layout.tsx\` applies \`has-data-[variant=inset]:bg-sidebar\` to **both** \`<html>\` and \`<body>\`.
-  - Left \`<Sidebar variant="inset">\` contains **zero redundant \`Surfaces\` / \`Ecosystem\` groups**; clicking the top-left Brand Mark navigates directly to the main Landing Page; bottom \`<SidebarFooter>\` holds the staff account dropdown (with Theme Toggle) and \`v<version>\` + lowercase stage (hidden on \`PROD\`).
+  - Left \`<Sidebar variant="inset">\` contains **zero redundant \`Surfaces\` / \`Ecosystem\` groups** and **does not duplicate \`Account Security\` in the main navigation**; clicking the top-left Brand Mark navigates directly to the main Landing Page; bottom \`<SidebarFooter>\` holds the full-circle staff avatar + account dropdown (\`Account Security\`, Theme Toggle, Sign out) and \`v<version>\` + lowercase stage (hidden on \`PROD\`).
   - Top sticky \`<header className="... md:rounded-t-xl">\` inside \`<SidebarInset className="min-w-0">\` contains **zero environment/stage badges** and **zero Backoffice double naming** in the breadcrumb.
   - Default-collapsed (\`defaultOpen={false}\`) **Right Activity Sidebar** renders **Notifications** at the top and **AI Chat** (\`Soon\`) at the bottom, paired with \`<MobileRightActivityTrigger />\` in the header.
   - Standardized \`<SiteLegalFooter />\` renders across every page and error boundary (\`not-found.tsx\`, \`error.tsx\`, \`global-error.tsx\`).
   - Every data \`<Table>\` is wrapped in \`w-full min-w-0 max-w-full overflow-hidden rounded-xl border\` inside \`grid min-w-0 grid-cols-1\` parents so horizontal scrolling works cleanly without clipping.
-- **8 Operational Tabs:**
+- **Left-Sidebar Operations Views + Profile Menu \`Account Security\`:**
   1. \`Overview\` — KPI cards, plan distribution, and recent audit activity.
   2. \`Users & Subscriptions\` — Complete signed-up user directory showing verified email & E.164 phone (\`WA\`/\`TG\`/\`SMS\`), GitHub handle & connected repository count, Free vs Paid plan tier, payment status, remaining subscription days, client pagination, and slide-over User Detail \`<Sheet>\` with subscription/period/role controls.
-  3. \`Workspaces & Billing\` — Tenant workspaces/installations table and billing/seat override controls.
-  4. \`Support Tickets\` — Customer support inbox with priority/status filters and reply actions.
-  5. \`Status Incidents\` — Active incidents and scheduled maintenance windows.
-  6. \`Broadcasts\` — System-wide in-app and email announcements.
-  7. \`Audit Logs\` — Unified security, RBAC, billing, and auth audit explorer.
-  8. \`Account Security\` — Staff Passkey registration, 2FA TOTP + 10 Backup Recovery Codes, 3-Channel Phone OTP (\`WhatsApp + Telegram + SMS\`), and Password management.
+  3. \`Staff & Access\` — Invite isolated Backoffice staff members by role (\`Support\`, \`Admin\`, \`Superadmin\`), manage roles, resend temporary credentials, and revoke sessions.
+  4. \`Workspaces & Billing\` — Tenant workspaces/installations table and billing/seat override controls.
+  5. \`Emails & Resend\` — Unified Resend inbound & outbound mailbox with smart Gmail detection (\`Open Thread in Gmail\` / \`Reply in Gmail\`) and automatic fallback to \`Resend Advanced Mode\` reply & compose.
+  6. \`3rd-Party Alerts\` — Live third-party watchdog health & historical provider alerts/reports cross-linked directly to categorized Backoffice tabs.
+  7. \`Support Tickets\` — Customer support inbox with priority/status filters and reply actions.
+  8. \`Status Incidents\` — Active incidents and scheduled maintenance windows.
+  9. \`Broadcasts\` — System-wide in-app and email announcements.
+  10. \`Audit Logs\` — Unified security, RBAC, billing, and auth audit explorer.
+  - \`Account Security\` (accessed via the bottom-left Staff Profile menu or \`?tab=security\`) — Staff Passkey registration, 2FA TOTP + 10 Backup Recovery Codes, 3-Channel Phone OTP (\`WhatsApp + Telegram + SMS\`), and Password management.
 `
 }
 
@@ -1490,6 +1493,7 @@ export interface BackofficeViewer {
     name: string
     username: string
     email: string
+    avatarUrl?: string | null
     mustChangePassword: boolean
     totpIssuer: string
     totpOtpAuthUri: string
@@ -1506,6 +1510,7 @@ export interface BackofficeUserRow {
   name: string
   username: string
   email: string
+  avatarUrl?: string | null
   emailVerified: boolean
   phoneNumber: string | null
   phoneVerifiedChannels: PhoneOtpChannel[]
@@ -1559,9 +1564,54 @@ export interface BackofficeAuditRow {
   createdAt: string
 }
 
+export interface BackofficeStaffRow {
+  id: string
+  name: string
+  username: string
+  email: string
+  role: StaffRole
+  mustChangePassword: boolean
+  totpEnabled: boolean
+  passkeysCount: number
+  createdAt: string
+}
+
+export interface BackofficeEmailRow {
+  id: string
+  direction: 'inbound' | 'outbound'
+  from: string
+  to: string[]
+  subject: string
+  status: string
+  providerLabel: string
+  gmailMode: 'direct_thread' | 'compose_via_gmail' | 'resend_only'
+  gmailThreadUrl: string | null
+  gmailReplyUrl: string | null
+  resendDashboardUrl: string
+  bodyPreview: string
+  createdAt: string
+}
+
+export interface BackofficeThirdPartyAlertRow {
+  id: string
+  providerLabel: string
+  category: string
+  severity: 'critical' | 'warning' | 'info' | 'healthy'
+  title: string
+  summary: string
+  linkedTab: 'emails' | 'workspaces' | 'incidents' | 'tickets' | 'users' | 'audit'
+  linkedTabLabel: string
+  emailId: string | null
+  gmailThreadUrl: string | null
+  createdAt: string
+}
+
 export interface BackofficeSnapshot {
   users: BackofficeUserRow[]
+  staff: BackofficeStaffRow[]
   workspaces: BackofficeWorkspaceRow[]
+  emails: BackofficeEmailRow[]
+  alerts: BackofficeThirdPartyAlertRow[]
   tickets: BackofficeTicketRow[]
   incidents: BackofficeIncidentRow[]
   audits: BackofficeAuditRow[]
@@ -1646,6 +1696,19 @@ export function createInitialBackofficeSnapshot(): BackofficeSnapshot {
         createdAt: '2026-12-10T00:00:00.000Z',
       },
     ],
+    staff: [
+      {
+        id: 'bo_owner_01',
+        name: 'Operations Superadmin',
+        username: 'owner',
+        email: 'ops@acme.example',
+        role: 'superadmin',
+        mustChangePassword: false,
+        totpEnabled: true,
+        passkeysCount: 1,
+        createdAt: '2026-11-01T00:00:00.000Z',
+      },
+    ],
     workspaces: [
       {
         id: 'ws_acme_01',
@@ -1664,6 +1727,38 @@ export function createInitialBackofficeSnapshot(): BackofficeSnapshot {
         seatLimit: 5,
         connectedReposCount: 4,
         suspended: false,
+      },
+    ],
+    emails: [
+      {
+        id: 'em_in_01',
+        direction: 'inbound',
+        from: 'noreply-dmarc-support@google.com',
+        to: ['alerts@acme.example'],
+        subject: 'Report domain: acme.example Submitter: google.com',
+        status: 'received',
+        providerLabel: 'Google DMARC Reports',
+        gmailMode: 'direct_thread',
+        gmailThreadUrl: 'https://mail.google.com/mail/u/0/#search/subject%3A%22Report%20domain%22',
+        gmailReplyUrl: 'https://mail.google.com/mail/?view=cm&fs=1&tf=1&su=Re%3A%20DMARC',
+        resendDashboardUrl: 'https://resend.com/emails/receiving/em_in_01',
+        bodyPreview: 'Automated DMARC aggregate deliverability report received via Resend.',
+        createdAt: '2026-12-23T09:00:00.000Z',
+      },
+    ],
+    alerts: [
+      {
+        id: 'al_01',
+        providerLabel: 'Google DMARC Reports',
+        category: 'Email Deliverability',
+        severity: 'info',
+        title: 'Report domain: acme.example Submitter: google.com',
+        summary: 'Inbound report received via Resend and cross-linked to Emails & Resend.',
+        linkedTab: 'emails',
+        linkedTabLabel: 'Emails & Resend',
+        emailId: 'em_in_01',
+        gmailThreadUrl: 'https://mail.google.com/mail/u/0/#search/subject%3A%22Report%20domain%22',
+        createdAt: '2026-12-23T09:00:00.000Z',
       },
     ],
     tickets: [
@@ -1755,6 +1850,7 @@ interface StaffAccountRecord {
   name: string
   username: string
   email: string
+  avatarUrl?: string | null
   role: StaffRole
   passwordHash: string
   mustChangePassword: boolean
@@ -1777,6 +1873,7 @@ function loadOrInitStaffAccount(): StaffAccountRecord {
           name: parsed.name || 'Project Owner',
           username: parsed.username || 'owner',
           email: parsed.email,
+          avatarUrl: typeof parsed.avatarUrl === 'string' && parsed.avatarUrl.trim() ? parsed.avatarUrl.trim() : null,
           role: parsed.role || 'superadmin',
           passwordHash: parsed.passwordHash,
           mustChangePassword: parsed.mustChangePassword !== false,
@@ -1802,6 +1899,7 @@ function loadOrInitStaffAccount(): StaffAccountRecord {
     name: 'Project Owner',
     username: 'owner',
     email: 'ops@acme.example',
+    avatarUrl: null,
     role: 'superadmin',
     passwordHash: hashPasswordScrypt(randomBytes(18).toString('base64url')),
     mustChangePassword: true,
@@ -1925,6 +2023,12 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
       name: staffAccount.name,
       username: staffAccount.username,
       email: staffAccount.email,
+      avatarUrl:
+        staffAccount.avatarUrl ??
+        snapshotStore.users.find(
+          (u) => u.email.toLowerCase() === staffAccount.email.toLowerCase()
+        )?.avatarUrl ??
+        null,
       mustChangePassword: staffAccount.mustChangePassword,
       totpIssuer: staffAccount.totpIssuer,
       totpOtpAuthUri: buildBackofficeTotpUri(staffAccount),
@@ -2013,7 +2117,13 @@ export const config = {
     ],
     [
       'apps/backoffice/components/site-legal-footer.tsx',
-      `import Link from 'next/link'
+      `"use client"
+
+import * as React from 'react'
+import Link from 'next/link'
+import { Badge } from '@workspace/ui/components/badge'
+import { Button } from '@workspace/ui/components/button'
+import { Dialog } from '@workspace/ui/components/dialog'
 import { APP_VERSION, resolveMainLandingUrl, SITE_NAME } from '@/lib/site-config'
 
 export function SiteLegalFooter({
@@ -2023,10 +2133,25 @@ export function SiteLegalFooter({
 }) {
   const mainUrl = resolveMainLandingUrl()
   const year = new Date().getFullYear()
+  const [cookieOpen, setCookieOpen] = React.useState(false)
+  const [preferencesEnabled, setPreferencesEnabled] = React.useState(false)
   const shellClass =
     variant === 'dashboard'
       ? 'border-t border-border bg-background/60 px-4 py-3 md:rounded-b-xl'
       : 'border-t border-border bg-background/80 px-6 py-4'
+
+  function saveCookieChoice(preferences: boolean) {
+    if (typeof document !== 'undefined') {
+      const val = \`v1.p\${preferences ? '1' : '0'}.a0.\${Math.floor(Date.now() / 1000)}\`
+      const secure =
+        typeof window !== 'undefined' && window.location.protocol === 'https:'
+          ? '; Secure'
+          : ''
+      document.cookie = \`eggy_cookie_consent=\${val}; Path=/; Max-Age=31536000; SameSite=Lax\${secure}\`
+    }
+    setPreferencesEnabled(preferences)
+    setCookieOpen(false)
+  }
 
   return (
     <footer className={shellClass}>
@@ -2044,8 +2169,50 @@ export function SiteLegalFooter({
           <Link href="/privacy" className="transition-colors hover:text-foreground">
             Privacy Policy
           </Link>
+          <a
+            href="#cookie-preferences"
+            aria-label="Cookie preferences"
+            onClick={(event) => {
+              event.preventDefault()
+              setCookieOpen(true)
+            }}
+            className="transition-colors hover:text-foreground"
+          >
+            Cookie
+          </a>
         </nav>
       </div>
+      <Dialog
+        open={cookieOpen}
+        modal={false}
+        showOverlay={false}
+        className="fixed right-4 bottom-4 z-40 w-full max-w-sm rounded-2xl border border-border bg-popover p-4 text-xs text-popover-foreground shadow-lg sm:right-6 sm:bottom-6"
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-foreground">Cookie Confirmation</span>
+            <Badge variant="secondary">Privacy First</Badge>
+          </div>
+          <p className="text-muted-foreground">
+            Strictly necessary session cookies stay active for security. Optional UI preferences default to off.
+          </p>
+          <div className="flex items-center justify-end gap-2">
+            <Button type="button" size="sm" variant="ghost" onClick={() => setCookieOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => saveCookieChoice(false)}>
+              Essential Only
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => saveCookieChoice(!preferencesEnabled)}
+            >
+              Save Preferences
+            </Button>
+          </div>
+        </div>
+      </Dialog>
     </footer>
   )
 }
@@ -3944,8 +4111,8 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
             Backoffice authentication, 2FA/MFA, Phone OTP, and Passkeys are 100% isolated from end-user Dashboard accounts — even if you use the same email. Complete these 4 recommended steps in order:
           </CardDescription>
           <CardAction>
-            <Badge variant="outline">
-              {onboardingSteps.filter((s) => s.done).length} / 4 complete
+            <Badge variant="secondary">
+              {onboardingSteps.filter((s) => s.done).length} / 4 Complete
             </Badge>
           </CardAction>
         </CardHeader>
@@ -3961,7 +4128,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 />
                 Step {item.step}: {item.title}
               </span>
-              <Badge variant={item.done ? 'default' : 'secondary'}>
+              <Badge variant={item.done ? 'secondary' : 'default'}>
                 {item.done ? 'Done' : 'Recommended'}
               </Badge>
             </div>
@@ -3978,7 +4145,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
               Replace the Eggy-generated temporary password with a private passphrase unique to Backoffice.
             </CardDescription>
             <CardAction>
-              <Badge variant={mustChangePassword ? 'destructive' : 'default'}>
+              <Badge variant={mustChangePassword ? 'destructive' : 'secondary'}>
                 {mustChangePassword ? 'Action Recommended' : 'Updated'}
               </Badge>
             </CardAction>
@@ -4016,7 +4183,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 />
               </div>
               <div className="@xl/main:col-span-2">
-                <Button type="submit" variant="secondary" className="w-fit">
+                <Button type="submit" variant={mustChangePassword ? 'default' : 'secondary'} className="w-fit">
                   <KeyRound className="h-4 w-4" />
                   Update Backoffice Password
                 </Button>
@@ -4033,7 +4200,9 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
               Verify your staff phone across SMS, WhatsApp, and Telegram for Backoffice step-up OTP.
             </CardDescription>
             <CardAction>
-              <Badge variant="outline">{verifiedChannels.length} / 3 verified</Badge>
+              <Badge variant={verifiedChannels.length > 0 ? 'secondary' : 'outline'}>
+                {verifiedChannels.length > 0 ? \`\${verifiedChannels.length} / 3 Channels\` : 'Unverified'}
+              </Badge>
             </CardAction>
           </CardHeader>
           <CardContent className="grid min-w-0 grid-cols-1 gap-3">
@@ -4051,23 +4220,23 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
             <div className="flex flex-wrap gap-2">
               {(['sms', 'whatsapp', 'telegram'] as const).map((ch) => {
                 const active = verifiedChannels.includes(ch)
+                const chLabel =
+                  ch === 'whatsapp' ? 'WhatsApp' : ch === 'telegram' ? 'Telegram' : 'SMS'
                 return (
                   <Button
                     key={ch}
                     type="button"
                     size="sm"
-                    variant={active ? 'secondary' : 'outline'}
+                    variant={active ? 'outline' : 'default'}
                     onClick={() => {
                       setVerifiedChannels((prev) =>
                         prev.includes(ch) ? prev.filter((c) => c !== ch) : [...prev, ch]
                       )
-                      const chLabel =
-                        ch === 'whatsapp' ? 'WhatsApp' : ch === 'telegram' ? 'Telegram' : 'SMS'
                       setNotice(\`Updated \${chLabel} Backoffice OTP channel.\`)
                     }}
                   >
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    {ch === 'whatsapp' ? 'WhatsApp' : ch === 'telegram' ? 'Telegram' : 'SMS'}
+                    Verify via {chLabel}
                   </Button>
                 )
               })}
@@ -4086,8 +4255,8 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
               Isolated Backoffice TOTP QR code labelled &quot;{totpIssuer}&quot; (separate from end-user Dashboard 2FA) paired with 10 backup recovery codes.
             </CardDescription>
             <CardAction>
-              <Badge variant={totpEnabled ? 'default' : 'outline'}>
-                {totpEnabled ? 'Enabled' : 'Recommended'}
+              <Badge variant={totpEnabled ? 'secondary' : 'outline'}>
+                {totpEnabled ? 'Active (10/10 codes)' : 'Not Enabled'}
               </Badge>
             </CardAction>
           </CardHeader>
@@ -4100,7 +4269,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
             </div>
             <Button
               type="button"
-              variant={totpEnabled ? 'outline' : 'secondary'}
+              variant={totpEnabled ? 'outline' : 'default'}
               className="w-fit"
               onClick={() => {
                 if (totpEnabled) {
@@ -4197,7 +4366,9 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
               Register a hardware or device Passkey for 1-tap primary default Backoffice sign-in.
             </CardDescription>
             <CardAction>
-              <Badge>{passkeys.length} active</Badge>
+              <Badge variant={passkeys.length > 0 ? 'secondary' : 'outline'}>
+                {passkeys.length} Registered
+              </Badge>
             </CardAction>
           </CardHeader>
           <CardContent className="grid min-w-0 grid-cols-1 gap-3">
@@ -4212,7 +4383,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
             ))}
             <Button
               type="button"
-              variant="default"
+              variant={passkeys.length === 0 ? 'default' : 'secondary'}
               className="w-fit"
               onClick={() => {
                 const nextNum = passkeys.length + 1
@@ -4234,6 +4405,304 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
         </Card>
       </div>
     </div>
+  )
+}
+`,
+    ],
+    [
+      'apps/backoffice/components/views/staff-tab.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { Badge } from '@workspace/ui/components/badge'
+import { Button } from '@workspace/ui/components/button'
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@workspace/ui/components/card'
+import { Input } from '@workspace/ui/components/input'
+import { Label } from '@workspace/ui/components/label'
+import { SelectBox } from '@workspace/ui/components/select'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@workspace/ui/components/table'
+import type { BackofficeStaffRow, StaffRole } from '@/lib/backoffice-types'
+
+export function StaffTab({
+  staff,
+  onInviteStaff,
+}: {
+  staff: BackofficeStaffRow[]
+  onInviteStaff: (input: { name: string; email: string; role: StaffRole }) => void
+}) {
+  const [name, setName] = React.useState('')
+  const [email, setEmail] = React.useState('')
+  const [role, setRole] = React.useState<StaffRole>('support')
+
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    if (!name.trim() || !email.trim()) return
+    onInviteStaff({ name: name.trim(), email: email.trim().toLowerCase(), role })
+    setName('')
+    setEmail('')
+  }
+
+  return (
+    <div className="grid min-w-0 grid-cols-1 gap-6">
+      <Card>
+        <CardHeader>
+          <CardTitle>Invite Backoffice Staff Member</CardTitle>
+          <CardDescription>
+            Provision isolated Backoffice staff accounts by role (Support, Admin, or Superadmin).
+          </CardDescription>
+          <CardAction>
+            <Badge variant="outline">{staff.length} Staff</Badge>
+          </CardAction>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={handleSubmit} className="grid min-w-0 grid-cols-1 gap-3 @xl/main:grid-cols-4">
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor="staff-invite-name" className="min-h-5">Full Name</Label>
+              <Input id="staff-invite-name" required value={name} onChange={(e) => setName(e.target.value)} placeholder="Staff name" />
+            </div>
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor="staff-invite-email" className="min-h-5">Email</Label>
+              <Input id="staff-invite-email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="staff@acme.example" />
+            </div>
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor="staff-invite-role" className="min-h-5">Role</Label>
+              <SelectBox
+                id="staff-invite-role"
+                value={role}
+                onValueChange={(v) => setRole(v as StaffRole)}
+                options={[
+                  { value: 'support', label: 'Support' },
+                  { value: 'admin', label: 'Admin' },
+                  { value: 'superadmin', label: 'Superadmin' },
+                ]}
+              />
+            </div>
+            <div className="flex items-end">
+              <Button type="submit" className="w-full">Invite Staff Member</Button>
+            </div>
+          </form>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Backoffice Staff Roster</CardTitle>
+          <CardDescription>Isolated operations accounts with 2FA and Passkey posture.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
+            <Table className="min-w-[680px]">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Staff Member</TableHead>
+                  <TableHead>Role</TableHead>
+                  <TableHead>Security Posture</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {staff.map((m) => (
+                  <TableRow key={m.id}>
+                    <TableCell>
+                      <div className="font-medium">{m.name}</div>
+                      <div className="text-xs text-muted-foreground">@{m.username} · {m.email}</div>
+                    </TableCell>
+                    <TableCell><Badge variant="secondary">{m.role}</Badge></TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Badge variant={m.totpEnabled ? 'default' : 'outline'}>{m.totpEnabled ? '2FA Active' : '2FA Off'}</Badge>
+                        <Badge variant="outline">{m.passkeysCount} Passkeys</Badge>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}
+`,
+    ],
+    [
+      'apps/backoffice/components/views/emails-tab.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { Badge } from '@workspace/ui/components/badge'
+import { Button } from '@workspace/ui/components/button'
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@workspace/ui/components/card'
+import { Input } from '@workspace/ui/components/input'
+import { Label } from '@workspace/ui/components/label'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@workspace/ui/components/table'
+import { Textarea } from '@workspace/ui/components/textarea'
+import type { BackofficeEmailRow } from '@/lib/backoffice-types'
+
+export function EmailsTab({
+  emails,
+  onSendReply,
+}: {
+  emails: BackofficeEmailRow[]
+  onSendReply: (input: { to: string; subject: string; body: string }) => void
+}) {
+  const [replyTo, setReplyTo] = React.useState('')
+  const [replySubject, setReplySubject] = React.useState('')
+  const [replyBody, setReplyBody] = React.useState('')
+
+  function handleSend(e: React.FormEvent) {
+    e.preventDefault()
+    if (!replyTo.trim() || !replySubject.trim() || !replyBody.trim()) return
+    onSendReply({ to: replyTo.trim(), subject: replySubject.trim(), body: replyBody.trim() })
+    setReplyTo('')
+    setReplySubject('')
+    setReplyBody('')
+  }
+
+  return (
+    <div className="grid min-w-0 grid-cols-1 gap-6">
+      <Card>
+        <CardHeader>
+          <CardTitle>Emails &amp; Resend Mailbox</CardTitle>
+          <CardDescription>
+            View all Resend inbound and outbound emails, open or reply in Gmail when available, or reply in Resend Advanced Mode.
+          </CardDescription>
+          <CardAction>
+            <Badge variant="outline">{emails.length} Emails</Badge>
+          </CardAction>
+        </CardHeader>
+        <CardContent className="grid min-w-0 grid-cols-1 gap-4">
+          <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
+            <Table className="min-w-[720px]">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Direction</TableHead>
+                  <TableHead>From / To</TableHead>
+                  <TableHead>Subject</TableHead>
+                  <TableHead>Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {emails.map((em) => (
+                  <TableRow key={em.id}>
+                    <TableCell><Badge variant={em.direction === 'inbound' ? 'default' : 'secondary'}>{em.direction === 'inbound' ? 'Inbound' : 'Outbound'}</Badge></TableCell>
+                    <TableCell className="text-xs">
+                      <div className="font-medium">{em.from}</div>
+                      <div className="text-muted-foreground">To: {em.to.join(', ')}</div>
+                    </TableCell>
+                    <TableCell className="text-sm font-medium">{em.subject}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap gap-1.5">
+                        {em.gmailThreadUrl ? (
+                          <a href={em.gmailThreadUrl} target="_blank" rel="noopener noreferrer">
+                            <Button type="button" size="sm" variant="default">Open in Gmail</Button>
+                          </a>
+                        ) : null}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setReplyTo(em.from)
+                            setReplySubject(em.subject.startsWith('Re:') ? em.subject : \`Re: \${em.subject}\`)
+                          }}
+                        >
+                          Reply via Resend
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+
+          <form onSubmit={handleSend} className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-border p-4">
+            <div className="text-sm font-semibold">Resend Advanced Mode Composer</div>
+            <div className="grid min-w-0 grid-cols-1 gap-3 @xl/main:grid-cols-2">
+              <div className="grid min-w-0 content-start gap-1.5">
+                <Label htmlFor="bo-email-to" className="min-h-5">To</Label>
+                <Input id="bo-email-to" type="email" required value={replyTo} onChange={(e) => setReplyTo(e.target.value)} placeholder="recipient@example.com" />
+              </div>
+              <div className="grid min-w-0 content-start gap-1.5">
+                <Label htmlFor="bo-email-subject" className="min-h-5">Subject</Label>
+                <Input id="bo-email-subject" required value={replySubject} onChange={(e) => setReplySubject(e.target.value)} placeholder="Re: ..." />
+              </div>
+            </div>
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor="bo-email-body" className="min-h-5">Message</Label>
+              <Textarea id="bo-email-body" required rows={4} value={replyBody} onChange={(e) => setReplyBody(e.target.value)} placeholder="Write your reply..." />
+            </div>
+            <Button type="submit" className="w-fit">Send via Resend</Button>
+          </form>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}
+`,
+    ],
+    [
+      'apps/backoffice/components/views/alerts-tab.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { Badge } from '@workspace/ui/components/badge'
+import { Button } from '@workspace/ui/components/button'
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@workspace/ui/components/card'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@workspace/ui/components/table'
+import type { BackofficeThirdPartyAlertRow } from '@/lib/backoffice-types'
+
+export function AlertsTab({
+  alerts,
+  onNavigateTab,
+}: {
+  alerts: BackofficeThirdPartyAlertRow[]
+  onNavigateTab: (tab: BackofficeThirdPartyAlertRow['linkedTab']) => void
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>All 3rd-Party Alerts &amp; Reports</CardTitle>
+        <CardDescription>
+          Real-time watchdog health and historical third-party email reports cross-linked to existing Backoffice menus.
+        </CardDescription>
+        <CardAction>
+          <Badge variant="outline">{alerts.length} Alerts</Badge>
+        </CardAction>
+      </CardHeader>
+      <CardContent>
+        <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
+          <Table className="min-w-[700px]">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Provider</TableHead>
+                <TableHead>Severity</TableHead>
+                <TableHead>Report / Alert</TableHead>
+                <TableHead>Connected Menu</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {alerts.map((al) => (
+                <TableRow key={al.id}>
+                  <TableCell className="font-medium">{al.providerLabel}</TableCell>
+                  <TableCell><Badge variant={al.severity === 'critical' ? 'destructive' : 'secondary'}>{al.severity}</Badge></TableCell>
+                  <TableCell>
+                    <div className="text-sm font-medium">{al.title}</div>
+                    <div className="text-xs text-muted-foreground">{al.summary}</div>
+                  </TableCell>
+                  <TableCell>
+                    <Button type="button" size="sm" variant="outline" onClick={() => onNavigateTab(al.linkedTab)}>
+                      {al.linkedTabLabel}
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      </CardContent>
+    </Card>
   )
 }
 `,
@@ -4275,11 +4744,14 @@ import {
   MobileRightActivityTrigger,
 } from '@/components/backoffice-right-sidebar'
 import { SiteLegalFooter } from '@/components/site-legal-footer'
+import { AlertsTab } from '@/components/views/alerts-tab'
 import { AuditTab } from '@/components/views/audit-tab'
 import { BroadcastsTab } from '@/components/views/broadcasts-tab'
+import { EmailsTab } from '@/components/views/emails-tab'
 import { IncidentsTab } from '@/components/views/incidents-tab'
 import { OverviewTab } from '@/components/views/overview-tab'
 import { SecurityTab } from '@/components/views/security-tab'
+import { StaffTab } from '@/components/views/staff-tab'
 import { TicketsTab } from '@/components/views/tickets-tab'
 import { UsersTab } from '@/components/views/users-tab'
 import { WorkspacesTab } from '@/components/views/workspaces-tab'
@@ -4294,7 +4766,10 @@ import {
 export type BackofficeTabId =
   | 'overview'
   | 'users'
+  | 'staff'
   | 'workspaces'
+  | 'emails'
+  | 'alerts'
   | 'tickets'
   | 'incidents'
   | 'broadcasts'
@@ -4308,12 +4783,14 @@ const NAV_ITEMS: ReadonlyArray<{
 }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'users', label: 'Users & Subscriptions', icon: UserCircle },
-  { id: 'workspaces', label: 'Workspaces & Billing', icon: Shield },
+  { id: 'staff', label: 'Staff & Access', icon: Shield },
+  { id: 'workspaces', label: 'Workspaces & Billing', icon: ShieldCheck },
+  { id: 'emails', label: 'Emails & Resend', icon: Bell },
+  { id: 'alerts', label: '3rd-Party Alerts', icon: Bell },
   { id: 'tickets', label: 'Support Tickets', icon: Bell },
   { id: 'incidents', label: 'Status Incidents', icon: ShieldCheck },
   { id: 'broadcasts', label: 'Broadcasts', icon: Bell },
   { id: 'audit', label: 'Audit Logs', icon: Lock },
-  { id: 'security', label: 'Account Security', icon: KeyRound },
 ]
 
 export function BackofficeConsoleShell({
@@ -4349,7 +4826,17 @@ export function BackofficeConsoleShell({
     router.refresh()
   }
 
-  const activeNav = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0]!
+  const activeTabLabel =
+    activeTab === 'security'
+      ? 'Account Security'
+      : (NAV_ITEMS.find((item) => item.id === activeTab)?.label ?? 'Overview')
+  const userName = viewer.user?.name || 'Operations Staff'
+  const userEmail = viewer.user?.email || 'ops@acme.example'
+  const initials = userName.slice(0, 2).toUpperCase()
+  const resolvedAvatarUrl =
+    viewer.user?.avatarUrl ||
+    data.users.find((u) => u.email.toLowerCase() === userEmail.toLowerCase())?.avatarUrl ||
+    null
 
   return (
     <SidebarProvider>
@@ -4392,6 +4879,36 @@ export function BackofficeConsoleShell({
         <SidebarFooter className="grid gap-2 border-t border-sidebar-border p-3">
           {accountMenuOpen ? (
             <div className="grid gap-1 rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-sm">
+              <div className="flex items-center gap-2.5 px-2 py-1.5">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-primary/15 text-xs font-semibold text-primary">
+                  {resolvedAvatarUrl ? (
+                    <img
+                      src={resolvedAvatarUrl}
+                      alt={userName}
+                      className="h-full w-full rounded-full object-cover"
+                    />
+                  ) : (
+                    initials
+                  )}
+                </span>
+                <div className="grid min-w-0 flex-1 text-left leading-tight">
+                  <span className="truncate text-xs font-medium text-foreground">{userName}</span>
+                  <span className="truncate text-[11px] text-muted-foreground">{userEmail}</span>
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant={activeTab === 'security' ? 'secondary' : 'ghost'}
+                size="sm"
+                className="w-full justify-start"
+                onClick={() => {
+                  setAccountMenuOpen(false)
+                  React.startTransition(() => setActiveTab('security'))
+                }}
+              >
+                <KeyRound className="h-4 w-4" />
+                <span>Account Security</span>
+              </Button>
               <Button
                 type="button"
                 variant="ghost"
@@ -4417,15 +4934,23 @@ export function BackofficeConsoleShell({
 
           <Button
             type="button"
-            variant="outline"
+            variant={activeTab === 'security' ? 'secondary' : 'outline'}
             size="sm"
             className="w-full justify-start"
             onClick={() => setAccountMenuOpen((v) => !v)}
           >
-            <UserCircle className="h-4 w-4 shrink-0 text-primary" />
-            <span className="truncate text-xs">
-              {viewer.user?.name || 'Operations Staff'}
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-full bg-primary/15 text-[10px] font-semibold text-primary">
+              {resolvedAvatarUrl ? (
+                <img
+                  src={resolvedAvatarUrl}
+                  alt={userName}
+                  className="h-full w-full rounded-full object-cover"
+                />
+              ) : (
+                initials
+              )}
             </span>
+            <span className="truncate text-xs">{userName}</span>
           </Button>
 
           <div className="flex items-center justify-between px-1 text-[11px] text-muted-foreground">
@@ -4442,7 +4967,7 @@ export function BackofficeConsoleShell({
           <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-border bg-background/95 px-4 backdrop-blur-sm md:rounded-t-xl">
             <div className="flex min-w-0 items-center gap-2">
               <SidebarTrigger />
-              <span className="truncate text-sm font-semibold">{activeNav.label}</span>
+              <span className="truncate text-sm font-semibold">{activeTabLabel}</span>
             </div>
             <div className="flex items-center gap-2">
               <MobileRightActivityTrigger />
@@ -4487,6 +5012,30 @@ export function BackofficeConsoleShell({
                 }
               />
             ) : null}
+            {activeTab === 'staff' ? (
+              <StaffTab
+                staff={data.staff}
+                onInviteStaff={({ name, email, role }) =>
+                  setData((prev) => ({
+                    ...prev,
+                    staff: [
+                      ...prev.staff,
+                      {
+                        id: \`bo_\${Date.now()}\`,
+                        name,
+                        username: email.split('@')[0] || 'staff',
+                        email,
+                        role,
+                        mustChangePassword: true,
+                        totpEnabled: false,
+                        passkeysCount: 0,
+                        createdAt: new Date().toISOString(),
+                      },
+                    ],
+                  }))
+                }
+              />
+            ) : null}
             {activeTab === 'workspaces' ? (
               <WorkspacesTab
                 workspaces={data.workspaces}
@@ -4498,6 +5047,40 @@ export function BackofficeConsoleShell({
                     ),
                   }))
                 }
+              />
+            ) : null}
+            {activeTab === 'emails' ? (
+              <EmailsTab
+                emails={data.emails}
+                onSendReply={({ to, subject, body }) =>
+                  setData((prev) => ({
+                    ...prev,
+                    emails: [
+                      {
+                        id: \`em_out_\${Date.now()}\`,
+                        direction: 'outbound',
+                        from: viewer.user?.email || 'ops@acme.example',
+                        to: [to],
+                        subject,
+                        status: 'sent',
+                        providerLabel: 'Resend',
+                        gmailMode: 'resend_only',
+                        gmailThreadUrl: null,
+                        gmailReplyUrl: null,
+                        resendDashboardUrl: 'https://resend.com/emails',
+                        bodyPreview: body,
+                        createdAt: new Date().toISOString(),
+                      },
+                      ...prev.emails,
+                    ],
+                  }))
+                }
+              />
+            ) : null}
+            {activeTab === 'alerts' ? (
+              <AlertsTab
+                alerts={data.alerts}
+                onNavigateTab={(tab) => React.startTransition(() => setActiveTab(tab))}
               />
             ) : null}
             {activeTab === 'tickets' ? (

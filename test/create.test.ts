@@ -1452,6 +1452,17 @@ test('All 7 Primary Project Types generate 100% runnable apps passing all verifi
         )
         assert.ok(cookieComp.includes('eggy_cookie_consent'))
         assert.ok(cookieComp.includes('modal={false}'))
+        assert.ok(cookieComp.includes('eggy:cookie-consent-open'))
+        assert.ok(cookieComp.includes('fallbackOnly'))
+
+        const legalFooterComp = readFileSync(
+          join(projDir, 'apps/web/components/legal-footer.tsx'),
+          'utf8'
+        )
+        assert.ok(legalFooterComp.includes('openCookieConsentPreferencesDialog'))
+        assert.ok(legalFooterComp.includes('aria-label="Cookie preferences"'))
+        assert.match(legalFooterComp, />\s*Cookie\s*<\/a>/)
+        assert.equal(legalFooterComp.includes('Cookie Preferences'), false)
 
         const profileView = readFileSync(
           join(projDir, 'apps/web/components/profile-view.tsx'),

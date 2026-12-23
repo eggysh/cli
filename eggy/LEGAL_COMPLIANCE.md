@@ -59,7 +59,7 @@ Before modifying any file, database schema, dependency, external integration, UI
 
 ### Pillar 6 — Enforceable Clickwrap Assent & Bilingual (`EN` + `ID`) Legal Contracts (`UU No. 24/2009 Art. 31`)
 - Signup forms MUST preserve affirmative unchecked-by-default clickwrap assent (`#auth-accept-legal`) + durable encrypted consent audit storage (`internal:legal_consent`), never reverting to unenforceable footer-only browsewrap.
-- Because Eggy's Terms and Privacy Policy are governed by the laws of the Republic of Indonesia, master `/terms` and `/privacy` MUST maintain both the English version and the complete official Bahasa Indonesia translation (`UU No. 24 Tahun 2009 Pasal 31`), alongside BANI Jakarta individual arbitration, class-action waiver, EU/UK mandatory consumer local-forum and liability carve-outs (German BGB §§ 307–309, UK CRA 2015), DMCA 17 U.S.C. § 512 takedown/repeat-infringer procedures, and EU DSA Art. 16 notice-and-action.
+- Because Eggy's Terms and Privacy Policy are governed by the laws of the Republic of Indonesia, `Eggy Terms of Service` (`/terms`) and `Eggy Privacy Policy` (`/privacy`) MUST maintain both the English version and the complete official Bahasa Indonesia translation (`UU No. 24 Tahun 2009 Pasal 31`), alongside BANI Jakarta individual arbitration, class-action waiver, EU/UK mandatory consumer local-forum and liability carve-outs (German BGB §§ 307–309, UK CRA 2015), DMCA 17 U.S.C. § 512 takedown/repeat-infringer procedures, and EU DSA Art. 16 notice-and-action.
 - **Gate Trigger:** Stop and confirm if asked to remove signup clickwrap, remove the Bahasa Indonesia statutory translation, remove mandatory EU/UK liability carve-outs, or remove DMCA/DSA clauses.
 
 ### Pillar 7 — 1:1 Truthfulness Between `/privacy`, `schema.prisma`, OAuth Scopes, & Subprocessors
@@ -68,8 +68,8 @@ Before modifying any file, database schema, dependency, external integration, UI
 
 ### Pillar 8 — EU *Planet49* Cookie Defaults & Global Privacy Control (`Sec-GPC: 1`)
 - Non-essential cookie toggles (`preferences`, `analytics`) in `CookieConsentDialog` (both `platform` and scaffolded user blueprints) MUST default to `false` (unchecked) per CJEU Case C-673/17 (*Planet49*).
-- `SiteLegalFooter` MUST retain a persistent `Cookie Preferences` withdrawal button, and analytics capture (`PostHog`) MUST respect opt-out consent (`a0`) and `Sec-GPC: 1` / `DNT: 1` signals.
-- **Gate Trigger:** Stop and confirm if asked to pre-enable non-essential cookies, remove `Cookie Preferences`, or bypass `Sec-GPC: 1` / analytics consent checks.
+- `SiteLegalFooter` MUST retain a persistent `Cookie` preferences withdrawal control (`CookiePreferencesActionLink`), and analytics capture (`PostHog`) MUST respect opt-out consent (`a0`) and `Sec-GPC: 1` / `DNT: 1` signals.
+- **Gate Trigger:** Stop and confirm if asked to pre-enable non-essential cookies, remove the `Cookie` preferences withdrawal control, or bypass `Sec-GPC: 1` / analytics consent checks.
 
 ### Pillar 9 — Telecom, Messaging & Email Law Compliance (US TCPA / CTIA / Meta / Telegram / RFC 8058)
 - Use official messaging APIs exclusively (Meta WhatsApp Cloud API, Telegram Bot/Gateway API, Twilio, Telnyx, Vonage, AWS SNS, Zenziva) — never unofficial scrapers or automation clients.

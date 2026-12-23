@@ -965,6 +965,33 @@ test('eggy create defaults Backoffice ON for fullstack (web+backend) and OFF for
     assert.match(profileClientSrc, /disabled=\{!hasSavedRecoveryCodes\}/)
     assert.match(profileClientSrc, /I&apos;ve Saved My Backup Codes/)
     assert.equal(profileClientSrc.includes('ch.toUpperCase()'), false)
+
+    const webDashShellSrc = readFileSync(
+      join(tempRoot, 'apps/web/components/dashboard-shell.tsx'),
+      'utf8'
+    )
+    assert.equal(
+      webDashShellSrc.includes('<span>Profile & Security</span>'),
+      false,
+      'Scaffolded Web left nav must not duplicate Profile & Security alongside the bottom-left profile menu'
+    )
+    assert.match(webDashShellSrc, /initialProfile\.avatarDataUrl/)
+    assert.match(webDashShellSrc, /Account Settings/)
+
+    const boConsoleShellSrc = readFileSync(
+      join(tempRoot, 'apps/backoffice/components/backoffice-console-shell.tsx'),
+      'utf8'
+    )
+    assert.equal(
+      boConsoleShellSrc.includes("{ id: 'security', label: 'Account Security'"),
+      false,
+      'Scaffolded Backoffice left nav must not duplicate Account Security alongside the bottom-left profile menu'
+    )
+    assert.match(boConsoleShellSrc, /<SidebarFooter[\s\S]*Account Security/)
+    assert.match(boConsoleShellSrc, /<SidebarFooter[\s\S]*resolvedAvatarUrl/)
+    assert.ok(existsSync(join(tempRoot, 'apps/backoffice/components/views/staff-tab.tsx')))
+    assert.ok(existsSync(join(tempRoot, 'apps/backoffice/components/views/emails-tab.tsx')))
+    assert.ok(existsSync(join(tempRoot, 'apps/backoffice/components/views/alerts-tab.tsx')))
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })
   }
