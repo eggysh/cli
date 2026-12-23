@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import {
   chmodSync,
   existsSync,
@@ -10,6 +15,7 @@ import {
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CliError } from './auth.js'
+import { stampEggyGeneratedFileHeader } from './blueprints/generated-header.js'
 import {
   buildBackendArchitectureMarkdown,
   buildBackendCoolifyComposeYaml,
@@ -1034,19 +1040,28 @@ export function renderLicenseText(options: {
     options.copyrightHolder.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim() || 'Repository Maintainer'
 
   if (options.customLicenseBody) {
-    return options.customLicenseBody
+    const body = options.customLicenseBody
       .replace(/\[year\]|\[yyyy\]/gi, String(year))
       .replace(/\[fullname\]|\[name of copyright owner\]/gi, holder)
+    return stampEggyGeneratedFileHeader('LICENSE', body, { license: options.license, year })
   }
 
   if (options.license === 'MIT') {
     const bundled = readBundledAsset('LICENSE')
     if (bundled) {
-      return bundled.replace(/Copyright \(c\) \d{4} .+/i, `Copyright (c) ${year} ${holder}`)
+      const rendered = bundled.replace(
+        /Copyright \(c\) \d{4} .+(?:\r?\nAuthor:\s*.+)?/i,
+        `Copyright (c) ${year} ${holder}`
+      )
+      return stampEggyGeneratedFileHeader('LICENSE', rendered, { license: 'MIT', year })
     }
   }
 
-  return `SPDX-License-Identifier: ${options.license}\nCopyright (c) ${year} ${holder}\n`
+  return stampEggyGeneratedFileHeader(
+    'LICENSE',
+    `SPDX-License-Identifier: ${options.license}\nCopyright (c) ${year} ${holder}\n`,
+    { license: options.license, year }
+  )
 }
 
 export function renderInitialReadme(options: {
@@ -1054,11 +1069,25 @@ export function renderInitialReadme(options: {
   description: string
   license: LicenseKind
 }): string {
+  const year = new Date().getFullYear()
   const lines = [`# ${options.repoName}`, '', options.description.trim() || 'Created by Eggy.']
   if (options.license !== 'none') {
-    lines.push('', '## License', '', `[${options.license}](./LICENSE)`)
+    lines.push(
+      '',
+      '## License',
+      '',
+      `[${options.license}](./LICENSE) — Scaffolded with [Eggy](https://eggy.sh) (Copyright (c) ${year} Eggy (https://eggy.sh)).`
+    )
+  } else {
+    lines.push(
+      '',
+      `Scaffolded with [Eggy](https://eggy.sh) — Copyright (c) ${year} Eggy (https://eggy.sh) (MIT License).`
+    )
   }
-  return `${lines.join('\n')}\n`
+  return stampEggyGeneratedFileHeader('README.md', `${lines.join('\n')}\n`, {
+    license: options.license === 'none' ? 'MIT' : options.license,
+    year
+  })
 }
 
 export function writeFileSafely(
@@ -1156,7 +1185,8 @@ function writeFileCreateDirs(
   content: string,
   options?: { fileMode?: number; preserveExisting?: boolean }
 ): boolean {
-  return writeFileSafely(rootDir, relativePath, content, options)
+  const stamped = stampEggyGeneratedFileHeader(relativePath, content)
+  return writeFileSafely(rootDir, relativePath, stamped, options)
 }
 
 /**

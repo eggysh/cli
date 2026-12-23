@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Zero-dependency universal (Browser + Edge + Node 24) Public Suffix List (PSL) resolver.
  *
  * Generated from the official Mozilla Public Suffix List (ICANN + PRIVATE sections,

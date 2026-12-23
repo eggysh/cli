@@ -1,4 +1,9 @@
 #!/usr/bin/env node
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'

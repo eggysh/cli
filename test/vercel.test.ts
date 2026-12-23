@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -160,7 +165,7 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
       }
       if (url === 'https://api.resend.com/domains') {
         return new Response(
-          JSON.stringify({ data: [{ name: 'eggy.sh', status: 'verified' }] }),
+          JSON.stringify({ data: [{ name: 'eggy.test', status: 'verified' }] }),
           { status: 200 }
         )
       }
@@ -186,7 +191,7 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
     const res = await runVercelWorkflow({
       cwd: workDir,
       dbProvider: 'neon',
-      appDomain: 'cloud.eggy.sh',
+      appDomain: 'cloud.eggy.test',
       nestjsDevtools: true,
       nestjsObserve: true,
       nestjsMau: true,
@@ -211,20 +216,20 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
 
     assert.equal(res.mode, 'provisioned')
     assert.equal(res.repository, 'eggysh/cloud-studio')
-    assert.equal(res.domains.deploymentUrl, 'https://cloud.eggy.sh')
+    assert.equal(res.domains.deploymentUrl, 'https://cloud.eggy.test')
     assert.equal(res.domains.customDomainConfigured, true)
-    assert.equal(attachedDomain, 'cloud.eggy.sh')
+    assert.equal(attachedDomain, 'cloud.eggy.test')
     assert.deepEqual(attachedDomains, [
-      'cloud-stg.eggy.sh',
-      'cloud-hot.eggy.sh',
-      'cloud-dev.eggy.sh',
-      'cloud.eggy.sh'
+      'cloud-stg.eggy.test',
+      'cloud-hot.eggy.test',
+      'cloud-dev.eggy.test',
+      'cloud.eggy.test'
     ])
     assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_STG_DOMAIN'))
     assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_HOT_DOMAIN'))
     assert.ok(res.thirdPartyReadiness.syncedGitHubSecrets.includes('VERCEL_DEV_DOMAIN'))
     assert.equal(cloudflareCnameTarget, 'cname.vercel-dns.com')
-    assert.equal(betterStackMonitoredUrl, 'https://cloud.eggy.sh/api/health')
+    assert.equal(betterStackMonitoredUrl, 'https://cloud.eggy.test/api/health')
 
     // Auto-resolved Neon pooled + direct URLs, generated AUTH_SECRET, and synced encrypted secrets to Vercel
     assert.equal(res.thirdPartyReadiness.neonVerified, true)
@@ -251,7 +256,7 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
     )
     assert.ok(
       upsertedVercelEnvs.some(
-        (e) => e.key === 'RESEND_FROM_EMAIL' && e.value === 'cloud-studio <noreply@cloud.eggy.sh>'
+        (e) => e.key === 'RESEND_FROM_EMAIL' && e.value === 'cloud-studio <noreply@cloud.eggy.test>'
       )
     )
 
@@ -267,10 +272,10 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
       assert.ok((call.input ?? '').length > 0)
     }
 
-    // Verify browser auto-opened https://cloud.eggy.sh
+    // Verify browser auto-opened https://cloud.eggy.test
     assert.equal(res.browserOpened, true)
-    assert.equal(res.browserOpenedUrl, 'https://cloud.eggy.sh')
-    assert.ok(execCalls.some((c) => c.cmd === 'open' && c.args[0] === 'https://cloud.eggy.sh'))
+    assert.equal(res.browserOpenedUrl, 'https://cloud.eggy.test')
+    assert.ok(execCalls.some((c) => c.cmd === 'open' && c.args[0] === 'https://cloud.eggy.test'))
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
@@ -355,7 +360,7 @@ test('eggy vercel --db-provider mongodb-atlas wires Gemini 4, Claude, ChatGPT, S
         NOTION_API_KEY: 'ntn_test123',
         CLICKUP_API_TOKEN: 'pk_test123',
         JIRA_SITE_URL: 'https://eggyhq.atlassian.net',
-        JIRA_USER_EMAIL: 'dev@eggy.sh',
+        JIRA_USER_EMAIL: 'dev@eggy.example',
         JIRA_API_TOKEN: 'ATATT3xTest123'
       }
     })

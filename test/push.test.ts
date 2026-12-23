@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -75,7 +80,7 @@ function advanceBareBranch(options: {
         '-c',
         'user.name=Upstream Dev',
         '-c',
-        'user.email=upstream@eggy.sh',
+        'user.email=upstream@eggy.example',
         '-c',
         'commit.gpgsign=false',
         'commit',
@@ -201,7 +206,7 @@ test('eggy push executes full 13-stage workflow: conflict guard, origin/dev sync
   }
   writeFileSync(
     join(sandbox, 'gitconfig'),
-    '[user]\n\tname = Muhammad Nur Rendra\n\temail = mnrendra@eggy.sh\n[commit]\n\tgpgsign = false\n',
+    '[user]\n\tname = Muhammad Rendra\n\temail = maintainer@example.com\n[commit]\n\tgpgsign = false\n',
     'utf8'
   )
 
@@ -313,7 +318,7 @@ test('eggy push executes full 13-stage workflow: conflict guard, origin/dev sync
       return sendJson(
         res,
         200,
-        { id: 1001, node_id: 'U_1001', login: 'mnrendra', name: 'Muhammad Nur Rendra', email: 'mnrendra@eggy.sh' },
+        { id: 1001, node_id: 'U_1001', login: 'mnrendra', name: 'Muhammad Rendra', email: 'maintainer@example.com' },
         { 'x-oauth-scopes': 'repo, read:org, workflow' }
       )
     }
@@ -1059,8 +1064,8 @@ test('eggy hotfix cuts/fast-forwards hotfix from main, checks out fix/<slug> wit
   execFileSync('git', ['init', '--bare', '--initial-branch=main', bareRemote], { env: gitEnv })
   execFileSync('git', ['clone', bareRemote, localRepo], { env: gitEnv, stdio: 'ignore' })
   execFileSync('git', ['checkout', '-b', 'main'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
-  execFileSync('git', ['config', 'user.name', 'Muhammad Nur Rendra'], { cwd: localRepo, env: gitEnv })
-  execFileSync('git', ['config', 'user.email', 'mnrendra@eggy.sh'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['config', 'user.name', 'Muhammad Rendra'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['config', 'user.email', 'maintainer@example.com'], { cwd: localRepo, env: gitEnv })
   execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: localRepo, env: gitEnv })
   mkdirSync(join(localRepo, '.github'), { recursive: true })
   writeFileSync(join(localRepo, 'README.md'), '# Hotfix Demo v1.0.0\n', 'utf8')
@@ -1134,7 +1139,7 @@ test('eggy hotfix cuts/fast-forwards hotfix from main, checks out fix/<slug> wit
         return sendJson(
           res,
           200,
-          { id: 1001, node_id: 'U_1001', login: 'mnrendra', name: 'Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+          { id: 1001, node_id: 'U_1001', login: 'mnrendra', name: 'Rendra', email: 'maintainer@example.com', type: 'User' },
           { 'X-OAuth-Scopes': 'repo, read:org, workflow' }
         )
       }
@@ -1475,7 +1480,7 @@ test('eggy push handles concurrent Eggy GitHub App auto-merge HTTP 405 race as s
   }
   writeFileSync(
     join(sandbox, 'gitconfig'),
-    '[user]\n\tname = Rendra\n\temail = mnrendra@eggy.sh\n[commit]\n\tgpgsign = false\n',
+    '[user]\n\tname = Rendra\n\temail = maintainer@example.com\n[commit]\n\tgpgsign = false\n',
     'utf8'
   )
 
@@ -1538,7 +1543,7 @@ test('eggy push handles concurrent Eggy GitHub App auto-merge HTTP 405 race as s
       return sendJson(
         res,
         200,
-        { id: 1, login: 'mnrendra', name: 'Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+        { id: 1, login: 'mnrendra', name: 'Rendra', email: 'maintainer@example.com', type: 'User' },
         { 'x-oauth-scopes': 'repo, read:org, workflow' }
       )
     }
@@ -1695,7 +1700,7 @@ test('eggy push 14-point audit hardening: content secret & BiDi block, --staged,
   }
   writeFileSync(
     join(sandbox, 'gitconfig'),
-    '[user]\n\tname = Rendra\n\temail = mnrendra@eggy.sh\n[commit]\n\tgpgsign = false\n',
+    '[user]\n\tname = Rendra\n\temail = maintainer@example.com\n[commit]\n\tgpgsign = false\n',
     'utf8'
   )
   const realGitExec: ExecRunner = (cmd, args, opts) => {
@@ -1761,7 +1766,7 @@ test('eggy push 14-point audit hardening: content secret & BiDi block, --staged,
       return sendJson(
         res,
         200,
-        { id: 1, login: 'mnrendra', name: 'Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+        { id: 1, login: 'mnrendra', name: 'Rendra', email: 'maintainer@example.com', type: 'User' },
         { 'x-oauth-scopes': 'repo, read:org, workflow' }
       )
     }
@@ -2142,9 +2147,9 @@ test('TODO 2 hardening: eggy push --dry-run preview and staged symlink secret/es
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh',
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com',
     GIT_CONFIG_NOSYSTEM: '1'
   }
   delete gitEnv.GH_TOKEN
@@ -2254,9 +2259,9 @@ test('eggy push short-circuits as merged when Eggy App auto-merges during CodeRa
   const localGitEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Eggy Test',
-    GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'test@eggy.example',
     GIT_COMMITTER_NAME: 'Eggy Test',
-    GIT_COMMITTER_EMAIL: 'test@eggy.sh'
+    GIT_COMMITTER_EMAIL: 'test@eggy.example'
   }
   try {
     const bare = join(sb, 'bare.git')
@@ -2394,9 +2399,9 @@ test('eggy push enriches CodeQL failure annotations & category and prints clicka
   const localGitEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Eggy Test',
-    GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'test@eggy.example',
     GIT_COMMITTER_NAME: 'Eggy Test',
-    GIT_COMMITTER_EMAIL: 'test@eggy.sh'
+    GIT_COMMITTER_EMAIL: 'test@eggy.example'
   }
   try {
     const bare = join(sb, 'bare.git')
@@ -2510,9 +2515,9 @@ async function runOrphanCleanupScenario(staleLease: boolean): Promise<void> {
   const localGitEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Eggy Test',
-    GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'test@eggy.example',
     GIT_COMMITTER_NAME: 'Eggy Test',
-    GIT_COMMITTER_EMAIL: 'test@eggy.sh'
+    GIT_COMMITTER_EMAIL: 'test@eggy.example'
   }
   try {
     const bare = join(sb, 'bare.git')

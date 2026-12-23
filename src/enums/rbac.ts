@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Canonical Public Repository Ownership, RBAC, Billing Tiers, Notifications,
  * Monitoring Telemetry, & Desktop Daemon Protocol Enums.
  *

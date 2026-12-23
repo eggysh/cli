@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { resolve } from 'node:path'
 import type { ExecRunner } from './git.js'
 import type { Prompter } from './prompts.js'

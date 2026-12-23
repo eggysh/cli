@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
@@ -12,6 +17,7 @@ import {
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { CliError } from '../auth.js'
+import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   buildCloudProvisioningScript,
   buildCoolifyCloudInitYaml,
@@ -3325,7 +3331,11 @@ export async function runCoolifyWorkflow(
       assertNotSymlinkTarget(cloudInitDiskPath, cwd)
       mkdirSync(dirname(cloudInitDiskPath), { recursive: true })
       assertNotSymlinkTarget(cloudInitDiskPath, cwd)
-      writeFileSync(cloudInitDiskPath, bundle.cloudInitYaml, 'utf8')
+      writeFileSync(
+        cloudInitDiskPath,
+        stampEggyGeneratedFileHeader('infra/coolify-cloud-init.yaml', bundle.cloudInitYaml),
+        'utf8'
+      )
       const provisioned = await provisionCloudVmInstance({
         provider: cloudProvider,
         instanceName: cloudInstanceName,
@@ -3865,7 +3875,7 @@ export async function runCoolifyWorkflow(
       }
       mkdirSync(dirname(full), { recursive: true })
       assertNotSymlinkTarget(full, cwd)
-      writeFileSync(full, content, {
+      writeFileSync(full, stampEggyGeneratedFileHeader(relPath, content), {
         encoding: 'utf8',
         ...(relPath.endsWith('.sh') ? { mode: 0o755 } : {})
       })

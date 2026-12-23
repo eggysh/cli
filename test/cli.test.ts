@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -172,14 +177,14 @@ test('CLI handles --dry-run, offline errors, API 503 outages, unauthenticated lo
           return sendJson(
             res,
             200,
-            { id: 7, login: 'mnrendra', name: 'Rendra', email: 'rendra@example.com', type: 'User' },
+            { id: 7, login: 'mnrendra', name: 'Rendra', email: 'dev@example.com', type: 'User' },
             { 'X-OAuth-Scopes': 'read:user, gist' }
           )
         }
         return sendJson(
           res,
           200,
-          { id: 7, login: 'mnrendra', name: 'Rendra', email: 'rendra@example.com', type: 'User' },
+          { id: 7, login: 'mnrendra', name: 'Rendra', email: 'dev@example.com', type: 'User' },
           { 'X-OAuth-Scopes': 'repo, read:org' }
         )
       }
@@ -321,7 +326,7 @@ test('Full E2E: GitHub-signed initial commit (zero local push), Rulesets (signed
               id: 1001,
               node_id: 'U_1001',
               login: 'mnrendra',
-              name: 'Muhammad Nur Rendra',
+              name: 'Muhammad Rendra',
               email: null,
               type: 'User'
             },
@@ -330,7 +335,7 @@ test('Full E2E: GitHub-signed initial commit (zero local push), Rulesets (signed
         }
         if (url === '/user/emails') {
           return sendJson(res, 200, [
-            { email: 'mnrendra@eggy.sh', primary: true, verified: true }
+            { email: 'maintainer@example.com', primary: true, verified: true }
           ])
         }
         if (url === '/user/ssh_signing_keys') {
@@ -809,7 +814,7 @@ test('Full E2E: GitHub-signed initial commit (zero local push), Rulesets (signed
         assert.match(joinedOutA, /Eggy App\s+: eggysh \(installed\)/)
         assert.match(joinedOutA, /CodeRabbit\s+: coderabbitai \[free\] \(installed\)/)
         assert.match(joinedOutA, /Codecov\s+: codecov \[free\] \(installed\)/)
-        assert.match(joinedOutA, /Muhammad Nur Rendra \(@mnrendra\) <mnrendra@eggy\.sh>/)
+        assert.match(joinedOutA, /Muhammad Rendra \(@mnrendra\) <maintainer@example\.com>/)
 
         // === RUN B: Organization `--dir .` (preserving pre-existing user files!) + `--gitops-mode app` + SSH signing key + LIVE `.githooks/pre-commit` ===
         writeFileSync(join(workspaceOrgDot, 'README.md'), '# Existing Org Service\n', 'utf8')
@@ -1306,12 +1311,12 @@ test('Full Governed eggy create E2E: Issue #1 chore: init commit -> Issue #2 fea
           return sendJson(
             res,
             200,
-            { login: 'mnrendra', id: 7, name: 'Muhammad Nur Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+            { login: 'mnrendra', id: 7, name: 'Muhammad Rendra', email: 'maintainer@example.com', type: 'User' },
             { 'x-oauth-scopes': 'repo, read:org, workflow' }
           )
         }
         if (url === '/user/emails') {
-          return sendJson(res, 200, [{ email: 'mnrendra@eggy.sh', primary: true, verified: true }])
+          return sendJson(res, 200, [{ email: 'maintainer@example.com', primary: true, verified: true }])
         }
         if (url === '/users/mnrendra') {
           return sendJson(res, 200, { login: 'mnrendra', id: 7, type: 'User' })
@@ -1757,12 +1762,12 @@ test('eggy create --async delegates Draft PR #1 CI & Auto-Merge to background cl
           return sendJson(
             res,
             200,
-            { login: 'mnrendra', id: 7, name: 'Muhammad Nur Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+            { login: 'mnrendra', id: 7, name: 'Muhammad Rendra', email: 'maintainer@example.com', type: 'User' },
             { 'x-oauth-scopes': 'repo, read:org, workflow' }
           )
         }
         if (url === '/user/emails') {
-          return sendJson(res, 200, [{ email: 'mnrendra@eggy.sh', primary: true, verified: true }])
+          return sendJson(res, 200, [{ email: 'maintainer@example.com', primary: true, verified: true }])
         }
         if (url === '/users/mnrendra') {
           return sendJson(res, 200, { login: 'mnrendra', id: 7, type: 'User' })
@@ -2035,12 +2040,12 @@ test('eggy create automatically runs eggy vercel (live provisioned when VERCEL_T
           return sendJson(
             res,
             200,
-            { login: 'mnrendra', id: 7, name: 'Muhammad Nur Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+            { login: 'mnrendra', id: 7, name: 'Muhammad Rendra', email: 'maintainer@example.com', type: 'User' },
             { 'x-oauth-scopes': 'repo, read:org, workflow' }
           )
         }
         if (url === '/user/emails') {
-          return sendJson(res, 200, [{ email: 'mnrendra@eggy.sh', primary: true, verified: true }])
+          return sendJson(res, 200, [{ email: 'maintainer@example.com', primary: true, verified: true }])
         }
         if (url === '/users/mnrendra') {
           return sendJson(res, 200, { login: 'mnrendra', id: 7, type: 'User' })
@@ -2398,7 +2403,7 @@ test('CLI scaffolding, init, and domain helpers preserve distinct service labels
           return sendJson(
             res,
             200,
-            { id: 1, login: 'mnrendra', name: 'Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+            { id: 1, login: 'mnrendra', name: 'Rendra', email: 'maintainer@example.com', type: 'User' },
             { 'x-oauth-scopes': 'repo, read:org, workflow' }
           )
         }

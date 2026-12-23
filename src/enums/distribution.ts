@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Canonical Public 4-Stage Distribution, Mobile/Desktop Stores, NPM/OCI Registries,
  * & GitHub Marketplace Enums.
  *

@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Eggy Production End-to-End Test Blueprint (Playwright — $0 Open Source).
  */
 const isCi = Boolean(process.env.CI)

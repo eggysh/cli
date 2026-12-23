@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Canonical Public OAuth, MFA, Messaging, Payment Gateways, AI Models, & 3rd-Party Stack Enums.
  *
  * Single Source of Truth (`@eggysh/core/enums`) — shared across `@eggysh/core`,

@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import type { EggyDirectoryBlueprintParams } from './autopilot-and-tests.js'
 
 export function buildFullstackUiBlocksTsx(params: EggyDirectoryBlueprintParams): string {
@@ -37,7 +42,7 @@ import {
   BreadcrumbSeparator,
 } from "@workspace/ui/components/breadcrumb"
 import { Button } from "@workspace/ui/components/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@workspace/ui/components/card"
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@workspace/ui/components/card"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@workspace/ui/components/dialog"
 import { Field, FieldLabel } from "@workspace/ui/components/field"
 import { Input } from "@workspace/ui/components/input"
@@ -179,10 +184,12 @@ export function FarRightThemeToggle() {
 
 export function StickyPageHeader({
   brandName = ${JSON.stringify(brandTitle)},
+  landingHref = "/surface?to=landing",
   rightSlot,
   onBrandToLanding,
 }: {
   brandName?: string
+  landingHref?: string
   rightSlot?: React.ReactNode
   onBrandToLanding?: () => void
 }) {
@@ -195,10 +202,10 @@ export function StickyPageHeader({
             <span className="font-heading text-base font-semibold tracking-tight">{brandName}</span>
           </Button>
         ) : (
-          <Link href="/" className="flex items-center gap-2.5">
+          <a href={landingHref} aria-label={\`Back to \${brandName} landing page\`} className="flex items-center gap-2.5">
             <BrandMark />
             <span className="font-heading text-base font-semibold tracking-tight">{brandName}</span>
-          </Link>
+          </a>
         )}
         <div className="ml-auto flex items-center gap-2">
           {rightSlot}
@@ -397,20 +404,20 @@ function RightActivitySidebarInner({
         )}
 
         {isExpanded && activePanel === "ai-chat" && (
-          <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 group-data-[collapsible=icon]:hidden">
+          <ScrollArea className="min-h-0 flex-1 p-3 group-data-[collapsible=icon]:hidden">
             {chatboxSlot ?? (
               <Card size="sm" className="bg-background">
                 <CardHeader>
-                  <div className="flex items-center justify-between gap-2">
-                    <CardTitle className="flex items-center gap-2 text-sm">
-                      <BotIcon className="size-4 text-primary" />
-                      {brandName} AI Chat
-                    </CardTitle>
-                    <Badge variant="secondary">Soon</Badge>
-                  </div>
+                  <CardTitle className="flex items-center gap-2 text-sm">
+                    <BotIcon className="size-4 shrink-0 text-primary" />
+                    <span className="truncate">{brandName} AI Chat</span>
+                  </CardTitle>
                   <CardDescription className="text-xs">
                     Workspace AI Assistant chatbox is reserved here and ready to connect to your LLM provider.
                   </CardDescription>
+                  <CardAction>
+                    <Badge variant="secondary">Soon</Badge>
+                  </CardAction>
                 </CardHeader>
                 <CardContent className="flex flex-col gap-3">
                   <Textarea
@@ -433,7 +440,7 @@ function RightActivitySidebarInner({
                 </CardContent>
               </Card>
             )}
-          </div>
+          </ScrollArea>
         )}
       </SidebarContent>
 
@@ -881,24 +888,22 @@ export function SocialIdentityProvidersProfileCard({
   return (
     <Card>
       <CardHeader>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle>Connected Social Accounts</CardTitle>
-            <CardDescription>
-              Zero-touch PKCE S256 &amp; auto-callback identity linking across all 14 providers.
-            </CardDescription>
-          </div>
+        <CardTitle>Connected Social Accounts</CardTitle>
+        <CardDescription>
+          Zero-touch PKCE S256 &amp; auto-callback identity linking across all 14 providers.
+        </CardDescription>
+        <CardAction>
           <Badge variant="secondary">Auto PKCE · Auto Callback · Auto Apple ES256</Badge>
-        </div>
+        </CardAction>
       </CardHeader>
-      <CardContent className="grid gap-3 sm:grid-cols-2">
+      <CardContent className="grid min-w-0 gap-3 @xl/main:grid-cols-2">
         {providers.map((item) => {
           const meta = OFFICIAL_SOCIAL_PROVIDER_CONSOLE_LINKS[item.id]
           const isUnlinkingThis = unlinkingId === item.id
           return (
             <div
               key={item.id}
-              className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border p-3"
+              className="flex min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-lg border p-3"
             >
               <div className="flex min-w-0 items-center gap-2.5">
                 <span className="flex size-8 shrink-0 items-center justify-center rounded-md border bg-muted/40">
@@ -1071,7 +1076,7 @@ export function PostSocialSignupPasswordDialog({
         }
       }}
     >
-      <DialogContent>
+      <DialogContent className="max-h-[min(90svh,calc(100vh-2rem))] overflow-x-hidden overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Create a Password for Your Account</DialogTitle>
           <DialogDescription>
@@ -1175,22 +1180,22 @@ export function AutoVerifyTotpCard({
   return (
     <Card>
       <CardHeader>
-        <div className="flex items-center justify-between gap-2">
-          <CardTitle className="font-heading text-lg">
-            {variant === "disable"
-              ? "Disable Two-Factor Authentication"
-              : variant === "enable"
-                ? "Enable Authenticator App (2FA)"
-                : "Two-Factor Authenticator"}
-          </CardTitle>
+        <CardTitle className="font-heading text-lg">
+          {variant === "disable"
+            ? "Disable Two-Factor Authentication"
+            : variant === "enable"
+              ? "Enable Authenticator App (2FA)"
+              : "Two-Factor Authenticator"}
+        </CardTitle>
+        <CardDescription>
+          Enter the 6-digit code from your Authenticator App. Verification starts automatically on the 6th digit.
+        </CardDescription>
+        <CardAction>
           <Badge variant="outline">
             <ShieldCheckIcon data-icon="inline-start" />
             6-Digit Code
           </Badge>
-        </div>
-        <CardDescription>
-          Enter the 6-digit code from your Authenticator App. Verification starts automatically on the 6th digit.
-        </CardDescription>
+        </CardAction>
       </CardHeader>
       <CardContent>
         <form
@@ -1336,41 +1341,39 @@ export function PasskeysAndMfaSecurityCard({
   return (
     <Card>
       <CardHeader className="border-b">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <CardTitle className="font-heading text-lg">
-            Passkeys &amp; Two-Factor Authentication
-          </CardTitle>
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge variant={totpEnabled || passkeys.length > 0 ? "default" : "outline"}>
-              <KeyRoundIcon data-icon="inline-start" />
-              {totpEnabled
-                ? \`2FA Active (\${recoveryCodesRemaining}/10 Backup Codes)\`
-                : passkeys.length > 0
-                  ? \`\${passkeys.length} Passkey\${passkeys.length === 1 ? "" : "s"}\`
-                  : "100% Auto-Provisioned"}
-            </Badge>
-            {showOptionalTurnstileLink && (
-              <Button
-                size="xs"
-                variant="outline"
-                nativeButton={false}
-                render={
-                  <a
-                    href="https://dash.cloudflare.com/?to=/:account/turnstile"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  />
-                }
-              >
-                Turnstile Keys
-                <ExternalLinkIcon data-icon="inline-end" />
-              </Button>
-            )}
-          </div>
-        </div>
+        <CardTitle className="font-heading text-lg">
+          Passkeys &amp; Two-Factor Authentication
+        </CardTitle>
         <CardDescription>
           Sign in with 1 tap using Touch ID, Face ID, Windows Hello, or a security key, and protect your account with a 6-digit Authenticator App.
         </CardDescription>
+        <CardAction className="flex flex-wrap items-center gap-2">
+          <Badge variant={totpEnabled || passkeys.length > 0 ? "default" : "outline"}>
+            <KeyRoundIcon data-icon="inline-start" />
+            {totpEnabled
+              ? \`2FA Active (\${recoveryCodesRemaining}/10 Backup Codes)\`
+              : passkeys.length > 0
+                ? \`\${passkeys.length} Passkey\${passkeys.length === 1 ? "" : "s"}\`
+                : "100% Auto-Provisioned"}
+          </Badge>
+          {showOptionalTurnstileLink && (
+            <Button
+              size="xs"
+              variant="outline"
+              nativeButton={false}
+              render={
+                <a
+                  href="https://dash.cloudflare.com/?to=/:account/turnstile"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                />
+              }
+            >
+              Turnstile Keys
+              <ExternalLinkIcon data-icon="inline-end" />
+            </Button>
+          )}
+        </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <form
@@ -1823,7 +1826,7 @@ export function CookieConsentDialog({
         data-position="bottom-right"
         data-blocking="false"
         data-slot="cookie-consent-dialog"
-        className="top-auto right-4 bottom-4 left-auto max-h-[85svh] w-[calc(100%-2rem)] max-w-md translate-x-0 translate-y-0 gap-4 overflow-y-auto p-5 shadow-2xl ring-1 ring-border sm:right-6 sm:bottom-6"
+        className="top-auto right-4 bottom-4 left-auto max-h-[85svh] w-[calc(100%-2rem)] max-w-md translate-x-0 translate-y-0 gap-4 overflow-x-hidden overflow-y-auto p-5 shadow-2xl ring-1 ring-border sm:right-6 sm:bottom-6"
       >
         <DialogHeader className="gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">

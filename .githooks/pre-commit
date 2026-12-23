@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 Eggy
+# Author: Muhammad Rendra (https://github.com/mnrendra)
 # Eggy pre-commit guard (blocks direct commits on protected branches, staged secrets, and Trojan Source characters).
 set -eu
 

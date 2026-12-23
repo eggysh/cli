@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Multi-Cloud Self-Hosted Coolify v4 Provider Catalog & Zero-Trust Cloud-Init / CLI / API Provisioning Blueprints.
  *
  * Ranked by Real-World Developer Experience + Free-First (Always Free / Free Credits) Reliability:

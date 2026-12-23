@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Eggy
+# Author: Muhammad Rendra (https://github.com/mnrendra)
 # Managed by Eggy (https://eggy.sh) — Codecov (free plan)
 codecov:
   require_ci_to_pass: true

@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -86,7 +91,7 @@ function advanceBareBranch(options: {
         '-c',
         'user.name=Upstream Dev',
         '-c',
-        'user.email=upstream@eggy.sh',
+        'user.email=upstream@eggy.example',
         '-c',
         'commit.gpgsign=false',
         'commit',
@@ -479,9 +484,9 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh',
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com',
     GIT_CONFIG_NOSYSTEM: '1'
   }
 
@@ -837,7 +842,7 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
     // Clone into `localRepo` and install `.githooks` (including local `dev` merge-lock hooks!)
     execFileSync('git', ['clone', bareRemote, localRepo], { env: gitEnv, stdio: 'ignore' })
     execFileSync('git', ['config', 'user.name', 'Rendra'], { cwd: localRepo, env: gitEnv })
-    execFileSync('git', ['config', 'user.email', 'mnrendra@eggy.sh'], { cwd: localRepo, env: gitEnv })
+    execFileSync('git', ['config', 'user.email', 'maintainer@example.com'], { cwd: localRepo, env: gitEnv })
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: localRepo, env: gitEnv })
     mkdirSync(join(localRepo, '.githooks'), { recursive: true })
     writeFileSync(
@@ -1607,9 +1612,9 @@ test('Strict SOP Enforcement: single-string headers, --dev-branch staging ban, r
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh',
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com',
     GIT_CONFIG_NOSYSTEM: '1'
   }
 
@@ -1887,7 +1892,7 @@ test('Strict SOP Enforcement: single-string headers, --dev-branch staging ban, r
 
     execFileSync('git', ['clone', bareRemote, localRepo], { env: gitEnv, stdio: 'ignore' })
     execFileSync('git', ['config', 'user.name', 'Rendra'], { cwd: localRepo, env: gitEnv })
-    execFileSync('git', ['config', 'user.email', 'mnrendra@eggy.sh'], { cwd: localRepo, env: gitEnv })
+    execFileSync('git', ['config', 'user.email', 'maintainer@example.com'], { cwd: localRepo, env: gitEnv })
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: localRepo, env: gitEnv })
     execFileSync('git', ['checkout', '-b', 'dev', '--track', 'origin/dev'], {
       cwd: localRepo,

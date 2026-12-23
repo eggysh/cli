@@ -138,4 +138,4 @@ pnpm verify
 
 ## License
 
-[MIT](./LICENSE)
+Copyright (c) 2026 Eggy. Author: [Muhammad Rendra](https://github.com/mnrendra). Licensed under the [MIT License](./LICENSE).

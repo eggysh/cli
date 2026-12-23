@@ -32,4 +32,4 @@ This repository follows Eggy's automated GitFlow branch and release workflow enf
 
 ## Maintainer
 
-[@mnrendra](https://github.com/mnrendra)
+[Muhammad Rendra](https://github.com/mnrendra)

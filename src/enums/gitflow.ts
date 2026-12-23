@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Canonical Public GitFlow, SemVer 2.0, Branch Governance, & Release Lifecycle Enums.
  *
  * Single Source of Truth (`@eggysh/core/enums`) — Rule A (`as const` Readonly Tuple +

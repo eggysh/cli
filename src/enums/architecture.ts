@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Canonical Public Project Architecture, Multi-Engine Database, Cloud Hosting, & Domain Enums.
  *
  * Single Source of Truth (`@eggysh/core/enums`) — tuple element order is strictly locked

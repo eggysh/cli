@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import {
   chmodSync,
   existsSync,
@@ -41,6 +46,7 @@ import {
   type ValidatedMarketplaceIconUpload
 } from '../eggy-preset-token.js'
 import { CliError } from '../auth.js'
+import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import type {
   AuthFeatureConfiguration,
   EmailFeatureConfiguration,
@@ -235,7 +241,8 @@ function writeScaffoldFile(
   content: string,
   options?: { preserveExisting?: boolean; mode?: number }
 ): boolean {
-  return writeProjectFile(rootDir, relPath, content, options)
+  const stamped = stampEggyGeneratedFileHeader(relPath, content)
+  return writeProjectFile(rootDir, relPath, stamped, options)
 }
 
 function writeScaffoldBinaryFile(

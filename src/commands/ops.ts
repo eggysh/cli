@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
@@ -11,6 +16,7 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
+import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   EGGY_REPLAYED_COMMIT_TRAILER,
   EGGY_ZERO_DIFF_RESOLVED_TRAILER,
@@ -598,8 +604,9 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       return
     }
     assertSafeRepoWriteTarget(repoRoot, abs, relPath)
+    const stamped = stampEggyGeneratedFileHeader(relPath, content)
     const tmpFile = `${abs}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
-    writeFileSync(tmpFile, content, {
+    writeFileSync(tmpFile, stamped, {
       encoding: 'utf8',
       ...(executable ? { mode: 0o755 } : {})
     })

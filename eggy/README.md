@@ -25,3 +25,5 @@ This `eggy/` directory centralizes **100% of the AI instructions, architecture s
 | `eggy/FEATURES_SETUP.md` | Quick reference for GitHub OAuth / `gh auth` & zero-cost CI/QA services (`eggy`, `coderabbit`, `codecov`) |
 | `eggy/scaffolding/integrations-blueprint.ts` | Reference zero-dependency Node 24 TypeScript integrations emitted into scaffolded projects |
 | `eggy/scaffolding/playwright.config.ts` | Reference Playwright E2E configuration emitted into scaffolded projects |
+
+- [`COPYRIGHT_AND_AUTHOR.md`](./COPYRIGHT_AND_AUTHOR.md) — **Internal Eggy Copyright (`Eggy`), Author (`Muhammad Rendra`), & Zero-Exposed-Email Policy** (mandatory for every AI agent creating or editing Eggy repository files).

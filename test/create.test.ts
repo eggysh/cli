@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -296,7 +301,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       repoName: 'demo-app',
       description: 'Created by Eggy.',
       license: 'MIT',
-      copyrightHolder: 'Muhammad Nur Rendra',
+      copyrightHolder: 'Muhammad Rendra',
       year: 2026,
       includeReadme: false
     })
@@ -304,7 +309,11 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     assert.equal(existsSync(join(rootActions, 'README.md')), false)
     assert.match(
       readFileSync(join(rootActions, 'LICENSE'), 'utf8'),
-      /Copyright \(c\) 2026 Muhammad Nur Rendra/
+      /Copyright \(c\) 2026 Muhammad Rendra/
+    )
+    assert.match(
+      readFileSync(join(rootActions, 'LICENSE'), 'utf8'),
+      /Copyright \(c\) 2026 Eggy \(https:\/\/eggy\.sh\), licensed under MIT\./
     )
 
     const scaffoldedActions = writeCommonScaffoldingFiles({
@@ -318,6 +327,18 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       mode: 'actions'
     })
     assert.equal(scaffoldedActions.length, 42)
+    assert.match(
+      readFileSync(join(rootActions, '.github/workflows/ci.yml'), 'utf8'),
+      /Copyright \(c\) \d{4} Eggy \(https:\/\/eggy\.sh\)/
+    )
+    assert.match(
+      readFileSync(join(rootActions, '.githooks/pre-commit'), 'utf8'),
+      /Copyright \(c\) \d{4} Eggy \(https:\/\/eggy\.sh\)/
+    )
+    assert.match(
+      readFileSync(join(rootActions, 'eggy/GITFLOW_STRICT.md'), 'utf8'),
+      /Copyright \(c\) \d{4} Eggy \(https:\/\/eggy\.sh\)/
+    )
     assert.deepEqual(scaffoldedActions, getScaffoldingPaths('actions'))
     assert.equal(existsSync(join(rootActions, 'eggy/GITFLOW_STRICT.md')), true)
     assert.equal(existsSync(join(rootActions, '.github/release.yml')), true)
@@ -1510,7 +1531,7 @@ test('Audit Regression: Starter App HMAC session/2FA/CSRF/rate-limit hardening, 
   try {
     const outsidePub = join(sshTmp, 'outside.pub')
     const outsidePriv = join(sshTmp, 'outside')
-    writeFileSync(outsidePub, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.sh\n', 'utf8')
+    writeFileSync(outsidePub, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.example\n', 'utf8')
     writeFileSync(outsidePriv, 'PRIVATE\n', 'utf8')
     const sshSub = join(sshTmp, 'dot-ssh')
     mkdirSync(sshSub, { recursive: true })
@@ -1518,7 +1539,7 @@ test('Audit Regression: Starter App HMAC session/2FA/CSRF/rate-limit hardening, 
     // Orphaned .pub without companion private key -> rejected
     writeFileSync(
       join(sshSub, 'id_ed25519.pub'),
-      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.sh\n',
+      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.example\n',
       'utf8'
     )
     assert.equal(findLocalSshPublicKeyCandidate(sshSub), null)
@@ -1538,7 +1559,7 @@ test('Audit Regression: Starter App HMAC session/2FA/CSRF/rate-limit hardening, 
     // Regular keypair -> accepted
     writeFileSync(
       join(sshSub, 'id_ed25519.pub'),
-      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.sh\n',
+      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.example\n',
       'utf8'
     )
     assert.equal(

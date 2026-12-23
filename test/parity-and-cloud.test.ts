@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -466,7 +471,7 @@ test('Eggy CLI cloud & workspace parity commands authenticate via Bearer token a
             id: 'u_1',
             username: 'mnrendra',
             name: 'Muhammad Rendra',
-            email: 'rendra@eggy.sh',
+            email: 'dev@eggy.example',
             linkedProviders: [{ provider: 'github', handle: '@mnrendra' }]
           }
         })
@@ -491,7 +496,7 @@ test('Eggy CLI cloud & workspace parity commands authenticate via Bearer token a
         user: {
           id: 'u_1',
           username: 'mnrendra',
-          email: 'rendra@eggy.sh',
+          email: 'dev@eggy.example',
           name: 'Muhammad Rendra',
           githubLogin: 'mnrendra'
         },

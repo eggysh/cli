@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Eggy World-Class Zero-Dependency 3rd-Party Integrations Blueprint (Node 24+).
  * Canonical reference copy mirrored by `src/eggy-blueprint.ts` during `eggy create`.
  */
