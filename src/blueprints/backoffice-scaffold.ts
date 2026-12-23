@@ -338,10 +338,10 @@ async function main() {
                   <tr>
                     <td style="vertical-align:middle;">
                       <p style="margin:0;font-size:18px;font-weight:700;color:#171717;line-height:1.2;">\${safeIssuer}</p>
-                      <p style="margin:4px 0 0;font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#da1b61;line-height:1.2;">First-Time Owner Access &middot; Isolated Staff Auth</p>
+                      <p style="margin:4px 0 0;font-size:11px;font-weight:600;letter-spacing:0.02em;color:#da1b61;line-height:1.2;">First-Time Owner Access &middot; Isolated Staff Auth</p>
                     </td>
                     <td align="right" style="vertical-align:middle;padding-left:12px;">
-                      <span style="display:inline-block;padding:4px 10px;border-radius:9999px;background-color:#fdf2f7;border:1px solid #f5bfd4;color:#b81452;font-size:10px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;white-space:nowrap;">Action Required</span>
+                      <span style="display:inline-block;padding:4px 10px;border-radius:9999px;background-color:#fdf2f7;border:1px solid #f5bfd4;color:#b81452;font-size:11px;font-weight:700;white-space:nowrap;">Action Required</span>
                     </td>
                   </tr>
                 </table>
@@ -350,14 +350,14 @@ async function main() {
                 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 20px;background-color:#fafafa;border:1px solid #e5e5e5;border-radius:12px;">
                   <tr>
                     <td style="padding:18px 20px;">
-                      <p style="margin:0 0 12px;font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#737373;">First-Time Owner Credentials</p>
+                      <p style="margin:0 0 12px;font-size:12px;font-weight:700;color:#737373;">First-Time Owner Credentials</p>
                       <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
                         <tr><td style="padding:5px 0;font-size:12px;color:#737373;width:130px;">Login URL</td><td style="padding:5px 0;font-size:13px;font-weight:600;word-break:break-all;"><a href="\${safeLoginUrl}" style="color:#da1b61;text-decoration:none;">\${safeLoginUrl}</a></td></tr>
                         <tr><td style="padding:5px 0;font-size:12px;color:#737373;width:130px;">Owner Email</td><td style="padding:5px 0;font-size:13px;font-weight:600;color:#171717;word-break:break-all;">\${safeEmail}</td></tr>
                         <tr><td style="padding:5px 0;font-size:12px;color:#737373;width:130px;">Username</td><td style="padding:5px 0;font-size:13px;font-weight:600;color:#171717;">owner</td></tr>
                       </table>
                       <div style="margin:14px 0 0;padding:12px 14px;background-color:#fff5f8;border:1px solid #f5bfd4;border-radius:10px;">
-                        <p style="margin:0 0 4px;font-size:11px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:#b81452;">Temporary Generated Password (Single-Session Setup)</p>
+                        <p style="margin:0 0 4px;font-size:12px;font-weight:600;color:#b81452;">Temporary Generated Password (Single-Session Setup)</p>
                         <code style="display:block;margin:6px 0 0;padding:10px 12px;background-color:#ffffff;border:1px dashed #f5bfd4;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:16px;font-weight:700;letter-spacing:0.04em;color:#171717;word-break:break-all;-webkit-user-select:all;user-select:all;cursor:pointer;">\${safePassword}</code>
                         <p style="margin:8px 0 10px;font-size:11px;line-height:1.45;color:#737373;">Click password once to select all (&#8984;C / Ctrl+C), or open pre-filled login with 1-click Copy:</p>
                         <a href="\${safeSetupLoginUrl}" style="display:inline-block;padding:8px 14px;background-color:#ffffff;border:1px solid #da1b61;color:#da1b61;text-decoration:none;font-size:12px;font-weight:700;border-radius:9999px;">Copy Password &amp; Auto-Fill Login &rarr;</a>
@@ -374,7 +374,7 @@ async function main() {
                     </td>
                   </tr>
                 </table>
-                <p style="margin:0 0 12px;font-size:12px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:#404040;">Recommended 4-Step Security Setup</p>
+                <p style="margin:0 0 12px;font-size:12px;font-weight:700;color:#404040;">Recommended 4-Step Security Setup</p>
                 <table role="presentation" width="100%" cellspacing="0" cellpadding="0">\${stepsHtml}</table>
                 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:20px 0 0;border-top:1px solid #f0f0f0;padding-top:16px;">
                   <tr><td style="font-size:11px;line-height:1.6;color:#737373;">Security tip: Delete local <code style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background-color:#f5f5f5;padding:1px 5px;border-radius:4px;">.env.backoffice-owner.local</code> after completing all 4 steps.<br />&copy; \${year} \${safeIssuer} &middot; Isolated Zero-Trust Security Notification</td></tr>
@@ -415,7 +415,7 @@ async function main() {
         ],
         html: buildOwnerEmailHtml(),
         text: [
-          \`\${TOTP_ISSUER.toUpperCase()} — FIRST-TIME OWNER ACCESS (ISOLATED STAFF AUTH)\`,
+          \`\${TOTP_ISSUER} — First-Time Owner Access (Isolated Staff Auth)\`,
           '================================================================',
           '',
           \`Your isolated \${TOTP_ISSUER} superadmin account has been provisioned.\`,
@@ -962,6 +962,15 @@ export function BackofficeDefaultLoginButtons({
 }) {
   const [identifier, setIdentifier] = React.useState('')
   const [password, setPassword] = React.useState('')
+  const [oauthRedirecting, setOauthRedirecting] = React.useState(false)
+
+  React.useEffect(() => {
+    const resetRedirect = () => setOauthRedirecting(false)
+    window.addEventListener('pageshow', resetRedirect)
+    return () => window.removeEventListener('pageshow', resetRedirect)
+  }, [])
+
+  const anyAuthBusy = submitting || passkeySubmitting || oauthRedirecting
 
   return (
     <div className="grid min-w-0 grid-cols-1 gap-3">
@@ -969,22 +978,34 @@ export function BackofficeDefaultLoginButtons({
         type="button"
         variant="default"
         className="w-full"
-        disabled={submitting || passkeySubmitting}
+        disabled={anyAuthBusy}
         onClick={() => void onPasskeySignIn()}
       >
         <Fingerprint className="h-4 w-4" />
         {passkeySubmitting ? 'Waiting for Passkey...' : 'Sign in with a Passkey'}
       </Button>
 
-      <a href={googleHref} className="block w-full">
+      <a
+        href={googleHref}
+        aria-disabled={anyAuthBusy || undefined}
+        tabIndex={anyAuthBusy ? -1 : undefined}
+        className={anyAuthBusy ? 'pointer-events-none block w-full opacity-50' : 'block w-full'}
+        onClick={(e) => {
+          if (anyAuthBusy) {
+            e.preventDefault()
+            return
+          }
+          setOauthRedirecting(true)
+        }}
+      >
         <Button
           type="button"
           variant="outline"
           className="w-full"
-          disabled={submitting || passkeySubmitting}
+          disabled={anyAuthBusy}
         >
           <GoogleMonoIcon className="h-4 w-4" />
-          Continue with Google
+          {oauthRedirecting ? 'Redirecting to Google...' : 'Continue with Google'}
         </Button>
       </a>
 
@@ -2409,7 +2430,18 @@ export function BackofficeLoginShell({
   const [password, setPassword] = React.useState('')
   const [submitting, setSubmitting] = React.useState(false)
   const [passkeySubmitting, setPasskeySubmitting] = React.useState(false)
+  const [oauthRedirecting, setOauthRedirecting] = React.useState(false)
+  const [sendingPhoneOtp, setSendingPhoneOtp] = React.useState(false)
   const [mfaRequired, setMfaRequired] = React.useState(false)
+
+  React.useEffect(() => {
+    const resetRedirect = () => setOauthRedirecting(false)
+    window.addEventListener('pageshow', resetRedirect)
+    return () => window.removeEventListener('pageshow', resetRedirect)
+  }, [])
+
+  const anyAuthBusy = submitting || passkeySubmitting || oauthRedirecting
+  const anyMfaBusy = submitting || passkeySubmitting || sendingPhoneOtp
   const [mfaMode, setMfaMode] = React.useState<'totp' | 'phone_otp' | 'recovery_code'>('totp')
   const [mfaChannel, setMfaChannel] = React.useState<PhoneOtpChannel>('whatsapp')
   const [mfaCode, setMfaCode] = React.useState('')
@@ -2506,20 +2538,28 @@ export function BackofficeLoginShell({
   }
 
   async function handleSendPhoneOtp(channel: PhoneOtpChannel) {
+    if (anyMfaBusy) return
     setMfaChannel(channel)
+    setSendingPhoneOtp(true)
     setErrorMessage(null)
-    const res = await fetch('/api/auth/phone-otp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel }),
-    })
-    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; devCode?: string }
-    if (res.ok && data.ok) {
-      setStatusMessage(
-        data.devCode
-          ? \`OTP dispatched via \${channel.toUpperCase()} (dev preview: \${data.devCode}).\`
-          : \`OTP dispatched via \${channel.toUpperCase()}.\`
-      )
+    try {
+      const res = await fetch('/api/auth/phone-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel }),
+      })
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; devCode?: string }
+      const chLabel =
+        channel === 'whatsapp' ? 'WhatsApp' : channel === 'telegram' ? 'Telegram' : 'SMS'
+      if (res.ok && data.ok) {
+        setStatusMessage(
+          data.devCode
+            ? \`OTP dispatched via \${chLabel} (dev preview: \${data.devCode}).\`
+            : \`OTP dispatched via \${chLabel}.\`
+        )
+      }
+    } finally {
+      setSendingPhoneOtp(false)
     }
   }
 
@@ -2632,7 +2672,7 @@ export function BackofficeLoginShell({
                   type="button"
                   variant="default"
                   className="w-full"
-                  disabled={submitting || passkeySubmitting}
+                  disabled={anyAuthBusy}
                   onClick={() => void handlePasskeySignIn()}
                 >
                   <Fingerprint className="h-4 w-4" />
@@ -2640,15 +2680,27 @@ export function BackofficeLoginShell({
                 </Button>
 
                 {/* #2 DEFAULT SIGN-IN METHOD: Google (NON-primary outline) */}
-                <a href={googleHref} className="block w-full">
+                <a
+                  href={googleHref}
+                  aria-disabled={anyAuthBusy || undefined}
+                  tabIndex={anyAuthBusy ? -1 : undefined}
+                  className={anyAuthBusy ? 'pointer-events-none block w-full opacity-50' : 'block w-full'}
+                  onClick={(e) => {
+                    if (anyAuthBusy) {
+                      e.preventDefault()
+                      return
+                    }
+                    setOauthRedirecting(true)
+                  }}
+                >
                   <Button
                     type="button"
                     variant="outline"
                     className="w-full"
-                    disabled={submitting || passkeySubmitting}
+                    disabled={anyAuthBusy}
                   >
                     <GoogleBrandIcon className="h-4 w-4" />
-                    Continue with Google
+                    {oauthRedirecting ? 'Redirecting to Google...' : 'Continue with Google'}
                   </Button>
                 </a>
 
@@ -2672,6 +2724,7 @@ export function BackofficeLoginShell({
                       type="text"
                       autoComplete="username webauthn"
                       required
+                      disabled={anyAuthBusy}
                       placeholder="ops@acme.example"
                       value={identifier}
                       onChange={(e) => setIdentifier(e.target.value)}
@@ -2684,7 +2737,13 @@ export function BackofficeLoginShell({
                       </Label>
                       <Link
                         href="/forgot"
-                        className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+                        aria-disabled={anyAuthBusy || undefined}
+                        tabIndex={anyAuthBusy ? -1 : undefined}
+                        className={
+                          anyAuthBusy
+                            ? 'pointer-events-none text-xs font-medium text-primary opacity-50'
+                            : 'text-xs font-medium text-primary underline-offset-4 hover:underline'
+                        }
                       >
                         Forgot password?
                       </Link>
@@ -2694,6 +2753,7 @@ export function BackofficeLoginShell({
                       type="password"
                       autoComplete="current-password"
                       required
+                      disabled={anyAuthBusy}
                       placeholder="Enter staff password"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
@@ -2703,7 +2763,7 @@ export function BackofficeLoginShell({
                   <Button
                     type="submit"
                     variant="secondary"
-                    disabled={submitting || passkeySubmitting}
+                    disabled={anyAuthBusy}
                     className="w-full"
                   >
                     {submitting ? 'Signing in...' : 'Continue to Backoffice'}
@@ -2717,7 +2777,7 @@ export function BackofficeLoginShell({
                   type="button"
                   variant="default"
                   className="w-full"
-                  disabled={passkeySubmitting || submitting}
+                  disabled={anyMfaBusy}
                   onClick={() => void handlePasskeySignIn()}
                 >
                   <Fingerprint className="h-4 w-4" />
@@ -2729,6 +2789,7 @@ export function BackofficeLoginShell({
                     type="button"
                     size="sm"
                     variant={mfaMode === 'totp' ? 'secondary' : 'outline'}
+                    disabled={anyMfaBusy}
                     onClick={() => setMfaMode('totp')}
                   >
                     <Smartphone className="h-3.5 w-3.5" />
@@ -2738,6 +2799,7 @@ export function BackofficeLoginShell({
                     type="button"
                     size="sm"
                     variant={mfaMode === 'phone_otp' ? 'secondary' : 'outline'}
+                    disabled={anyMfaBusy}
                     onClick={() => setMfaMode('phone_otp')}
                   >
                     WhatsApp / Telegram / SMS
@@ -2746,6 +2808,7 @@ export function BackofficeLoginShell({
                     type="button"
                     size="sm"
                     variant={mfaMode === 'recovery_code' ? 'secondary' : 'outline'}
+                    disabled={anyMfaBusy}
                     onClick={() => setMfaMode('recovery_code')}
                   >
                     <KeyRound className="h-3.5 w-3.5" />
@@ -2761,6 +2824,7 @@ export function BackofficeLoginShell({
                         type="button"
                         size="sm"
                         variant={mfaChannel === ch ? 'secondary' : 'outline'}
+                        disabled={anyMfaBusy}
                         onClick={() => void handleSendPhoneOtp(ch)}
                       >
                         {ch === 'whatsapp' ? 'WhatsApp' : ch === 'telegram' ? 'Telegram' : 'SMS'}
@@ -2789,6 +2853,7 @@ export function BackofficeLoginShell({
                       inputMode={mfaMode === 'recovery_code' ? 'text' : 'numeric'}
                       autoComplete="one-time-code"
                       required
+                      disabled={anyMfaBusy}
                       placeholder={mfaMode === 'recovery_code' ? 'XXXXX-XXXXX' : '123456'}
                       value={mfaCode}
                       onChange={(e) => {
@@ -2800,13 +2865,14 @@ export function BackofficeLoginShell({
                       }}
                     />
                   </div>
-                  <Button type="submit" variant="secondary" disabled={submitting} className="w-full">
+                  <Button type="submit" variant="secondary" disabled={anyMfaBusy} className="w-full">
                     {submitting ? 'Verifying...' : 'Verify & Enter'}
                   </Button>
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
+                    disabled={anyMfaBusy}
                     onClick={() => {
                       setMfaRequired(false)
                       setMfaCode('')
@@ -3176,7 +3242,7 @@ export function UsersTab({
           </div>
 
           <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
-            <Table>
+            <Table className="min-w-[820px]">
               <TableHeader>
                 <TableRow>
                   <TableHead>User</TableHead>
@@ -3196,7 +3262,7 @@ export function UsersTab({
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-medium text-foreground">{u.name}</span>
                           <Badge variant={u.role === 'user' ? 'outline' : 'default'}>
-                            {u.role.toUpperCase()}
+                            {u.role.charAt(0).toUpperCase() + u.role.slice(1)}
                           </Badge>
                         </div>
                         <span className="text-xs text-muted-foreground">@{u.username}</span>
@@ -3414,7 +3480,7 @@ export function WorkspacesTab({
       </CardHeader>
       <CardContent className="grid min-w-0 grid-cols-1 gap-4">
         <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
-          <Table>
+          <Table className="min-w-[680px]">
             <TableHeader>
               <TableRow>
                 <TableHead>Workspace</TableHead>
@@ -3431,7 +3497,7 @@ export function WorkspacesTab({
                   <TableCell className="font-medium">{ws.name}</TableCell>
                   <TableCell>{ws.ownerHandle}</TableCell>
                   <TableCell>
-                    {ws.plan.toUpperCase()} · {ws.seatLimit} seats
+                    {ws.plan.charAt(0).toUpperCase() + ws.plan.slice(1)} · {ws.seatLimit} seats
                   </TableCell>
                   <TableCell>{ws.connectedReposCount}</TableCell>
                   <TableCell>
@@ -3488,7 +3554,7 @@ export function TicketsTab({
       </CardHeader>
       <CardContent className="grid min-w-0 grid-cols-1 gap-4">
         <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
-          <Table>
+          <Table className="min-w-[640px]">
             <TableHeader>
               <TableRow>
                 <TableHead>Subject</TableHead>
@@ -3711,7 +3777,7 @@ export function AuditTab({ audits }: { audits: BackofficeAuditRow[] }) {
       </CardHeader>
       <CardContent className="grid min-w-0 grid-cols-1 gap-4">
         <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
-          <Table>
+          <Table className="min-w-[600px]">
             <TableHeader>
               <TableRow>
                 <TableHead>Timestamp</TableHead>
@@ -3774,12 +3840,13 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
   const [currentPassword, setCurrentPassword] = React.useState('')
   const [newPassword, setNewPassword] = React.useState('')
   const [recoveryCodes, setRecoveryCodes] = React.useState<string[]>([])
+  const [hasSavedRecoveryCodes, setHasSavedRecoveryCodes] = React.useState(false)
   const [notice, setNotice] = React.useState<string | null>(null)
 
   function downloadRecoveryCodesTxt() {
     if (recoveryCodes.length === 0 || typeof window === 'undefined') return
     const lines = [
-      \`\${totpIssuer.toUpperCase()} — 2FA BACKUP RECOVERY CODES\`,
+      \`\${totpIssuer} — 2FA Backup Recovery Codes\`,
       '=============================================',
       \`Account : \${viewer.user?.email ?? 'owner'}\`,
       \`Issuer  : \${totpIssuer}\`,
@@ -3799,6 +3866,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
     a.click()
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
+    setHasSavedRecoveryCodes(true)
     setNotice('Downloaded 10 single-use backup recovery codes (.txt).')
   }
 
@@ -3993,7 +4061,9 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                       setVerifiedChannels((prev) =>
                         prev.includes(ch) ? prev.filter((c) => c !== ch) : [...prev, ch]
                       )
-                      setNotice(\`Updated \${ch.toUpperCase()} Backoffice OTP channel.\`)
+                      const chLabel =
+                        ch === 'whatsapp' ? 'WhatsApp' : ch === 'telegram' ? 'Telegram' : 'SMS'
+                      setNotice(\`Updated \${chLabel} Backoffice OTP channel.\`)
                     }}
                   >
                     <ShieldCheck className="h-3.5 w-3.5" />
@@ -4002,6 +4072,9 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 )
               })}
             </div>
+            <p className="text-xs text-muted-foreground">
+              Using Meta WhatsApp Cloud API on $0 free tier (without a WABA billing card)? Send &quot;Hi&quot; once to your official WhatsApp Business number within 24 hours to open Meta&apos;s free 24-hour Customer Service Window before requesting a WhatsApp OTP.
+            </p>
           </CardContent>
         </Card>
 
@@ -4033,6 +4106,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 if (totpEnabled) {
                   setTotpEnabled(false)
                   setRecoveryCodes([])
+                  setHasSavedRecoveryCodes(false)
                   setNotice('Disabled Backoffice 2FA TOTP.')
                   return
                 }
@@ -4042,6 +4116,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 })
                 setTotpEnabled(true)
                 setRecoveryCodes(nextCodes)
+                setHasSavedRecoveryCodes(false)
                 setNotice(
                   \`Step 3 complete: Enabled \${totpIssuer} 2FA TOTP with 10 recovery codes.\`
                 )
@@ -4063,6 +4138,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                       variant="outline"
                       onClick={() => {
                         void navigator.clipboard?.writeText(recoveryCodes.join('\\n'))
+                        setHasSavedRecoveryCodes(true)
                         setNotice('Copied all 10 backup recovery codes.')
                       }}
                     >
@@ -4089,6 +4165,24 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                       {code}
                     </span>
                   ))}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
+                  <span className="text-xs text-muted-foreground">
+                    Copy or download your backup codes first to unlock confirmation.
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={!hasSavedRecoveryCodes}
+                    onClick={() => {
+                      setRecoveryCodes([])
+                      setHasSavedRecoveryCodes(false)
+                      setNotice('Confirmed backup recovery codes saved.')
+                    }}
+                  >
+                    I&apos;ve Saved My Backup Codes
+                  </Button>
                 </div>
               </div>
             ) : null}

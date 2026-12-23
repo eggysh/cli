@@ -1679,6 +1679,8 @@ test('Audit Regression: Starter App HMAC session/2FA/CSRF/rate-limit hardening, 
     const fsGlobalsCss = readFileSync(join(fsDir, 'packages/ui/src/styles/globals.css'), 'utf8')
     assert.ok(fsGlobalsCss.includes('@source "../../../../apps/*/app/**/*.{ts,tsx}";'))
     assert.ok(fsGlobalsCss.includes('@source "../../../../apps/*/components/**/*.{ts,tsx}";'))
+    assert.ok(fsGlobalsCss.includes('[data-slot="table-container"]'))
+    assert.ok(fsGlobalsCss.includes('[data-slot="card-content"]:where(.grid)'))
     assert.equal(fsGlobalsCss.includes('apps/web/**/*.{ts,tsx}'), false)
     assert.equal(fsGlobalsCss.includes('apps/**/*.{ts,tsx}'), false)
     const fsNextCfg = readFileSync(join(fsDir, 'apps/web/next.config.ts'), 'utf8')

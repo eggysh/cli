@@ -87,32 +87,56 @@ export function DoubleSubmitGuard() {
       observers.delete(form)
     }
 
+    const releaseAllNavLocks = () => {
+      delete document.documentElement.dataset.eggyAuthNavLock
+      for (const el of document.querySelectorAll<HTMLElement>("[data-eggy-nav-lock]")) {
+        delete el.dataset.eggyNavLock
+      }
+    }
+
     const onClickCapture = (event: MouseEvent) => {
       if (event.defaultPrevented || event.button !== 0) return
       const target = event.target instanceof Element ? event.target : null
       if (!target) return
 
+      const disabledControl = target.closest<HTMLElement>('[aria-disabled="true"], [data-disabled]')
+      if (disabledControl) {
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
+
       const submitBtn = target.closest<HTMLButtonElement>('button[type="submit"], form button:not([type])')
       if (submitBtn) {
         const form = submitBtn.form ?? submitBtn.closest("form")
-        if (submitBtn.disabled || form?.dataset.eggySubmitLock === "true" || form?.dataset.eggySubmitting === "true") {
+        if (
+          submitBtn.disabled ||
+          document.documentElement.dataset.eggyAuthNavLock === "true" ||
+          form?.dataset.eggySubmitLock === "true" ||
+          form?.dataset.eggySubmitting === "true"
+        ) {
           event.preventDefault()
           event.stopPropagation()
           return
         }
       }
 
-      const authLink = target.closest<HTMLAnchorElement>('a[href^="/auth/"]')
+      const authLink = target.closest<HTMLAnchorElement>('a[href^="/auth/"], a[href^="/api/auth/"]')
       if (authLink && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-        if (authLink.dataset.eggyNavLock === "true") {
+        if (
+          authLink.dataset.eggyNavLock === "true" ||
+          document.documentElement.dataset.eggyAuthNavLock === "true"
+        ) {
           event.preventDefault()
           event.stopPropagation()
           return
         }
         authLink.dataset.eggyNavLock = "true"
+        document.documentElement.dataset.eggyAuthNavLock = "true"
         const id = window.setTimeout(() => {
           timers.delete(id)
           delete authLink.dataset.eggyNavLock
+          delete document.documentElement.dataset.eggyAuthNavLock
         }, 4000)
         timers.add(id)
       }
@@ -121,7 +145,11 @@ export function DoubleSubmitGuard() {
     const onSubmitCapture = (event: SubmitEvent) => {
       const form = event.target instanceof HTMLFormElement ? event.target : null
       if (!form) return
-      if (form.dataset.eggySubmitLock === "true" || form.dataset.eggySubmitting === "true") {
+      if (
+        document.documentElement.dataset.eggyAuthNavLock === "true" ||
+        form.dataset.eggySubmitLock === "true" ||
+        form.dataset.eggySubmitting === "true"
+      ) {
         event.preventDefault()
         event.stopPropagation()
         return
@@ -147,9 +175,11 @@ export function DoubleSubmitGuard() {
 
     document.addEventListener("click", onClickCapture, true)
     document.addEventListener("submit", onSubmitCapture, true)
+    window.addEventListener("pageshow", releaseAllNavLocks)
     return () => {
       document.removeEventListener("click", onClickCapture, true)
       document.removeEventListener("submit", onSubmitCapture, true)
+      window.removeEventListener("pageshow", releaseAllNavLocks)
       for (const obs of observers.values()) obs.disconnect()
       for (const id of timers) window.clearTimeout(id)
     }
@@ -768,6 +798,8 @@ export function DefaultOAuthAndPasskeyButtons({
   enableVercel = ${params.auth.vercelOAuth ? 'true' : 'false'},
   enablePasskey = ${params.auth.passkeys ? 'true' : 'false'},
   onPasskeySignIn,
+  disabled = false,
+  onActionBusyChange,
 }: {
   mode?: "login" | "signup"
   nextQuery?: string
@@ -788,13 +820,24 @@ export function DefaultOAuthAndPasskeyButtons({
   enableVercel?: boolean
   enablePasskey?: boolean
   onPasskeySignIn?: () => Promise<void>
+  disabled?: boolean
+  onActionBusyChange?: (busy: boolean) => void
 }) {
   const [ua, setUa] = React.useState<string | null>(visitorUserAgent ?? null)
+  const [busyKey, setBusyKey] = React.useState<string | null>(null)
   React.useEffect(() => {
     if (typeof navigator !== "undefined" && navigator.userAgent) {
       setUa(navigator.userAgent)
     }
-  }, [])
+    const resetBusy = () => {
+      setBusyKey(null)
+      onActionBusyChange?.(false)
+    }
+    window.addEventListener("pageshow", resetBusy)
+    return () => window.removeEventListener("pageshow", resetBusy)
+  }, [onActionBusyChange])
+
+  const anyBusy = Boolean(disabled || busyKey)
 
   const agentPlatform = detectIdentityAgentPlatform(ua)
   const verb = mode === "signup" ? "Sign up" : "Sign in"
@@ -823,17 +866,43 @@ export function DefaultOAuthAndPasskeyButtons({
           size="lg"
           variant={prov.id === "google" ? "outline" : index === 0 ? "default" : "outline"}
           className="w-full"
+          disabled={anyBusy}
           nativeButton={false}
+          onClick={(e) => {
+            if (anyBusy) {
+              e.preventDefault()
+              return
+            }
+            setBusyKey(prov.id)
+            onActionBusyChange?.(true)
+          }}
           render={<a href={\`/auth/\${prov.id}\${nextQuery}\`} />}
         >
           <SocialProviderBrandIcon provider={prov.id} data-icon="inline-start" />
-          {verb} with {prov.label}
+          {busyKey === prov.id ? \`Connecting \${prov.label}...\` : \`\${verb} with \${prov.label}\`}
         </Button>
       ))}
       {mode === "login" && enablePasskey && onPasskeySignIn && (
-        <Button type="button" size="lg" variant="secondary" className="w-full" onClick={onPasskeySignIn}>
+        <Button
+          type="button"
+          size="lg"
+          variant="secondary"
+          className="w-full"
+          disabled={anyBusy}
+          onClick={async () => {
+            if (anyBusy) return
+            setBusyKey("passkey")
+            onActionBusyChange?.(true)
+            try {
+              await onPasskeySignIn()
+            } finally {
+              setBusyKey(null)
+              onActionBusyChange?.(false)
+            }
+          }}
+        >
           <FingerprintIcon data-icon="inline-start" />
-          Sign in with a Passkey
+          {busyKey === "passkey" ? "Waiting for Passkey..." : "Sign in with a Passkey"}
         </Button>
       )}
     </div>
@@ -1390,11 +1459,18 @@ export function PasskeysAndMfaSecurityCard({
         </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
+        {(() => {
+          const anyPasskeyBusy =
+            adding ||
+            Object.values(renamingIds).some(Boolean) ||
+            Object.values(removingIds).some(Boolean)
+          return (
+            <>
         <form
-          data-eggy-submitting={adding ? "true" : undefined}
+          data-eggy-submitting={anyPasskeyBusy ? "true" : undefined}
           onSubmit={async (e) => {
             e.preventDefault()
-            if (addingLockRef.current || adding) return
+            if (addingLockRef.current || anyPasskeyBusy) return
             addingLockRef.current = true
             setAdding(true)
             try {
@@ -1413,10 +1489,10 @@ export function PasskeysAndMfaSecurityCard({
             value={newLabel}
             onChange={(e) => setNewLabel(e.target.value)}
             maxLength={64}
-            disabled={adding}
+            disabled={anyPasskeyBusy}
             className="flex-1"
           />
-          <Button type="submit" disabled={adding}>
+          <Button type="submit" disabled={anyPasskeyBusy}>
             {adding ? (
               <Loader2Icon data-icon="inline-start" className="animate-spin" />
             ) : (
@@ -1445,7 +1521,7 @@ export function PasskeysAndMfaSecurityCard({
                           e.preventDefault()
                           if (
                             renamingLockSetRef.current.has(pk.id) ||
-                            isRenaming ||
+                            anyPasskeyBusy ||
                             !editingName.trim()
                           ) {
                             return
@@ -1472,17 +1548,17 @@ export function PasskeysAndMfaSecurityCard({
                           value={editingName}
                           onChange={(e) => setEditingName(e.target.value)}
                           maxLength={64}
-                          disabled={isRenaming}
+                          disabled={anyPasskeyBusy}
                           className="h-8 max-w-xs"
                         />
-                        <Button type="submit" size="sm" disabled={isRenaming || !editingName.trim()}>
+                        <Button type="submit" size="sm" disabled={anyPasskeyBusy || !editingName.trim()}>
                           {isRenaming ? "Saving..." : "Save"}
                         </Button>
                         <Button
                           type="button"
                           variant="ghost"
                           size="sm"
-                          disabled={isRenaming}
+                          disabled={anyPasskeyBusy}
                           onClick={() => {
                             setEditingId(null)
                             setEditingName("")
@@ -1506,7 +1582,7 @@ export function PasskeysAndMfaSecurityCard({
                         type="button"
                         variant="ghost"
                         size="sm"
-                        disabled={isRemoving || isRenaming}
+                        disabled={anyPasskeyBusy}
                         onClick={() => {
                           setEditingId(pk.id)
                           setEditingName(pk.name)
@@ -1520,9 +1596,9 @@ export function PasskeysAndMfaSecurityCard({
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={isRemoving || isRenaming}
+                      disabled={anyPasskeyBusy}
                       onClick={async () => {
-                        if (removingLockSetRef.current.has(pk.id) || isRemoving || isRenaming) {
+                        if (removingLockSetRef.current.has(pk.id) || anyPasskeyBusy) {
                           return
                         }
                         removingLockSetRef.current.add(pk.id)
@@ -1548,6 +1624,9 @@ export function PasskeysAndMfaSecurityCard({
             })}
           </div>
         )}
+            </>
+          )
+        })()}
       </CardContent>
     </Card>
   )

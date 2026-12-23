@@ -420,9 +420,61 @@ function buildGlobalsCss(shadcn: ShadcnUiConfiguration): string {
         ''
       ].join('\n')
     : '@source "./**/*.{ts,tsx}";\n'
-  const pointerBlock = shadcn.pointer
-    ? `\n@layer base {\n  button:not(:disabled),\n  [role="button"]:not([aria-disabled="true"]) {\n    cursor: pointer;\n  }\n}\n`
+  const pointerRule = shadcn.pointer
+    ? `  button:not(:disabled),\n  [role="button"]:not([aria-disabled="true"]) {\n    cursor: pointer;\n  }\n`
     : ''
+  const pointerBlock = `
+@layer base {
+${pointerRule}  [data-slot="dialog-content"],
+  [data-slot="cookie-consent-dialog"] {
+    grid-template-columns: minmax(0, 1fr);
+    max-height: min(90svh, calc(100vh - 2rem));
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  [data-slot="dialog-header"],
+  [data-slot="dialog-title"],
+  [data-slot="dialog-description"] {
+    min-width: 0;
+    overflow-wrap: break-word;
+  }
+  [data-slot="table-container"] {
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+  [data-slot="card"],
+  [data-slot="card-header"],
+  [data-slot="card-title"],
+  [data-slot="card-description"],
+  [data-slot="card-content"],
+  [data-slot="card-footer"],
+  [data-slot="sidebar-inset"],
+  [data-slot="tabs"],
+  [data-slot="tabs-content"] {
+    min-width: 0;
+  }
+  [data-slot="card-content"]:where(.grid),
+  [data-slot="tabs"]:where(.grid) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  [data-slot="sheet-content"] {
+    max-width: 100vw;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  [data-slot="popover-content"] {
+    max-width: calc(100vw - 1.5rem);
+    max-height: min(85svh, calc(100vh - 2rem));
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+`
 
   return `@import "tailwindcss";
 ${sourceLine}
@@ -2526,7 +2578,7 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                   <div className="space-y-2">
                     <Button
                       className="w-full"
-                      disabled={busyAction === 'oauth:google'}
+                      disabled={busyAction !== null}
                       onClick={() => void handleSocialAuth('google')}
                     >
                       Continue with Google
@@ -2534,14 +2586,14 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                     <div className="grid grid-cols-2 gap-2">
                       <Button
                         variant="outline"
-                        disabled={busyAction === \`oauth:\${secondaryProvider}\`}
+                        disabled={busyAction !== null}
                         onClick={() => void handleSocialAuth(secondaryProvider)}
                       >
                         {secondaryProvider === 'microsoft' ? 'Microsoft' : 'Apple'}
                       </Button>
                       <Button
                         variant="outline"
-                        disabled={busyAction === 'passkey'}
+                        disabled={busyAction !== null}
                         onClick={() => void handlePasskeySignIn()}
                       >
                         <Fingerprint className="h-4 w-4" />
@@ -2553,7 +2605,7 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                         ? `<Button
                       variant="outline"
                       className="w-full"
-                      disabled={busyAction === 'oauth:github'}
+                      disabled={busyAction !== null}
                       onClick={() => void handleSocialAuth('github')}
                     >
                       Continue with GitHub
@@ -2577,7 +2629,7 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                         required
                         placeholder={mode === 'login' ? 'you@example.com or @username' : 'you@example.com'}
                         value={identifier}
-                        disabled={busyAction === 'credentials'}
+                        disabled={busyAction !== null}
                         onChange={(e) => setIdentifier(e.target.value)}
                       />
                     </div>
@@ -2588,7 +2640,16 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                       <div className="flex items-center justify-between">
                         <Label htmlFor="auth-password">Password</Label>
                         {mode === 'login' ? (
-                          <Link href="/forgot" className="text-xs text-muted-foreground hover:text-foreground">
+                          <Link
+                            href="/forgot"
+                            aria-disabled={busyAction !== null || undefined}
+                            tabIndex={busyAction !== null ? -1 : undefined}
+                            className={
+                              busyAction !== null
+                                ? 'pointer-events-none text-xs text-muted-foreground opacity-50'
+                                : 'text-xs text-muted-foreground hover:text-foreground'
+                            }
+                          >
                             Forgot password?
                           </Link>
                         ) : null}
@@ -2600,13 +2661,13 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                         minLength={8}
                         placeholder="••••••••••••"
                         value={password}
-                        disabled={busyAction === 'credentials'}
+                        disabled={busyAction !== null}
                         onChange={(e) => setPassword(e.target.value)}
                       />
                     </div>
                   ) : null}
 
-                  <Button type="submit" variant="secondary" className="w-full" disabled={busyAction === 'credentials'}>
+                  <Button type="submit" variant="secondary" className="w-full" disabled={busyAction !== null}>
                     {mode === 'login' ? (
                       <>
                         <Lock className="h-4 w-4" />
@@ -3047,6 +3108,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
   const [disablingTotp, setDisablingTotp] = React.useState(false)
   const [totpDisableCode, setTotpDisableCode] = React.useState('')
   const [recoveryCodes, setRecoveryCodes] = React.useState<string[]>([])
+  const [hasSavedRecoveryCodes, setHasSavedRecoveryCodes] = React.useState(false)
 
   // Password state
   const [currentPassword, setCurrentPassword] = React.useState('')
@@ -3532,6 +3594,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
                       if (res.ok && body.ok) {
                         setProfile((p) => ({ ...p, totpEnabled: true, recoveryCodesRemaining: 10 }))
                         setRecoveryCodes(body.recoveryCodes ?? [])
+                        setHasSavedRecoveryCodes(false)
                         setSettingUpTotp(false)
                         setTotpVerifyCode('')
                         setToast({ tone: 'success', message: '2FA enabled with 10 recovery codes.' })
@@ -3545,7 +3608,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={Boolean(busyActions['totp-enable'])}
+                    disabled={Boolean(busyActions['totp-enable'] || busyActions['totp-disable'])}
                     onClick={() => {
                       setSettingUpTotp(false)
                       setTotpVerifyCode('')
@@ -3558,12 +3621,72 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
             ) : null}
 
             {recoveryCodes.length > 0 ? (
-              <div className="mt-3 rounded-lg border border-border bg-secondary/40 p-3 text-xs">
-                <p className="font-semibold">Save your 10 single-use recovery codes:</p>
-                <div className="mt-2 grid grid-cols-2 gap-1 font-mono">
+              <div className="mt-3 space-y-2.5 rounded-lg border border-border bg-secondary/40 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-semibold">Save your 10 single-use recovery codes:</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(recoveryCodes.join('\\n'))
+                        setHasSavedRecoveryCodes(true)
+                        setToast({ tone: 'success', message: 'Copied all 10 backup recovery codes.' })
+                      }}
+                    >
+                      Copy All
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        const txt = [
+                          '2FA Backup Recovery Codes',
+                          '=========================',
+                          ...recoveryCodes.map((code, i) => \`\${String(i + 1).padStart(2, ' ')}. \${code}\`),
+                          '',
+                        ].join('\\n')
+                        const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' })
+                        const url = URL.createObjectURL(blob)
+                        const a = document.createElement('a')
+                        a.href = url
+                        a.download = '2fa-recovery-codes.txt'
+                        document.body.appendChild(a)
+                        a.click()
+                        document.body.removeChild(a)
+                        URL.revokeObjectURL(url)
+                        setHasSavedRecoveryCodes(true)
+                        setToast({ tone: 'success', message: 'Downloaded backup recovery codes (.txt).' })
+                      }}
+                    >
+                      Download .txt
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-1 font-mono">
                   {recoveryCodes.map((c) => (
                     <span key={c}>{c}</span>
                   ))}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
+                  <span className="text-muted-foreground">
+                    Copy or download your backup codes first to unlock confirmation.
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={!hasSavedRecoveryCodes}
+                    onClick={() => {
+                      setRecoveryCodes([])
+                      setHasSavedRecoveryCodes(false)
+                      setToast({ tone: 'success', message: 'Backup recovery codes hidden.' })
+                    }}
+                  >
+                    I&apos;ve Saved My Backup Codes
+                  </Button>
                 </div>
               </div>
             ) : null}
@@ -3654,7 +3777,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
             {profile.verifiedChannels.map((ch) => (
               <Badge key={ch} variant="secondary">
                 <CheckCircle2 className="${badgeEndMarginCls} h-3 w-3 text-primary" />
-                {ch.toUpperCase()} Verified
+                {ch === 'whatsapp' ? 'WhatsApp' : ch === 'telegram' ? 'Telegram' : 'SMS'} Verified
               </Badge>
             ))}
           </div>
