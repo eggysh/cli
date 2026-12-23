@@ -17,7 +17,9 @@ export function buildFullstackUiBlocksTsx(params: EggyDirectoryBlueprintParams):
  * and \`eggy/NEXTJS_BEST_PRACTICES.md\`:
  *  - Zero raw HTML controls (<Button>, <Input>, <Card>, <Badge>, <Separator> exclusively)
  *  - Semantic CSS tokens only (zero hardcoded Tailwind color palettes)
- *  - Sticky Header on every page + Universal Legal Footer + Smart HistoryBackButton
+ *  - Sticky Header on every page (zero env badge, zero breadcrumb double naming)
+ *  - Default-collapsed Right Activity Sidebar (Notifications + Chatbox even when Soon)
+ *  - Standardized SiteLegalFooter (variant="dashboard"|"standalone") + Smart HistoryBackButton
  *  - Dual-Surface Root UX (clicking full-circle BrandMark returns to Landing Page)
  *  - Default Google + Apple + Microsoft OAuth + Passkey + 6-Digit Auto-Verify MFA
  *  - Global synchronous DoubleSubmitGuard blocking 0ms pre-render double clicks
@@ -27,14 +29,37 @@ import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useTheme } from "next-themes"
 import { Badge } from "@workspace/ui/components/badge"
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from "@workspace/ui/components/breadcrumb"
 import { Button } from "@workspace/ui/components/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@workspace/ui/components/card"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@workspace/ui/components/dialog"
 import { Field, FieldLabel } from "@workspace/ui/components/field"
 import { Input } from "@workspace/ui/components/input"
+import { ScrollArea } from "@workspace/ui/components/scroll-area"
 import { Separator } from "@workspace/ui/components/separator"
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarTrigger,
+  useSidebar,
+} from "@workspace/ui/components/sidebar"
 import { Switch } from "@workspace/ui/components/switch"
-import { ArrowLeftIcon, CheckIcon, CookieIcon, CopyIcon, ExternalLinkIcon, FingerprintIcon, KeyRoundIcon, Loader2Icon, MoonIcon, PencilIcon, PlusIcon, RocketIcon, ShieldCheckIcon, SlidersHorizontalIcon, SmartphoneIcon, SunIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
+import { Textarea } from "@workspace/ui/components/textarea"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@workspace/ui/components/tooltip"
+import { cn } from "@workspace/ui/lib/utils"
+import { ArrowLeftIcon, BellIcon, BotIcon, CheckIcon, CookieIcon, CopyIcon, ExternalLinkIcon, FingerprintIcon, KeyRoundIcon, Loader2Icon, MoonIcon, PanelRightCloseIcon, PencilIcon, PlusIcon, RocketIcon, ShieldCheckIcon, SlidersHorizontalIcon, SmartphoneIcon, SunIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
 
 export function DoubleSubmitGuard() {
   React.useEffect(() => {
@@ -184,15 +209,415 @@ export function StickyPageHeader({
   )
 }
 
-export function SiteLegalFooter({ brandName = ${JSON.stringify(brandTitle)} }: { brandName?: string }) {
-  const year = new Date().getFullYear()
+export type RightActivityPanelKind = "notifications" | "ai-chat"
+
+interface RightActivitySidebarContextValue {
+  open: boolean
+  setOpen: (open: boolean) => void
+  openMobile: boolean
+  setOpenMobile: (open: boolean) => void
+  activePanel: RightActivityPanelKind
+  togglePanel: (panel: RightActivityPanelKind) => void
+  unreadCount: number
+}
+
+const RightActivitySidebarContext =
+  React.createContext<RightActivitySidebarContextValue | null>(null)
+
+export function MobileRightActivityTrigger({
+  unreadCountOverride,
+}: {
+  unreadCountOverride?: number
+} = {}) {
+  const ctx = React.useContext(RightActivitySidebarContext)
+  if (!ctx && unreadCountOverride === undefined) return null
+  const unreadCount = unreadCountOverride ?? ctx?.unreadCount ?? 0
+  const formattedUnread = unreadCount > 99 ? "99+" : String(unreadCount)
+  const label =
+    unreadCount > 0
+      ? \`Notifications & AI Chat (\${formattedUnread} unread)\`
+      : "Notifications & AI Chat"
+
   return (
-    <footer className="border-t bg-background/80 px-4 py-4 text-xs text-muted-foreground sm:px-6">
-      <div className="mx-auto flex w-full max-w-6xl flex-col items-center justify-between gap-2 sm:flex-row">
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            type="button"
+            variant="outline"
+            size="icon-sm"
+            className="relative md:hidden"
+            onClick={() => ctx?.togglePanel("notifications")}
+            aria-label={label}
+          >
+            <BotIcon className="text-primary" />
+            {unreadCount > 0 && (
+              <span
+                data-slot="mobile-notification-unread-badge"
+                className="pointer-events-none absolute -top-1.5 -right-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] leading-none font-semibold text-primary-foreground ring-2 ring-background"
+              >
+                {formattedUnread}
+              </span>
+            )}
+          </Button>
+        }
+      />
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+function RightActivityMobileSync({
+  openMobile,
+  setOpenMobile,
+}: {
+  openMobile: boolean
+  setOpenMobile: (next: boolean) => void
+}) {
+  const sidebar = useSidebar()
+  const prevOuterRef = React.useRef(openMobile)
+  const prevInnerRef = React.useRef(sidebar.openMobile)
+
+  React.useEffect(() => {
+    if (openMobile !== prevOuterRef.current) {
+      prevOuterRef.current = openMobile
+      if (sidebar.openMobile !== openMobile) sidebar.setOpenMobile(openMobile)
+    }
+  }, [openMobile, sidebar])
+
+  React.useEffect(() => {
+    if (sidebar.openMobile !== prevInnerRef.current) {
+      prevInnerRef.current = sidebar.openMobile
+      if (openMobile !== sidebar.openMobile) setOpenMobile(sidebar.openMobile)
+    }
+  }, [sidebar.openMobile, openMobile, setOpenMobile])
+
+  return null
+}
+
+function RightActivitySidebarInner({
+  brandName,
+  activePanel,
+  setActivePanel,
+  unreadCount,
+  notificationsSlot,
+  chatboxSlot,
+}: {
+  brandName: string
+  activePanel: RightActivityPanelKind
+  setActivePanel: React.Dispatch<React.SetStateAction<RightActivityPanelKind>>
+  unreadCount: number
+  notificationsSlot?: React.ReactNode
+  chatboxSlot?: React.ReactNode
+}) {
+  const { open, setOpen, isMobile, openMobile, setOpenMobile } = useSidebar()
+  const isExpanded = isMobile ? openMobile : open
+  const formattedUnread = unreadCount > 99 ? "99+" : String(unreadCount)
+
+  function handleToggle(target: RightActivityPanelKind) {
+    if (isMobile) {
+      if (openMobile && activePanel === target) setOpenMobile(false)
+      else {
+        setActivePanel(target)
+        setOpenMobile(true)
+      }
+      return
+    }
+    if (open && activePanel === target) setOpen(false)
+    else {
+      setActivePanel(target)
+      setOpen(true)
+    }
+  }
+
+  return (
+    <Sidebar side="right" variant="inset" collapsible="icon">
+      <SidebarHeader className="border-b border-sidebar-border/60 group-data-[collapsible=icon]:border-transparent">
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <div className="flex items-center justify-between gap-1">
+              <SidebarMenuButton
+                isActive={isExpanded && activePanel === "notifications"}
+                tooltip={{
+                  children: unreadCount > 0 ? \`Notifications (\${formattedUnread} unread)\` : "Notifications",
+                  side: "left",
+                }}
+                aria-label={unreadCount > 0 ? \`Notifications (\${formattedUnread} unread)\` : "Notifications"}
+                onClick={() => handleToggle("notifications")}
+                className="relative"
+              >
+                <div className="relative flex size-4 shrink-0 items-center justify-center">
+                  <BellIcon className="size-4" />
+                  {unreadCount > 0 && (
+                    <span
+                      data-slot="notification-unread-dot"
+                      className="pointer-events-none absolute -top-1 -right-1 size-2 rounded-full bg-primary ring-2 ring-sidebar"
+                    />
+                  )}
+                </div>
+                <span className="font-medium">Notifications</span>
+                {unreadCount > 0 && (
+                  <Badge variant="default" className="ml-auto group-data-[collapsible=icon]:hidden">
+                    {formattedUnread}
+                  </Badge>
+                )}
+              </SidebarMenuButton>
+
+              {isExpanded && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  onClick={() => (isMobile ? setOpenMobile(false) : setOpen(false))}
+                  aria-label="Collapse right sidebar"
+                  className="shrink-0 group-data-[collapsible=icon]:hidden"
+                >
+                  <PanelRightCloseIcon />
+                </Button>
+              )}
+            </div>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarHeader>
+
+      <SidebarContent>
+        {isExpanded && activePanel === "notifications" && (
+          <ScrollArea className="min-h-0 flex-1 p-3 group-data-[collapsible=icon]:hidden">
+            {notificationsSlot ?? (
+              <Card size="sm" className="bg-background">
+                <CardHeader>
+                  <CardTitle className="text-sm">Notifications</CardTitle>
+                  <CardDescription className="text-xs">
+                    You are all caught up. Realtime security, workflow, and activity notifications appear here.
+                  </CardDescription>
+                </CardHeader>
+              </Card>
+            )}
+          </ScrollArea>
+        )}
+
+        {isExpanded && activePanel === "ai-chat" && (
+          <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 group-data-[collapsible=icon]:hidden">
+            {chatboxSlot ?? (
+              <Card size="sm" className="bg-background">
+                <CardHeader>
+                  <div className="flex items-center justify-between gap-2">
+                    <CardTitle className="flex items-center gap-2 text-sm">
+                      <BotIcon className="size-4 text-primary" />
+                      {brandName} AI Chat
+                    </CardTitle>
+                    <Badge variant="secondary">Soon</Badge>
+                  </div>
+                  <CardDescription className="text-xs">
+                    Workspace AI Assistant chatbox is reserved here and ready to connect to your LLM provider.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-3">
+                  <Textarea
+                    rows={3}
+                    readOnly
+                    value="Ask the assistant to summarize recent activity or inspect workspace status..."
+                    aria-label="AI Chat Prompt Preview"
+                    className="text-xs"
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="self-start"
+                    onClick={() => setActivePanel("notifications")}
+                  >
+                    <ArrowLeftIcon data-icon="inline-start" />
+                    Back to Notifications
+                  </Button>
+                </CardContent>
+              </Card>
+            )}
+          </div>
+        )}
+      </SidebarContent>
+
+      <SidebarFooter className="border-t border-sidebar-border/60 group-data-[collapsible=icon]:border-transparent">
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={isExpanded && activePanel === "ai-chat"}
+              tooltip={{ children: \`\${brandName} AI Chat (Coming Soon)\`, side: "left" }}
+              aria-label={\`\${brandName} AI Chat (Coming Soon)\`}
+              onClick={() => handleToggle("ai-chat")}
+            >
+              <BotIcon className="size-4 text-primary" />
+              <span className="font-medium">AI Chat</span>
+              <Badge variant="outline" className="ml-auto group-data-[collapsible=icon]:hidden">
+                Soon
+              </Badge>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarFooter>
+    </Sidebar>
+  )
+}
+
+export function RightActivitySidebarBoundary({
+  brandName = ${JSON.stringify(brandTitle)},
+  unreadCount = 0,
+  notificationsSlot,
+  chatboxSlot,
+  children,
+}: {
+  brandName?: string
+  unreadCount?: number
+  notificationsSlot?: React.ReactNode
+  chatboxSlot?: React.ReactNode
+  children: React.ReactNode
+}) {
+  const [rightOpen, setRightOpen] = React.useState(false)
+  const [rightOpenMobile, setRightOpenMobile] = React.useState(false)
+  const [activePanel, setActivePanel] = React.useState<RightActivityPanelKind>("notifications")
+
+  const togglePanel = React.useCallback(
+    (panel: RightActivityPanelKind) => {
+      const isNarrow =
+        typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches
+      if (isNarrow) {
+        if (rightOpenMobile && activePanel === panel) setRightOpenMobile(false)
+        else {
+          setActivePanel(panel)
+          setRightOpenMobile(true)
+        }
+        return
+      }
+      if (rightOpen && activePanel === panel) setRightOpen(false)
+      else {
+        setActivePanel(panel)
+        setRightOpen(true)
+      }
+    },
+    [rightOpen, rightOpenMobile, activePanel]
+  )
+
+  const ctxValue = React.useMemo<RightActivitySidebarContextValue>(
+    () => ({
+      open: rightOpen,
+      setOpen: setRightOpen,
+      openMobile: rightOpenMobile,
+      setOpenMobile: setRightOpenMobile,
+      activePanel,
+      togglePanel,
+      unreadCount,
+    }),
+    [rightOpen, rightOpenMobile, activePanel, togglePanel, unreadCount]
+  )
+
+  return (
+    <RightActivitySidebarContext.Provider value={ctxValue}>
+      {children}
+      <SidebarProvider
+        defaultOpen={false}
+        open={rightOpen}
+        onOpenChange={setRightOpen}
+        cookieName="right_sidebar_state"
+        keyboardShortcut={false}
+        className="contents"
+        style={{ "--sidebar-width": "22rem" } as React.CSSProperties}
+      >
+        <RightActivityMobileSync openMobile={rightOpenMobile} setOpenMobile={setRightOpenMobile} />
+        <RightActivitySidebarInner
+          brandName={brandName}
+          activePanel={activePanel}
+          setActivePanel={setActivePanel}
+          unreadCount={unreadCount}
+          notificationsSlot={notificationsSlot}
+          chatboxSlot={chatboxSlot}
+        />
+      </SidebarProvider>
+    </RightActivitySidebarContext.Provider>
+  )
+}
+
+export function DashboardPageHeader({
+  title,
+  subtitle,
+  actions,
+}: {
+  title: string
+  subtitle?: string
+  actions?: React.ReactNode
+}) {
+  return (
+    <header className="sticky top-0 z-20 flex h-14 min-h-14 shrink-0 flex-nowrap items-center justify-between gap-2 overflow-x-clip border-b bg-background/95 backdrop-blur-sm transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-12 group-has-data-[collapsible=icon]/sidebar-wrapper:min-h-12 supports-backdrop-filter:bg-background/80 md:rounded-t-xl">
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden px-3 @lg/main:px-4">
+        <SidebarTrigger className="-ml-1 shrink-0" />
+        <Separator
+          orientation="vertical"
+          className="mr-1 shrink-0 data-vertical:h-4 data-vertical:self-auto @lg/main:mr-2"
+        />
+        <Breadcrumb className="min-w-0 flex-1 overflow-hidden">
+          <BreadcrumbList className="min-w-0 flex-nowrap overflow-hidden">
+            <BreadcrumbItem className="min-w-0">
+              <BreadcrumbPage className="truncate">{title}</BreadcrumbPage>
+            </BreadcrumbItem>
+            {subtitle && (
+              <>
+                <BreadcrumbSeparator className="hidden @2xl/main:block portrait:hidden" />
+                <BreadcrumbItem className="hidden min-w-0 @2xl/main:block portrait:hidden">
+                  <BreadcrumbPage className="truncate">{subtitle}</BreadcrumbPage>
+                </BreadcrumbItem>
+              </>
+            )}
+          </BreadcrumbList>
+        </Breadcrumb>
+      </div>
+
+      <div className="ml-auto flex shrink-0 flex-nowrap items-center justify-end gap-1.5 px-3 @lg/main:gap-2 @lg/main:px-4">
+        {actions}
+        <MobileRightActivityTrigger />
+      </div>
+    </header>
+  )
+}
+
+export function SiteLegalFooter({
+  brandName = ${JSON.stringify(brandTitle)},
+  variant = "standalone",
+  version,
+  extraLinks,
+  className,
+}: {
+  brandName?: string
+  variant?: "standalone" | "dashboard"
+  version?: string
+  extraLinks?: React.ReactNode
+  className?: string
+}) {
+  const year = new Date().getFullYear()
+  const isDashboard = variant === "dashboard"
+  return (
+    <footer
+      className={cn(
+        "mt-auto w-full shrink-0 border-t text-xs text-muted-foreground",
+        isDashboard ? "bg-background/60 px-4 py-3 md:rounded-b-xl" : "py-4",
+        className
+      )}
+    >
+      <div
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-x-4 gap-y-2",
+          isDashboard ? "w-full" : "mx-auto w-full max-w-6xl px-4 sm:px-6"
+        )}
+      >
         <span>
           &copy; {year} {brandName}. All rights reserved.
+          {version ? (
+            <>
+              {" "}
+              <span className="whitespace-nowrap">&mdash; {version}</span>
+            </>
+          ) : null}
         </span>
         <nav aria-label="Legal and policy links" className="flex flex-wrap items-center gap-3">
+          {extraLinks}
           <Link href="/terms" className="underline-offset-4 transition-colors hover:text-foreground hover:underline">
             Terms of Service
           </Link>
