@@ -353,12 +353,21 @@ test('eggy create supports all Web App presets, emits Preset-Token, scaffolds mu
     assert.ok(existsSync(join(scaffoldDir, 'scripts/bootstrap-backoffice-owner.mjs')))
     assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/proxy.ts')))
     assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/app/page.tsx')))
+    assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/lib/owner-onboarding-handoff.ts')))
     assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/components/backoffice-login-shell.tsx')))
     assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/components/views/users-tab.tsx')))
     assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/components/views/security-tab.tsx')))
     assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/test/backoffice.test.mjs')))
     assert.ok(existsSync(join(scaffoldDir, 'eggy/BACKOFFICE_BLUEPRINT.md')))
     assert.ok(existsSync(join(scaffoldDir, 'eggy/scaffolding/backoffice-ui-blocks.tsx')))
+
+    const boBootstrapSrc = readFileSync(
+      join(scaffoldDir, 'scripts/bootstrap-backoffice-owner.mjs'),
+      'utf8'
+    )
+    assert.match(boBootstrapSrc, /generateSecurePassword\(24\)/)
+    assert.match(boBootstrapSrc, /user-select:all/)
+    assert.match(boBootstrapSrc, /bo_setup/)
 
     const rootPkgJson = JSON.parse(readFileSync(join(scaffoldDir, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>

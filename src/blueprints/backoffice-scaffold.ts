@@ -57,6 +57,94 @@ export function buildBackofficeEnvLines(params?: {
   ]
 }
 
+export const BACKOFFICE_BOOTSTRAP_PW_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+export const BACKOFFICE_BOOTSTRAP_PW_LOWER = 'abcdefghijkmnopqrstuvwxyz'
+export const BACKOFFICE_BOOTSTRAP_PW_DIGITS = '23456789'
+
+function pickUnbiasedCharFromPool(pool: string): string {
+  const maxValid = Math.floor(65_536 / pool.length) * pool.length
+  const buf = new Uint16Array(1)
+  for (;;) {
+    globalThis.crypto.getRandomValues(buf)
+    const value = buf[0]!
+    if (value < maxValid) {
+      return pool[value % pool.length]!
+    }
+  }
+}
+
+function randomUnbiasedIndex(upperExclusive: number): number {
+  const maxValid = Math.floor(65_536 / upperExclusive) * upperExclusive
+  const buf = new Uint16Array(1)
+  for (;;) {
+    globalThis.crypto.getRandomValues(buf)
+    const value = buf[0]!
+    if (value < maxValid) {
+      return value % upperExclusive
+    }
+  }
+}
+
+/**
+ * Generates a 24-character (~140-bit entropy) unambiguous alphanumeric CSPRNG
+ * temporary password with zero word-break punctuation so desktop double-click
+ * and mobile long-press select 100% of the password without manual dragging.
+ */
+export function generateBackofficeBootstrapPassword(length = 24): string {
+  if (!Number.isInteger(length) || length < 12 || length > 128) {
+    throw new RangeError('Bootstrap password length must be an integer between 12 and 128.')
+  }
+  const all =
+    BACKOFFICE_BOOTSTRAP_PW_UPPER +
+    BACKOFFICE_BOOTSTRAP_PW_LOWER +
+    BACKOFFICE_BOOTSTRAP_PW_DIGITS
+  const chars = [
+    pickUnbiasedCharFromPool(BACKOFFICE_BOOTSTRAP_PW_UPPER),
+    pickUnbiasedCharFromPool(BACKOFFICE_BOOTSTRAP_PW_LOWER),
+    pickUnbiasedCharFromPool(BACKOFFICE_BOOTSTRAP_PW_DIGITS),
+  ]
+  while (chars.length < length) {
+    chars.push(pickUnbiasedCharFromPool(all))
+  }
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = randomUnbiasedIndex(i + 1)
+    ;[chars[i], chars[j]] = [chars[j]!, chars[i]!]
+  }
+  return chars.join('')
+}
+
+/**
+ * Builds a client-only RFC 3986 `#fragment` onboarding login URL.
+ * Fragments are never transmitted in HTTP requests, server logs, proxy logs,
+ * or `Referer` headers, and are immediately scrubbed via `history.replaceState`.
+ */
+export function buildBackofficeOwnerSetupLoginUrl(
+  backofficeOrigin: string,
+  ownerEmail: string,
+  tempPassword: string
+): string {
+  const cleanOrigin = backofficeOrigin.trim().replace(/\/+$/, '') || 'http://localhost:3005'
+  const params = new URLSearchParams()
+  params.set('bo_setup', '1')
+  params.set('email', ownerEmail.trim())
+  params.set('pw', tempPassword.trim())
+  return `${cleanOrigin}/login#${params.toString()}`
+}
+
+export function parseBackofficeOwnerSetupHash(
+  rawHash: string
+): { email: string; tempPassword: string } | null {
+  const clean = String(rawHash ?? '').trim().replace(/^#/, '')
+  if (!clean) return null
+  const params = new URLSearchParams(clean)
+  if (params.get('bo_setup') !== '1') return null
+  const email = (params.get('email') ?? '').trim()
+  const tempPassword = (params.get('pw') ?? '').trim()
+  if (email.length < 3 || email.length > 254 || !email.includes('@')) return null
+  if (tempPassword.length < 8 || tempPassword.length > 128) return null
+  return { email, tempPassword }
+}
+
 export function buildBackofficeOwnerBootstrapScriptMjs(params: {
   brandName: string
   backofficeOrigin?: string
@@ -64,7 +152,7 @@ export function buildBackofficeOwnerBootstrapScriptMjs(params: {
   const brandName = params.brandName.trim() || 'Starter App'
   const backofficeOrigin = params.backofficeOrigin?.trim() || 'http://localhost:3005'
   const totpIssuer = `${brandName} Backoffice`
-  return `import { randomBytes, scryptSync } from 'node:crypto'
+  return `import { randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -74,22 +162,45 @@ const OWNER_ENV_PATH = join(ROOT, '.env.backoffice-owner.local')
 const TOTP_ISSUER = ${JSON.stringify(totpIssuer)}
 const DEFAULT_ORIGIN = ${JSON.stringify(backofficeOrigin)}
 
-function generateSecurePassword(length = 20) {
+function pickUnbiased(pool) {
+  const maxValid = Math.floor(65536 / pool.length) * pool.length
+  for (;;) {
+    const val = randomBytes(2).readUInt16BE(0)
+    if (val < maxValid) return pool[val % pool.length]
+  }
+}
+
+function randomUnbiasedIndex(upperExclusive) {
+  const maxValid = Math.floor(65536 / upperExclusive) * upperExclusive
+  for (;;) {
+    const val = randomBytes(2).readUInt16BE(0)
+    if (val < maxValid) return val % upperExclusive
+  }
+}
+
+function generateSecurePassword(length = 24) {
   const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
   const lower = 'abcdefghijkmnopqrstuvwxyz'
   const digits = '23456789'
-  const symbols = '!@#$%^&*-_=+'
-  const all = upper + lower + digits + symbols
-  const pick = (pool) => pool[randomBytes(2).readUInt16BE(0) % pool.length]
-  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)]
+  const all = upper + lower + digits
+  const chars = [pickUnbiased(upper), pickUnbiased(lower), pickUnbiased(digits)]
   while (chars.length < length) {
-    chars.push(pick(all))
+    chars.push(pickUnbiased(all))
   }
   for (let i = chars.length - 1; i > 0; i -= 1) {
-    const j = randomBytes(2).readUInt16BE(0) % (i + 1)
+    const j = randomUnbiasedIndex(i + 1)
     ;[chars[i], chars[j]] = [chars[j], chars[i]]
   }
   return chars.join('')
+}
+
+function buildOwnerSetupFragmentUrl(backofficeUrl, ownerEmail, tempPassword) {
+  const cleanBase = String(backofficeUrl || '').trim().replace(/\\/+$/, '')
+  const params = new URLSearchParams()
+  params.set('bo_setup', '1')
+  params.set('email', ownerEmail)
+  params.set('pw', tempPassword)
+  return \`\${cleanBase}/login#\${params.toString()}\`
 }
 
 function hashPasswordScrypt(password) {
@@ -132,7 +243,7 @@ async function main() {
     configuredEmails[0] ||
     'owner@acme.example'
 
-  const tempPassword = generateSecurePassword(20)
+  const tempPassword = generateSecurePassword(24)
   const vpnSecret =
     String(process.env.BACKOFFICE_VPN_HEADER_SECRET || dotEnv.BACKOFFICE_VPN_HEADER_SECRET || '').trim() ||
     randomBytes(32).toString('hex')
@@ -187,8 +298,11 @@ async function main() {
       .replace(/'/g, '&#39;')
 
   const buildOwnerEmailHtml = () => {
-    const loginUrl = \`\${backofficeUrl}/login\`
+    const cleanBackofficeUrl = backofficeUrl.replace(/\\/+$/, '')
+    const loginUrl = \`\${cleanBackofficeUrl}/login\`
+    const setupLoginUrl = buildOwnerSetupFragmentUrl(cleanBackofficeUrl, ownerEmail, tempPassword)
     const safeLoginUrl = escapeHtml(loginUrl)
+    const safeSetupLoginUrl = escapeHtml(setupLoginUrl)
     const safeEmail = escapeHtml(ownerEmail)
     const safePassword = escapeHtml(tempPassword)
     const safeIssuer = escapeHtml(TOTP_ISSUER)
@@ -244,12 +358,14 @@ async function main() {
                       </table>
                       <div style="margin:14px 0 0;padding:12px 14px;background-color:#fff5f8;border:1px solid #f5bfd4;border-radius:10px;">
                         <p style="margin:0 0 4px;font-size:11px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:#b81452;">Temporary Generated Password (Single-Session Setup)</p>
-                        <p style="margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:16px;font-weight:700;letter-spacing:0.04em;color:#171717;word-break:break-all;">\${safePassword}</p>
+                        <code style="display:block;margin:6px 0 0;padding:10px 12px;background-color:#ffffff;border:1px dashed #f5bfd4;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:16px;font-weight:700;letter-spacing:0.04em;color:#171717;word-break:break-all;-webkit-user-select:all;user-select:all;cursor:pointer;">\${safePassword}</code>
+                        <p style="margin:8px 0 10px;font-size:11px;line-height:1.45;color:#737373;">Click password once to select all (&#8984;C / Ctrl+C), or open pre-filled login with 1-click Copy:</p>
+                        <a href="\${safeSetupLoginUrl}" style="display:inline-block;padding:8px 14px;background-color:#ffffff;border:1px solid #da1b61;color:#da1b61;text-decoration:none;font-size:12px;font-weight:700;border-radius:9999px;">Copy Password &amp; Auto-Fill Login &rarr;</a>
                       </div>
                     </td>
                   </tr>
                 </table>
-                <p style="margin:0 0 22px;"><a href="\${safeLoginUrl}" style="display:inline-block;padding:12px 24px;background-color:#da1b61;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;border-radius:9999px;">Sign in to Backoffice &rarr;</a></p>
+                <p style="margin:0 0 22px;"><a href="\${safeSetupLoginUrl}" style="display:inline-block;padding:12px 24px;background-color:#da1b61;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;border-radius:9999px;">Sign in to Backoffice &rarr;</a></p>
                 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 22px;background-color:#fffbeb;border:1px solid #fde68a;border-radius:12px;">
                   <tr>
                     <td style="padding:14px 16px;">
@@ -285,11 +401,18 @@ async function main() {
       body: JSON.stringify({
         from: resendFrom,
         to: [ownerEmail],
-        subject: \`[\${TOTP_ISSUER}] First-Time Owner Access & Recommended 4-Step Security Setup\`,
+        subject: \`[Action Required] \${TOTP_ISSUER} — First-Time Owner Access & 4-Step Security Setup\`,
         headers: {
+          Importance: 'high',
+          Priority: 'urgent',
           'X-Priority': '1 (Highest)',
-          Importance: 'High',
+          'X-MSMail-Priority': 'High',
+          'X-Entity-Ref-ID': randomUUID(),
         },
+        tags: [
+          { name: 'category', value: 'backoffice_owner_bootstrap' },
+          { name: 'importance', value: 'high' },
+        ],
         html: buildOwnerEmailHtml(),
         text: [
           \`\${TOTP_ISSUER.toUpperCase()} — FIRST-TIME OWNER ACCESS (ISOLATED STAFF AUTH)\`,
@@ -298,10 +421,12 @@ async function main() {
           \`Your isolated \${TOTP_ISSUER} superadmin account has been provisioned.\`,
           'Backoffice auth, Passkeys, and 2FA/MFA are 100% isolated from end-user Dashboard accounts.',
           '',
-          \`• Login URL (VPN Required) : \${backofficeUrl}/login\`,
+          \`• Login URL (VPN Required) : \${backofficeUrl.replace(/\\/+$/, '')}/login\`,
+          \`• 1-Click Auto-Fill Login  : \${buildOwnerSetupFragmentUrl(backofficeUrl, ownerEmail, tempPassword)}\`,
           \`• Owner Email              : \${ownerEmail}\`,
           '• Username                 : owner',
           \`• Temporary Password       : \${tempPassword}\`,
+          '  (Tip: Double-click the 24-character password to select all without dragging.)',
           '',
           'ZERO-TRUST VPN REQUIREMENT',
           'Connect Tailscale (recommended) or WireGuard before opening Backoffice (public requests return HTTP 403).',
@@ -1149,6 +1274,128 @@ export default nextConfig
     ],
     ['apps/backoffice/lib/vpn-access.ts', buildBackofficeVpnModuleTs()],
     [
+      'apps/backoffice/lib/owner-onboarding-handoff.ts',
+      `export const OWNER_SETUP_SESSION_STORAGE_KEY = 'eggy_bo_owner_setup_v1'
+export const MAX_OWNER_SETUP_TTL_MS = 30 * 60 * 1000
+
+export interface OwnerOnboardingSetupPayload {
+  email: string
+  tempPassword: string
+  fromHash: boolean
+}
+
+export function parseOwnerSetupLocationHash(
+  rawHash: string
+): { email: string; tempPassword: string } | null {
+  const clean = String(rawHash ?? '').trim().replace(/^#/, '')
+  if (!clean) return null
+  const params = new URLSearchParams(clean)
+  if (params.get('bo_setup') !== '1') return null
+  const email = (params.get('email') ?? '').trim()
+  const tempPassword = (params.get('pw') ?? '').trim()
+  if (email.length < 3 || email.length > 254 || !email.includes('@')) return null
+  if (tempPassword.length < 8 || tempPassword.length > 128) return null
+  return { email, tempPassword }
+}
+
+export function consumeOwnerSetupFromWindow(): OwnerOnboardingSetupPayload | null {
+  if (typeof window === 'undefined') return null
+  const now = Date.now()
+  const parsedFromHash = parseOwnerSetupLocationHash(window.location.hash)
+  if (parsedFromHash) {
+    try {
+      window.history.replaceState(
+        null,
+        '',
+        \`\${window.location.pathname}\${window.location.search}\`
+      )
+    } catch {
+      // Ignore restricted history state environments
+    }
+    try {
+      window.sessionStorage.setItem(
+        OWNER_SETUP_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          email: parsedFromHash.email,
+          tempPassword: parsedFromHash.tempPassword,
+          capturedAt: now,
+        })
+      )
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+    return {
+      email: parsedFromHash.email,
+      tempPassword: parsedFromHash.tempPassword,
+      fromHash: true,
+    }
+  }
+
+  try {
+    const raw = window.sessionStorage.getItem(OWNER_SETUP_SESSION_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as {
+      email?: unknown
+      tempPassword?: unknown
+      capturedAt?: unknown
+    }
+    const email = typeof parsed.email === 'string' ? parsed.email.trim() : ''
+    const tempPassword =
+      typeof parsed.tempPassword === 'string' ? parsed.tempPassword.trim() : ''
+    const capturedAt = typeof parsed.capturedAt === 'number' ? parsed.capturedAt : 0
+    if (
+      !email ||
+      !email.includes('@') ||
+      tempPassword.length < 8 ||
+      now - capturedAt > MAX_OWNER_SETUP_TTL_MS
+    ) {
+      window.sessionStorage.removeItem(OWNER_SETUP_SESSION_STORAGE_KEY)
+      return null
+    }
+    return { email, tempPassword, fromHash: false }
+  } catch {
+    return null
+  }
+}
+
+export function clearOwnerSetupHandoff(): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.sessionStorage.removeItem(OWNER_SETUP_SESSION_STORAGE_KEY)
+  } catch {
+    // Ignore storage cleanup errors
+  }
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fall through to legacy selection fallback
+    }
+  }
+  if (typeof document === 'undefined') return false
+  try {
+    const el = document.createElement('textarea')
+    el.value = text
+    el.setAttribute('readonly', '')
+    el.style.position = 'fixed'
+    el.style.opacity = '0'
+    el.style.pointerEvents = 'none'
+    document.body.appendChild(el)
+    el.select()
+    const copied = document.execCommand('copy')
+    document.body.removeChild(el)
+    return copied
+  } catch {
+    return false
+  }
+}
+`,
+    ],
+    [
       'apps/backoffice/lib/site-config.ts',
       `export type RuntimeStageLabel = 'LOCAL' | 'DEV' | 'STG' | 'HOT' | 'PROD'
 
@@ -1560,14 +1807,15 @@ function persistStaffAccount(): void {
 export function buildBackofficeTotpUri(account = staffAccount): string {
   const issuer = account.totpIssuer || BACKOFFICE_TOTP_ISSUER
   const label = \`\${encodeURIComponent(issuer)}:\${encodeURIComponent(account.email)}\`
-  const qs = new URLSearchParams({
-    secret: account.totpSecretHex.slice(0, 32).toUpperCase(),
-    issuer,
-    algorithm: 'SHA1',
-    digits: '6',
-    period: '30',
-  })
-  return \`otpauth://totp/\${label}?\${qs.toString()}\`
+  const secret = account.totpSecretHex.slice(0, 32).toUpperCase()
+  const query = [
+    \`secret=\${encodeURIComponent(secret)}\`,
+    \`issuer=\${encodeURIComponent(issuer)}\`,
+    'algorithm=SHA1',
+    'digits=6',
+    'period=30',
+  ].join('&')
+  return \`otpauth://totp/\${label}?\${query}\`
 }
 
 const activeSessions = new Set<string>()
@@ -2047,12 +2295,14 @@ export function BackofficeRightSidebarBoundary({
       'apps/backoffice/components/backoffice-vpn-required-card.tsx',
       `"use client"
 
+import * as React from 'react'
 import { ShieldCheck } from '${iconImport}'
 import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@workspace/ui/components/card'
 import { BackofficeStandaloneHeader } from '@/components/backoffice-standalone-header'
 import { SiteLegalFooter } from '@/components/site-legal-footer'
+import { consumeOwnerSetupFromWindow } from '@/lib/owner-onboarding-handoff'
 import { SITE_NAME } from '@/lib/site-config'
 
 export function BackofficeVpnRequiredCard({
@@ -2060,6 +2310,10 @@ export function BackofficeVpnRequiredCard({
 }: {
   maskedClientIp?: string | null
 }) {
+  React.useEffect(() => {
+    consumeOwnerSetupFromWindow()
+  }, [])
+
   return (
     <div className="flex min-h-svh flex-col bg-background">
       <BackofficeStandaloneHeader />
@@ -2118,7 +2372,7 @@ export function BackofficeVpnRequiredCard({
 import * as React from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { ArrowRight, Fingerprint, KeyRound, ShieldCheck, Smartphone } from '${iconImport}'
+import { ArrowRight, Check, Copy, Fingerprint, KeyRound, ShieldCheck, Smartphone } from '${iconImport}'
 import { Alert, AlertDescription, AlertTitle } from '@workspace/ui/components/alert'
 import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
@@ -2129,6 +2383,10 @@ import { Separator } from '@workspace/ui/components/separator'
 import { BackofficeStandaloneHeader } from '@/components/backoffice-standalone-header'
 import { SiteLegalFooter } from '@/components/site-legal-footer'
 import type { PhoneOtpChannel } from '@/lib/backoffice-types'
+import {
+  consumeOwnerSetupFromWindow,
+  copyTextToClipboard,
+} from '@/lib/owner-onboarding-handoff'
 import { SITE_NAME } from '@/lib/site-config'
 
 function GoogleBrandIcon(props: React.SVGProps<SVGSVGElement>) {
@@ -2157,6 +2415,37 @@ export function BackofficeLoginShell({
   const [mfaCode, setMfaCode] = React.useState('')
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null)
   const [statusMessage, setStatusMessage] = React.useState<string | null>(null)
+  const [onboardingTempPassword, setOnboardingTempPassword] = React.useState<string | null>(null)
+  const [copiedTempPassword, setCopiedTempPassword] = React.useState(false)
+
+  React.useEffect(() => {
+    const setup = consumeOwnerSetupFromWindow()
+    if (!setup) return
+    let cancelled = false
+    queueMicrotask(() => {
+      if (cancelled) return
+      setIdentifier(setup.email)
+      setPassword(setup.tempPassword)
+      setOnboardingTempPassword(setup.tempPassword)
+      if (setup.fromHash) {
+        void copyTextToClipboard(setup.tempPassword).then((ok) => {
+          if (!cancelled && ok) setCopiedTempPassword(true)
+        })
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  async function handleCopyOnboardingPassword() {
+    if (!onboardingTempPassword) return
+    const ok = await copyTextToClipboard(onboardingTempPassword)
+    if (ok) {
+      setCopiedTempPassword(true)
+      setStatusMessage('Temporary password copied to clipboard.')
+    }
+  }
 
   const googleHref =
     nextPath && nextPath !== '/'
@@ -2305,6 +2594,34 @@ export function BackofficeLoginShell({
               <Alert>
                 <AlertTitle>Verification notice</AlertTitle>
                 <AlertDescription>{statusMessage}</AlertDescription>
+              </Alert>
+            ) : null}
+
+            {onboardingTempPassword && !mfaRequired ? (
+              <Alert>
+                <KeyRound className="h-4 w-4" />
+                <AlertTitle>First-time owner credentials ready</AlertTitle>
+                <AlertDescription className="grid min-w-0 grid-cols-1 gap-2">
+                  <span>
+                    Email and temporary password were auto-filled from your onboarding link.
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="w-fit"
+                    onClick={() => void handleCopyOnboardingPassword()}
+                  >
+                    {copiedTempPassword ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    {copiedTempPassword
+                      ? 'Copied Temporary Password'
+                      : 'Copy Temporary Password'}
+                  </Button>
+                </AlertDescription>
               </Alert>
             ) : null}
 
@@ -3430,7 +3747,7 @@ export function AuditTab({ audits }: { audits: BackofficeAuditRow[] }) {
       `"use client"
 
 import * as React from 'react'
-import { CheckCircle2, Fingerprint, KeyRound, ShieldCheck, Smartphone } from '${iconImport}'
+import { CheckCircle2, Copy, Download, Fingerprint, KeyRound, ShieldCheck, Smartphone } from '${iconImport}'
 import { Alert, AlertDescription, AlertTitle } from '@workspace/ui/components/alert'
 import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
@@ -3438,6 +3755,10 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { Input } from '@workspace/ui/components/input'
 import { Label } from '@workspace/ui/components/label'
 import type { BackofficeViewer, PhoneOtpChannel } from '@/lib/backoffice-types'
+import {
+  clearOwnerSetupHandoff,
+  consumeOwnerSetupFromWindow,
+} from '@/lib/owner-onboarding-handoff'
 import { SITE_NAME } from '@/lib/site-config'
 
 export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
@@ -3452,7 +3773,51 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
   )
   const [currentPassword, setCurrentPassword] = React.useState('')
   const [newPassword, setNewPassword] = React.useState('')
+  const [recoveryCodes, setRecoveryCodes] = React.useState<string[]>([])
   const [notice, setNotice] = React.useState<string | null>(null)
+
+  function downloadRecoveryCodesTxt() {
+    if (recoveryCodes.length === 0 || typeof window === 'undefined') return
+    const lines = [
+      \`\${totpIssuer.toUpperCase()} — 2FA BACKUP RECOVERY CODES\`,
+      '=============================================',
+      \`Account : \${viewer.user?.email ?? 'owner'}\`,
+      \`Issuer  : \${totpIssuer}\`,
+      \`Created : \${new Date().toISOString()}\`,
+      '',
+      'Each code below can only be used ONCE. Store this file in an encrypted password manager or offline vault:',
+      '',
+      ...recoveryCodes.map((code, idx) => \`\${String(idx + 1).padStart(2, ' ')}. \${code}\`),
+      '',
+    ].join('\\n')
+    const blob = new Blob([lines], { type: 'text/plain;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = \`\${totpIssuer.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-2fa-recovery-codes.txt\`
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+    setNotice('Downloaded 10 single-use backup recovery codes (.txt).')
+  }
+
+  React.useEffect(() => {
+    if (!mustChangePassword) {
+      clearOwnerSetupHandoff()
+      return
+    }
+    const setup = consumeOwnerSetupFromWindow()
+    if (!setup?.tempPassword) return
+    let cancelled = false
+    queueMicrotask(() => {
+      if (cancelled) return
+      setCurrentPassword((prev) => prev || setup.tempPassword)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [mustChangePassword])
 
   const totpIssuer = viewer.user?.totpIssuer || SITE_NAME
   const onboardingSteps = [
@@ -3487,6 +3852,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
       body: JSON.stringify({ currentPassword, newPassword }),
     })
     if (res.ok) {
+      clearOwnerSetupHandoff()
       setCurrentPassword('')
       setNewPassword('')
       setMustChangePassword(false)
@@ -3664,17 +4030,68 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
               variant={totpEnabled ? 'outline' : 'secondary'}
               className="w-fit"
               onClick={() => {
-                setTotpEnabled((prev) => !prev)
+                if (totpEnabled) {
+                  setTotpEnabled(false)
+                  setRecoveryCodes([])
+                  setNotice('Disabled Backoffice 2FA TOTP.')
+                  return
+                }
+                const nextCodes = Array.from({ length: 10 }, (_, idx) => {
+                  const seed = ((idx + 1) * 7919 + Date.now()).toString(36).toUpperCase().slice(-8).padStart(8, 'A')
+                  return \`\${seed.slice(0, 4)}-\${seed.slice(4, 8)}\`
+                })
+                setTotpEnabled(true)
+                setRecoveryCodes(nextCodes)
                 setNotice(
-                  totpEnabled
-                    ? 'Disabled Backoffice 2FA TOTP.'
-                    : \`Step 3 complete: Enabled \${totpIssuer} 2FA TOTP with 10 recovery codes.\`
+                  \`Step 3 complete: Enabled \${totpIssuer} 2FA TOTP with 10 recovery codes.\`
                 )
               }}
             >
               <Smartphone className="h-4 w-4" />
               {totpEnabled ? 'Disable Backoffice 2FA' : \`Enable \${totpIssuer} 2FA\`}
             </Button>
+            {recoveryCodes.length > 0 ? (
+              <div className="grid min-w-0 grid-cols-1 gap-2 rounded-xl border border-border bg-muted/30 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">
+                    Save your 10 single-use backup codes
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(recoveryCodes.join('\\n'))
+                        setNotice('Copied all 10 backup recovery codes.')
+                      }}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      Copy All
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={downloadRecoveryCodesTxt}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download .txt
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 font-mono text-xs">
+                  {recoveryCodes.map((code) => (
+                    <span
+                      key={code}
+                      className="rounded-md border border-border bg-background px-2 py-1 text-center"
+                    >
+                      {code}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </CardContent>
         </Card>
 
@@ -4691,6 +5108,7 @@ test('Backoffice enforces Passkey-primary + Google + Email/Password default logi
     'components/site-legal-footer.tsx',
     'components/views/users-tab.tsx',
     'components/views/security-tab.tsx',
+    'lib/owner-onboarding-handoff.ts',
   ]) {
     assert.equal(existsSync(join(BO_DIR, rel)), true, \`Missing \${rel}\`)
   }
@@ -4703,6 +5121,7 @@ test('Backoffice enforces Passkey-primary + Google + Email/Password default logi
   assert.match(loginSrc, /variant="default"[\\s\\S]{0,350}Sign in with a Passkey/)
   assert.match(loginSrc, /variant="outline"[\\s\\S]{0,350}Continue with Google/)
   assert.match(loginSrc, /type="submit"[\\s\\S]{0,160}variant="secondary"[\\s\\S]{0,240}Continue to Backoffice/)
+  assert.ok(loginSrc.includes('Copy Temporary Password'))
 
   const layoutSrc = readFileSync(join(BO_DIR, 'app/layout.tsx'), 'utf8')
   const insetMatches = layoutSrc.match(/has-data-\\[variant=inset\\]:bg-sidebar/g) ?? []
