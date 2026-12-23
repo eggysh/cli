@@ -175,8 +175,8 @@ Options:
   --marketplace-category <cat> Primary GitHub Marketplace category (default: continuous-integration)
   --marketplace-secondary-category <cat|none> Secondary GitHub Marketplace category (default: security)
   --marketplace-icon <path>    Custom square SVG, PNG, or WebP icon file (<= 256 KiB) committed to assets/marketplace-icon.*
-  --action-icon <feather-icon> Official action.yml branding icon (default: shield)
-  --action-color <color>       Official action.yml badge color: purple (default), blue, green, orange, red, yellow, gray-dark, white
+  --action-icon <feather-icon> Official action.yml branding icon (default: send)
+  --action-color <color>       Official action.yml badge color: red (default), purple, blue, green, orange, yellow, gray-dark, white
   --app-permissions <preset>   GitHub App manifest permission preset: checks-and-prs (default), gitops-release, read-only-auditor
   --app-events <csv>           GitHub App subscribed webhook events (default: pull_request,issue_comment,push,release)
   --[no-]floating-action-tags  Sync Verified signed floating v1 & v1.0 annotated tags via Git Data API (default: true)
