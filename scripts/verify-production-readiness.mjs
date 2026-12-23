@@ -276,11 +276,12 @@ if (existsSync(workflowsDir)) {
 
       if (!isExcludedUi && headerExts.has(ext)) {
         const head = text.slice(0, 600);
+        const hasAuthorUrl = /(?:^|[\s<(])https:\/\/github\.com\/mnrendra(?:[\s>)]|$)/m.test(head);
         if (
           !head.includes("Copyright (c)") ||
           !head.includes("Eggy") ||
           !head.includes("Muhammad Rendra") ||
-          !head.includes("https://github.com/mnrendra")
+          !hasAuthorUrl
         ) {
           fail(`${rel}: missing required Eggy copyright and Muhammad Rendra author header (see eggy/COPYRIGHT_AND_AUTHOR.md).`);
         }
