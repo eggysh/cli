@@ -990,8 +990,25 @@ test('eggy create defaults Backoffice ON for fullstack (web+backend) and OFF for
     assert.match(boConsoleShellSrc, /<SidebarFooter[\s\S]*Account Security/)
     assert.match(boConsoleShellSrc, /<SidebarFooter[\s\S]*resolvedAvatarUrl/)
     assert.ok(existsSync(join(tempRoot, 'apps/backoffice/components/views/staff-tab.tsx')))
+    assert.ok(existsSync(join(tempRoot, 'apps/backoffice/components/views/cookies-tab.tsx')))
     assert.ok(existsSync(join(tempRoot, 'apps/backoffice/components/views/emails-tab.tsx')))
     assert.ok(existsSync(join(tempRoot, 'apps/backoffice/components/views/alerts-tab.tsx')))
+    assert.ok(existsSync(join(tempRoot, 'apps/web/app/api/cookie-consent/route.ts')))
+
+    const cookieApiSrc = readFileSync(
+      join(tempRoot, 'apps/web/app/api/cookie-consent/route.ts'),
+      'utf8'
+    )
+    assert.match(cookieApiSrc, /sec-gpc/)
+    assert.match(cookieApiSrc, /eggy-platform-telemetry\.json/)
+
+    const boCookiesSrc = readFileSync(
+      join(tempRoot, 'apps/backoffice/components/views/cookies-tab.tsx'),
+      'utf8'
+    )
+    assert.match(boCookiesSrc, /User Cookie Consents/)
+    assert.match(boCookiesSrc, /Active Session Cookies/)
+    assert.match(boCookiesSrc, /Recent Consent Receipts/)
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })
   }

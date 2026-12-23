@@ -45,12 +45,17 @@ export function buildBackofficeEnvLines(params?: {
   return [
     '# Backoffice App (Isolated Staff Auth, Zero-Trust VPN-Only Access & Passkey-Primary Login)',
     `NEXT_PUBLIC_BACKOFFICE_URL=${backofficeUrl}`,
+    'NEXT_PUBLIC_DOCS_URL=',
+    'NEXT_PUBLIC_SUPPORT_URL=',
+    'NEXT_PUBLIC_STATUS_URL=',
     'BACKOFFICE_SUPERADMIN_EMAILS=',
     'BACKOFFICE_REQUIRE_VPN=1',
     'BACKOFFICE_VPN_ALLOWED_CIDRS=100.64.0.0/10,fd7a:115c:a1e0::/48',
     'BACKOFFICE_VPN_ALLOWED_IPS=',
     'BACKOFFICE_VPN_HEADER_NAME=x-backoffice-vpn-token',
     'BACKOFFICE_VPN_HEADER_SECRET=',
+    'RESEND_RECEIVING_API_KEY=',
+    'RESEND_INBOUND_FORWARD_TO=',
     'GOOGLE_CLIENT_ID=',
     'GOOGLE_CLIENT_SECRET=',
     'WEBAUTHN_RP_ID=localhost',
@@ -903,20 +908,23 @@ Even if you have never used a VPN before, connecting to Backoffice takes less th
   - Left \`<Sidebar variant="inset">\` contains **zero redundant \`Surfaces\` / \`Ecosystem\` groups** and **does not duplicate \`Account Security\` in the main navigation**; clicking the top-left Brand Mark navigates directly to the main Landing Page; bottom \`<SidebarFooter>\` holds the full-circle staff avatar + account dropdown (\`Account Security\`, Theme Toggle, Sign out) and \`v<version>\` + lowercase stage (hidden on \`PROD\`).
   - Top sticky \`<header className="... md:rounded-t-xl">\` inside \`<SidebarInset className="min-w-0">\` contains **zero environment/stage badges** and **zero Backoffice double naming** in the breadcrumb.
   - Default-collapsed (\`defaultOpen={false}\`) **Right Activity Sidebar** renders **Notifications** at the top and **AI Chat** (\`Soon\`) at the bottom, paired with \`<MobileRightActivityTrigger />\` in the header.
-  - Standardized \`<SiteLegalFooter />\` renders across every page and error boundary (\`not-found.tsx\`, \`error.tsx\`, \`global-error.tsx\`).
+  - Standardized \`<SiteLegalFooter />\` renders across every page and error boundary (\`not-found.tsx\`, \`error.tsx\`, \`global-error.tsx\`) with \`Docs\`, \`Support\`, \`Status\`, \`Terms of Service\`, \`Privacy Policy\`, interactive \`Feedback\` modal (\`/api/feedback\`), and \`Cookie\` preferences (no \`Studio\` link).
   - Every data \`<Table>\` is wrapped in \`w-full min-w-0 max-w-full overflow-hidden rounded-xl border\` inside \`grid min-w-0 grid-cols-1\` parents so horizontal scrolling works cleanly without clipping.
-- **Left-Sidebar Operations Views + Profile Menu \`Account Security\`:**
+- **Left-Sidebar Operations Views + Profile Menu \`Account Security\` (Zero Dummy Data & Strict Non-Primary Focus Hierarchy):**
+  - Completed and passive badges (\`4 / 4 Complete\`, \`Done\`, \`3 / 3 Channels\`, \`Active (10/10 codes)\`, \`1 Registered\`, \`2FA Active\`, \`Inbound\`, \`Free\`) always use non-primary styling (\`secondary\` / \`outline\`); action buttons such as \`Verify via SMS / WhatsApp / Telegram\` use primary color (\`default\`) **only** when that channel or onboarding step is still incomplete.
+  - All views display live operational records only (zero dummy customers, tickets, or incidents) and render clear explanations whenever a list or optional field is empty.
   1. \`Overview\` — KPI cards, plan distribution, and recent audit activity.
-  2. \`Users & Subscriptions\` — Complete signed-up user directory showing verified email & E.164 phone (\`WA\`/\`TG\`/\`SMS\`), GitHub handle & connected repository count, Free vs Paid plan tier, payment status, remaining subscription days, client pagination, and slide-over User Detail \`<Sheet>\` with subscription/period/role controls.
-  3. \`Staff & Access\` — Invite isolated Backoffice staff members by role (\`Support\`, \`Admin\`, \`Superadmin\`), manage roles, resend temporary credentials, and revoke sessions.
+  2. \`Users & Subscriptions\` — Complete signed-up user directory showing profile photo, verified email & E.164 phone (\`WA\`/\`TG\`/\`SMS\`), GitHub handle & connected repository count, Free vs Paid plan tier, payment status, remaining subscription days, cookie consent status, client pagination, and slide-over User Detail \`<Sheet>\` with subscription/period/role controls.
+  3. \`Staff & Access\` — Invite isolated Backoffice staff members by role (\`Support\`, \`Admin\`, \`Superadmin\`) with 24-char CSPRNG temporary credentials, 1-click \`#bo_setup=1\` setup links, role updates, invite resends, session revocation, and removal.
   4. \`Workspaces & Billing\` — Tenant workspaces/installations table and billing/seat override controls.
-  5. \`Emails & Resend\` — Unified Resend inbound & outbound mailbox with smart Gmail detection (\`Open Thread in Gmail\` / \`Reply in Gmail\`) and automatic fallback to \`Resend Advanced Mode\` reply & compose.
-  6. \`3rd-Party Alerts\` — Live third-party watchdog health & historical provider alerts/reports cross-linked directly to categorized Backoffice tabs.
-  7. \`Support Tickets\` — Customer support inbox with priority/status filters and reply actions.
-  8. \`Status Incidents\` — Active incidents and scheduled maintenance windows.
-  9. \`Broadcasts\` — System-wide in-app and email announcements.
-  10. \`Audit Logs\` — Unified security, RBAC, billing, and auth audit explorer.
-  - \`Account Security\` (accessed via the bottom-left Staff Profile menu or \`?tab=security\`) — Staff Passkey registration, 2FA TOTP + 10 Backup Recovery Codes, 3-Channel Phone OTP (\`WhatsApp + Telegram + SMS\`), and Password management.
+  5. \`Cookies & Consent\` — Real-time CJEU *Planet49* user cookie consents (\`eggy_cookie_consent\` with \`Sec-GPC: 1\` honoring), active first-party session cookies (\`app_session\` & \`bo_session\`), and zero-PII signed-out visitor consent receipts.
+  6. \`Emails & Resend\` — Unified Resend inbound & outbound mailbox (\`RESEND_RECEIVING_API_KEY\` / \`RESEND_API_KEY\`) with smart Gmail detection (\`Open Thread in Gmail\` / \`Reply in Gmail\`) and automatic fallback to \`Resend Advanced Mode\` reply & compose.
+  7. \`3rd-Party Alerts\` — Live third-party integration watchdog & historical provider alert reports cross-linked directly to categorized Backoffice tabs.
+  8. \`Support Tickets\` — Customer support inbox with priority/status filters and reply actions.
+  9. \`Status Incidents\` — Active incidents and scheduled maintenance windows.
+  10. \`Broadcasts\` — System-wide in-app and email announcements.
+  11. \`Audit Logs\` — Unified security, RBAC, billing, and auth audit explorer.
+  - \`Account Security\` (accessed via the bottom-left Staff Profile menu or \`?tab=security\`) — Staff Passkey registration, 2FA TOTP + 10 Backup Recovery Codes (with Copy/Download save gate), 3-Channel Phone OTP (\`WhatsApp + Telegram + SMS\`), and Password management.
 `
 }
 
@@ -1475,6 +1483,90 @@ export function resolveMainLandingUrl(): string {
   }
   return ${JSON.stringify(prodOrigin)}
 }
+
+function resolveSiblingSurfaceOrigin(
+  surface: 'docs' | 'support' | 'status',
+  explicitEnv: string | undefined,
+  localPort: number,
+  stageOrHost?: RuntimeStageLabel | string
+): string {
+  const configured = String(explicitEnv ?? '').trim()
+  if (configured.startsWith('https://') || configured.startsWith('http://')) {
+    return configured.replace(/\\/+$/, '')
+  }
+  const stage =
+    stageOrHost === 'LOCAL' ||
+    stageOrHost === 'DEV' ||
+    stageOrHost === 'STG' ||
+    stageOrHost === 'HOT' ||
+    stageOrHost === 'PROD'
+      ? stageOrHost
+      : resolveRuntimeStageLabel(stageOrHost)
+  if (stage === 'LOCAL') {
+    return \`http://localhost:\${localPort}\`
+  }
+  try {
+    const main = new URL(${JSON.stringify(prodOrigin)})
+    const rootHost = main.hostname.replace(/^(?:www|app|docs|support|status|backoffice)(?:-(?:dev|stg|hot))?\\./i, '')
+    const stageSuffix =
+      stage === 'DEV' ? '-dev' : stage === 'STG' ? '-stg' : stage === 'HOT' ? '-hot' : ''
+    return \`\${main.protocol}//\${surface}\${stageSuffix}.\${rootHost}\`
+  } catch {
+    return \`http://localhost:\${localPort}\`
+  }
+}
+
+function joinSurfacePath(origin: string, pathAndHash = '/'): string {
+  const raw = String(pathAndHash ?? '').trim()
+  if (!raw || raw === '/') return origin
+  if (raw.startsWith('#')) return \`\${origin}/\${raw}\`
+  return \`\${origin}\${raw.startsWith('/') ? raw : \`/\${raw}\`}\`
+}
+
+export function resolveDocsUrl(
+  pathAndHash = '/',
+  stageOrHost?: RuntimeStageLabel | string
+): string {
+  return joinSurfacePath(
+    resolveSiblingSurfaceOrigin(
+      'docs',
+      process.env.NEXT_PUBLIC_DOCS_URL || process.env.DOCS_URL,
+      3002,
+      stageOrHost
+    ),
+    pathAndHash
+  )
+}
+
+export function resolveSupportUrl(
+  pathAndHash = '/',
+  stageOrHost?: RuntimeStageLabel | string
+): string {
+  return joinSurfacePath(
+    resolveSiblingSurfaceOrigin(
+      'support',
+      process.env.NEXT_PUBLIC_SUPPORT_URL || process.env.SUPPORT_URL,
+      3003,
+      stageOrHost
+    ),
+    pathAndHash
+  )
+}
+
+export function resolveStatusUrl(
+  pathAndHash = '/',
+  stageOrHost?: RuntimeStageLabel | string
+): string {
+  return joinSurfacePath(
+    resolveSiblingSurfaceOrigin(
+      'status',
+      process.env.NEXT_PUBLIC_STATUS_URL || process.env.STATUS_URL,
+      3004,
+      stageOrHost
+    ),
+    pathAndHash
+  )
+}
 `,
     ],
     [
@@ -1526,6 +1618,13 @@ export interface BackofficeUserRow {
   activeSessionsCount: number
   totpEnabled: boolean
   passkeysCount: number
+  cookieConsent?: {
+    confirmed: boolean
+    preferences: boolean
+    analytics: boolean
+    gpcHonored: boolean
+    updatedAt: string | null
+  } | null
   createdAt: string
 }
 
@@ -1569,10 +1668,13 @@ export interface BackofficeStaffRow {
   name: string
   username: string
   email: string
+  avatarUrl?: string | null
   role: StaffRole
   mustChangePassword: boolean
   totpEnabled: boolean
   passkeysCount: number
+  phoneVerifiedChannels?: PhoneOtpChannel[]
+  activeSessionsCount?: number
   createdAt: string
 }
 
@@ -1581,8 +1683,11 @@ export interface BackofficeEmailRow {
   direction: 'inbound' | 'outbound'
   from: string
   to: string[]
+  cc?: string[]
+  replyTo?: string[]
   subject: string
   status: string
+  messageId?: string | null
   providerLabel: string
   gmailMode: 'direct_thread' | 'compose_via_gmail' | 'resend_only'
   gmailThreadUrl: string | null
@@ -1606,12 +1711,65 @@ export interface BackofficeThirdPartyAlertRow {
   createdAt: string
 }
 
+export interface BackofficeThirdPartyWatchdogRow {
+  id: string
+  name: string
+  category: string
+  configured: boolean
+  state: 'healthy' | 'standby' | 'warning'
+  detail: string
+  consoleUrl: string
+  linkedTab: 'emails' | 'workspaces' | 'incidents' | 'tickets' | 'users' | 'audit'
+  linkedTabLabel: string
+}
+
+export interface BackofficeCookieConsentRow {
+  userId: string
+  name: string
+  email: string
+  confirmed: boolean
+  preferences: boolean
+  analytics: boolean
+  gpcHonored: boolean
+  surface: string
+  browserSummary: string | null
+  updatedAt: string | null
+}
+
+export interface BackofficeActiveSessionCookieRow {
+  id: string
+  cookieName: 'app_session' | 'bo_session'
+  realm: 'web' | 'backoffice'
+  actorName: string
+  actorEmail: string
+  browserSummary: string | null
+  ipMasked: string | null
+  createdAt: string
+  expiresAt: string
+}
+
+export interface BackofficeCookieReceiptRow {
+  id: string
+  actorType: 'user' | 'visitor'
+  actorLabel: string
+  surface: string
+  preferences: boolean
+  analytics: boolean
+  gpcHonored: boolean
+  browserSummary: string | null
+  recordedAt: string
+}
+
 export interface BackofficeSnapshot {
   users: BackofficeUserRow[]
   staff: BackofficeStaffRow[]
   workspaces: BackofficeWorkspaceRow[]
+  cookies: BackofficeCookieConsentRow[]
+  cookieSessions: BackofficeActiveSessionCookieRow[]
+  cookieReceipts: BackofficeCookieReceiptRow[]
   emails: BackofficeEmailRow[]
   alerts: BackofficeThirdPartyAlertRow[]
+  watchdogServices: BackofficeThirdPartyWatchdogRow[]
   tickets: BackofficeTicketRow[]
   incidents: BackofficeIncidentRow[]
   audits: BackofficeAuditRow[]
@@ -1619,184 +1777,20 @@ export interface BackofficeSnapshot {
 }
 
 export function createInitialBackofficeSnapshot(): BackofficeSnapshot {
-  const in24Days = new Date(Date.now() + 24 * 86_400_000).toISOString()
   return {
-    users: [
-      {
-        id: 'usr_admin_01',
-        name: 'Operations Superadmin',
-        username: 'opsadmin',
-        email: 'ops@acme.example',
-        emailVerified: true,
-        phoneNumber: '+6281200001001',
-        phoneVerifiedChannels: ['whatsapp', 'telegram', 'sms'],
-        githubLogin: 'opsadmin',
-        connectedReposCount: 12,
-        connectedRepositories: [
-          { fullName: 'acme/core-platform', visibility: 'private' },
-          { fullName: 'acme/web-storefront', visibility: 'private' },
-        ],
-        plan: 'enterprise',
-        isPaidPlan: true,
-        paymentStatus: 'active',
-        currentPeriodEnd: in24Days,
-        subscriptionRemainingDays: 24,
-        role: 'superadmin',
-        activeSessionsCount: 2,
-        totpEnabled: true,
-        passkeysCount: 1,
-        createdAt: '2026-11-01T00:00:00.000Z',
-      },
-      {
-        id: 'usr_customer_02',
-        name: 'Alex Developer',
-        username: 'alexdev',
-        email: 'alex@example.com',
-        emailVerified: true,
-        phoneNumber: '+14155550132',
-        phoneVerifiedChannels: ['whatsapp', 'sms'],
-        githubLogin: 'alexdev',
-        connectedReposCount: 4,
-        connectedRepositories: [
-          { fullName: 'alexdev/saas-starter', visibility: 'private' },
-        ],
-        plan: 'pro',
-        isPaidPlan: true,
-        paymentStatus: 'active',
-        currentPeriodEnd: in24Days,
-        subscriptionRemainingDays: 24,
-        role: 'user',
-        activeSessionsCount: 1,
-        totpEnabled: true,
-        passkeysCount: 1,
-        createdAt: '2026-12-01T00:00:00.000Z',
-      },
-      {
-        id: 'usr_customer_03',
-        name: 'Taylor Starter',
-        username: 'taylor',
-        email: 'taylor@example.org',
-        emailVerified: true,
-        phoneNumber: null,
-        phoneVerifiedChannels: [],
-        githubLogin: 'taylor-dev',
-        connectedReposCount: 1,
-        connectedRepositories: [
-          { fullName: 'taylor-dev/demo-app', visibility: 'public' },
-        ],
-        plan: 'free',
-        isPaidPlan: false,
-        paymentStatus: 'free',
-        currentPeriodEnd: null,
-        subscriptionRemainingDays: null,
-        role: 'user',
-        activeSessionsCount: 1,
-        totpEnabled: false,
-        passkeysCount: 0,
-        createdAt: '2026-12-10T00:00:00.000Z',
-      },
-    ],
-    staff: [
-      {
-        id: 'bo_owner_01',
-        name: 'Operations Superadmin',
-        username: 'owner',
-        email: 'ops@acme.example',
-        role: 'superadmin',
-        mustChangePassword: false,
-        totpEnabled: true,
-        passkeysCount: 1,
-        createdAt: '2026-11-01T00:00:00.000Z',
-      },
-    ],
-    workspaces: [
-      {
-        id: 'ws_acme_01',
-        name: 'Acme Engineering',
-        ownerHandle: '@opsadmin',
-        plan: 'enterprise',
-        seatLimit: 25,
-        connectedReposCount: 12,
-        suspended: false,
-      },
-      {
-        id: 'ws_alex_02',
-        name: 'Alex Workspace',
-        ownerHandle: '@alexdev',
-        plan: 'pro',
-        seatLimit: 5,
-        connectedReposCount: 4,
-        suspended: false,
-      },
-    ],
-    emails: [
-      {
-        id: 'em_in_01',
-        direction: 'inbound',
-        from: 'noreply-dmarc-support@google.com',
-        to: ['alerts@acme.example'],
-        subject: 'Report domain: acme.example Submitter: google.com',
-        status: 'received',
-        providerLabel: 'Google DMARC Reports',
-        gmailMode: 'direct_thread',
-        gmailThreadUrl: 'https://mail.google.com/mail/u/0/#search/subject%3A%22Report%20domain%22',
-        gmailReplyUrl: 'https://mail.google.com/mail/?view=cm&fs=1&tf=1&su=Re%3A%20DMARC',
-        resendDashboardUrl: 'https://resend.com/emails/receiving/em_in_01',
-        bodyPreview: 'Automated DMARC aggregate deliverability report received via Resend.',
-        createdAt: '2026-12-23T09:00:00.000Z',
-      },
-    ],
-    alerts: [
-      {
-        id: 'al_01',
-        providerLabel: 'Google DMARC Reports',
-        category: 'Email Deliverability',
-        severity: 'info',
-        title: 'Report domain: acme.example Submitter: google.com',
-        summary: 'Inbound report received via Resend and cross-linked to Emails & Resend.',
-        linkedTab: 'emails',
-        linkedTabLabel: 'Emails & Resend',
-        emailId: 'em_in_01',
-        gmailThreadUrl: 'https://mail.google.com/mail/u/0/#search/subject%3A%22Report%20domain%22',
-        createdAt: '2026-12-23T09:00:00.000Z',
-      },
-    ],
-    tickets: [
-      {
-        id: 'tkt_1001',
-        subject: 'Custom domain SSL verification question',
-        requesterEmail: 'alex@example.com',
-        priority: 'normal',
-        status: 'open',
-        createdAt: '2026-12-20T09:30:00.000Z',
-      },
-    ],
-    incidents: [
-      {
-        id: 'inc_2001',
-        title: 'Scheduled database maintenance window',
-        severity: 'minor',
-        status: 'resolved',
-        updatedAt: '2026-12-18T02:00:00.000Z',
-      },
-    ],
-    audits: [
-      {
-        id: 'aud_3001',
-        actorEmail: 'ops@acme.example',
-        action: 'backoffice.bootstrap',
-        target: 'apps/backoffice',
-        createdAt: '2026-12-23T00:00:00.000Z',
-      },
-    ],
-    notifications: [
-      {
-        id: 'ntf_bo_01',
-        title: 'VPN-Only Backoffice Active',
-        message: 'Passkey-first sign-in, Google SSO, Email+Password, and VPN enforcement are ready.',
-        read: false,
-      },
-    ],
+    users: [],
+    staff: [],
+    workspaces: [],
+    cookies: [],
+    cookieSessions: [],
+    cookieReceipts: [],
+    emails: [],
+    alerts: [],
+    watchdogServices: [],
+    tickets: [],
+    incidents: [],
+    audits: [],
+    notifications: [],
   }
 }
 `,
@@ -1805,6 +1799,7 @@ export function createInitialBackofficeSnapshot(): BackofficeSnapshot {
       'apps/backoffice/lib/backoffice-session-server.ts',
       `import 'server-only'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { resolveMx as dnsResolveMx } from 'node:dns/promises'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { cache } from 'react'
@@ -1823,18 +1818,29 @@ import {
 } from '@workspace/core'
 import {
   createInitialBackofficeSnapshot,
+  type BackofficeActiveSessionCookieRow,
+  type BackofficeAuditRow,
+  type BackofficeCookieConsentRow,
+  type BackofficeCookieReceiptRow,
+  type BackofficeEmailRow,
   type BackofficeSnapshot,
+  type BackofficeStaffRow,
+  type BackofficeThirdPartyAlertRow,
+  type BackofficeThirdPartyWatchdogRow,
+  type BackofficeUserRow,
   type BackofficeViewer,
   type PhoneOtpChannel,
   type StaffRole,
 } from './backoffice-types'
-import { SITE_NAME } from './site-config'
+import { resolveBackofficeOrigin, SITE_NAME } from './site-config'
 
 export const BACKOFFICE_SESSION_COOKIE = 'bo_session'
 export const BACKOFFICE_MFA_COOKIE = 'bo_mfa_pending'
 export const BACKOFFICE_TOTP_ISSUER = SITE_NAME
 const EPHEMERAL_SECRET = randomBytes(32).toString('hex')
-const STAFF_STORE_PATH = join(process.cwd(), '..', '..', '.eggy-backoffice-staff.json')
+const WORKSPACE_ROOT = join(process.cwd(), '..', '..')
+const STAFF_STORE_PATH = join(WORKSPACE_ROOT, '.eggy-backoffice-staff.json')
+const TELEMETRY_STORE_PATH = join(WORKSPACE_ROOT, '.eggy-platform-telemetry.json')
 
 export function resolveBackofficeSecret(): string {
   const configured = process.env.AUTH_SECRET?.trim() ?? ''
@@ -1861,69 +1867,129 @@ interface StaffAccountRecord {
   recoveryCodeHashes: string[]
   phoneE164: string
   verifiedPhoneChannels: PhoneOtpChannel[]
+  createdAt: string
 }
 
-function loadOrInitStaffAccount(): StaffAccountRecord {
+interface ActiveBackofficeSessionMeta {
+  sid: string
+  staffId: string
+  createdAt: string
+  expiresAt: string
+}
+
+interface SharedPlatformTelemetryFile {
+  users?: Array<{
+    id: string
+    name: string
+    username: string
+    email: string
+    avatarUrl?: string | null
+    phoneNumber?: string | null
+    phoneVerifiedChannels?: PhoneOtpChannel[]
+    totpEnabled?: boolean
+    passkeysCount?: number
+    createdAt?: string
+  }>
+  consents?: Record<
+    string,
+    {
+      userId: string
+      name: string
+      email: string
+      confirmed: boolean
+      preferences: boolean
+      analytics: boolean
+      gpcHonored: boolean
+      surface: string
+      browserSummary: string | null
+      updatedAt: string | null
+    }
+  >
+  sessions?: BackofficeActiveSessionCookieRow[]
+  receipts?: BackofficeCookieReceiptRow[]
+}
+
+function normalizeStaffRecord(
+  parsed: Partial<StaffAccountRecord>,
+  fallbackId = 'bo_owner_01'
+): StaffAccountRecord {
+  return {
+    id: parsed.id || fallbackId,
+    name: parsed.name || 'Project Owner',
+    username: parsed.username || 'owner',
+    email: (parsed.email || 'ops@acme.example').trim().toLowerCase(),
+    avatarUrl:
+      typeof parsed.avatarUrl === 'string' && parsed.avatarUrl.trim()
+        ? parsed.avatarUrl.trim()
+        : null,
+    role: parsed.role || 'superadmin',
+    passwordHash:
+      parsed.passwordHash || hashPasswordScrypt(randomBytes(18).toString('base64url')),
+    mustChangePassword: parsed.mustChangePassword !== false,
+    totpIssuer: parsed.totpIssuer || BACKOFFICE_TOTP_ISSUER,
+    passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
+    totpEnabled: Boolean(parsed.totpEnabled),
+    totpSecretHex: parsed.totpSecretHex || generateTotpSecretHex(),
+    recoveryCodeHashes: Array.isArray(parsed.recoveryCodeHashes)
+      ? parsed.recoveryCodeHashes
+      : [],
+    phoneE164: parsed.phoneE164 || '',
+    verifiedPhoneChannels: Array.isArray(parsed.verifiedPhoneChannels)
+      ? parsed.verifiedPhoneChannels
+      : [],
+    createdAt: parsed.createdAt || new Date().toISOString(),
+  }
+}
+
+function loadOrInitStaffAccounts(): StaffAccountRecord[] {
   if (existsSync(STAFF_STORE_PATH)) {
     try {
-      const parsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')) as Partial<StaffAccountRecord>
-      if (parsed.email && parsed.passwordHash) {
-        return {
-          id: parsed.id || 'bo_owner_01',
-          name: parsed.name || 'Project Owner',
-          username: parsed.username || 'owner',
-          email: parsed.email,
-          avatarUrl: typeof parsed.avatarUrl === 'string' && parsed.avatarUrl.trim() ? parsed.avatarUrl.trim() : null,
-          role: parsed.role || 'superadmin',
-          passwordHash: parsed.passwordHash,
-          mustChangePassword: parsed.mustChangePassword !== false,
-          totpIssuer: parsed.totpIssuer || BACKOFFICE_TOTP_ISSUER,
-          passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
-          totpEnabled: Boolean(parsed.totpEnabled),
-          totpSecretHex: parsed.totpSecretHex || generateTotpSecretHex(),
-          recoveryCodeHashes: Array.isArray(parsed.recoveryCodeHashes)
-            ? parsed.recoveryCodeHashes
-            : [],
-          phoneE164: parsed.phoneE164 || '',
-          verifiedPhoneChannels: Array.isArray(parsed.verifiedPhoneChannels)
-            ? parsed.verifiedPhoneChannels
-            : [],
-        }
+      const parsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')) as
+        | Partial<StaffAccountRecord>
+        | { staff?: Partial<StaffAccountRecord>[] }
+        | Partial<StaffAccountRecord>[]
+      if (Array.isArray(parsed)) {
+        const list = parsed
+          .filter((item) => Boolean(item?.email && item?.passwordHash))
+          .map((item, idx) => normalizeStaffRecord(item, \`bo_staff_\${idx + 1}\`))
+        if (list.length > 0) return list
+      } else if (parsed && typeof parsed === 'object' && 'staff' in parsed && Array.isArray(parsed.staff)) {
+        const list = parsed.staff
+          .filter((item) => Boolean(item?.email && item?.passwordHash))
+          .map((item, idx) => normalizeStaffRecord(item, \`bo_staff_\${idx + 1}\`))
+        if (list.length > 0) return list
+      } else if (parsed && typeof parsed === 'object' && 'email' in parsed && parsed.email && parsed.passwordHash) {
+        return [normalizeStaffRecord(parsed)]
       }
     } catch {
       // Fallback to isolated in-memory bootstrap account when file is unreadable
     }
   }
-  return {
-    id: 'bo_owner_01',
-    name: 'Project Owner',
-    username: 'owner',
-    email: 'ops@acme.example',
-    avatarUrl: null,
-    role: 'superadmin',
-    passwordHash: hashPasswordScrypt(randomBytes(18).toString('base64url')),
-    mustChangePassword: true,
-    totpIssuer: BACKOFFICE_TOTP_ISSUER,
-    passkeys: [],
-    totpEnabled: false,
-    totpSecretHex: generateTotpSecretHex(),
-    recoveryCodeHashes: [],
-    phoneE164: '',
-    verifiedPhoneChannels: [],
-  }
+  return [normalizeStaffRecord({})]
 }
 
-const staffAccount: StaffAccountRecord = loadOrInitStaffAccount()
+const staffAccounts: StaffAccountRecord[] = loadOrInitStaffAccounts()
 
-function persistStaffAccount(): void {
+function persistStaffAccounts(): void {
   try {
-    writeFileSync(STAFF_STORE_PATH, \`\${JSON.stringify(staffAccount, null, 2)}\\n\`, { mode: 0o600 })
+    const payload = staffAccounts.length === 1 ? staffAccounts[0] : { staff: staffAccounts }
+    writeFileSync(STAFF_STORE_PATH, \`\${JSON.stringify(payload, null, 2)}\\n\`, { mode: 0o600 })
   } catch {
     // Non-fatal in read-only serverless runtimes
   }
 }
 
-export function buildBackofficeTotpUri(account = staffAccount): string {
+function generateTempStaffPassword(length = 24): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+  const bytes = randomBytes(length)
+  let out = ''
+  for (let i = 0; i < length; i += 1) {
+    out += alphabet[bytes[i]! % alphabet.length]!
+  }
+  return out
+}
+
+export function buildBackofficeTotpUri(account = staffAccounts[0]!): string {
   const issuer = account.totpIssuer || BACKOFFICE_TOTP_ISSUER
   const label = \`\${encodeURIComponent(issuer)}:\${encodeURIComponent(account.email)}\`
   const secret = account.totpSecretHex.slice(0, 32).toUpperCase()
@@ -1937,39 +2003,674 @@ export function buildBackofficeTotpUri(account = staffAccount): string {
   return \`otpauth://totp/\${label}?\${query}\`
 }
 
-const activeSessions = new Set<string>()
+const activeSessions = new Map<string, ActiveBackofficeSessionMeta>()
 const snapshotStore: BackofficeSnapshot = createInitialBackofficeSnapshot()
 
+function appendBackofficeAudit(actorEmail: string, action: string, target: string): BackofficeAuditRow {
+  const entry: BackofficeAuditRow = {
+    id: \`aud_\${randomUUID().slice(0, 10)}\`,
+    actorEmail,
+    action,
+    target,
+    createdAt: new Date().toISOString(),
+  }
+  snapshotStore.audits.unshift(entry)
+  if (snapshotStore.audits.length > 200) snapshotStore.audits.length = 200
+  return entry
+}
+
+function readSharedPlatformTelemetry(): SharedPlatformTelemetryFile {
+  if (!existsSync(TELEMETRY_STORE_PATH)) return {}
+  try {
+    const raw = JSON.parse(readFileSync(TELEMETRY_STORE_PATH, 'utf8')) as SharedPlatformTelemetryFile
+    return raw && typeof raw === 'object' ? raw : {}
+  } catch {
+    return {}
+  }
+}
+
+function buildLiveWatchdogServices(): BackofficeThirdPartyWatchdogRow[] {
+  const env = process.env
+  const checks: Array<{
+    id: string
+    name: string
+    category: string
+    configured: boolean
+    detail: string
+    consoleUrl: string
+    linkedTab: BackofficeThirdPartyWatchdogRow['linkedTab']
+    linkedTabLabel: string
+  }> = [
+    {
+      id: 'database',
+      name: 'Primary Database',
+      category: 'Data & Storage',
+      configured: Boolean(env.DATABASE_URL?.trim()),
+      detail: env.DATABASE_URL?.trim()
+        ? 'DATABASE_URL configured for persistent storage'
+        : 'Running in local fallback mode (set DATABASE_URL for production DB)',
+      consoleUrl: 'https://supabase.com/dashboard',
+      linkedTab: 'users',
+      linkedTabLabel: 'Users & Subscriptions',
+    },
+    {
+      id: 'resend',
+      name: 'Resend Email & Inbound',
+      category: 'Email & Deliverability',
+      configured: Boolean(env.RESEND_RECEIVING_API_KEY?.trim() || env.RESEND_API_KEY?.trim()),
+      detail: env.RESEND_RECEIVING_API_KEY?.trim()
+        ? 'Full-access Resend key configured (inbound + outbound mailbox active)'
+        : env.RESEND_API_KEY?.trim()
+          ? 'Resend sending key configured (add RESEND_RECEIVING_API_KEY for full mailbox read)'
+          : 'Set RESEND_API_KEY / RESEND_RECEIVING_API_KEY to enable live mailbox & invites',
+      consoleUrl: 'https://resend.com/emails',
+      linkedTab: 'emails',
+      linkedTabLabel: 'Emails & Resend',
+    },
+    {
+      id: 'redis',
+      name: 'Upstash Redis',
+      category: 'Cache & Rate Limit',
+      configured: Boolean(env.UPSTASH_REDIS_REST_URL?.trim() && env.UPSTASH_REDIS_REST_TOKEN?.trim()),
+      detail:
+        env.UPSTASH_REDIS_REST_URL?.trim() && env.UPSTASH_REDIS_REST_TOKEN?.trim()
+          ? 'Distributed rate-limit & session cache configured'
+          : 'Using local in-memory rate limits (optional Upstash Redis not set)',
+      consoleUrl: 'https://console.upstash.com',
+      linkedTab: 'audit',
+      linkedTabLabel: 'Audit Logs',
+    },
+    {
+      id: 'google-oauth',
+      name: 'Google OAuth 2.0',
+      category: 'Identity & SSO',
+      configured: Boolean(env.GOOGLE_CLIENT_ID?.trim() && env.GOOGLE_CLIENT_SECRET?.trim()),
+      detail:
+        env.GOOGLE_CLIENT_ID?.trim() && env.GOOGLE_CLIENT_SECRET?.trim()
+          ? 'Google OAuth PKCE credentials configured'
+          : 'Configure GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET for live Google SSO',
+      consoleUrl: 'https://console.cloud.google.com/apis/credentials',
+      linkedTab: 'users',
+      linkedTabLabel: 'Users & Subscriptions',
+    },
+    {
+      id: 'billing',
+      name: 'Billing & Subscriptions',
+      category: 'Payments',
+      configured: Boolean(env.STRIPE_SECRET_KEY?.trim() || env.POLAR_ACCESS_TOKEN?.trim()),
+      detail:
+        env.STRIPE_SECRET_KEY?.trim() || env.POLAR_ACCESS_TOKEN?.trim()
+          ? 'Payment provider credentials configured'
+          : 'Standby — configure Stripe or Polar credentials when enabling paid plans',
+      consoleUrl: 'https://dashboard.stripe.com',
+      linkedTab: 'workspaces',
+      linkedTabLabel: 'Workspaces & Billing',
+    },
+    {
+      id: 'phone-otp',
+      name: '3-Channel Phone OTP (WA/TG/SMS)',
+      category: 'Messaging & MFA',
+      configured: Boolean(
+        env.WHATSAPP_ACCESS_TOKEN?.trim() ||
+          env.TELEGRAM_BOT_TOKEN?.trim() ||
+          env.TWILIO_ACCOUNT_SID?.trim()
+      ),
+      detail:
+        env.WHATSAPP_ACCESS_TOKEN?.trim() ||
+        env.TELEGRAM_BOT_TOKEN?.trim() ||
+        env.TWILIO_ACCOUNT_SID?.trim()
+          ? 'Messaging OTP gateway configured'
+          : 'Standby — configure WhatsApp Cloud, Telegram Bot, or Twilio SMS credentials',
+      consoleUrl: 'https://developers.facebook.com',
+      linkedTab: 'audit',
+      linkedTabLabel: 'Audit Logs',
+    },
+  ]
+
+  return checks.map((c) => ({
+    ...c,
+    state: c.configured ? 'healthy' : 'standby',
+  }))
+}
+
+function extractBareEmail(raw: string): string | null {
+  const m = /<([^>\s]+@[^>\s]+)>/.exec(raw) || /([^\s<>]+@[^\s<>]+)/.exec(raw)
+  return m?.[1] ? m[1].trim().toLowerCase() : null
+}
+
+async function addressUsesGmail(email: string | null): Promise<boolean> {
+  if (!email) return false
+  const domain = email.split('@')[1]?.toLowerCase() || ''
+  if (!domain) return false
+  if (domain === 'gmail.com' || domain === 'googlemail.com') return true
+  try {
+    const mx = await dnsResolveMx(domain)
+    return mx.some((r) => /google\.com$|googlemail\.com$/i.test(r.exchange))
+  } catch {
+    return false
+  }
+}
+
+async function fetchLiveResendMailboxAndAlerts(): Promise<{
+  emails: BackofficeEmailRow[]
+  alerts: BackofficeThirdPartyAlertRow[]
+}> {
+  const keys = [
+    process.env.RESEND_RECEIVING_API_KEY?.trim(),
+    process.env.RESEND_API_KEY?.trim(),
+  ].filter((k, idx, arr): k is string => Boolean(k) && arr.indexOf(k) === idx)
+  if (keys.length === 0) return { emails: [], alerts: [] }
+
+  async function callResend(path: string): Promise<{ data?: Array<Record<string, unknown>> } | null> {
+    for (const key of keys) {
+      try {
+        const res = await fetch(\`https://api.resend.com\${path}\`, {
+          headers: { Authorization: \`Bearer \${key}\`, Accept: 'application/json' },
+          redirect: 'error',
+          signal: AbortSignal.timeout(6000),
+        })
+        if (res.ok) {
+          return (await res.json()) as { data?: Array<Record<string, unknown>> }
+        }
+        if (res.status === 401 || res.status === 403) continue
+        return null
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
+
+  const [inPayload, outPayload] = await Promise.all([
+    callResend('/emails/receiving?limit=50'),
+    callResend('/emails?limit=50'),
+  ])
+
+  const forwardGmail = extractBareEmail(process.env.RESEND_INBOUND_FORWARD_TO?.trim() || '')
+  const rows: BackofficeEmailRow[] = []
+  const alerts: BackofficeThirdPartyAlertRow[] = []
+
+  const combined: Array<{ item: Record<string, unknown>; direction: 'inbound' | 'outbound' }> = [
+    ...(inPayload?.data ?? []).map((item) => ({ item, direction: 'inbound' as const })),
+    ...(outPayload?.data ?? []).map((item) => ({ item, direction: 'outbound' as const })),
+  ]
+
+  for (const { item, direction } of combined) {
+    const id = String(item.id || '')
+    if (!id) continue
+    const from = String(item.from || 'unknown@example.com')
+    const to = Array.isArray(item.to)
+      ? item.to.map((v) => String(v))
+      : typeof item.to === 'string'
+        ? [item.to]
+        : []
+    const subject = String(item.subject || '(No subject)')
+    const createdAt = String(item.created_at || new Date().toISOString())
+    const status = direction === 'inbound' ? 'received' : String(item.last_event || 'sent')
+    const fromBare = extractBareEmail(from)
+    const replyTarget = direction === 'inbound' ? fromBare : extractBareEmail(to[0] || '')
+    const isForwardedToGmail = direction === 'inbound' && Boolean(forwardGmail)
+    const targetIsGmail = await addressUsesGmail(replyTarget)
+    const gmailMode: BackofficeEmailRow['gmailMode'] = isForwardedToGmail
+      ? 'direct_thread'
+      : forwardGmail || targetIsGmail
+        ? 'compose_via_gmail'
+        : 'resend_only'
+    const gmailThreadUrl =
+      gmailMode === 'direct_thread'
+        ? \`https://mail.google.com/mail/u/0/#search/\${encodeURIComponent(\`subject:"\${subject.replace(/"/g, '')}"\`)}\`
+        : null
+    const gmailReplyUrl =
+      gmailMode !== 'resend_only'
+        ? \`https://mail.google.com/mail/?view=cm&fs=1&tf=1&to=\${encodeURIComponent(replyTarget || '')}&su=\${encodeURIComponent(subject.startsWith('Re:') ? subject : \`Re: \${subject}\`)}\`
+        : null
+    const resendDashboardUrl =
+      direction === 'inbound'
+        ? \`https://resend.com/emails/receiving/\${encodeURIComponent(id)}\`
+        : \`https://resend.com/emails/\${encodeURIComponent(id)}\`
+
+    const lowerFrom = from.toLowerCase()
+    const lowerSubj = subject.toLowerCase()
+    let providerLabel = 'Resend'
+    let isAlert = false
+    let linkedTab: BackofficeThirdPartyAlertRow['linkedTab'] = 'emails'
+    let linkedTabLabel = 'Emails & Resend'
+
+    if (lowerFrom.includes('dmarc') || lowerSubj.includes('dmarc')) {
+      providerLabel = 'Google DMARC Reports'
+      isAlert = true
+    } else if (lowerFrom.includes('github.com')) {
+      providerLabel = 'GitHub'
+      isAlert = true
+      linkedTab = 'workspaces'
+      linkedTabLabel = 'Workspaces & Billing'
+    } else if (lowerFrom.includes('google.com')) {
+      providerLabel = 'Google'
+      isAlert = true
+    } else if (lowerFrom.includes('stripe.com') || lowerFrom.includes('polar.sh')) {
+      providerLabel = 'Billing Provider'
+      isAlert = true
+      linkedTab = 'workspaces'
+      linkedTabLabel = 'Workspaces & Billing'
+    } else if (lowerSubj.includes('alert') || lowerSubj.includes('watchdog') || lowerSubj.includes('incident')) {
+      providerLabel = 'Operations Alert'
+      isAlert = true
+      linkedTab = 'incidents'
+      linkedTabLabel = 'Status Incidents'
+    }
+
+    rows.push({
+      id,
+      direction,
+      from,
+      to,
+      subject,
+      status,
+      messageId: typeof item.message_id === 'string' ? item.message_id : null,
+      providerLabel,
+      gmailMode,
+      gmailThreadUrl,
+      gmailReplyUrl,
+      resendDashboardUrl,
+      bodyPreview: \`\${direction === 'inbound' ? 'Inbound' : 'Outbound'} email via Resend (\${status}).\`,
+      createdAt,
+    })
+
+    if (isAlert) {
+      alerts.push({
+        id: \`al_\${direction}_\${id}\`,
+        providerLabel,
+        category: linkedTabLabel,
+        severity: lowerSubj.includes('fail') || lowerSubj.includes('critical') ? 'warning' : 'info',
+        title: subject,
+        summary: \`From \${from} — linked to \${linkedTabLabel}.\`,
+        linkedTab,
+        linkedTabLabel,
+        emailId: id,
+        gmailThreadUrl,
+        createdAt,
+      })
+    }
+  }
+
+  rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  alerts.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  return { emails: rows, alerts }
+}
+
+export function listStaffRoster(): BackofficeStaffRow[] {
+  const nowMs = Date.now()
+  return staffAccounts.map((s) => ({
+    id: s.id,
+    name: s.name,
+    username: s.username,
+    email: s.email,
+    avatarUrl: s.avatarUrl ?? null,
+    role: s.role,
+    mustChangePassword: s.mustChangePassword,
+    totpEnabled: s.totpEnabled,
+    passkeysCount: s.passkeys.length,
+    phoneVerifiedChannels: [...s.verifiedPhoneChannels],
+    activeSessionsCount: [...activeSessions.values()].filter(
+      (sess) => sess.staffId === s.id && Date.parse(sess.expiresAt) > nowMs
+    ).length,
+    createdAt: s.createdAt,
+  }))
+}
+
+export async function inviteStaffMember(
+  input: { name: string; email: string; role: StaffRole },
+  actorEmail: string
+): Promise<{
+  staff: BackofficeStaffRow
+  tempPassword: string
+  setupLoginUrl: string
+  emailSent: boolean
+}> {
+  const cleanEmail = input.email.trim().toLowerCase()
+  const cleanName = input.name.trim()
+  if (!cleanName || !cleanEmail.includes('@')) {
+    throw new Error('Valid staff name and email are required.')
+  }
+  if (staffAccounts.some((s) => s.email.toLowerCase() === cleanEmail)) {
+    throw new Error('A Backoffice staff account with this email already exists.')
+  }
+  const tempPassword = generateTempStaffPassword(24)
+  const record: StaffAccountRecord = {
+    id: \`bo_\${randomUUID().slice(0, 10)}\`,
+    name: cleanName,
+    username: cleanEmail.split('@')[0]?.replace(/[^a-z0-9._-]/gi, '') || 'staff',
+    email: cleanEmail,
+    avatarUrl: null,
+    role: input.role,
+    passwordHash: hashPasswordScrypt(tempPassword),
+    mustChangePassword: true,
+    totpIssuer: BACKOFFICE_TOTP_ISSUER,
+    passkeys: [],
+    totpEnabled: false,
+    totpSecretHex: generateTotpSecretHex(),
+    recoveryCodeHashes: [],
+    phoneE164: '',
+    verifiedPhoneChannels: [],
+    createdAt: new Date().toISOString(),
+  }
+  staffAccounts.push(record)
+  persistStaffAccounts()
+  appendBackofficeAudit(actorEmail, 'staff.invited', cleanEmail)
+
+  const origin = resolveBackofficeOrigin().replace(/\\/+$/, '')
+  const setupLoginUrl = \`\${origin}/login#bo_setup=1&email=\${encodeURIComponent(cleanEmail)}&pw=\${encodeURIComponent(tempPassword)}\`
+  let emailSent = false
+  const resendKey = process.env.RESEND_API_KEY?.trim()
+  if (resendKey) {
+    try {
+      const fromAddr = process.env.RESEND_FROM_EMAIL?.trim() || \`\${SITE_NAME} <onboarding@resend.dev>\`
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: \`Bearer \${resendKey}\`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: fromAddr,
+          to: [cleanEmail],
+          subject: \`[Action Required] Your \${SITE_NAME} Staff Invite (\${input.role})\`,
+          headers: { Importance: 'high', 'X-Priority': '1 (Highest)', Priority: 'urgent' },
+          text: \`You have been invited to \${SITE_NAME} as \${input.role}.\\n\\nOne-click setup link: \${setupLoginUrl}\\nTemporary password: \${tempPassword}\\n\\nReplace your temporary password and enable 2FA & Passkey after first sign-in.\`,
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(6000),
+      })
+      emailSent = res.ok
+    } catch {
+      emailSent = false
+    }
+  }
+
+  return {
+    staff: listStaffRoster().find((s) => s.id === record.id)!,
+    tempPassword,
+    setupLoginUrl,
+    emailSent,
+  }
+}
+
+export function updateStaffMemberRole(
+  staffId: string,
+  role: StaffRole,
+  actorEmail: string
+): BackofficeStaffRow {
+  const target = staffAccounts.find((s) => s.id === staffId)
+  if (!target) throw new Error('Staff account not found.')
+  target.role = role
+  persistStaffAccounts()
+  appendBackofficeAudit(actorEmail, 'staff.role_updated', \`\${target.email} -> \${role}\`)
+  return listStaffRoster().find((s) => s.id === staffId)!
+}
+
+export function revokeStaffMemberSessions(staffId: string, actorEmail: string): number {
+  let count = 0
+  for (const [sid, meta] of activeSessions.entries()) {
+    if (meta.staffId === staffId) {
+      activeSessions.delete(sid)
+      count += 1
+    }
+  }
+  appendBackofficeAudit(actorEmail, 'staff.sessions_revoked', staffId)
+  return count
+}
+
+export function removeStaffMember(staffId: string, actorEmail: string): void {
+  const idx = staffAccounts.findIndex((s) => s.id === staffId)
+  if (idx < 0) throw new Error('Staff account not found.')
+  if (staffAccounts.length <= 1) {
+    throw new Error('Cannot remove the last remaining Backoffice staff account.')
+  }
+  const [removed] = staffAccounts.splice(idx, 1)
+  revokeStaffMemberSessions(staffId, actorEmail)
+  persistStaffAccounts()
+  appendBackofficeAudit(actorEmail, 'staff.removed', removed?.email || staffId)
+}
+
+export async function sendBackofficeResendEmail(
+  input: {
+    to: string
+    cc?: string
+    replyTo?: string
+    subject: string
+    body: string
+    important?: boolean
+    inReplyToMessageId?: string | null
+  },
+  actorEmail: string
+): Promise<{ email: BackofficeEmailRow; deliveredViaResend: boolean }> {
+  const toList = input.to
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (toList.length === 0 || !input.subject.trim() || !input.body.trim()) {
+    throw new Error('Recipient, subject, and message body are required.')
+  }
+  const ccList = (input.cc || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+  let deliveredViaResend = false
+  let sentId = \`em_out_\${randomUUID().slice(0, 10)}\`
+  const resendKey = process.env.RESEND_API_KEY?.trim()
+  if (resendKey) {
+    const headers: Record<string, string> = {}
+    if (input.important) {
+      headers.Importance = 'high'
+      headers['X-Priority'] = '1 (Highest)'
+      headers.Priority = 'urgent'
+    }
+    if (input.inReplyToMessageId) {
+      headers['In-Reply-To'] = input.inReplyToMessageId
+      headers.References = input.inReplyToMessageId
+    }
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: \`Bearer \${resendKey}\`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: process.env.RESEND_FROM_EMAIL?.trim() || \`\${SITE_NAME} <onboarding@resend.dev>\`,
+        to: toList,
+        ...(ccList.length > 0 ? { cc: ccList } : {}),
+        ...(input.replyTo?.trim() ? { reply_to: input.replyTo.trim() } : {}),
+        subject: input.subject.trim(),
+        text: input.body.trim(),
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(8000),
+    })
+    if (res.ok) {
+      const parsed = (await res.json().catch(() => ({}))) as { id?: string }
+      if (parsed.id) sentId = parsed.id
+      deliveredViaResend = true
+    }
+  }
+
+  const record: BackofficeEmailRow = {
+    id: sentId,
+    direction: 'outbound',
+    from: actorEmail,
+    to: toList,
+    cc: ccList,
+    subject: input.subject.trim(),
+    status: deliveredViaResend ? 'sent' : 'queued_local',
+    providerLabel: 'Resend',
+    gmailMode: 'resend_only',
+    gmailThreadUrl: null,
+    gmailReplyUrl: null,
+    resendDashboardUrl: \`https://resend.com/emails/\${encodeURIComponent(sentId)}\`,
+    bodyPreview: input.body.trim().slice(0, 240),
+    createdAt: new Date().toISOString(),
+  }
+  snapshotStore.emails.unshift(record)
+  appendBackofficeAudit(actorEmail, 'email.sent', toList.join(', '))
+  return { email: record, deliveredViaResend }
+}
+
 export function getBackofficeSnapshot(): BackofficeSnapshot {
-  return snapshotStore
+  const telemetry = readSharedPlatformTelemetry()
+  const nowMs = Date.now()
+  const userMap = new Map<string, BackofficeUserRow>(
+    snapshotStore.users.map((u) => [u.email.toLowerCase(), u])
+  )
+  for (const tu of telemetry.users ?? []) {
+    const key = tu.email.toLowerCase()
+    const consent = telemetry.consents?.[tu.id] ?? telemetry.consents?.[key] ?? null
+    const existing = userMap.get(key)
+    userMap.set(key, {
+      id: tu.id,
+      name: tu.name,
+      username: tu.username,
+      email: tu.email,
+      avatarUrl: tu.avatarUrl ?? existing?.avatarUrl ?? null,
+      emailVerified: true,
+      phoneNumber: tu.phoneNumber ?? existing?.phoneNumber ?? null,
+      phoneVerifiedChannels: tu.phoneVerifiedChannels ?? existing?.phoneVerifiedChannels ?? [],
+      githubLogin: existing?.githubLogin ?? null,
+      connectedReposCount: existing?.connectedReposCount ?? 0,
+      connectedRepositories: existing?.connectedRepositories ?? [],
+      plan: existing?.plan ?? 'free',
+      isPaidPlan: existing?.isPaidPlan ?? false,
+      paymentStatus: existing?.paymentStatus ?? 'free',
+      currentPeriodEnd: existing?.currentPeriodEnd ?? null,
+      subscriptionRemainingDays: existing?.subscriptionRemainingDays ?? null,
+      role: existing?.role ?? 'user',
+      activeSessionsCount:
+        (telemetry.sessions ?? []).filter(
+          (s) => s.actorEmail.toLowerCase() === key && Date.parse(s.expiresAt) > nowMs
+        ).length || existing?.activeSessionsCount || 0,
+      totpEnabled: Boolean(tu.totpEnabled ?? existing?.totpEnabled),
+      passkeysCount: tu.passkeysCount ?? existing?.passkeysCount ?? 0,
+      cookieConsent: consent
+        ? {
+            confirmed: Boolean(consent.confirmed),
+            preferences: Boolean(consent.preferences),
+            analytics: Boolean(consent.analytics),
+            gpcHonored: Boolean(consent.gpcHonored),
+            updatedAt: consent.updatedAt ?? null,
+          }
+        : existing?.cookieConsent ?? null,
+      createdAt: tu.createdAt || existing?.createdAt || new Date().toISOString(),
+    })
+  }
+
+  const users = [...userMap.values()]
+  const cookies: BackofficeCookieConsentRow[] = users.map((u) => {
+    const rawConsent = telemetry.consents?.[u.id] ?? telemetry.consents?.[u.email.toLowerCase()]
+    return {
+      userId: u.id,
+      name: u.name,
+      email: u.email,
+      confirmed: Boolean(rawConsent?.confirmed ?? u.cookieConsent?.confirmed),
+      preferences: Boolean(rawConsent?.preferences ?? u.cookieConsent?.preferences),
+      analytics: Boolean(rawConsent?.analytics ?? u.cookieConsent?.analytics),
+      gpcHonored: Boolean(rawConsent?.gpcHonored ?? u.cookieConsent?.gpcHonored),
+      surface: rawConsent?.surface || 'web',
+      browserSummary: rawConsent?.browserSummary ?? null,
+      updatedAt: rawConsent?.updatedAt ?? u.cookieConsent?.updatedAt ?? null,
+    }
+  })
+
+  const boSessions: BackofficeActiveSessionCookieRow[] = [...activeSessions.values()]
+    .filter((s) => Date.parse(s.expiresAt) > nowMs)
+    .map((s) => {
+      const owner = staffAccounts.find((st) => st.id === s.staffId) ?? staffAccounts[0]!
+      return {
+        id: s.sid,
+        cookieName: 'bo_session' as const,
+        realm: 'backoffice' as const,
+        actorName: owner.name,
+        actorEmail: owner.email,
+        browserSummary: null,
+        ipMasked: null,
+        createdAt: s.createdAt,
+        expiresAt: s.expiresAt,
+      }
+    })
+
+  const webSessions = (telemetry.sessions ?? []).filter(
+    (s) => Date.parse(s.expiresAt) > nowMs
+  )
+
+  return {
+    ...snapshotStore,
+    users,
+    staff: listStaffRoster(),
+    cookies,
+    cookieSessions: [...webSessions, ...boSessions].sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    ),
+    cookieReceipts: [...(telemetry.receipts ?? [])].slice(0, 100),
+    watchdogServices: buildLiveWatchdogServices(),
+  }
 }
 
-export function getStaffAccountRecord(): StaffAccountRecord {
-  return staffAccount
+export async function getBackofficeSnapshotAsync(): Promise<BackofficeSnapshot> {
+  const base = getBackofficeSnapshot()
+  const live = await fetchLiveResendMailboxAndAlerts()
+  const mergedEmails = [
+    ...live.emails,
+    ...base.emails.filter((local) => !live.emails.some((e) => e.id === local.id)),
+  ]
+  const mergedAlerts = [
+    ...live.alerts,
+    ...base.alerts.filter((local) => !live.alerts.some((a) => a.id === local.id)),
+  ]
+  return {
+    ...base,
+    emails: mergedEmails,
+    alerts: mergedAlerts,
+  }
 }
 
-export function verifyStaffPassword(password: string): boolean {
-  return verifyPasswordScrypt(password, staffAccount.passwordHash)
+export function getStaffAccountRecord(identifier?: string): StaffAccountRecord {
+  if (identifier) {
+    const clean = identifier.trim().toLowerCase()
+    const match = staffAccounts.find(
+      (s) => s.email.toLowerCase() === clean || s.username.toLowerCase() === clean || s.id === identifier
+    )
+    if (match) return match
+  }
+  return staffAccounts[0]!
 }
 
-export function updateStaffPassword(nextPassword: string): void {
-  staffAccount.passwordHash = hashPasswordScrypt(nextPassword)
-  staffAccount.mustChangePassword = false
-  persistStaffAccount()
+export function verifyStaffPassword(password: string, account = staffAccounts[0]!): boolean {
+  return verifyPasswordScrypt(password, account.passwordHash)
 }
 
-export function enableStaffTotp(code: string): string[] | null {
-  if (!verifyTotpCode(staffAccount.totpSecretHex, code)) return null
-  staffAccount.totpEnabled = true
+export function updateStaffPassword(nextPassword: string, account = staffAccounts[0]!): void {
+  account.passwordHash = hashPasswordScrypt(nextPassword)
+  account.mustChangePassword = false
+  persistStaffAccounts()
+}
+
+export function enableStaffTotp(code: string, account = staffAccounts[0]!): string[] | null {
+  if (!verifyTotpCode(account.totpSecretHex, code)) return null
+  account.totpEnabled = true
   const codes = generateRecoveryCodes(10)
-  staffAccount.recoveryCodeHashes = codes.map((c) => hashRecoveryCode(c, resolveBackofficeSecret()))
-  persistStaffAccount()
+  account.recoveryCodeHashes = codes.map((c) => hashRecoveryCode(c, resolveBackofficeSecret()))
+  persistStaffAccounts()
   return codes
 }
 
-export function createStaffSessionId(): string {
+export function createStaffSessionId(staffId = staffAccounts[0]!.id): string {
   const sid = \`bo_\${randomUUID().replace(/-/g, '')}\`
-  activeSessions.add(sid)
+  const now = new Date()
+  activeSessions.set(sid, {
+    sid,
+    staffId,
+    createdAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString(),
+  })
   return sid
 }
 
@@ -2002,9 +2703,12 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
     return { authenticated: false, authorized: false, role: 'user', user: null }
   }
   const sid = verifyHmacSessionToken(raw, resolveBackofficeSecret())
-  if (!sid || !activeSessions.has(sid)) {
+  const meta = sid ? activeSessions.get(sid) : undefined
+  if (!sid || !meta || Date.parse(meta.expiresAt) <= Date.now()) {
     return { authenticated: false, authorized: false, role: 'user', user: null }
   }
+  const staffAccount =
+    staffAccounts.find((s) => s.id === meta.staffId) ?? staffAccounts[0]!
   const allowlist = String(process.env.BACKOFFICE_SUPERADMIN_EMAILS ?? '')
     .split(',')
     .map((s) => s.trim().toLowerCase())
@@ -2014,6 +2718,7 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
     : staffAccount.role
   const authorized =
     effectiveRole === 'support' || effectiveRole === 'admin' || effectiveRole === 'superadmin'
+  const liveSnap = getBackofficeSnapshot()
   return {
     authenticated: true,
     authorized,
@@ -2025,7 +2730,7 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
       email: staffAccount.email,
       avatarUrl:
         staffAccount.avatarUrl ??
-        snapshotStore.users.find(
+        liveSnap.users.find(
           (u) => u.email.toLowerCase() === staffAccount.email.toLowerCase()
         )?.avatarUrl ??
         null,
@@ -2116,6 +2821,216 @@ export const config = {
 `,
     ],
     [
+      'apps/backoffice/components/feedback-action-dialog.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { Alert, AlertDescription, AlertTitle } from '@workspace/ui/components/alert'
+import { Button } from '@workspace/ui/components/button'
+import { Dialog } from '@workspace/ui/components/dialog'
+import { Input } from '@workspace/ui/components/input'
+import { Label } from '@workspace/ui/components/label'
+import { Textarea } from '@workspace/ui/components/textarea'
+import { cn } from '@workspace/ui/lib/utils'
+import { BRAND_NAME } from '@/lib/site-config'
+
+type FeedbackCategory = 'idea' | 'question' | 'bug' | 'praise'
+
+const CATEGORY_OPTIONS: readonly { id: FeedbackCategory; label: string }[] = [
+  { id: 'idea', label: 'Idea' },
+  { id: 'question', label: 'Question' },
+  { id: 'bug', label: 'Bug' },
+  { id: 'praise', label: 'Praise' },
+]
+
+export interface FeedbackActionLinkProps {
+  className?: string
+  label?: string
+  defaultEmail?: string
+  surface?: string
+}
+
+export function FeedbackActionLink({
+  className,
+  label = 'Feedback',
+  defaultEmail = '',
+  surface = 'backoffice-footer',
+}: FeedbackActionLinkProps) {
+  const [open, setOpen] = React.useState(false)
+  const [category, setCategory] = React.useState<FeedbackCategory>('idea')
+  const [message, setMessage] = React.useState('')
+  const [email, setEmail] = React.useState(defaultEmail)
+  const [emailEdited, setEmailEdited] = React.useState(false)
+  const [submitting, setSubmitting] = React.useState(false)
+  const [errorMsg, setErrorMsg] = React.useState<string | null>(null)
+  const [successMsg, setSuccessMsg] = React.useState<string | null>(null)
+
+  const resolvedEmail = emailEdited ? email : email || defaultEmail
+  const messageId = React.useId()
+  const emailId = React.useId()
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const trimmed = message.trim()
+    if (trimmed.length < 3) {
+      setErrorMsg('Please share at least a few words of feedback.')
+      return
+    }
+
+    setSubmitting(true)
+    setErrorMsg(null)
+    setSuccessMsg(null)
+    try {
+      const pagePath =
+        typeof window !== 'undefined'
+          ? \`\${window.location.pathname}\${window.location.hash}\`
+          : '/'
+      const res = await fetch('/api/feedback', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          category,
+          message: trimmed,
+          email: resolvedEmail.trim(),
+          pagePath,
+          surface,
+        }),
+      })
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+      }
+
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.error || 'Could not send feedback right now. Please try again.')
+        return
+      }
+
+      setSuccessMsg(\`Thank you! Your feedback has been sent to the \${BRAND_NAME} team.\`)
+      setMessage('')
+    } catch {
+      setErrorMsg('Network error while sending feedback. Please try again.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <>
+      <a
+        href="#feedback"
+        onClick={(event) => {
+          event.preventDefault()
+          setErrorMsg(null)
+          setSuccessMsg(null)
+          setOpen(true)
+        }}
+        className={cn(
+          'underline-offset-4 transition-colors hover:text-foreground hover:underline',
+          className
+        )}
+      >
+        {label}
+      </a>
+
+      <Dialog
+        open={open}
+        onOpenChange={setOpen}
+        className="max-h-[min(90svh,calc(100vh-2rem))] overflow-y-auto overflow-x-hidden sm:max-w-md"
+      >
+        <div className="grid gap-4">
+          <div className="grid gap-1">
+            <h2 className="font-heading text-lg font-semibold text-foreground">Send Feedback</h2>
+            <p className="text-xs text-muted-foreground">
+              Tell us what works well, what felt confusing, or what you wish {BRAND_NAME} could improve next.
+            </p>
+          </div>
+
+          <form onSubmit={handleSubmit} className="grid gap-4">
+            <div className="grid gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Topic</span>
+              <div className="flex flex-wrap gap-2">
+                {CATEGORY_OPTIONS.map((item) => (
+                  <Button
+                    key={item.id}
+                    type="button"
+                    size="sm"
+                    variant={category === item.id ? 'default' : 'outline'}
+                    onClick={() => setCategory(item.id)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor={messageId} className="min-h-5">
+                Your message
+              </Label>
+              <Textarea
+                id={messageId}
+                value={message}
+                onChange={(event) => setMessage(event.target.value)}
+                placeholder="Share your idea, question, or experience..."
+                rows={4}
+                maxLength={2000}
+                required
+              />
+            </div>
+
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor={emailId} className="min-h-5">
+                Email
+              </Label>
+              <Input
+                id={emailId}
+                type="email"
+                value={resolvedEmail}
+                onChange={(event) => {
+                  setEmailEdited(true)
+                  setEmail(event.target.value)
+                }}
+                placeholder="Optional follow-up email, e.g. you@example.com"
+                maxLength={254}
+              />
+            </div>
+
+            {errorMsg && (
+              <Alert variant="destructive">
+                <AlertTitle>Could not send feedback</AlertTitle>
+                <AlertDescription>{errorMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            {successMsg && (
+              <Alert>
+                <AlertTitle>Feedback sent</AlertTitle>
+                <AlertDescription>{successMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
+                Close
+              </Button>
+              <Button type="submit" size="sm" disabled={submitting}>
+                {submitting ? 'Sending...' : 'Send Feedback'}
+              </Button>
+            </div>
+          </form>
+        </div>
+      </Dialog>
+    </>
+  )
+}
+`,
+    ],
+    [
       'apps/backoffice/components/site-legal-footer.tsx',
       `"use client"
 
@@ -2124,21 +3039,77 @@ import Link from 'next/link'
 import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
 import { Dialog } from '@workspace/ui/components/dialog'
-import { APP_VERSION, resolveMainLandingUrl, SITE_NAME } from '@/lib/site-config'
+import { cn } from '@workspace/ui/lib/utils'
+import { FeedbackActionLink } from '@/components/feedback-action-dialog'
+import {
+  APP_VERSION,
+  resolveDocsUrl,
+  resolveRuntimeStageLabel,
+  resolveStatusUrl,
+  resolveSupportUrl,
+  SITE_NAME,
+  type RuntimeStageLabel,
+} from '@/lib/site-config'
+
+export interface SiteLegalFooterProps {
+  variant?: 'standalone' | 'dashboard'
+  stage?: RuntimeStageLabel
+  stageLabel?: RuntimeStageLabel
+  defaultEmail?: string
+  surface?:
+    | 'backoffice-console'
+    | 'backoffice-footer'
+    | 'backoffice-legal'
+    | 'backoffice-error'
+  className?: string
+}
+
+function subscribeNoop(): () => void {
+  return () => {}
+}
+
+function useFooterStage(explicitStage?: RuntimeStageLabel): RuntimeStageLabel {
+  const serverFallback = explicitStage ?? resolveRuntimeStageLabel()
+  return React.useSyncExternalStore(
+    subscribeNoop,
+    () => {
+      if (explicitStage) return explicitStage
+      return typeof window !== 'undefined'
+        ? resolveRuntimeStageLabel(window.location.hostname)
+        : serverFallback
+    },
+    () => serverFallback
+  )
+}
 
 export function SiteLegalFooter({
   variant = 'standalone',
-}: {
-  variant?: 'dashboard' | 'standalone'
-}) {
-  const mainUrl = resolveMainLandingUrl()
+  stage,
+  stageLabel,
+  defaultEmail = '',
+  surface,
+  className,
+}: SiteLegalFooterProps) {
   const year = new Date().getFullYear()
+  const isDashboard = variant === 'dashboard'
+  const resolvedStage = useFooterStage(stage ?? stageLabel)
+  const resolvedSurface =
+    surface ?? (isDashboard ? 'backoffice-console' : 'backoffice-footer')
   const [cookieOpen, setCookieOpen] = React.useState(false)
   const [preferencesEnabled, setPreferencesEnabled] = React.useState(false)
-  const shellClass =
-    variant === 'dashboard'
-      ? 'border-t border-border bg-background/60 px-4 py-3 md:rounded-b-xl'
-      : 'border-t border-border bg-background/80 px-6 py-4'
+
+  React.useEffect(() => {
+    if (typeof document === 'undefined') return
+    const root = document.documentElement
+    if (cookieOpen) {
+      root.style.setProperty('--eggy-cookie-clearance', '16rem')
+    } else {
+      root.style.removeProperty('--eggy-cookie-clearance')
+    }
+    return () => {
+      root.style.removeProperty('--eggy-cookie-clearance')
+    }
+  }, [cookieOpen])
 
   function saveCookieChoice(preferences: boolean) {
     if (typeof document !== 'undefined') {
@@ -2154,21 +3125,64 @@ export function SiteLegalFooter({
   }
 
   return (
-    <footer className={shellClass}>
-      <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
-        <p>
-          © {year} {SITE_NAME}. All rights reserved. — {APP_VERSION}
-        </p>
-        <nav aria-label="Legal and surfaces" className="flex flex-wrap items-center gap-4">
-          <a href={mainUrl} className="transition-colors hover:text-foreground">
-            App
+    <footer
+      className={cn(
+        'mt-auto mb-(--eggy-cookie-clearance,0px) w-full shrink-0 border-t text-xs text-muted-foreground transition-[margin-bottom] duration-150',
+        isDashboard ? 'bg-background/60 px-4 py-3 md:rounded-b-xl' : 'py-4',
+        className
+      )}
+    >
+      <div
+        className={cn(
+          'flex flex-wrap items-center justify-between gap-x-4 gap-y-2',
+          isDashboard ? 'w-full' : 'mx-auto w-full max-w-6xl px-4 sm:px-6'
+        )}
+      >
+        <span>
+          &copy; {year} {SITE_NAME}. All rights reserved.{' '}
+          <span className="whitespace-nowrap">&mdash; {APP_VERSION}</span>
+        </span>
+        <nav aria-label="Legal and surfaces" className="flex flex-wrap items-center gap-3">
+          <a
+            href={resolveDocsUrl('/', resolvedStage)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
+            Docs
           </a>
-          <Link href="/terms" className="transition-colors hover:text-foreground">
+          <a
+            href={resolveSupportUrl('/', resolvedStage)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
+            Support
+          </a>
+          <a
+            href={resolveStatusUrl('/', resolvedStage)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
+            Status
+          </a>
+          <Link
+            href="/terms"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
             Terms of Service
           </Link>
-          <Link href="/privacy" className="transition-colors hover:text-foreground">
+          <Link
+            href="/privacy"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
             Privacy Policy
           </Link>
+          <FeedbackActionLink
+            defaultEmail={defaultEmail}
+            surface={resolvedSurface}
+          />
           <a
             href="#cookie-preferences"
             aria-label="Cookie preferences"
@@ -2176,7 +3190,7 @@ export function SiteLegalFooter({
               event.preventDefault()
               setCookieOpen(true)
             }}
-            className="transition-colors hover:text-foreground"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
           >
             Cookie
           </a>
@@ -3244,20 +4258,26 @@ export function OverviewTab({ data }: { data: BackofficeSnapshot }) {
           </CardAction>
         </CardHeader>
         <CardContent className="grid min-w-0 grid-cols-1 gap-2">
-          {data.audits.map((entry) => (
-            <div
-              key={entry.id}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border p-3 text-xs"
-            >
-              <div className="min-w-0">
-                <p className="font-medium text-foreground">{entry.action}</p>
-                <p className="text-muted-foreground">
-                  {entry.actorEmail} · {entry.target}
-                </p>
+          {data.audits.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-border p-4 text-sm text-muted-foreground">
+              No operations audit events recorded yet — administrative mutations (staff invites, role updates, billing overrides, and emails) will appear here automatically.
+            </p>
+          ) : (
+            data.audits.map((entry) => (
+              <div
+                key={entry.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border p-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="font-medium text-foreground">{entry.action}</p>
+                  <p className="text-muted-foreground">
+                    {entry.actorEmail} · {entry.target}
+                  </p>
+                </div>
+                <Badge variant="secondary">{new Date(entry.createdAt).toLocaleDateString()}</Badge>
               </div>
-              <Badge variant="secondary">{new Date(entry.createdAt).toLocaleDateString()}</Badge>
-            </div>
-          ))}
+            ))
+          )}
         </CardContent>
       </Card>
     </div>
@@ -3422,71 +4442,99 @@ export function UsersTab({
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {visible.map((u) => (
-                  <TableRow key={u.id}>
-                    <TableCell>
-                      <div className="grid min-w-0 gap-0.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-medium text-foreground">{u.name}</span>
-                          <Badge variant={u.role === 'user' ? 'outline' : 'default'}>
-                            {u.role.charAt(0).toUpperCase() + u.role.slice(1)}
-                          </Badge>
-                        </div>
-                        <span className="text-xs text-muted-foreground">@{u.username}</span>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <div className="grid min-w-0 gap-1 text-xs">
-                        <span>{u.email}</span>
-                        <div className="flex flex-wrap items-center gap-1 text-muted-foreground">
-                          <span>{u.phoneNumber || 'No phone linked'}</span>
-                          {u.phoneVerifiedChannels.map((ch) => (
-                            <Badge key={ch} variant="secondary">
-                              {ch === 'whatsapp' ? 'WA' : ch === 'telegram' ? 'TG' : 'SMS'}
-                            </Badge>
-                          ))}
-                        </div>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <div className="grid min-w-0 gap-1 text-xs">
-                        <span>{u.githubLogin ? \`@\${u.githubLogin}\` : 'Not linked'}</span>
-                        <Badge variant="outline" className="w-fit">
-                          {u.connectedReposCount} repos
-                        </Badge>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant={u.isPaidPlan ? 'default' : 'secondary'}>
-                        {u.isPaidPlan ? \`Paid · \${u.plan}\` : 'FREE'}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant="outline">
-                        {u.paymentStatus === 'active'
-                          ? 'Paid · Active'
-                          : u.paymentStatus === 'free'
-                            ? 'Free Tier'
-                            : u.paymentStatus}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="text-xs">
-                      {u.subscriptionRemainingDays !== null
-                        ? \`\${u.subscriptionRemainingDays} days left\`
-                        : 'Free tier'}
-                    </TableCell>
-                    <TableCell>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => setSelectedUserId(u.id)}
-                      >
-                        View Details
-                      </Button>
+                {visible.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
+                      {users.length === 0
+                        ? 'No signed-up users exist yet — accounts registered in your web app will appear here automatically.'
+                        : 'No signed-up users match the current search or filter.'}
                     </TableCell>
                   </TableRow>
-                ))}
+                ) : (
+                  visible.map((u) => {
+                    const initials = (u.name || u.username || 'EU').slice(0, 2).toUpperCase()
+                    return (
+                      <TableRow key={u.id}>
+                        <TableCell>
+                          <div className="flex items-center gap-2.5">
+                            <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted text-xs font-medium text-muted-foreground">
+                              {u.avatarUrl ? (
+                                <img
+                                  src={u.avatarUrl}
+                                  alt={u.name}
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                initials
+                              )}
+                            </span>
+                            <div className="grid min-w-0 gap-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-medium text-foreground">{u.name}</span>
+                                <Badge variant={u.role === 'user' ? 'outline' : 'secondary'}>
+                                  {u.role.charAt(0).toUpperCase() + u.role.slice(1)}
+                                </Badge>
+                              </div>
+                              <span className="text-xs text-muted-foreground">@{u.username}</span>
+                            </div>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <div className="grid min-w-0 gap-1 text-xs">
+                            <span>{u.email}</span>
+                            <div className="flex flex-wrap items-center gap-1 text-muted-foreground">
+                              <span>{u.phoneNumber || 'No phone linked'}</span>
+                              {u.phoneVerifiedChannels.map((ch) => (
+                                <Badge key={ch} variant="secondary">
+                                  {ch === 'whatsapp' ? 'WA' : ch === 'telegram' ? 'TG' : 'SMS'}
+                                </Badge>
+                              ))}
+                            </div>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <div className="grid min-w-0 gap-1 text-xs">
+                            <span>{u.githubLogin ? \`@\${u.githubLogin}\` : 'Not linked'}</span>
+                            <Badge variant="outline" className="w-fit">
+                              {u.connectedReposCount} repos
+                            </Badge>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={u.isPaidPlan ? 'secondary' : 'outline'}>
+                            {u.isPaidPlan
+                              ? \`Paid · \${u.plan.charAt(0).toUpperCase() + u.plan.slice(1)}\`
+                              : 'Free'}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline">
+                            {u.paymentStatus === 'active'
+                              ? 'Paid · Active'
+                              : u.paymentStatus === 'free'
+                                ? 'Free Tier'
+                                : u.paymentStatus}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-xs">
+                          {u.subscriptionRemainingDays !== null
+                            ? \`\${u.subscriptionRemainingDays} days left\`
+                            : 'Free tier'}
+                        </TableCell>
+                        <TableCell>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setSelectedUserId(u.id)}
+                          >
+                            View Details
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })
+                )}
               </TableBody>
             </Table>
           </div>
@@ -3600,15 +4648,41 @@ export function UsersTab({
               </div>
 
               <div className="grid min-w-0 grid-cols-1 gap-2 rounded-xl border border-border p-3 text-xs">
+                <p className="font-medium text-foreground">Cookie Consent</p>
+                {selectedUser.cookieConsent?.confirmed ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    <Badge variant="secondary">Confirmed</Badge>
+                    <Badge variant="outline">
+                      Preferences: {selectedUser.cookieConsent.preferences ? 'On' : 'Off'}
+                    </Badge>
+                    <Badge variant="outline">
+                      Analytics: {selectedUser.cookieConsent.analytics ? 'On' : 'Off'}
+                    </Badge>
+                    {selectedUser.cookieConsent.gpcHonored ? (
+                      <Badge variant="secondary">Sec-GPC Honored</Badge>
+                    ) : null}
+                  </div>
+                ) : (
+                  <p className="text-muted-foreground">
+                    Not confirmed yet — awaiting user response on Cookie banner.
+                  </p>
+                )}
+              </div>
+
+              <div className="grid min-w-0 grid-cols-1 gap-2 rounded-xl border border-border p-3 text-xs">
                 <p className="font-medium text-foreground">
                   Connected Repositories ({selectedUser.connectedReposCount})
                 </p>
-                {selectedUser.connectedRepositories.map((repo) => (
-                  <div key={repo.fullName} className="flex items-center justify-between gap-2">
-                    <span className="font-mono">{repo.fullName}</span>
-                    <Badge variant="outline">{repo.visibility}</Badge>
-                  </div>
-                ))}
+                {selectedUser.connectedRepositories.length === 0 ? (
+                  <p className="text-muted-foreground">No connected repositories linked yet.</p>
+                ) : (
+                  selectedUser.connectedRepositories.map((repo) => (
+                    <div key={repo.fullName} className="flex items-center justify-between gap-2">
+                      <span className="font-mono">{repo.fullName}</span>
+                      <Badge variant="outline">{repo.visibility}</Badge>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           ) : null}
@@ -3659,31 +4733,39 @@ export function WorkspacesTab({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {workspaces.map((ws) => (
-                <TableRow key={ws.id}>
-                  <TableCell className="font-medium">{ws.name}</TableCell>
-                  <TableCell>{ws.ownerHandle}</TableCell>
-                  <TableCell>
-                    {ws.plan.charAt(0).toUpperCase() + ws.plan.slice(1)} · {ws.seatLimit} seats
-                  </TableCell>
-                  <TableCell>{ws.connectedReposCount}</TableCell>
-                  <TableCell>
-                    <Badge variant={ws.suspended ? 'destructive' : 'secondary'}>
-                      {ws.suspended ? 'Suspended' : 'Active'}
-                    </Badge>
-                  </TableCell>
-                  <TableCell>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => onToggleSuspend(ws.id)}
-                    >
-                      {ws.suspended ? 'Unsuspend' : 'Suspend'}
-                    </Button>
+              {workspaces.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={6} className="py-8 text-center text-sm text-muted-foreground">
+                    No workspaces connected yet — tenant workspaces and billing subscriptions will appear here automatically.
                   </TableCell>
                 </TableRow>
-              ))}
+              ) : (
+                workspaces.map((ws) => (
+                  <TableRow key={ws.id}>
+                    <TableCell className="font-medium">{ws.name}</TableCell>
+                    <TableCell>{ws.ownerHandle}</TableCell>
+                    <TableCell>
+                      {ws.plan.charAt(0).toUpperCase() + ws.plan.slice(1)} · {ws.seatLimit} seats
+                    </TableCell>
+                    <TableCell>{ws.connectedReposCount}</TableCell>
+                    <TableCell>
+                      <Badge variant={ws.suspended ? 'destructive' : 'secondary'}>
+                        {ws.suspended ? 'Suspended' : 'Active'}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => onToggleSuspend(ws.id)}
+                      >
+                        {ws.suspended ? 'Unsuspend' : 'Suspend'}
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
             </TableBody>
           </Table>
         </div>
@@ -3732,31 +4814,39 @@ export function TicketsTab({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {tickets.map((t) => (
-                <TableRow key={t.id}>
-                  <TableCell className="font-medium">{t.subject}</TableCell>
-                  <TableCell>{t.requesterEmail}</TableCell>
-                  <TableCell>
-                    <Badge variant="outline">{t.priority}</Badge>
-                  </TableCell>
-                  <TableCell>
-                    <Badge variant={t.status === 'resolved' ? 'secondary' : 'default'}>
-                      {t.status}
-                    </Badge>
-                  </TableCell>
-                  <TableCell>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={t.status === 'resolved'}
-                      onClick={() => onResolveTicket(t.id)}
-                    >
-                      Resolve
-                    </Button>
+              {tickets.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
+                    No customer support tickets submitted yet. New tickets will appear here automatically.
                   </TableCell>
                 </TableRow>
-              ))}
+              ) : (
+                tickets.map((t) => (
+                  <TableRow key={t.id}>
+                    <TableCell className="font-medium">{t.subject}</TableCell>
+                    <TableCell>{t.requesterEmail}</TableCell>
+                    <TableCell>
+                      <Badge variant="outline">{t.priority}</Badge>
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={t.status === 'resolved' ? 'secondary' : 'outline'}>
+                        {t.status}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={t.status === 'resolved'}
+                        onClick={() => onResolveTicket(t.id)}
+                      >
+                        Resolve
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
             </TableBody>
           </Table>
         </div>
@@ -3824,18 +4914,24 @@ export function IncidentsTab({
           </form>
 
           <div className="grid min-w-0 grid-cols-1 gap-2">
-            {incidents.map((inc) => (
-              <div
-                key={inc.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border p-3 text-sm"
-              >
-                <span className="font-medium">{inc.title}</span>
-                <div className="flex items-center gap-2">
-                  <Badge variant="outline">{inc.severity}</Badge>
-                  <Badge variant="secondary">{inc.status}</Badge>
+            {incidents.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-border p-4 text-sm text-muted-foreground">
+                No status incidents or maintenance windows recorded yet. All services are clear.
+              </p>
+            ) : (
+              incidents.map((inc) => (
+                <div
+                  key={inc.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border p-3 text-sm"
+                >
+                  <span className="font-medium">{inc.title}</span>
+                  <div className="flex items-center gap-2">
+                    <Badge variant="outline">{inc.severity}</Badge>
+                    <Badge variant="secondary">{inc.status}</Badge>
+                  </div>
                 </div>
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </CardContent>
       </Card>
@@ -3954,18 +5050,26 @@ export function AuditTab({ audits }: { audits: BackofficeAuditRow[] }) {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {audits.map((row) => (
-                <TableRow key={row.id}>
-                  <TableCell className="text-xs text-muted-foreground">
-                    {new Date(row.createdAt).toLocaleString()}
+              {audits.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={4} className="py-8 text-center text-sm text-muted-foreground">
+                    No Backoffice audit entries recorded yet — entries are written automatically on every staff mutation.
                   </TableCell>
-                  <TableCell>{row.actorEmail}</TableCell>
-                  <TableCell>
-                    <Badge variant="secondary">{row.action}</Badge>
-                  </TableCell>
-                  <TableCell className="font-mono text-xs">{row.target}</TableCell>
                 </TableRow>
-              ))}
+              ) : (
+                audits.map((row) => (
+                  <TableRow key={row.id}>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {new Date(row.createdAt).toLocaleString()}
+                    </TableCell>
+                    <TableCell>{row.actorEmail}</TableCell>
+                    <TableCell>
+                      <Badge variant="secondary">{row.action}</Badge>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">{row.target}</TableCell>
+                  </TableRow>
+                ))
+              )}
             </TableBody>
           </Table>
         </div>
@@ -4128,7 +5232,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 />
                 Step {item.step}: {item.title}
               </span>
-              <Badge variant={item.done ? 'secondary' : 'default'}>
+              <Badge variant={item.done ? 'secondary' : 'outline'}>
                 {item.done ? 'Done' : 'Recommended'}
               </Badge>
             </div>
@@ -4414,6 +5518,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
       `"use client"
 
 import * as React from 'react'
+import { Alert, AlertDescription, AlertTitle } from '@workspace/ui/components/alert'
 import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@workspace/ui/components/card'
@@ -4425,50 +5530,177 @@ import type { BackofficeStaffRow, StaffRole } from '@/lib/backoffice-types'
 
 export function StaffTab({
   staff,
-  onInviteStaff,
+  currentUserId,
+  onStaffChanged,
 }: {
   staff: BackofficeStaffRow[]
-  onInviteStaff: (input: { name: string; email: string; role: StaffRole }) => void
+  currentUserId?: string
+  onStaffChanged: (nextStaff: BackofficeStaffRow[]) => void
 }) {
   const [name, setName] = React.useState('')
   const [email, setEmail] = React.useState('')
   const [role, setRole] = React.useState<StaffRole>('support')
+  const [busyKey, setBusyKey] = React.useState<string | null>(null)
+  const [error, setError] = React.useState<string | null>(null)
+  const [inviteSecret, setInviteSecret] = React.useState<{
+    email: string
+    tempPassword: string
+    setupLoginUrl: string
+    emailSent: boolean
+  } | null>(null)
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleInvite(e: React.FormEvent) {
     e.preventDefault()
-    if (!name.trim() || !email.trim()) return
-    onInviteStaff({ name: name.trim(), email: email.trim().toLowerCase(), role })
-    setName('')
-    setEmail('')
+    if (busyKey || !name.trim() || !email.trim()) return
+    setBusyKey('invite')
+    setError(null)
+    try {
+      const res = await fetch('/api/backoffice/staff', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'invite',
+          name: name.trim(),
+          email: email.trim().toLowerCase(),
+          role,
+        }),
+      })
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+        staff?: BackofficeStaffRow[]
+        tempPassword?: string
+        setupLoginUrl?: string
+        emailSent?: boolean
+      }
+      if (!res.ok || !payload.ok) {
+        setError(payload.error || 'Failed to invite staff member.')
+        return
+      }
+      if (Array.isArray(payload.staff)) {
+        onStaffChanged(payload.staff)
+      }
+      if (payload.tempPassword && payload.setupLoginUrl) {
+        setInviteSecret({
+          email: email.trim().toLowerCase(),
+          tempPassword: payload.tempPassword,
+          setupLoginUrl: payload.setupLoginUrl,
+          emailSent: Boolean(payload.emailSent),
+        })
+      }
+      setName('')
+      setEmail('')
+    } finally {
+      setBusyKey(null)
+    }
   }
+
+  async function runRowAction(
+    key: string,
+    body: Record<string, unknown>
+  ): Promise<void> {
+    if (busyKey) return
+    setBusyKey(key)
+    setError(null)
+    try {
+      const res = await fetch('/api/backoffice/staff', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+        staff?: BackofficeStaffRow[]
+      }
+      if (!res.ok || !payload.ok) {
+        setError(payload.error || 'Staff action failed.')
+        return
+      }
+      if (Array.isArray(payload.staff)) {
+        onStaffChanged(payload.staff)
+      }
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const anyBusy = busyKey !== null
 
   return (
     <div className="grid min-w-0 grid-cols-1 gap-6">
+      {error ? (
+        <Alert variant="destructive">
+          <AlertTitle>Staff action failed</AlertTitle>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {inviteSecret ? (
+        <Alert>
+          <AlertTitle>One-Time Backoffice Invite Ready ({inviteSecret.email})</AlertTitle>
+          <AlertDescription className="grid gap-2 text-xs">
+            <p>
+              {inviteSecret.emailSent
+                ? 'Invite email sent via Resend with Gmail Important headers.'
+                : 'Share the 1-click setup link or temporary password securely with this staff member.'}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void navigator.clipboard?.writeText(inviteSecret.tempPassword)}
+              >
+                Copy Temporary Password
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void navigator.clipboard?.writeText(inviteSecret.setupLoginUrl)}
+              >
+                Copy 1-Click Setup Link
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => setInviteSecret(null)}
+              >
+                Dismiss
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
       <Card>
         <CardHeader>
           <CardTitle>Invite Backoffice Staff Member</CardTitle>
           <CardDescription>
-            Provision isolated Backoffice staff accounts by role (Support, Admin, or Superadmin).
+            Provision isolated Backoffice staff accounts by role (Support, Admin, or Superadmin) with a 24-character CSPRNG initial password.
           </CardDescription>
           <CardAction>
             <Badge variant="outline">{staff.length} Staff</Badge>
           </CardAction>
         </CardHeader>
         <CardContent>
-          <form onSubmit={handleSubmit} className="grid min-w-0 grid-cols-1 gap-3 @xl/main:grid-cols-4">
+          <form onSubmit={(e) => void handleInvite(e)} className="grid min-w-0 grid-cols-1 gap-3 @xl/main:grid-cols-4">
             <div className="grid min-w-0 content-start gap-1.5">
               <Label htmlFor="staff-invite-name" className="min-h-5">Full Name</Label>
-              <Input id="staff-invite-name" required value={name} onChange={(e) => setName(e.target.value)} placeholder="Staff name" />
+              <Input id="staff-invite-name" required disabled={anyBusy} value={name} onChange={(e) => setName(e.target.value)} placeholder="Staff name" />
             </div>
             <div className="grid min-w-0 content-start gap-1.5">
               <Label htmlFor="staff-invite-email" className="min-h-5">Email</Label>
-              <Input id="staff-invite-email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="staff@acme.example" />
+              <Input id="staff-invite-email" type="email" required disabled={anyBusy} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="staff@acme.example" />
             </div>
             <div className="grid min-w-0 content-start gap-1.5">
               <Label htmlFor="staff-invite-role" className="min-h-5">Role</Label>
               <SelectBox
                 id="staff-invite-role"
                 value={role}
+                disabled={anyBusy}
                 onValueChange={(v) => setRole(v as StaffRole)}
                 options={[
                   { value: 'support', label: 'Support' },
@@ -4478,7 +5710,9 @@ export function StaffTab({
               />
             </div>
             <div className="flex items-end">
-              <Button type="submit" className="w-full">Invite Staff Member</Button>
+              <Button type="submit" disabled={anyBusy} className="w-full">
+                {busyKey === 'invite' ? 'Inviting...' : 'Invite Staff Member'}
+              </Button>
             </div>
           </form>
         </CardContent>
@@ -4487,34 +5721,103 @@ export function StaffTab({
       <Card>
         <CardHeader>
           <CardTitle>Backoffice Staff Roster</CardTitle>
-          <CardDescription>Isolated operations accounts with 2FA and Passkey posture.</CardDescription>
+          <CardDescription>Isolated operations accounts with 2FA, Passkey, and session controls.</CardDescription>
         </CardHeader>
         <CardContent>
           <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
-            <Table className="min-w-[680px]">
+            <Table className="min-w-[740px]">
               <TableHeader>
                 <TableRow>
                   <TableHead>Staff Member</TableHead>
                   <TableHead>Role</TableHead>
                   <TableHead>Security Posture</TableHead>
+                  <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {staff.map((m) => (
-                  <TableRow key={m.id}>
-                    <TableCell>
-                      <div className="font-medium">{m.name}</div>
-                      <div className="text-xs text-muted-foreground">@{m.username} · {m.email}</div>
-                    </TableCell>
-                    <TableCell><Badge variant="secondary">{m.role}</Badge></TableCell>
-                    <TableCell>
-                      <div className="flex flex-wrap gap-1.5">
-                        <Badge variant={m.totpEnabled ? 'default' : 'outline'}>{m.totpEnabled ? '2FA Active' : '2FA Off'}</Badge>
-                        <Badge variant="outline">{m.passkeysCount} Passkeys</Badge>
-                      </div>
+                {staff.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={4} className="py-8 text-center text-sm text-muted-foreground">
+                      No Backoffice staff accounts found yet — run pnpm backoffice:bootstrap-owner or invite a staff member above.
                     </TableCell>
                   </TableRow>
-                ))}
+                ) : (
+                  staff.map((m) => {
+                    const isSelf = m.id === currentUserId
+                    return (
+                      <TableRow key={m.id}>
+                        <TableCell>
+                          <div className="font-medium">{m.name}</div>
+                          <div className="text-xs text-muted-foreground">@{m.username} · {m.email}</div>
+                        </TableCell>
+                        <TableCell>
+                          <SelectBox
+                            id={\`staff-role-\${m.id}\`}
+                            value={m.role}
+                            disabled={anyBusy || isSelf}
+                            onValueChange={(nextRole) =>
+                              void runRowAction(\`role:\${m.id}\`, {
+                                action: 'update-role',
+                                staffId: m.id,
+                                role: nextRole,
+                              })
+                            }
+                            options={[
+                              { value: 'support', label: 'Support' },
+                              { value: 'admin', label: 'Admin' },
+                              { value: 'superadmin', label: 'Superadmin' },
+                            ]}
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex flex-wrap gap-1.5">
+                            <Badge variant={m.totpEnabled ? 'secondary' : 'outline'}>
+                              {m.totpEnabled ? '2FA Active' : '2FA Off'}
+                            </Badge>
+                            <Badge variant="outline">{m.passkeysCount} Passkeys</Badge>
+                            {m.mustChangePassword ? (
+                              <Badge variant="outline">Temp Password</Badge>
+                            ) : null}
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <div className="flex flex-wrap justify-end gap-1.5">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={anyBusy}
+                              onClick={() =>
+                                void runRowAction(\`revoke:\${m.id}\`, {
+                                  action: 'revoke-sessions',
+                                  staffId: m.id,
+                                })
+                              }
+                            >
+                              Revoke Sessions
+                            </Button>
+                            {!isSelf ? (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={anyBusy}
+                                onClick={() =>
+                                  void runRowAction(\`remove:\${m.id}\`, {
+                                    action: 'remove',
+                                    staffId: m.id,
+                                  })
+                                }
+                              >
+                                Remove
+                              </Button>
+                            ) : null}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })
+                )}
               </TableBody>
             </Table>
           </div>
@@ -4530,42 +5833,91 @@ export function StaffTab({
       `"use client"
 
 import * as React from 'react'
+import { Alert, AlertDescription, AlertTitle } from '@workspace/ui/components/alert'
 import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@workspace/ui/components/card'
 import { Input } from '@workspace/ui/components/input'
 import { Label } from '@workspace/ui/components/label'
+import { Switch } from '@workspace/ui/components/switch'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@workspace/ui/components/table'
 import { Textarea } from '@workspace/ui/components/textarea'
 import type { BackofficeEmailRow } from '@/lib/backoffice-types'
 
 export function EmailsTab({
   emails,
-  onSendReply,
+  onEmailSent,
 }: {
   emails: BackofficeEmailRow[]
-  onSendReply: (input: { to: string; subject: string; body: string }) => void
+  onEmailSent: (email: BackofficeEmailRow) => void
 }) {
   const [replyTo, setReplyTo] = React.useState('')
+  const [cc, setCc] = React.useState('')
   const [replySubject, setReplySubject] = React.useState('')
   const [replyBody, setReplyBody] = React.useState('')
+  const [inReplyToMessageId, setInReplyToMessageId] = React.useState<string | null>(null)
+  const [important, setImportant] = React.useState(false)
+  const [sending, setSending] = React.useState(false)
+  const [notice, setNotice] = React.useState<string | null>(null)
 
-  function handleSend(e: React.FormEvent) {
+  async function handleSend(e: React.FormEvent) {
     e.preventDefault()
-    if (!replyTo.trim() || !replySubject.trim() || !replyBody.trim()) return
-    onSendReply({ to: replyTo.trim(), subject: replySubject.trim(), body: replyBody.trim() })
-    setReplyTo('')
-    setReplySubject('')
-    setReplyBody('')
+    if (sending || !replyTo.trim() || !replySubject.trim() || !replyBody.trim()) return
+    setSending(true)
+    setNotice(null)
+    try {
+      const res = await fetch('/api/backoffice/emails', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          to: replyTo.trim(),
+          cc: cc.trim() || undefined,
+          subject: replySubject.trim(),
+          body: replyBody.trim(),
+          important,
+          inReplyToMessageId,
+        }),
+      })
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+        email?: BackofficeEmailRow
+        deliveredViaResend?: boolean
+      }
+      if (!res.ok || !payload.ok || !payload.email) {
+        setNotice(payload.error || 'Failed to send email.')
+        return
+      }
+      onEmailSent(payload.email)
+      setReplyTo('')
+      setCc('')
+      setReplySubject('')
+      setReplyBody('')
+      setInReplyToMessageId(null)
+      setNotice(
+        payload.deliveredViaResend
+          ? 'Email sent via Resend Advanced Mode.'
+          : 'Email recorded locally (configure RESEND_API_KEY to deliver live via Resend).'
+      )
+    } finally {
+      setSending(false)
+    }
   }
 
   return (
     <div className="grid min-w-0 grid-cols-1 gap-6">
+      {notice ? (
+        <Alert>
+          <AlertTitle>Email status</AlertTitle>
+          <AlertDescription>{notice}</AlertDescription>
+        </Alert>
+      ) : null}
+
       <Card>
         <CardHeader>
           <CardTitle>Emails &amp; Resend Mailbox</CardTitle>
           <CardDescription>
-            View all Resend inbound and outbound emails, open or reply in Gmail when available, or reply in Resend Advanced Mode.
+            Inspect live Resend inbound and outbound emails, open or reply directly in Gmail when available, or reply in Resend Advanced Mode.
           </CardDescription>
           <CardAction>
             <Badge variant="outline">{emails.length} Emails</Badge>
@@ -4573,67 +5925,128 @@ export function EmailsTab({
         </CardHeader>
         <CardContent className="grid min-w-0 grid-cols-1 gap-4">
           <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
-            <Table className="min-w-[720px]">
+            <Table className="min-w-[780px]">
               <TableHeader>
                 <TableRow>
                   <TableHead>Direction</TableHead>
                   <TableHead>From / To</TableHead>
-                  <TableHead>Subject</TableHead>
-                  <TableHead>Actions</TableHead>
+                  <TableHead>Subject &amp; Routing</TableHead>
+                  <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {emails.map((em) => (
-                  <TableRow key={em.id}>
-                    <TableCell><Badge variant={em.direction === 'inbound' ? 'default' : 'secondary'}>{em.direction === 'inbound' ? 'Inbound' : 'Outbound'}</Badge></TableCell>
-                    <TableCell className="text-xs">
-                      <div className="font-medium">{em.from}</div>
-                      <div className="text-muted-foreground">To: {em.to.join(', ')}</div>
-                    </TableCell>
-                    <TableCell className="text-sm font-medium">{em.subject}</TableCell>
-                    <TableCell>
-                      <div className="flex flex-wrap gap-1.5">
-                        {em.gmailThreadUrl ? (
-                          <a href={em.gmailThreadUrl} target="_blank" rel="noopener noreferrer">
-                            <Button type="button" size="sm" variant="default">Open in Gmail</Button>
-                          </a>
-                        ) : null}
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => {
-                            setReplyTo(em.from)
-                            setReplySubject(em.subject.startsWith('Re:') ? em.subject : \`Re: \${em.subject}\`)
-                          }}
-                        >
-                          Reply via Resend
-                        </Button>
-                      </div>
+                {emails.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={4} className="py-10 text-center text-sm text-muted-foreground">
+                      No emails loaded yet — set RESEND_RECEIVING_API_KEY (or RESEND_API_KEY) to view real inbound and outbound Resend emails, or send one below.
                     </TableCell>
                   </TableRow>
-                ))}
+                ) : (
+                  emails.map((em) => (
+                    <TableRow key={em.id}>
+                      <TableCell>
+                        <div className="flex flex-wrap gap-1.5">
+                          <Badge variant={em.direction === 'inbound' ? 'secondary' : 'outline'}>
+                            {em.direction === 'inbound' ? 'Inbound' : 'Outbound'}
+                          </Badge>
+                          <Badge variant="outline">{em.status}</Badge>
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        <div className="font-medium">{em.from}</div>
+                        <div className="text-muted-foreground">To: {em.to.join(', ')}</div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="text-sm font-medium">{em.subject}</div>
+                        <div className="mt-1 flex flex-wrap gap-1.5">
+                          <Badge variant="outline">{em.providerLabel}</Badge>
+                          <Badge variant={em.gmailMode === 'direct_thread' ? 'secondary' : 'outline'}>
+                            {em.gmailMode === 'direct_thread'
+                              ? 'In Gmail'
+                              : em.gmailMode === 'compose_via_gmail'
+                                ? 'Gmail Compose'
+                                : 'Resend Advanced Mode'}
+                          </Badge>
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex flex-wrap justify-end gap-1.5">
+                          {em.gmailThreadUrl ? (
+                            <a href={em.gmailThreadUrl} target="_blank" rel="noopener noreferrer">
+                              <Button type="button" size="sm" variant="outline">
+                                Open in Gmail
+                              </Button>
+                            </a>
+                          ) : null}
+                          {em.gmailReplyUrl ? (
+                            <a href={em.gmailReplyUrl} target="_blank" rel="noopener noreferrer">
+                              <Button type="button" size="sm" variant="outline">
+                                Reply in Gmail
+                              </Button>
+                            </a>
+                          ) : null}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => {
+                              setReplyTo(em.direction === 'inbound' ? em.from : em.to[0] || '')
+                              setReplySubject(em.subject.startsWith('Re:') ? em.subject : \`Re: \${em.subject}\`)
+                              setInReplyToMessageId(em.messageId ?? null)
+                            }}
+                          >
+                            Reply via Resend
+                          </Button>
+                          <a href={em.resendDashboardUrl} target="_blank" rel="noopener noreferrer">
+                            <Button type="button" size="sm" variant="ghost">
+                              Resend
+                            </Button>
+                          </a>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
               </TableBody>
             </Table>
           </div>
 
-          <form onSubmit={handleSend} className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-border p-4">
-            <div className="text-sm font-semibold">Resend Advanced Mode Composer</div>
-            <div className="grid min-w-0 grid-cols-1 gap-3 @xl/main:grid-cols-2">
+          <form onSubmit={(e) => void handleSend(e)} className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-border p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-semibold">Resend Advanced Mode Composer</div>
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Switch
+                  id="bo-email-important"
+                  checked={important}
+                  onCheckedChange={setImportant}
+                  aria-label="Mark email as Gmail Important"
+                />
+                <Label htmlFor="bo-email-important" className="text-xs font-normal text-muted-foreground">
+                  Mark Important in Gmail
+                </Label>
+              </div>
+            </div>
+            <div className="grid min-w-0 grid-cols-1 gap-3 @xl/main:grid-cols-3">
               <div className="grid min-w-0 content-start gap-1.5">
                 <Label htmlFor="bo-email-to" className="min-h-5">To</Label>
-                <Input id="bo-email-to" type="email" required value={replyTo} onChange={(e) => setReplyTo(e.target.value)} placeholder="recipient@example.com" />
+                <Input id="bo-email-to" type="email" required disabled={sending} value={replyTo} onChange={(e) => setReplyTo(e.target.value)} placeholder="recipient@example.com" />
+              </div>
+              <div className="grid min-w-0 content-start gap-1.5">
+                <Label htmlFor="bo-email-cc" className="min-h-5">CC (optional)</Label>
+                <Input id="bo-email-cc" disabled={sending} value={cc} onChange={(e) => setCc(e.target.value)} placeholder="team@example.com" />
               </div>
               <div className="grid min-w-0 content-start gap-1.5">
                 <Label htmlFor="bo-email-subject" className="min-h-5">Subject</Label>
-                <Input id="bo-email-subject" required value={replySubject} onChange={(e) => setReplySubject(e.target.value)} placeholder="Re: ..." />
+                <Input id="bo-email-subject" required disabled={sending} value={replySubject} onChange={(e) => setReplySubject(e.target.value)} placeholder="Re: ..." />
               </div>
             </div>
             <div className="grid min-w-0 content-start gap-1.5">
               <Label htmlFor="bo-email-body" className="min-h-5">Message</Label>
-              <Textarea id="bo-email-body" required rows={4} value={replyBody} onChange={(e) => setReplyBody(e.target.value)} placeholder="Write your reply..." />
+              <Textarea id="bo-email-body" required disabled={sending} rows={4} value={replyBody} onChange={(e) => setReplyBody(e.target.value)} placeholder="Write your reply..." />
             </div>
-            <Button type="submit" className="w-fit">Send via Resend</Button>
+            <Button type="submit" disabled={sending} className="w-fit">
+              {sending ? 'Sending...' : 'Send via Resend'}
+            </Button>
           </form>
         </CardContent>
       </Card>
@@ -4651,58 +6064,479 @@ import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@workspace/ui/components/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@workspace/ui/components/table'
-import type { BackofficeThirdPartyAlertRow } from '@/lib/backoffice-types'
+import type {
+  BackofficeThirdPartyAlertRow,
+  BackofficeThirdPartyWatchdogRow,
+} from '@/lib/backoffice-types'
 
 export function AlertsTab({
   alerts,
+  watchdogServices = [],
   onNavigateTab,
 }: {
   alerts: BackofficeThirdPartyAlertRow[]
+  watchdogServices?: BackofficeThirdPartyWatchdogRow[]
   onNavigateTab: (tab: BackofficeThirdPartyAlertRow['linkedTab']) => void
 }) {
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>All 3rd-Party Alerts &amp; Reports</CardTitle>
-        <CardDescription>
-          Real-time watchdog health and historical third-party email reports cross-linked to existing Backoffice menus.
-        </CardDescription>
-        <CardAction>
-          <Badge variant="outline">{alerts.length} Alerts</Badge>
-        </CardAction>
-      </CardHeader>
-      <CardContent>
-        <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
-          <Table className="min-w-[700px]">
-            <TableHeader>
-              <TableRow>
-                <TableHead>Provider</TableHead>
-                <TableHead>Severity</TableHead>
-                <TableHead>Report / Alert</TableHead>
-                <TableHead>Connected Menu</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {alerts.map((al) => (
-                <TableRow key={al.id}>
-                  <TableCell className="font-medium">{al.providerLabel}</TableCell>
-                  <TableCell><Badge variant={al.severity === 'critical' ? 'destructive' : 'secondary'}>{al.severity}</Badge></TableCell>
-                  <TableCell>
-                    <div className="text-sm font-medium">{al.title}</div>
-                    <div className="text-xs text-muted-foreground">{al.summary}</div>
-                  </TableCell>
-                  <TableCell>
-                    <Button type="button" size="sm" variant="outline" onClick={() => onNavigateTab(al.linkedTab)}>
-                      {al.linkedTabLabel}
-                    </Button>
-                  </TableCell>
+    <div className="grid min-w-0 grid-cols-1 gap-6">
+      <Card>
+        <CardHeader>
+          <CardTitle>Live 3rd-Party Integration Watchdog</CardTitle>
+          <CardDescription>
+            Runtime configuration posture of third-party providers connected to this project.
+          </CardDescription>
+          <CardAction>
+            <Badge variant="outline">{watchdogServices.length} Services</Badge>
+          </CardAction>
+        </CardHeader>
+        <CardContent>
+          <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
+            <Table className="min-w-[700px]">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Service</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Details</TableHead>
+                  <TableHead className="text-right">Links</TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
-      </CardContent>
-    </Card>
+              </TableHeader>
+              <TableBody>
+                {watchdogServices.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={4} className="py-8 text-center text-sm text-muted-foreground">
+                      No third-party watchdog checks loaded yet.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  watchdogServices.map((svc) => (
+                    <TableRow key={svc.id}>
+                      <TableCell>
+                        <div className="font-medium">{svc.name}</div>
+                        <div className="text-xs text-muted-foreground">{svc.category}</div>
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={svc.state === 'healthy' ? 'secondary' : 'outline'}>
+                          {svc.state === 'healthy' ? 'Configured' : 'Standby'}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{svc.detail}</TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex flex-wrap justify-end gap-1.5">
+                          <Button type="button" size="sm" variant="outline" onClick={() => onNavigateTab(svc.linkedTab)}>
+                            {svc.linkedTabLabel}
+                          </Button>
+                          <a href={svc.consoleUrl} target="_blank" rel="noopener noreferrer">
+                            <Button type="button" size="sm" variant="ghost">
+                              Console
+                            </Button>
+                          </a>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Historical 3rd-Party Alerts &amp; Email Reports</CardTitle>
+          <CardDescription>
+            Automated third-party email alerts and DMARC/provider reports cross-linked directly to existing Backoffice menus.
+          </CardDescription>
+          <CardAction>
+            <Badge variant="outline">{alerts.length} Alerts</Badge>
+          </CardAction>
+        </CardHeader>
+        <CardContent>
+          <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
+            <Table className="min-w-[700px]">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Provider</TableHead>
+                  <TableHead>Severity</TableHead>
+                  <TableHead>Report / Alert</TableHead>
+                  <TableHead className="text-right">Connected Menu</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {alerts.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={4} className="py-8 text-center text-sm text-muted-foreground">
+                      No 3rd-party alerts or provider reports recorded yet — configure RESEND_RECEIVING_API_KEY to aggregate inbound provider alerts automatically.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  alerts.map((al) => (
+                    <TableRow key={al.id}>
+                      <TableCell className="font-medium">{al.providerLabel}</TableCell>
+                      <TableCell>
+                        <Badge variant={al.severity === 'critical' ? 'destructive' : 'secondary'}>
+                          {al.severity}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <div className="text-sm font-medium">{al.title}</div>
+                        <div className="text-xs text-muted-foreground">{al.summary}</div>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex flex-wrap justify-end gap-1.5">
+                          <Button type="button" size="sm" variant="outline" onClick={() => onNavigateTab(al.linkedTab)}>
+                            {al.linkedTabLabel}
+                          </Button>
+                          {al.gmailThreadUrl ? (
+                            <a href={al.gmailThreadUrl} target="_blank" rel="noopener noreferrer">
+                              <Button type="button" size="sm" variant="ghost">
+                                Gmail
+                              </Button>
+                            </a>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}
+`,
+    ],
+    [
+      'apps/backoffice/components/views/cookies-tab.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { Badge } from '@workspace/ui/components/badge'
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@workspace/ui/components/card'
+import { Input } from '@workspace/ui/components/input'
+import { Label } from '@workspace/ui/components/label'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@workspace/ui/components/table'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@workspace/ui/components/tabs'
+import type {
+  BackofficeActiveSessionCookieRow,
+  BackofficeCookieConsentRow,
+  BackofficeCookieReceiptRow,
+} from '@/lib/backoffice-types'
+
+export function CookiesTab({
+  cookies,
+  cookieSessions = [],
+  cookieReceipts = [],
+}: {
+  cookies: BackofficeCookieConsentRow[]
+  cookieSessions?: BackofficeActiveSessionCookieRow[]
+  cookieReceipts?: BackofficeCookieReceiptRow[]
+}) {
+  const [query, setQuery] = React.useState('')
+  const q = query.trim().toLowerCase()
+
+  const filteredCookies = React.useMemo(
+    () =>
+      !q
+        ? cookies
+        : cookies.filter((row) =>
+            [row.name, row.email, row.surface, row.browserSummary ?? '']
+              .join(' ')
+              .toLowerCase()
+              .includes(q)
+          ),
+    [cookies, q]
+  )
+  const filteredSessions = React.useMemo(
+    () =>
+      !q
+        ? cookieSessions
+        : cookieSessions.filter((row) =>
+            [row.actorName, row.actorEmail, row.cookieName, row.realm, row.browserSummary ?? '']
+              .join(' ')
+              .toLowerCase()
+              .includes(q)
+          ),
+    [cookieSessions, q]
+  )
+  const filteredReceipts = React.useMemo(
+    () =>
+      !q
+        ? cookieReceipts
+        : cookieReceipts.filter((row) =>
+            [row.actorLabel, row.surface, row.browserSummary ?? '']
+              .join(' ')
+              .toLowerCase()
+              .includes(q)
+          ),
+    [cookieReceipts, q]
+  )
+
+  const confirmedCount = cookies.filter((c) => c.confirmed).length
+  const prefCount = cookies.filter((c) => c.confirmed && c.preferences).length
+  const analyticsCount = cookies.filter((c) => c.confirmed && c.analytics).length
+  const gpcCount =
+    cookies.filter((c) => c.gpcHonored).length +
+    cookieReceipts.filter((r) => r.actorType === 'visitor' && r.gpcHonored).length
+
+  return (
+    <div className="grid min-w-0 grid-cols-1 gap-6">
+      <div className="grid min-w-0 grid-cols-1 gap-4 @xl/main:grid-cols-2 @4xl/main:grid-cols-4">
+        <Card>
+          <CardHeader>
+            <CardDescription>Confirmed Consents</CardDescription>
+            <CardTitle className="text-2xl">
+              {confirmedCount} / {cookies.length}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            {Math.max(0, cookies.length - confirmedCount)} awaiting Cookie banner choice
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardDescription>Opt-In Categories</CardDescription>
+            <CardTitle className="text-2xl">
+              {prefCount} Pref · {analyticsCount} Anl
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            CJEU Planet49 opt-in only (unchecked by default)
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardDescription>Sec-GPC Protected</CardDescription>
+            <CardTitle className="text-2xl">{gpcCount}</CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            Optional analytics suppressed via Sec-GPC / DNT
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardDescription>Active Session Cookies</CardDescription>
+            <CardTitle className="text-2xl">{cookieSessions.length}</CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            {cookieReceipts.length} consent receipt event(s) recorded
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Cookies &amp; Consent Telemetry</CardTitle>
+          <CardDescription>
+            Real-time user cookie consent records (eggy_cookie_consent), active first-party session cookies, and zero-PII visitor receipts.
+          </CardDescription>
+          <CardAction>
+            <Badge variant="outline">{cookies.length} Users</Badge>
+          </CardAction>
+        </CardHeader>
+        <CardContent className="grid min-w-0 grid-cols-1 gap-4">
+          <div className="grid min-w-0 content-start gap-1.5">
+            <Label htmlFor="bo-cookies-search" className="min-h-5">
+              Search users, cookies, or browsers
+            </Label>
+            <Input
+              id="bo-cookies-search"
+              placeholder="Filter by name, email, cookie name, surface, or browser..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+
+          <Tabs defaultValue="consents">
+            <TabsList>
+              <TabsTrigger value="consents">
+                User Cookie Consents ({filteredCookies.length})
+              </TabsTrigger>
+              <TabsTrigger value="sessions">
+                Active Session Cookies ({filteredSessions.length})
+              </TabsTrigger>
+              <TabsTrigger value="receipts">
+                Recent Consent Receipts ({filteredReceipts.length})
+              </TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="consents">
+              <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
+                <Table className="min-w-[700px]">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>User</TableHead>
+                      <TableHead>Status</TableHead>
+                      <TableHead>Categories</TableHead>
+                      <TableHead>Privacy Signal</TableHead>
+                      <TableHead>Browser &amp; Updated</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredCookies.length === 0 ? (
+                      <TableRow>
+                        <TableCell colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
+                          {cookies.length === 0
+                            ? 'No user cookie consent records collected yet — records appear once users sign up and respond to the Cookie banner.'
+                            : 'No users match the current filter.'}
+                        </TableCell>
+                      </TableRow>
+                    ) : (
+                      filteredCookies.map((row) => (
+                        <TableRow key={row.userId}>
+                          <TableCell>
+                            <div className="font-medium">{row.name}</div>
+                            <div className="text-xs text-muted-foreground">{row.email}</div>
+                          </TableCell>
+                          <TableCell>
+                            <Badge variant={row.confirmed ? 'secondary' : 'outline'}>
+                              {row.confirmed ? 'Confirmed' : 'Not confirmed yet'}
+                            </Badge>
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex flex-wrap gap-1.5">
+                              <Badge variant="outline">Essential: On</Badge>
+                              <Badge variant={row.confirmed && row.preferences ? 'secondary' : 'outline'}>
+                                Preferences: {row.confirmed ? (row.preferences ? 'On' : 'Off') : 'Default Off'}
+                              </Badge>
+                              <Badge variant={row.confirmed && row.analytics ? 'secondary' : 'outline'}>
+                                Analytics: {row.confirmed ? (row.analytics ? 'On' : 'Off') : 'Default Off'}
+                              </Badge>
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            {row.gpcHonored ? (
+                              <Badge variant="secondary">Sec-GPC Honored</Badge>
+                            ) : (
+                              <span className="text-xs text-muted-foreground">Standard</span>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {row.browserSummary || 'Browser not recorded'} · {row.updatedAt || 'Awaiting user response on Cookie banner'}
+                          </TableCell>
+                        </TableRow>
+                      ))
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
+            </TabsContent>
+
+            <TabsContent value="sessions">
+              <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
+                <Table className="min-w-[700px]">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Cookie Name</TableHead>
+                      <TableHead>Realm</TableHead>
+                      <TableHead>Account</TableHead>
+                      <TableHead>Browser &amp; IP</TableHead>
+                      <TableHead>Expires</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredSessions.length === 0 ? (
+                      <TableRow>
+                        <TableCell colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
+                          No active first-party session cookies are currently open.
+                        </TableCell>
+                      </TableRow>
+                    ) : (
+                      filteredSessions.map((sess) => (
+                        <TableRow key={sess.id}>
+                          <TableCell className="font-mono text-xs">{sess.cookieName}</TableCell>
+                          <TableCell>
+                            <Badge variant="outline">{sess.realm}</Badge>
+                          </TableCell>
+                          <TableCell className="text-xs">
+                            <div className="font-medium">{sess.actorName}</div>
+                            <div className="text-muted-foreground">{sess.actorEmail}</div>
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {sess.browserSummary || 'Browser not recorded'} · {sess.ipMasked || 'IP not recorded'}
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {new Date(sess.expiresAt).toLocaleString()}
+                          </TableCell>
+                        </TableRow>
+                      ))
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
+            </TabsContent>
+
+            <TabsContent value="receipts">
+              <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border">
+                <Table className="min-w-[680px]">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Actor</TableHead>
+                      <TableHead>Surface</TableHead>
+                      <TableHead>Confirmed Choices</TableHead>
+                      <TableHead>Recorded At</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredReceipts.length === 0 ? (
+                      <TableRow>
+                        <TableCell colSpan={4} className="py-8 text-center text-sm text-muted-foreground">
+                          No cookie consent confirmation events received yet.
+                        </TableCell>
+                      </TableRow>
+                    ) : (
+                      filteredReceipts.map((ev) => (
+                        <TableRow key={ev.id}>
+                          <TableCell className="text-xs">
+                            <Badge variant="outline" className="mr-1.5">
+                              {ev.actorType === 'user' ? 'User' : 'Visitor (Zero-PII)'}
+                            </Badge>
+                            {ev.actorLabel}
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">{ev.surface}</TableCell>
+                          <TableCell>
+                            <div className="flex flex-wrap gap-1.5">
+                              <Badge variant={ev.preferences ? 'secondary' : 'outline'}>
+                                Preferences: {ev.preferences ? 'On' : 'Off'}
+                              </Badge>
+                              <Badge variant={ev.analytics ? 'secondary' : 'outline'}>
+                                Analytics: {ev.analytics ? 'On' : 'Off'}
+                              </Badge>
+                              {ev.gpcHonored ? <Badge variant="secondary">Sec-GPC</Badge> : null}
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {new Date(ev.recordedAt).toLocaleString()}
+                          </TableCell>
+                        </TableRow>
+                      ))
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
+            </TabsContent>
+          </Tabs>
+        </CardContent>
+      </Card>
+    </div>
   )
 }
 `,
@@ -4747,6 +6581,7 @@ import { SiteLegalFooter } from '@/components/site-legal-footer'
 import { AlertsTab } from '@/components/views/alerts-tab'
 import { AuditTab } from '@/components/views/audit-tab'
 import { BroadcastsTab } from '@/components/views/broadcasts-tab'
+import { CookiesTab } from '@/components/views/cookies-tab'
 import { EmailsTab } from '@/components/views/emails-tab'
 import { IncidentsTab } from '@/components/views/incidents-tab'
 import { OverviewTab } from '@/components/views/overview-tab'
@@ -4768,6 +6603,7 @@ export type BackofficeTabId =
   | 'users'
   | 'staff'
   | 'workspaces'
+  | 'cookies'
   | 'emails'
   | 'alerts'
   | 'tickets'
@@ -4785,6 +6621,7 @@ const NAV_ITEMS: ReadonlyArray<{
   { id: 'users', label: 'Users & Subscriptions', icon: UserCircle },
   { id: 'staff', label: 'Staff & Access', icon: Shield },
   { id: 'workspaces', label: 'Workspaces & Billing', icon: ShieldCheck },
+  { id: 'cookies', label: 'Cookies & Consent', icon: ShieldCheck },
   { id: 'emails', label: 'Emails & Resend', icon: Bell },
   { id: 'alerts', label: '3rd-Party Alerts', icon: Bell },
   { id: 'tickets', label: 'Support Tickets', icon: Bell },
@@ -5015,23 +6852,11 @@ export function BackofficeConsoleShell({
             {activeTab === 'staff' ? (
               <StaffTab
                 staff={data.staff}
-                onInviteStaff={({ name, email, role }) =>
+                currentUserId={viewer.user?.id}
+                onStaffChanged={(nextStaff) =>
                   setData((prev) => ({
                     ...prev,
-                    staff: [
-                      ...prev.staff,
-                      {
-                        id: \`bo_\${Date.now()}\`,
-                        name,
-                        username: email.split('@')[0] || 'staff',
-                        email,
-                        role,
-                        mustChangePassword: true,
-                        totpEnabled: false,
-                        passkeysCount: 0,
-                        createdAt: new Date().toISOString(),
-                      },
-                    ],
+                    staff: nextStaff,
                   }))
                 }
               />
@@ -5049,30 +6874,20 @@ export function BackofficeConsoleShell({
                 }
               />
             ) : null}
+            {activeTab === 'cookies' ? (
+              <CookiesTab
+                cookies={data.cookies}
+                cookieSessions={data.cookieSessions}
+                cookieReceipts={data.cookieReceipts}
+              />
+            ) : null}
             {activeTab === 'emails' ? (
               <EmailsTab
                 emails={data.emails}
-                onSendReply={({ to, subject, body }) =>
+                onEmailSent={(email) =>
                   setData((prev) => ({
                     ...prev,
-                    emails: [
-                      {
-                        id: \`em_out_\${Date.now()}\`,
-                        direction: 'outbound',
-                        from: viewer.user?.email || 'ops@acme.example',
-                        to: [to],
-                        subject,
-                        status: 'sent',
-                        providerLabel: 'Resend',
-                        gmailMode: 'resend_only',
-                        gmailThreadUrl: null,
-                        gmailReplyUrl: null,
-                        resendDashboardUrl: 'https://resend.com/emails',
-                        bodyPreview: body,
-                        createdAt: new Date().toISOString(),
-                      },
-                      ...prev.emails,
-                    ],
+                    emails: [email, ...prev.emails],
                   }))
                 }
               />
@@ -5080,6 +6895,7 @@ export function BackofficeConsoleShell({
             {activeTab === 'alerts' ? (
               <AlertsTab
                 alerts={data.alerts}
+                watchdogServices={data.watchdogServices}
                 onNavigateTab={(tab) => React.startTransition(() => setActiveTab(tab))}
               />
             ) : null}
@@ -5189,7 +7005,7 @@ import { redirect } from 'next/navigation'
 import { BackofficeConsoleShell } from '@/components/backoffice-console-shell'
 import { BackofficeVpnRequiredCard } from '@/components/backoffice-vpn-required-card'
 import {
-  getBackofficeSnapshot,
+  getBackofficeSnapshotAsync,
   getServerBackofficeViewer,
 } from '@/lib/backoffice-session-server'
 import { resolveRuntimeStageLabel } from '@/lib/site-config'
@@ -5208,10 +7024,11 @@ export default async function BackofficeHomePage() {
   }
 
   const stageLabel = resolveRuntimeStageLabel(hdrs.get('host'))
+  const initialData = await getBackofficeSnapshotAsync()
   return (
     <BackofficeConsoleShell
       viewer={viewer}
-      initialData={getBackofficeSnapshot()}
+      initialData={initialData}
       initialTab={viewer.user?.mustChangePassword ? 'security' : 'overview'}
       stageLabel={stageLabel}
     />
@@ -5581,16 +7398,16 @@ export async function POST(
   if (action === 'login') {
     const identifier = String(body.identifier ?? '').trim().toLowerCase()
     const password = String(body.password ?? '')
-    const staff = getStaffAccountRecord()
+    const staff = getStaffAccountRecord(identifier)
     const matchesUser =
       identifier === staff.email.toLowerCase() || identifier === staff.username.toLowerCase()
-    if (!matchesUser || !verifyStaffPassword(password)) {
+    if (!matchesUser || !verifyStaffPassword(password, staff)) {
       return NextResponse.json({ ok: false, error: 'Invalid staff credentials.' }, { status: 401 })
     }
     if (staff.totpEnabled) {
       return NextResponse.json({ ok: true, mfaRequired: true })
     }
-    const sid = createStaffSessionId()
+    const sid = createStaffSessionId(staff.id)
     const res = NextResponse.json({ ok: true })
     setBackofficeSessionCookie(res, sid)
     return res
@@ -5684,9 +7501,17 @@ export async function GET(request: Request) {
       'apps/backoffice/app/api/backoffice/[slice]/route.ts',
       `import { NextResponse } from 'next/server'
 import {
-  getBackofficeSnapshot,
+  assertSameOriginMutation,
+  getBackofficeSnapshotAsync,
   getServerBackofficeViewer,
+  inviteStaffMember,
+  listStaffRoster,
+  removeStaffMember,
+  revokeStaffMemberSessions,
+  sendBackofficeResendEmail,
+  updateStaffMemberRole,
 } from '@/lib/backoffice-session-server'
+import type { StaffRole } from '@/lib/backoffice-types'
 import { evaluateBackofficeVpnAccess } from '@/lib/vpn-access'
 
 export const runtime = 'nodejs'
@@ -5704,13 +7529,218 @@ export async function GET(
     return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
   }
   const { slice } = await context.params
-  const snap = getBackofficeSnapshot()
+  const snap = await getBackofficeSnapshotAsync()
   if (slice === 'users') return NextResponse.json({ ok: true, users: snap.users })
+  if (slice === 'staff') return NextResponse.json({ ok: true, staff: snap.staff })
   if (slice === 'workspaces') return NextResponse.json({ ok: true, workspaces: snap.workspaces })
+  if (slice === 'cookies') {
+    return NextResponse.json({
+      ok: true,
+      cookies: snap.cookies,
+      cookieSessions: snap.cookieSessions,
+      cookieReceipts: snap.cookieReceipts,
+    })
+  }
+  if (slice === 'emails') return NextResponse.json({ ok: true, emails: snap.emails })
+  if (slice === 'alerts') {
+    return NextResponse.json({
+      ok: true,
+      alerts: snap.alerts,
+      watchdogServices: snap.watchdogServices,
+    })
+  }
   if (slice === 'tickets') return NextResponse.json({ ok: true, tickets: snap.tickets })
   if (slice === 'incidents') return NextResponse.json({ ok: true, incidents: snap.incidents })
   if (slice === 'audit') return NextResponse.json({ ok: true, audits: snap.audits })
   return NextResponse.json({ ok: true, overview: snap })
+}
+
+export async function POST(
+  request: Request,
+  context: { params: Promise<{ slice: string }> }
+) {
+  const csrfErr = assertSameOriginMutation(request)
+  if (csrfErr) return csrfErr
+  const vpn = evaluateBackofficeVpnAccess({ url: request.url, headers: request.headers })
+  if (!vpn.allowed) {
+    return NextResponse.json({ ok: false, error: 'vpn_required' }, { status: 403 })
+  }
+  const viewer = await getServerBackofficeViewer()
+  if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
+    return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
+  }
+  const { slice } = await context.params
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+
+  try {
+    if (slice === 'staff') {
+      if (viewer.role !== 'superadmin' && viewer.role !== 'admin') {
+        return NextResponse.json({ ok: false, error: 'Admin or superadmin role required.' }, { status: 403 })
+      }
+      const action = String(body.action ?? 'invite')
+      if (action === 'invite') {
+        const result = await inviteStaffMember(
+          {
+            name: String(body.name ?? ''),
+            email: String(body.email ?? ''),
+            role: (String(body.role ?? 'support') as StaffRole),
+          },
+          viewer.user.email
+        )
+        return NextResponse.json(
+          {
+            ok: true,
+            staff: listStaffRoster(),
+            tempPassword: result.tempPassword,
+            setupLoginUrl: result.setupLoginUrl,
+            emailSent: result.emailSent,
+          },
+          { status: 201 }
+        )
+      }
+      const staffId = String(body.staffId ?? '')
+      if (action === 'update-role') {
+        updateStaffMemberRole(staffId, String(body.role ?? 'support') as StaffRole, viewer.user.email)
+        return NextResponse.json({ ok: true, staff: listStaffRoster() })
+      }
+      if (action === 'revoke-sessions') {
+        revokeStaffMemberSessions(staffId, viewer.user.email)
+        return NextResponse.json({ ok: true, staff: listStaffRoster() })
+      }
+      if (action === 'remove') {
+        removeStaffMember(staffId, viewer.user.email)
+        return NextResponse.json({ ok: true, staff: listStaffRoster() })
+      }
+      return NextResponse.json({ ok: false, error: 'Unknown staff action.' }, { status: 400 })
+    }
+
+    if (slice === 'emails') {
+      const sent = await sendBackofficeResendEmail(
+        {
+          to: String(body.to ?? ''),
+          cc: typeof body.cc === 'string' ? body.cc : undefined,
+          replyTo: typeof body.replyTo === 'string' ? body.replyTo : undefined,
+          subject: String(body.subject ?? ''),
+          body: String(body.body ?? ''),
+          important: body.important === true,
+          inReplyToMessageId:
+            typeof body.inReplyToMessageId === 'string' ? body.inReplyToMessageId : null,
+        },
+        viewer.user.email
+      )
+      return NextResponse.json({ ok: true, ...sent }, { status: 201 })
+    }
+
+    return NextResponse.json({ ok: false, error: 'Unsupported Backoffice mutation.' }, { status: 404 })
+  } catch (err) {
+    return NextResponse.json(
+      { ok: false, error: err instanceof Error ? err.message : 'Backoffice mutation failed.' },
+      { status: 400 }
+    )
+  }
+}
+`,
+    ],
+    [
+      'apps/backoffice/app/api/feedback/route.ts',
+      `import { randomUUID } from 'node:crypto'
+import { NextResponse } from 'next/server'
+import { assertSameOriginMutation } from '@/lib/backoffice-session-server'
+
+export const runtime = 'nodejs'
+export const dynamic = 'force-dynamic'
+
+const MAX_FEEDBACK_BYTES = 16_384
+const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000
+const RATE_LIMIT_MAX_REQUESTS = 8
+const VALID_CATEGORIES = new Set(['idea', 'question', 'bug', 'praise'])
+const EMAIL_RE = /^[^\\s@<>]+@[^\\s@<>]+\\.[^\\s@<>]+$/
+const rateLimitBuckets = new Map<string, number[]>()
+
+function checkFeedbackRateLimit(key: string, nowMs = Date.now()): boolean {
+  const cutoff = nowMs - RATE_LIMIT_WINDOW_MS
+  if (rateLimitBuckets.size > 2000) {
+    for (const [entryKey, timestamps] of rateLimitBuckets.entries()) {
+      const fresh = timestamps.filter((ts) => ts > cutoff)
+      if (fresh.length === 0) rateLimitBuckets.delete(entryKey)
+      else rateLimitBuckets.set(entryKey, fresh)
+    }
+  }
+  const existing = (rateLimitBuckets.get(key) ?? []).filter((ts) => ts > cutoff)
+  if (existing.length >= RATE_LIMIT_MAX_REQUESTS) {
+    rateLimitBuckets.set(key, existing)
+    return false
+  }
+  existing.push(nowMs)
+  rateLimitBuckets.set(key, existing)
+  return true
+}
+
+export async function POST(request: Request) {
+  const csrfErr = assertSameOriginMutation(request)
+  if (csrfErr) return csrfErr
+
+  const clientIp =
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local'
+  if (!checkFeedbackRateLimit(clientIp)) {
+    return NextResponse.json(
+      { ok: false, error: 'Too many feedback submissions. Please try again shortly.' },
+      { status: 429, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const rawBody = await request.text()
+  if (Buffer.byteLength(rawBody, 'utf8') > MAX_FEEDBACK_BYTES) {
+    return NextResponse.json(
+      { ok: false, error: 'Feedback payload exceeds 16 KB limit.' },
+      { status: 413, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  let body: Record<string, unknown> = {}
+  try {
+    body = JSON.parse(rawBody || '{}') as Record<string, unknown>
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: 'Invalid JSON payload.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const category =
+    typeof body.category === 'string' && VALID_CATEGORIES.has(body.category)
+      ? body.category
+      : 'idea'
+  const message = typeof body.message === 'string' ? body.message.trim() : ''
+  if (message.length < 3 || message.length > 2000) {
+    return NextResponse.json(
+      { ok: false, error: 'Message must be between 3 and 2000 characters.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const email = typeof body.email === 'string' ? body.email.trim() : ''
+  if (email && (email.length > 254 || !EMAIL_RE.test(email))) {
+    return NextResponse.json(
+      { ok: false, error: 'Please provide a valid follow-up email address.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const surface =
+    typeof body.surface === 'string' && /^[a-z0-9_-]{1,32}$/i.test(body.surface.trim())
+      ? body.surface.trim().toLowerCase()
+      : 'backoffice-footer'
+
+  return NextResponse.json(
+    {
+      ok: true,
+      id: \`fb_\${randomUUID().slice(0, 8)}\`,
+      category,
+      surface,
+    },
+    { status: 200, headers: { 'Cache-Control': 'no-store' } }
+  )
 }
 `,
     ],
@@ -5782,8 +7812,14 @@ test('Backoffice enforces Passkey-primary + Google + Email/Password default logi
     'components/backoffice-login-shell.tsx',
     'components/backoffice-console-shell.tsx',
     'components/backoffice-right-sidebar.tsx',
+    'components/feedback-action-dialog.tsx',
     'components/site-legal-footer.tsx',
+    'app/api/feedback/route.ts',
     'components/views/users-tab.tsx',
+    'components/views/staff-tab.tsx',
+    'components/views/cookies-tab.tsx',
+    'components/views/emails-tab.tsx',
+    'components/views/alerts-tab.tsx',
     'components/views/security-tab.tsx',
     'lib/owner-onboarding-handoff.ts',
   ]) {
@@ -5824,6 +7860,24 @@ test('Backoffice enforces Passkey-primary + Google + Email/Password default logi
   const s3 = securitySrc.indexOf('Step 3 · 2FA / MFA Authenticator')
   const s4 = securitySrc.indexOf('Step 4 · Setup Passkey')
   assert.ok(s1 > 0 && s2 > s1 && s3 > s2 && s4 > s3, 'Expected 1->2->3->4 onboarding order')
+  assert.ok(securitySrc.includes("variant={active ? 'outline' : 'default'}"), 'Verify via must be primary only when unverified')
+  assert.ok(securitySrc.includes("variant={item.done ? 'secondary' : 'outline'}"), 'Completed onboarding badges must be non-primary')
+
+  assert.equal(usersSrc.includes("'FREE'"), false, 'UsersTab must use natural Free casing, not all-caps FREE')
+  assert.ok(usersSrc.includes('Cookie Consent'), 'UsersTab detail sheet must expose user Cookie Consent status')
+
+  const footerSrc = readFileSync(join(BO_DIR, 'components/site-legal-footer.tsx'), 'utf8')
+  for (const label of ['Docs', 'Support', 'Status', 'Terms of Service', 'Privacy Policy', 'Cookie']) {
+    assert.ok(footerSrc.includes(label), \`SiteLegalFooter missing \${label}\`)
+  }
+  assert.ok(footerSrc.includes('FeedbackActionLink'), 'SiteLegalFooter must include FeedbackActionLink')
+  assert.equal(footerSrc.includes('>Studio<'), false, 'User Backoffice footer must not include Studio')
+
+  const typesSrc = readFileSync(join(BO_DIR, 'lib/backoffice-types.ts'), 'utf8')
+  assert.ok(typesSrc.includes('users: []'))
+  assert.ok(typesSrc.includes('tickets: []'))
+  assert.ok(typesSrc.includes('incidents: []'))
+  assert.ok(typesSrc.includes('cookies: []'))
 })
 `,
     ],

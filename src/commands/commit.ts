@@ -59,7 +59,7 @@ const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024 // 50 MiB hard guard before git c
 const MAX_EGGY_CONFIG_BYTES = 65_536 // 64 KiB cap on .github/eggy.json
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const FORBIDDEN_SECRET_BASENAME_RE =
-  /^(?:\.env(?:\..+)?|[^/]+\.env|\.dev\.vars|master\.key|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
+  /^(?:\.env(?:\..+)?|[^/]+\.env|\.dev\.vars|master\.key|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|\.eggy-backoffice-staff\.json|\.eggy-platform-telemetry\.json|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
 const ALLOWED_ENV_TEMPLATE_BASENAME_RE =
   /^(?:\.env|[^/]+\.env)\.(?:example|sample|template)$/i
 

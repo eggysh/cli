@@ -33,6 +33,7 @@ import * as React from "react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useTheme } from "next-themes"
+import { Alert, AlertDescription, AlertTitle } from "@workspace/ui/components/alert"
 import { Badge } from "@workspace/ui/components/badge"
 import {
   Breadcrumb,
@@ -46,6 +47,7 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@workspace/ui/components/dialog"
 import { Field, FieldLabel } from "@workspace/ui/components/field"
 import { Input } from "@workspace/ui/components/input"
+import { Label } from "@workspace/ui/components/label"
 import { ScrollArea } from "@workspace/ui/components/scroll-area"
 import { Separator } from "@workspace/ui/components/separator"
 import {
@@ -64,7 +66,7 @@ import { Switch } from "@workspace/ui/components/switch"
 import { Textarea } from "@workspace/ui/components/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@workspace/ui/components/tooltip"
 import { cn } from "@workspace/ui/lib/utils"
-import { ArrowLeftIcon, BellIcon, BotIcon, CheckIcon, CookieIcon, CopyIcon, DownloadIcon, ExternalLinkIcon, FingerprintIcon, KeyRoundIcon, Loader2Icon, MoonIcon, PanelRightCloseIcon, PencilIcon, PlusIcon, RocketIcon, ShieldCheckIcon, SlidersHorizontalIcon, SmartphoneIcon, SunIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
+import { ArrowLeftIcon, BellIcon, BotIcon, CheckIcon, CookieIcon, CopyIcon, DownloadIcon, ExternalLinkIcon, FingerprintIcon, KeyRoundIcon, Loader2Icon, MessageSquareHeartIcon, MoonIcon, PanelRightCloseIcon, PencilIcon, PlusIcon, RocketIcon, SendIcon, ShieldCheckIcon, SlidersHorizontalIcon, SmartphoneIcon, SunIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
 
 export function DoubleSubmitGuard() {
   React.useEffect(() => {
@@ -615,25 +617,352 @@ export function DashboardPageHeader({
   )
 }
 
+export type ScaffoldRuntimeStageLabel = "LOCAL" | "DEV" | "STG" | "HOT" | "PROD"
+export type ScaffoldFooterSurface = "web" | "backoffice" | "docs" | "support" | "status"
+
+export function resolveScaffoldRuntimeStageLabel(hostname?: string): ScaffoldRuntimeStageLabel {
+  const host = (hostname || "").trim().toLowerCase()
+  if (host === "localhost" || host === "127.0.0.1" || host.endsWith(".localhost")) {
+    return "LOCAL"
+  }
+  if (host.startsWith("hot.") || host.includes("-hot.")) return "HOT"
+  if (host.startsWith("stg.") || host.includes("-stg.")) return "STG"
+  if (host.startsWith("dev.") || host.includes("-dev.")) return "DEV"
+  if (host) return "PROD"
+  if (process.env.NEXT_PUBLIC_VERCEL_ENV === "preview") return "STG"
+  return process.env.NODE_ENV === "production" ? "PROD" : "LOCAL"
+}
+
+const SCAFFOLD_LOCAL_SURFACE_PORTS: Record<"docs" | "support" | "status" | "backoffice", number> = {
+  docs: 3002,
+  support: 3003,
+  status: 3004,
+  backoffice: 3005,
+}
+
+export function resolveScaffoldSurfaceUrl(
+  target: "docs" | "support" | "status" | "backoffice",
+  pathAndHash = "/",
+  stageOrHost?: string,
+  explicitOrigin?: string | null
+): string {
+  const envOrigin =
+    target === "docs"
+      ? process.env.NEXT_PUBLIC_DOCS_URL
+      : target === "support"
+        ? process.env.NEXT_PUBLIC_SUPPORT_URL
+        : target === "status"
+          ? process.env.NEXT_PUBLIC_STATUS_URL
+          : process.env.NEXT_PUBLIC_BACKOFFICE_URL
+
+  const stage = resolveScaffoldRuntimeStageLabel(stageOrHost)
+  let base = (explicitOrigin ?? envOrigin ?? "").trim().replace(/\\/+$/, "")
+
+  if (!base) {
+    if (stage === "LOCAL") {
+      base = \`http://localhost:\${SCAFFOLD_LOCAL_SURFACE_PORTS[target]}\`
+    } else {
+      const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://example.com").trim()
+      let rootHost = "example.com"
+      let protocol = "https:"
+      try {
+        const parsed = new URL(appUrl)
+        protocol = parsed.protocol
+        rootHost = parsed.hostname.replace(/^(?:www|app|docs|support|status|backoffice)(?:-(?:dev|stg|hot))?\\./i, "")
+      } catch {
+        // Fall back to default host
+      }
+      const stageSuffix =
+        stage === "DEV" ? "-dev" : stage === "STG" ? "-stg" : stage === "HOT" ? "-hot" : ""
+      base = \`\${protocol}//\${target}\${stageSuffix}.\${rootHost}\`
+    }
+  }
+
+  const raw = pathAndHash.trim()
+  if (!raw || raw === "/") return base
+  if (raw.startsWith("#")) return \`\${base}/\${raw}\`
+  return \`\${base}\${raw.startsWith("/") ? raw : \`/\${raw}\`}\`
+}
+
+type FeedbackCategory = "idea" | "question" | "bug" | "praise"
+
+const FEEDBACK_CATEGORY_OPTIONS: readonly { id: FeedbackCategory; label: string }[] = [
+  { id: "idea", label: "Idea" },
+  { id: "question", label: "Question" },
+  { id: "bug", label: "Bug" },
+  { id: "praise", label: "Praise" },
+]
+
+export interface FeedbackActionLinkProps {
+  brandName?: string
+  className?: string
+  label?: string
+  defaultEmail?: string
+  surface?: string
+}
+
+export function FeedbackActionLink({
+  brandName = ${JSON.stringify(brandTitle)},
+  className,
+  label = "Feedback",
+  defaultEmail = "",
+  surface = "footer",
+}: FeedbackActionLinkProps) {
+  const [open, setOpen] = React.useState(false)
+  const [category, setCategory] = React.useState<FeedbackCategory>("idea")
+  const [message, setMessage] = React.useState("")
+  const [email, setEmail] = React.useState(defaultEmail)
+  const [emailEdited, setEmailEdited] = React.useState(false)
+  const [submitting, setSubmitting] = React.useState(false)
+  const [errorMsg, setErrorMsg] = React.useState<string | null>(null)
+  const [successMsg, setSuccessMsg] = React.useState<string | null>(null)
+
+  const resolvedEmail = emailEdited ? email : email || defaultEmail
+  const messageId = React.useId()
+  const emailId = React.useId()
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const trimmed = message.trim()
+    if (trimmed.length < 3) {
+      setErrorMsg("Please share at least a few words of feedback.")
+      return
+    }
+
+    setSubmitting(true)
+    setErrorMsg(null)
+    setSuccessMsg(null)
+    try {
+      const pagePath =
+        typeof window !== "undefined"
+          ? \`\${window.location.pathname}\${window.location.hash}\`
+          : "/"
+      const res = await fetch("/api/feedback", {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          category,
+          message: trimmed,
+          email: resolvedEmail.trim(),
+          pagePath,
+          surface,
+        }),
+      })
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+      }
+
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.error || "Could not send feedback right now. Please try again.")
+        return
+      }
+
+      setSuccessMsg(\`Thank you! Your feedback has been sent to the \${brandName} team.\`)
+      setMessage("")
+    } catch {
+      setErrorMsg("Network error while sending feedback. Please try again.")
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <>
+      <a
+        href="#feedback"
+        onClick={(event) => {
+          event.preventDefault()
+          setErrorMsg(null)
+          setSuccessMsg(null)
+          setOpen(true)
+        }}
+        className={cn(
+          "underline-offset-4 transition-colors hover:text-foreground hover:underline",
+          className
+        )}
+      >
+        {label}
+      </a>
+
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-h-[min(90svh,calc(100vh-2rem))] overflow-y-auto overflow-x-hidden sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 font-heading text-lg">
+              <MessageSquareHeartIcon className="size-4 text-primary" />
+              <span>Send Feedback</span>
+            </DialogTitle>
+            <DialogDescription>
+              Tell us what you love, what felt confusing, or what you wish {brandName} could do next.
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleSubmit} className="grid gap-4">
+            <div className="grid gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Topic</span>
+              <div className="flex flex-wrap gap-2">
+                {FEEDBACK_CATEGORY_OPTIONS.map((item) => (
+                  <Button
+                    key={item.id}
+                    type="button"
+                    size="sm"
+                    variant={category === item.id ? "default" : "outline"}
+                    onClick={() => setCategory(item.id)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor={messageId} className="min-h-5">
+                Your message
+              </Label>
+              <Textarea
+                id={messageId}
+                value={message}
+                onChange={(event) => setMessage(event.target.value)}
+                placeholder="Share your idea, question, or experience..."
+                rows={4}
+                maxLength={2000}
+                required
+              />
+            </div>
+
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor={emailId} className="min-h-5">
+                Email
+              </Label>
+              <Input
+                id={emailId}
+                type="email"
+                value={resolvedEmail}
+                onChange={(event) => {
+                  setEmailEdited(true)
+                  setEmail(event.target.value)
+                }}
+                placeholder="Optional follow-up email, e.g. you@example.com"
+                maxLength={254}
+              />
+            </div>
+
+            {errorMsg && (
+              <Alert variant="destructive">
+                <AlertTitle>Could not send feedback</AlertTitle>
+                <AlertDescription>{errorMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            {successMsg && (
+              <Alert>
+                <AlertTitle>Feedback sent</AlertTitle>
+                <AlertDescription>{successMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+                Close
+              </Button>
+              <Button type="submit" disabled={submitting}>
+                {submitting ? (
+                  <Loader2Icon className="animate-spin" data-icon="inline-start" />
+                ) : (
+                  <SendIcon data-icon="inline-start" />
+                )}
+                <span>{submitting ? "Sending..." : "Send Feedback"}</span>
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </>
+  )
+}
+
+function subscribeFooterStageNoop(): () => void {
+  return () => {}
+}
+
+function useScaffoldFooterStage(explicitStage?: ScaffoldRuntimeStageLabel): ScaffoldRuntimeStageLabel {
+  const serverFallback = explicitStage ?? resolveScaffoldRuntimeStageLabel()
+  return React.useSyncExternalStore(
+    subscribeFooterStageNoop,
+    () => {
+      if (explicitStage) return explicitStage
+      return typeof window !== "undefined"
+        ? resolveScaffoldRuntimeStageLabel(window.location.hostname)
+        : serverFallback
+    },
+    () => serverFallback
+  )
+}
+
 export function SiteLegalFooter({
   brandName = ${JSON.stringify(brandTitle)},
   variant = "standalone",
-  version,
+  version = process.env.NEXT_PUBLIC_APP_VERSION || "v0.0.1",
+  stage,
+  currentSurface = "web",
+  backofficeRole = null,
+  backofficeUrl,
+  docsUrl,
+  supportUrl,
+  statusUrl,
+  defaultEmail = "",
+  surface,
+  showFeedback = true,
+  showCookiePreferences = true,
   extraLinks,
   className,
 }: {
   brandName?: string
   variant?: "standalone" | "dashboard"
   version?: string
+  stage?: ScaffoldRuntimeStageLabel
+  currentSurface?: ScaffoldFooterSurface
+  backofficeRole?: string | null
+  backofficeUrl?: string | null
+  docsUrl?: string | null
+  supportUrl?: string | null
+  statusUrl?: string | null
+  defaultEmail?: string
+  surface?: string
+  showFeedback?: boolean
+  showCookiePreferences?: boolean
   extraLinks?: React.ReactNode
   className?: string
 }) {
   const year = new Date().getFullYear()
   const isDashboard = variant === "dashboard"
+  const resolvedStage = useScaffoldFooterStage(stage)
+  const feedbackSurface = surface ?? (isDashboard ? "dashboard-footer" : "footer")
+  const resolvedBackofficeHref =
+    backofficeRole && currentSurface !== "backoffice" && backofficeUrl !== null
+      ? backofficeUrl || resolveScaffoldSurfaceUrl("backoffice", "/", resolvedStage)
+      : null
+  const resolvedDocsHref =
+    currentSurface !== "docs" && docsUrl !== null
+      ? docsUrl || resolveScaffoldSurfaceUrl("docs", "/", resolvedStage)
+      : null
+  const resolvedSupportHref =
+    currentSurface !== "support" && supportUrl !== null
+      ? supportUrl || resolveScaffoldSurfaceUrl("support", "/", resolvedStage)
+      : null
+  const resolvedStatusHref =
+    currentSurface !== "status" && statusUrl !== null
+      ? statusUrl || resolveScaffoldSurfaceUrl("status", "/", resolvedStage)
+      : null
+
   return (
     <footer
       className={cn(
-        "mt-auto w-full shrink-0 border-t text-xs text-muted-foreground",
+        "mt-auto mb-(--eggy-cookie-clearance,0px) w-full shrink-0 border-t text-xs text-muted-foreground transition-[margin-bottom] duration-150",
         isDashboard ? "bg-background/60 px-4 py-3 md:rounded-b-xl" : "py-4",
         className
       )}
@@ -654,6 +983,47 @@ export function SiteLegalFooter({
           ) : null}
         </span>
         <nav aria-label="Legal and policy links" className="flex flex-wrap items-center gap-3">
+          {resolvedBackofficeHref && backofficeRole ? (
+            <a
+              href={resolvedBackofficeHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-backoffice-role={backofficeRole}
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              Backoffice ({backofficeRole})
+            </a>
+          ) : null}
+          {resolvedDocsHref ? (
+            <a
+              href={resolvedDocsHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              Docs
+            </a>
+          ) : null}
+          {resolvedSupportHref ? (
+            <a
+              href={resolvedSupportHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              Support
+            </a>
+          ) : null}
+          {resolvedStatusHref ? (
+            <a
+              href={resolvedStatusHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              Status
+            </a>
+          ) : null}
           {extraLinks}
           <Link href="/terms" className="underline-offset-4 transition-colors hover:text-foreground hover:underline">
             Terms of Service
@@ -661,10 +1031,17 @@ export function SiteLegalFooter({
           <Link href="/privacy" className="underline-offset-4 transition-colors hover:text-foreground hover:underline">
             Privacy Policy
           </Link>
-          <CookiePreferencesActionLink />
+          {showFeedback ? (
+            <FeedbackActionLink
+              brandName={brandName}
+              defaultEmail={defaultEmail}
+              surface={feedbackSurface}
+            />
+          ) : null}
+          {showCookiePreferences ? <CookiePreferencesActionLink /> : null}
         </nav>
       </div>
-      <CookieConsentDialog fallbackOnly />
+      {showCookiePreferences ? <CookieConsentDialog fallbackOnly /> : null}
     </footer>
   )
 }
@@ -1953,6 +2330,21 @@ export function writeBrowserCookieConsent(input: {
   }
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(COOKIE_CONSENT_UPDATED_EVENT, { detail: saved }))
+    const origin = window.location?.origin
+    if (typeof origin === "string" && origin.startsWith("http") && typeof fetch === "function") {
+      void fetch("/api/cookie-consent", {
+        method: "POST",
+        credentials: "include",
+        keepalive: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          preferences: saved.preferences,
+          analytics: saved.analytics,
+          surface: "web",
+          updatedAt: saved.updatedAt,
+        }),
+      }).catch(() => undefined)
+    }
   }
   return saved
 }
@@ -2081,6 +2473,20 @@ export function CookieConsentDialog({
     !isSuppressedFallback &&
     hydrated &&
     (fallbackOnly ? reopened : needsInitialConfirmation || reopened)
+
+  React.useEffect(() => {
+    if (typeof document === "undefined" || isSuppressedFallback) return
+    const root = document.documentElement
+    if (isOpen) {
+      root.style.setProperty("--eggy-cookie-clearance", customizing ? "26rem" : "16rem")
+    } else {
+      root.style.removeProperty("--eggy-cookie-clearance")
+    }
+    return () => {
+      root.style.removeProperty("--eggy-cookie-clearance")
+    }
+  }, [customizing, isOpen, isSuppressedFallback])
+
   if (!isOpen) return null
 
   function save(preferences: boolean, analytics: boolean) {

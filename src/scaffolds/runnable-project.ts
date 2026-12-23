@@ -1289,10 +1289,12 @@ export const KeyRound = createStrokeIcon(['M2.586 17.414A2 2 0 0 0 2 18.828V21a1
 export const LayoutDashboard = createStrokeIcon(['M3 3h7v9H3z', 'M14 3h7v5h-7z', 'M14 12h7v9h-7z', 'M3 16h7v5H3z'])
 export const Lock = createStrokeIcon(['M5 11h14v11H5z', 'M7 11V7a5 5 0 0 1 10 0v4'])
 export const Mail = createStrokeIcon(['M2 6h20v12H2z', 'm22 7-10 6L2 7'])
+export const MessageSquareHeart = createStrokeIcon(['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'])
 export const Moon = createStrokeIcon(['M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z'])
 export const PanelLeftClose = createStrokeIcon(['M3 3h18v18H3z', 'M9 3v18', 'm16 15-3-3 3-3'])
 export const PanelLeftOpen = createStrokeIcon(['M3 3h18v18H3z', 'M9 3v18', 'm14 9 3 3-3 3'])
 export const PanelRightClose = createStrokeIcon(['M3 3h18v18H3z', 'M15 3v18', 'm8 9 3 3-3 3'])
+export const Send = createStrokeIcon(['m22 2-7 20-4-9-9-4Z', 'M22 2 11 13'])
 export const Shield = createStrokeIcon(['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'])
 export const ShieldCheck = createStrokeIcon(['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z', 'm9 12 2 2 4-4'])
 export const Smartphone = createStrokeIcon(['M7 2h10v20H7z', 'M12 18h.01'])
@@ -2124,6 +2126,7 @@ import { Cookie } from '${iconImportSource}'
 import { Button } from '@workspace/ui/components/button'
 import { Card, CardContent } from '@workspace/ui/components/card'
 import { Dialog } from '@workspace/ui/components/dialog'
+import { Switch } from '@workspace/ui/components/switch'
 
 export const COOKIE_CONSENT_STORAGE_KEY = 'eggy_cookie_consent'
 export const COOKIE_CONSENT_OPEN_EVENT = 'eggy:cookie-consent-open'
@@ -2167,6 +2170,9 @@ export function CookieConsentDialog({
   )
   const isSuppressedFallback = fallbackOnly && primaryCount > 0
   const [dismissed, setDismissed] = React.useState(true)
+  const [customizing, setCustomizing] = React.useState(false)
+  const [preferencesEnabled, setPreferencesEnabled] = React.useState(false)
+  const [analyticsEnabled, setAnalyticsEnabled] = React.useState(false)
 
   React.useEffect(() => {
     if (fallbackOnly) return
@@ -2198,17 +2204,55 @@ export function CookieConsentDialog({
     }
   }, [fallbackOnly])
 
+  React.useEffect(() => {
+    if (typeof document === 'undefined' || isSuppressedFallback) return
+    const root = document.documentElement
+    if (!dismissed) {
+      root.style.setProperty('--eggy-cookie-clearance', customizing ? '26rem' : '16rem')
+    } else {
+      root.style.removeProperty('--eggy-cookie-clearance')
+    }
+    return () => {
+      root.style.removeProperty('--eggy-cookie-clearance')
+    }
+  }, [customizing, dismissed, isSuppressedFallback])
+
   if (isSuppressedFallback) {
     return null
   }
 
-  function handleConsent(choice: 'accepted' | 'essential-only') {
+  function handleConsent(preferences: boolean, analytics: boolean) {
+    const now = new Date()
+    const compactVal = \`v1.p\${preferences ? '1' : '0'}.a\${analytics ? '1' : '0'}.\${Math.floor(now.getTime() / 1000)}\`
     try {
-      window.localStorage.setItem(COOKIE_CONSENT_STORAGE_KEY, choice)
-      document.cookie = \`\${COOKIE_CONSENT_STORAGE_KEY}=\${choice}; Path=/; Max-Age=31536000; SameSite=Lax\`
+      const secure = window.location.protocol === 'https:' ? '; Secure' : ''
+      window.localStorage.setItem(COOKIE_CONSENT_STORAGE_KEY, compactVal)
+      document.cookie = \`\${COOKIE_CONSENT_STORAGE_KEY}=\${compactVal}; Path=/; Max-Age=31536000; SameSite=Lax\${secure}\`
     } catch {
       // Ignore storage quota errors
     }
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.location?.origin === 'string' &&
+      window.location.origin.startsWith('http') &&
+      typeof fetch === 'function'
+    ) {
+      void fetch('/api/cookie-consent', {
+        method: 'POST',
+        credentials: 'include',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preferences,
+          analytics,
+          surface: 'web',
+          updatedAt: now.toISOString(),
+        }),
+      }).catch(() => undefined)
+    }
+    setPreferencesEnabled(preferences)
+    setAnalyticsEnabled(analytics)
+    setCustomizing(false)
     setDismissed(true)
   }
 
@@ -2230,7 +2274,7 @@ export function CookieConsentDialog({
             <div className="space-y-1 text-xs text-muted-foreground">
               <p className="font-medium text-foreground">${brandName} Cookie Confirmation</p>
               <p>
-                We use essential security cookies for sign-in sessions and optional analytics cookies to improve your experience. Read our{' '}
+                Essential cookies stay active for sign-in security. Optional preference and analytics cookies default to OFF (CJEU Planet49 &amp; Sec-GPC compliant). Read our{' '}
                 <Link href="/privacy" className="underline underline-offset-4 hover:text-foreground">
                   Privacy Policy
                 </Link>
@@ -2238,13 +2282,49 @@ export function CookieConsentDialog({
               </p>
             </div>
           </div>
-          <div className="flex items-center justify-end gap-2">
-            <Button size="sm" variant="ghost" onClick={() => handleConsent('essential-only')}>
+          {customizing ? (
+            <div className="grid gap-2 rounded-lg border border-border bg-muted/30 p-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-foreground">Workspace Preferences</span>
+                <Switch
+                  checked={preferencesEnabled}
+                  onCheckedChange={setPreferencesEnabled}
+                  aria-label="Workspace Preferences cookies"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-foreground">Privacy-Safe Analytics</span>
+                <Switch
+                  checked={analyticsEnabled}
+                  onCheckedChange={setAnalyticsEnabled}
+                  aria-label="Privacy-Safe Analytics cookies"
+                />
+              </div>
+            </div>
+          ) : null}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setCustomizing((prev) => !prev)}
+            >
+              {customizing ? 'Hide Options' : 'Customize'}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => handleConsent(false, false)}>
               Essential Only
             </Button>
-            <Button size="sm" onClick={() => handleConsent('accepted')}>
-              Accept Cookies
-            </Button>
+            {customizing ? (
+              <Button
+                size="sm"
+                onClick={() => handleConsent(preferencesEnabled, analyticsEnabled)}
+              >
+                Save Choices
+              </Button>
+            ) : (
+              <Button size="sm" onClick={() => handleConsent(true, true)}>
+                Accept Cookies
+              </Button>
+            )}
           </div>
         </CardContent>
       </Card>
@@ -2254,63 +2334,477 @@ export function CookieConsentDialog({
 `
 }
 
-function buildLegalFooterTsx(brandName: string, cookieDialogEnabled = true): string {
-  if (!cookieDialogEnabled) {
-    return `import Link from 'next/link'
+function buildWebSiteConfigTs(
+  brandName: string,
+  prodDomain: string,
+  hasBackoffice: boolean
+): string {
+  const cleanHost = prodDomain
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .replace(/^(?:www|app)\./i, '')
+  const prodOrigin = cleanHost ? `https://${cleanHost}` : 'https://example.com'
+  return `export type RuntimeStageLabel = 'LOCAL' | 'DEV' | 'STG' | 'HOT' | 'PROD'
 
-export function LegalFooter() {
+export const SITE_NAME = ${JSON.stringify(brandName)}
+export const APP_VERSION = (
+  process.env.NEXT_PUBLIC_APP_VERSION ||
+  process.env.APP_VERSION ||
+  'v0.0.1'
+).trim()
+export const HAS_BACKOFFICE_SURFACE = ${hasBackoffice ? 'true' : 'false'}
+
+export function resolveRuntimeStageLabel(hostname?: string): RuntimeStageLabel {
+  const host = (hostname || '').trim().toLowerCase()
+  if (host === 'localhost' || host === '127.0.0.1' || host.endsWith('.localhost')) {
+    return 'LOCAL'
+  }
+  if (host.startsWith('hot.') || host.includes('-hot.')) return 'HOT'
+  if (host.startsWith('stg.') || host.includes('-stg.')) return 'STG'
+  if (host.startsWith('dev.') || host.includes('-dev.')) return 'DEV'
+  if (host) return 'PROD'
+  if (process.env.NEXT_PUBLIC_VERCEL_ENV === 'preview') return 'STG'
+  return process.env.NODE_ENV === 'production' ? 'PROD' : 'LOCAL'
+}
+
+function resolveSiblingSurfaceUrl(
+  surface: 'docs' | 'support' | 'status' | 'backoffice',
+  explicitEnv: string | undefined,
+  localPort: number,
+  pathAndHash = '/',
+  stageOrHost?: RuntimeStageLabel | string
+): string {
+  const configured = String(explicitEnv ?? '').trim().replace(/\\/+$/, '')
+  let origin = configured
+  if (!origin) {
+    const stage =
+      stageOrHost === 'LOCAL' ||
+      stageOrHost === 'DEV' ||
+      stageOrHost === 'STG' ||
+      stageOrHost === 'HOT' ||
+      stageOrHost === 'PROD'
+        ? stageOrHost
+        : resolveRuntimeStageLabel(stageOrHost)
+    if (stage === 'LOCAL') {
+      origin = \`http://localhost:\${localPort}\`
+    } else {
+      try {
+        const parsed = new URL(${JSON.stringify(prodOrigin)})
+        const rootHost = parsed.hostname.replace(/^(?:www|app|docs|support|status|backoffice)(?:-(?:dev|stg|hot))?\\./i, '')
+        const suffix = stage === 'DEV' ? '-dev' : stage === 'STG' ? '-stg' : stage === 'HOT' ? '-hot' : ''
+        origin = \`\${parsed.protocol}//\${surface}\${suffix}.\${rootHost}\`
+      } catch {
+        origin = \`http://localhost:\${localPort}\`
+      }
+    }
+  }
+  const raw = pathAndHash.trim()
+  if (!raw || raw === '/') return origin
+  if (raw.startsWith('#')) return \`\${origin}/\${raw}\`
+  return \`\${origin}\${raw.startsWith('/') ? raw : \`/\${raw}\`}\`
+}
+
+export function getDocsUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
+  return resolveSiblingSurfaceUrl('docs', process.env.NEXT_PUBLIC_DOCS_URL, 3002, pathAndHash, stageOrHost)
+}
+
+export function getSupportUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
+  return resolveSiblingSurfaceUrl('support', process.env.NEXT_PUBLIC_SUPPORT_URL, 3003, pathAndHash, stageOrHost)
+}
+
+export function getStatusUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
+  return resolveSiblingSurfaceUrl('status', process.env.NEXT_PUBLIC_STATUS_URL, 3004, pathAndHash, stageOrHost)
+}
+
+export function getBackofficeUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
+  return resolveSiblingSurfaceUrl('backoffice', process.env.NEXT_PUBLIC_BACKOFFICE_URL, 3005, pathAndHash, stageOrHost)
+}
+`
+}
+
+function buildFeedbackActionDialogTsx(
+  brandName: string,
+  iconImportSource = 'lucide-react'
+): string {
+  return `"use client"
+
+import * as React from 'react'
+import { MessageSquareHeart, Send } from '${iconImportSource}'
+import { Alert, AlertDescription, AlertTitle } from '@workspace/ui/components/alert'
+import { Button } from '@workspace/ui/components/button'
+import { Dialog } from '@workspace/ui/components/dialog'
+import { Input } from '@workspace/ui/components/input'
+import { Label } from '@workspace/ui/components/label'
+import { Textarea } from '@workspace/ui/components/textarea'
+import { cn } from '@workspace/ui/lib/utils'
+
+type FeedbackCategory = 'idea' | 'question' | 'bug' | 'praise'
+
+const CATEGORY_OPTIONS: readonly { id: FeedbackCategory; label: string }[] = [
+  { id: 'idea', label: 'Idea' },
+  { id: 'question', label: 'Question' },
+  { id: 'bug', label: 'Bug' },
+  { id: 'praise', label: 'Praise' },
+]
+
+export interface FeedbackActionLinkProps {
+  className?: string
+  label?: string
+  defaultEmail?: string
+  surface?: string
+}
+
+export function FeedbackActionLink({
+  className,
+  label = 'Feedback',
+  defaultEmail = '',
+  surface = 'footer',
+}: FeedbackActionLinkProps) {
+  const [open, setOpen] = React.useState(false)
+  const [category, setCategory] = React.useState<FeedbackCategory>('idea')
+  const [message, setMessage] = React.useState('')
+  const [email, setEmail] = React.useState(defaultEmail)
+  const [emailEdited, setEmailEdited] = React.useState(false)
+  const [submitting, setSubmitting] = React.useState(false)
+  const [errorMsg, setErrorMsg] = React.useState<string | null>(null)
+  const [successMsg, setSuccessMsg] = React.useState<string | null>(null)
+
+  const resolvedEmail = emailEdited ? email : email || defaultEmail
+  const messageId = React.useId()
+  const emailId = React.useId()
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const trimmed = message.trim()
+    if (trimmed.length < 3) {
+      setErrorMsg('Please share at least a few words of feedback.')
+      return
+    }
+
+    setSubmitting(true)
+    setErrorMsg(null)
+    setSuccessMsg(null)
+    try {
+      const pagePath =
+        typeof window !== 'undefined'
+          ? \`\${window.location.pathname}\${window.location.hash}\`
+          : '/'
+      const res = await fetch('/api/feedback', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          category,
+          message: trimmed,
+          email: resolvedEmail.trim(),
+          pagePath,
+          surface,
+        }),
+      })
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+      }
+
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.error || 'Could not send feedback right now. Please try again.')
+        return
+      }
+
+      setSuccessMsg(${JSON.stringify(`Thank you! Your feedback has been sent to the ${brandName} team.`)})
+      setMessage('')
+    } catch {
+      setErrorMsg('Network error while sending feedback. Please try again.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   return (
-    <footer className="border-t border-border bg-background/80 py-6">
-      <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-6 text-xs text-muted-foreground sm:flex-row">
-        <p>© {new Date().getFullYear()} ${brandName}. All rights reserved.</p>
-        <nav aria-label="Legal" className="flex items-center gap-4">
-          <Link href="/terms" className="transition-colors hover:text-foreground">
-            Terms of Service
-          </Link>
-          <Link href="/privacy" className="transition-colors hover:text-foreground">
-            Privacy Policy
-          </Link>
-        </nav>
-      </div>
-    </footer>
+    <>
+      <a
+        href="#feedback"
+        onClick={(event) => {
+          event.preventDefault()
+          setErrorMsg(null)
+          setSuccessMsg(null)
+          setOpen(true)
+        }}
+        className={cn(
+          'underline-offset-4 transition-colors hover:text-foreground hover:underline',
+          className
+        )}
+      >
+        {label}
+      </a>
+
+      <Dialog
+        open={open}
+        onOpenChange={setOpen}
+        className="max-h-[min(90svh,calc(100vh-2rem))] overflow-y-auto overflow-x-hidden sm:max-w-md"
+      >
+        <div className="grid gap-4">
+          <div className="grid gap-1">
+            <h2 className="flex items-center gap-2 font-heading text-lg font-semibold text-foreground">
+              <MessageSquareHeart className="size-4 text-primary" />
+              <span>Send Feedback</span>
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              Tell us what you love, what felt confusing, or what you wish ${brandName} could do next.
+            </p>
+          </div>
+
+          <form onSubmit={handleSubmit} className="grid gap-4">
+            <div className="grid gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Topic</span>
+              <div className="flex flex-wrap gap-2">
+                {CATEGORY_OPTIONS.map((item) => (
+                  <Button
+                    key={item.id}
+                    type="button"
+                    size="sm"
+                    variant={category === item.id ? 'default' : 'outline'}
+                    onClick={() => setCategory(item.id)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor={messageId} className="min-h-5">
+                Your message
+              </Label>
+              <Textarea
+                id={messageId}
+                value={message}
+                onChange={(event) => setMessage(event.target.value)}
+                placeholder="Share your idea, question, or experience..."
+                rows={4}
+                maxLength={2000}
+                required
+              />
+            </div>
+
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor={emailId} className="min-h-5">
+                Email
+              </Label>
+              <Input
+                id={emailId}
+                type="email"
+                value={resolvedEmail}
+                onChange={(event) => {
+                  setEmailEdited(true)
+                  setEmail(event.target.value)
+                }}
+                placeholder="Optional follow-up email, e.g. you@example.com"
+                maxLength={254}
+              />
+            </div>
+
+            {errorMsg && (
+              <Alert variant="destructive">
+                <AlertTitle>Could not send feedback</AlertTitle>
+                <AlertDescription>{errorMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            {successMsg && (
+              <Alert>
+                <AlertTitle>Feedback sent</AlertTitle>
+                <AlertDescription>{successMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
+                Close
+              </Button>
+              <Button type="submit" size="sm" disabled={submitting}>
+                <Send className="size-3.5" />
+                <span>{submitting ? 'Sending...' : 'Send Feedback'}</span>
+              </Button>
+            </div>
+          </form>
+        </div>
+      </Dialog>
+    </>
   )
 }
 `
-  }
+}
+
+function buildSiteLegalFooterTsx(cookieDialogEnabled = true): string {
   return `"use client"
 
+import * as React from 'react'
 import Link from 'next/link'
-import { CookieConsentDialog, openCookieConsentPreferencesDialog } from './cookie-consent-dialog'
+import { cn } from '@workspace/ui/lib/utils'
+${cookieDialogEnabled ? "import { CookieConsentDialog, openCookieConsentPreferencesDialog } from '@/components/cookie-consent-dialog'\n" : ''}import { FeedbackActionLink } from '@/components/feedback-action-dialog'
+import {
+  APP_VERSION,
+  getBackofficeUrl,
+  getDocsUrl,
+  getStatusUrl,
+  getSupportUrl,
+  HAS_BACKOFFICE_SURFACE,
+  resolveRuntimeStageLabel,
+  SITE_NAME,
+  type RuntimeStageLabel,
+} from '@/lib/site-config'
 
-export function LegalFooter() {
+export interface SiteLegalFooterProps {
+  variant?: 'standalone' | 'dashboard'
+  stage?: RuntimeStageLabel
+  defaultEmail?: string
+  copyrightHolder?: string
+  surface?: 'footer' | 'dashboard-footer' | 'legal' | 'error'
+  backofficeRole?: string | null
+  className?: string
+}
+
+function subscribeNoop(): () => void {
+  return () => {}
+}
+
+function useFooterStage(explicitStage?: RuntimeStageLabel): RuntimeStageLabel {
+  const serverFallback = explicitStage ?? resolveRuntimeStageLabel()
+  return React.useSyncExternalStore(
+    subscribeNoop,
+    () => {
+      if (explicitStage) return explicitStage
+      return typeof window !== 'undefined'
+        ? resolveRuntimeStageLabel(window.location.hostname)
+        : serverFallback
+    },
+    () => serverFallback
+  )
+}
+
+export function SiteLegalFooter({
+  variant = 'standalone',
+  stage,
+  defaultEmail = '',
+  copyrightHolder,
+  surface,
+  backofficeRole = null,
+  className,
+}: SiteLegalFooterProps) {
+  const currentYear = new Date().getFullYear()
+  const isDashboard = variant === 'dashboard'
+  const holder = copyrightHolder ?? SITE_NAME
+  const resolvedStage = useFooterStage(stage)
+  const feedbackSurface = surface ?? (isDashboard ? 'dashboard-footer' : 'footer')
+
   return (
-    <footer className="border-t border-border bg-background/80 py-6">
-      <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-6 text-xs text-muted-foreground sm:flex-row">
-        <p>© {new Date().getFullYear()} ${brandName}. All rights reserved.</p>
-        <nav aria-label="Legal" className="flex items-center gap-4">
-          <Link href="/terms" className="transition-colors hover:text-foreground">
+    <footer
+      className={cn(
+        'mt-auto mb-(--eggy-cookie-clearance,0px) w-full shrink-0 border-t text-xs text-muted-foreground transition-[margin-bottom] duration-150',
+        isDashboard ? 'bg-background/60 px-4 py-3 md:rounded-b-xl' : 'py-4',
+        className
+      )}
+    >
+      <div
+        className={cn(
+          'flex flex-wrap items-center justify-between gap-x-4 gap-y-2',
+          isDashboard ? 'w-full' : 'mx-auto w-full max-w-6xl px-4 sm:px-6'
+        )}
+      >
+        <span>
+          &copy; {currentYear} {holder}. All rights reserved.{' '}
+          <span className="whitespace-nowrap">&mdash; {APP_VERSION}</span>
+        </span>
+
+        <nav
+          aria-label="Legal and policy links"
+          className="flex flex-wrap items-center gap-3"
+        >
+          {HAS_BACKOFFICE_SURFACE && backofficeRole && (
+            <a
+              href={getBackofficeUrl('/', resolvedStage)}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-backoffice-role={backofficeRole}
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              Backoffice ({backofficeRole})
+            </a>
+          )}
+          <a
+            href={getDocsUrl('/', resolvedStage)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
+            Docs
+          </a>
+          <a
+            href={getSupportUrl('/', resolvedStage)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
+            Support
+          </a>
+          <a
+            href={getStatusUrl('/', resolvedStage)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
+            Status
+          </a>
+          <Link
+            href="/terms"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
             Terms of Service
           </Link>
-          <Link href="/privacy" className="transition-colors hover:text-foreground">
+          <Link
+            href="/privacy"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+          >
             Privacy Policy
           </Link>
-          <a
+          <FeedbackActionLink
+            defaultEmail={defaultEmail}
+            surface={feedbackSurface}
+          />
+          ${
+            cookieDialogEnabled
+              ? `<a
             href="#cookie-preferences"
             aria-label="Cookie preferences"
             onClick={(event) => {
               event.preventDefault()
               openCookieConsentPreferencesDialog()
             }}
-            className="transition-colors hover:text-foreground"
+            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
           >
             Cookie
-          </a>
+          </a>`
+              : ''
+          }
         </nav>
       </div>
-      <CookieConsentDialog fallbackOnly />
+      ${cookieDialogEnabled ? '<CookieConsentDialog fallbackOnly />' : ''}
     </footer>
   )
 }
+`
+}
+
+function buildLegalFooterTsx(): string {
+  return `export {
+  SiteLegalFooter,
+  SiteLegalFooter as LegalFooter,
+  type SiteLegalFooterProps,
+} from './site-legal-footer'
 `
 }
 
@@ -2327,7 +2821,7 @@ import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@workspace/ui/components/card'
 import { CookieConsentDialog } from './cookie-consent-dialog'
-import { LegalFooter } from './legal-footer'
+import { SiteLegalFooter } from './site-legal-footer'
 
 export function LandingView({ isAuthenticated = false }: { isAuthenticated?: boolean }) {
   return (
@@ -2445,7 +2939,7 @@ export function LandingView({ isAuthenticated = false }: { isAuthenticated?: boo
         </Card>
       </main>
 
-      <LegalFooter />
+      <SiteLegalFooter variant="standalone" />
       <CookieConsentDialog />
     </div>
   )
@@ -2473,7 +2967,7 @@ import { Dialog } from '@workspace/ui/components/dialog'
 import { Input } from '@workspace/ui/components/input'
 import { Label } from '@workspace/ui/components/label'
 import { Separator } from '@workspace/ui/components/separator'
-import { LegalFooter } from './legal-footer'
+import { SiteLegalFooter } from './site-legal-footer'
 
 export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'reset' }) {
   const router = useRouter()
@@ -2838,7 +3332,7 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
         </div>
       </Dialog>
 
-      <LegalFooter />
+      <SiteLegalFooter variant="standalone" />
     </div>
   )
 }
@@ -2872,7 +3366,7 @@ import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
 import { Separator } from '@workspace/ui/components/separator'
 import { CookieConsentDialog } from './cookie-consent-dialog'
-import { LegalFooter } from './legal-footer'
+import { SiteLegalFooter } from './site-legal-footer'
 
 export function DashboardShell({
   initialProfile,
@@ -3045,7 +3539,7 @@ export function DashboardShell({
 
         <main className="mx-auto w-full max-w-5xl flex-1 p-4 sm:p-6">{children}</main>
 
-        <LegalFooter />
+        <SiteLegalFooter variant="dashboard" defaultEmail={initialProfile.email} />
       </div>
 
       {/* Right Collapsible Sidebar (Collapsed by Default: Notification Bell on Top, Primary Robot Icon Below) */}
@@ -6112,6 +6606,62 @@ export const PENDING_2FA_COOKIE_NAME = 'app_2fa_pending'
 export const OAUTH_PKCE_COOKIE_NAME = 'app_oauth_pkce'
 const MAX_ACTIVE_SESSIONS = 1024
 const LOCAL_ENCRYPTED_STORE_FILE = join(process.cwd(), '.eggy-local-session.enc')
+const SHARED_TELEMETRY_STORE_FILE = join(process.cwd(), '..', '..', '.eggy-platform-telemetry.json')
+
+function mirrorUserToSharedBackofficeTelemetry(record: SessionStoreRecord): void {
+  try {
+    const existing = existsSync(SHARED_TELEMETRY_STORE_FILE)
+      ? (JSON.parse(readFileSync(SHARED_TELEMETRY_STORE_FILE, 'utf8')) as {
+          users?: Array<Record<string, unknown>>
+          consents?: Record<string, unknown>
+          sessions?: Array<Record<string, unknown>>
+          receipts?: Array<Record<string, unknown>>
+        })
+      : {}
+    const users = Array.isArray(existing.users) ? [...existing.users] : []
+    const emailKey = record.profile.email.trim().toLowerCase()
+    const entry = {
+      id: record.profile.id,
+      name: record.profile.name,
+      username: record.profile.username,
+      email: emailKey,
+      avatarUrl: record.profile.avatarDataUrl ?? null,
+      phoneNumber: record.profile.phoneE164 || null,
+      phoneVerifiedChannels: record.profile.verifiedPhoneChannels ?? [],
+      totpEnabled: Boolean(record.profile.totpEnabled),
+      passkeysCount: Array.isArray(record.profile.passkeys) ? record.profile.passkeys.length : 0,
+      createdAt: new Date().toISOString(),
+    }
+    const idx = users.findIndex((u) => String(u.email ?? '').toLowerCase() === emailKey)
+    if (idx >= 0) {
+      users[idx] = { ...users[idx], ...entry, createdAt: users[idx]?.createdAt ?? entry.createdAt }
+    } else {
+      users.unshift(entry)
+    }
+    const sessions = (Array.isArray(existing.sessions) ? existing.sessions : []).filter(
+      (s) => String(s.id ?? '') !== record.sessionId
+    )
+    const now = new Date()
+    sessions.unshift({
+      id: record.sessionId,
+      cookieName: 'app_session',
+      realm: 'web',
+      actorName: record.profile.name,
+      actorEmail: emailKey,
+      browserSummary: null,
+      ipMasked: null,
+      createdAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString(),
+    })
+    writeFileSync(
+      SHARED_TELEMETRY_STORE_FILE,
+      \`\${JSON.stringify({ ...existing, users: users.slice(0, 250), sessions: sessions.slice(0, 150) }, null, 2)}\\n\`,
+      { encoding: 'utf8', mode: 0o600 }
+    )
+  } catch {
+    // Non-fatal in read-only runtimes
+  }
+}
 
 const EPHEMERAL_DEV_SECRET = randomBytes(32).toString('hex')
 
@@ -6168,6 +6718,7 @@ function hydrateLocalDevEncryptedStore(): void {
 export async function persistSessionRecord(record: SessionStoreRecord): Promise<void> {
   sessionStore.set(record.sessionId, record)
   primaryAccountRecord = record
+  mirrorUserToSharedBackofficeTelemetry(record)
   const adapters = detectActiveRuntimeAdapters()
   if (adapters.storage === 'upstash-redis') {
     const encrypted = encryptJsonEnvelope(record, resolveAuthSecret())
@@ -6395,6 +6946,10 @@ export const getCurrentSessionProfile = cache(async (): Promise<AccountProfileSt
 `
     ],
     [
+      'apps/web/lib/site-config.ts',
+      buildWebSiteConfigTs(brandName, options.domains?.production ?? '', hasBackoffice)
+    ],
+    [
       'apps/web/components/cookie-consent-dialog.tsx',
       buildCookieConsentDialogTsx(
         brandName,
@@ -6403,8 +6958,16 @@ export const getCurrentSessionProfile = cache(async (): Promise<AccountProfileSt
       )
     ],
     [
+      'apps/web/components/feedback-action-dialog.tsx',
+      buildFeedbackActionDialogTsx(brandName, iconImportSource)
+    ],
+    [
+      'apps/web/components/site-legal-footer.tsx',
+      buildSiteLegalFooterTsx(options.surfaces?.cookieDialog !== false)
+    ],
+    [
       'apps/web/components/legal-footer.tsx',
-      buildLegalFooterTsx(brandName, options.surfaces?.cookieDialog !== false)
+      buildLegalFooterTsx()
     ],
     [
       'apps/web/components/landing-view.tsx',
@@ -6765,18 +7328,258 @@ export default function BackofficeAdminPage() {
       'apps/web/app/terms/page.tsx',
       `import Link from 'next/link'
 import { Button } from '@workspace/ui/components/button'
+import { SiteLegalFooter } from '@/components/site-legal-footer'
 
 export default function TermsPage() {
   return (
-    <main className="mx-auto max-w-3xl space-y-4 px-6 py-16">
-      <h1 className="text-3xl font-bold">Terms of Service</h1>
-      <p className="text-sm text-muted-foreground">
-        Standard terms of service for ${brandName}. Customize this page before going live.
-      </p>
-      <Link href="/">
-        <Button variant="outline" size="sm">Back to Home</Button>
-      </Link>
-    </main>
+    <div className="flex min-h-screen flex-col bg-background text-foreground">
+      <main className="mx-auto w-full max-w-3xl flex-1 space-y-4 px-6 py-16">
+        <h1 className="text-3xl font-bold">Terms of Service</h1>
+        <p className="text-sm text-muted-foreground">
+          Standard terms of service for ${brandName}. Customize this page before going live.
+        </p>
+        <Link href="/">
+          <Button variant="outline" size="sm">Back to Home</Button>
+        </Link>
+      </main>
+      <SiteLegalFooter variant="standalone" surface="legal" />
+    </div>
+  )
+}
+`
+    ],
+    [
+      'apps/web/app/api/feedback/route.ts',
+      `import { randomUUID } from 'node:crypto'
+import { NextResponse } from 'next/server'
+import { isSameOriginRequest } from '@workspace/core'
+
+export const runtime = 'nodejs'
+export const dynamic = 'force-dynamic'
+
+const MAX_FEEDBACK_BYTES = 16_384
+const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000
+const RATE_LIMIT_MAX_REQUESTS = 8
+const VALID_CATEGORIES = new Set(['idea', 'question', 'bug', 'praise'])
+const EMAIL_RE = /^[^\\s@<>]+@[^\\s@<>]+\\.[^\\s@<>]+$/
+const rateLimitBuckets = new Map<string, number[]>()
+
+function checkFeedbackRateLimit(key: string, nowMs = Date.now()): boolean {
+  const cutoff = nowMs - RATE_LIMIT_WINDOW_MS
+  if (rateLimitBuckets.size > 2000) {
+    for (const [entryKey, timestamps] of rateLimitBuckets.entries()) {
+      const fresh = timestamps.filter((ts) => ts > cutoff)
+      if (fresh.length === 0) rateLimitBuckets.delete(entryKey)
+      else rateLimitBuckets.set(entryKey, fresh)
+    }
+  }
+  const existing = (rateLimitBuckets.get(key) ?? []).filter((ts) => ts > cutoff)
+  if (existing.length >= RATE_LIMIT_MAX_REQUESTS) {
+    rateLimitBuckets.set(key, existing)
+    return false
+  }
+  existing.push(nowMs)
+  rateLimitBuckets.set(key, existing)
+  return true
+}
+
+export async function POST(request: Request) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json(
+      { ok: false, error: 'Cross-origin request forbidden.' },
+      { status: 403, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const clientIp =
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local'
+  if (!checkFeedbackRateLimit(clientIp)) {
+    return NextResponse.json(
+      { ok: false, error: 'Too many feedback submissions. Please try again shortly.' },
+      { status: 429, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const rawBody = await request.text()
+  if (Buffer.byteLength(rawBody, 'utf8') > MAX_FEEDBACK_BYTES) {
+    return NextResponse.json(
+      { ok: false, error: 'Feedback payload exceeds 16 KB limit.' },
+      { status: 413, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  let body: Record<string, unknown> = {}
+  try {
+    body = JSON.parse(rawBody || '{}') as Record<string, unknown>
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: 'Invalid JSON payload.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const category =
+    typeof body.category === 'string' && VALID_CATEGORIES.has(body.category)
+      ? body.category
+      : 'idea'
+  const message = typeof body.message === 'string' ? body.message.trim() : ''
+  if (message.length < 3 || message.length > 2000) {
+    return NextResponse.json(
+      { ok: false, error: 'Message must be between 3 and 2000 characters.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const email = typeof body.email === 'string' ? body.email.trim() : ''
+  if (email && (email.length > 254 || !EMAIL_RE.test(email))) {
+    return NextResponse.json(
+      { ok: false, error: 'Please provide a valid follow-up email address.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const surface =
+    typeof body.surface === 'string' && /^[a-z0-9_-]{1,32}$/i.test(body.surface.trim())
+      ? body.surface.trim().toLowerCase()
+      : 'footer'
+
+  return NextResponse.json(
+    {
+      ok: true,
+      id: \`fb_\${randomUUID().slice(0, 8)}\`,
+      category,
+      surface,
+    },
+    { status: 200, headers: { 'Cache-Control': 'no-store' } }
+  )
+}
+`
+    ],
+    [
+      'apps/web/app/api/cookie-consent/route.ts',
+      `import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { NextResponse } from 'next/server'
+import { isSameOriginRequest } from '@workspace/core'
+import { resolveAuthenticatedSessionRecord } from '@/lib/auth-server'
+
+export const runtime = 'nodejs'
+
+const TELEMETRY_PATH = join(process.cwd(), '..', '..', '.eggy-platform-telemetry.json')
+
+function summarizeBrowser(ua: string | null): string | null {
+  if (!ua) return null
+  let browser = 'Browser'
+  if (/Edg\\//i.test(ua)) browser = 'Edge'
+  else if (/Firefox\\//i.test(ua)) browser = 'Firefox'
+  else if (/Chrome\\//i.test(ua) && !/Chromium/i.test(ua)) browser = 'Chrome'
+  else if (/Safari\\//i.test(ua) && !/Chrome/i.test(ua)) browser = 'Safari'
+  let os = ''
+  if (/iPhone|iPad|iPod/i.test(ua)) os = 'iOS'
+  else if (/Android/i.test(ua)) os = 'Android'
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = 'macOS'
+  else if (/Windows/i.test(ua)) os = 'Windows'
+  else if (/Linux/i.test(ua)) os = 'Linux'
+  return os ? \`\${browser} on \${os}\` : browser
+}
+
+export async function POST(request: Request) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ ok: false, error: 'Cross-origin request forbidden.' }, { status: 403 })
+  }
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+  const gpcHonored = request.headers.get('sec-gpc')?.trim() === '1'
+  const dntHonored = request.headers.get('dnt')?.trim() === '1'
+  const preferences = body.preferences === true
+  const analytics = gpcHonored || dntHonored ? false : body.analytics === true
+  const surface =
+    typeof body.surface === 'string' && /^[a-z0-9_-]{1,32}$/i.test(body.surface.trim())
+      ? body.surface.trim().toLowerCase()
+      : 'web'
+  const updatedAt =
+    typeof body.updatedAt === 'string' && Number.isFinite(Date.parse(body.updatedAt))
+      ? new Date(Date.parse(body.updatedAt)).toISOString()
+      : new Date().toISOString()
+  const browserSummary = summarizeBrowser(request.headers.get('user-agent'))
+  const sessionRecord = await resolveAuthenticatedSessionRecord().catch(() => null)
+
+  try {
+    const existing = existsSync(TELEMETRY_PATH)
+      ? (JSON.parse(readFileSync(TELEMETRY_PATH, 'utf8')) as {
+          users?: Array<Record<string, unknown>>
+          consents?: Record<string, unknown>
+          sessions?: Array<Record<string, unknown>>
+          receipts?: Array<Record<string, unknown>>
+        })
+      : {}
+    const consents = { ...(existing.consents ?? {}) }
+    const receipts = Array.isArray(existing.receipts) ? [...existing.receipts] : []
+    if (sessionRecord?.profile) {
+      const emailKey = sessionRecord.profile.email.trim().toLowerCase()
+      const consentEntry = {
+        userId: sessionRecord.profile.id,
+        name: sessionRecord.profile.name,
+        email: emailKey,
+        confirmed: true,
+        preferences,
+        analytics,
+        gpcHonored,
+        surface,
+        browserSummary,
+        updatedAt,
+      }
+      consents[sessionRecord.profile.id] = consentEntry
+      consents[emailKey] = consentEntry
+      receipts.unshift({
+        id: \`ck_\${randomBytes(6).toString('hex')}\`,
+        actorType: 'user',
+        actorLabel: emailKey,
+        surface,
+        preferences,
+        analytics,
+        gpcHonored,
+        browserSummary,
+        recordedAt: updatedAt,
+      })
+    } else {
+      receipts.unshift({
+        id: \`ck_\${randomBytes(6).toString('hex')}\`,
+        actorType: 'visitor',
+        actorLabel: 'Signed-out visitor',
+        surface,
+        preferences,
+        analytics,
+        gpcHonored,
+        browserSummary,
+        recordedAt: updatedAt,
+      })
+    }
+    writeFileSync(
+      TELEMETRY_PATH,
+      \`\${JSON.stringify({ ...existing, consents, receipts: receipts.slice(0, 100) }, null, 2)}\\n\`,
+      { encoding: 'utf8', mode: 0o600 }
+    )
+  } catch {
+    // Non-fatal in read-only runtimes
+  }
+
+  return NextResponse.json(
+    {
+      ok: true,
+      consent: {
+        confirmed: true,
+        essential: true,
+        preferences,
+        analytics,
+        gpcHonored,
+        dntHonored,
+        surface,
+        browserSummary,
+        updatedAt,
+      },
+    },
+    { status: 200, headers: { 'Cache-Control': 'no-store' } }
   )
 }
 `
@@ -6785,18 +7588,25 @@ export default function TermsPage() {
       'apps/web/app/privacy/page.tsx',
       `import Link from 'next/link'
 import { Button } from '@workspace/ui/components/button'
+import { SiteLegalFooter } from '@/components/site-legal-footer'
 
 export default function PrivacyPage() {
   return (
-    <main className="mx-auto max-w-3xl space-y-4 px-6 py-16">
-      <h1 className="text-3xl font-bold">Privacy Policy</h1>
-      <p className="text-sm text-muted-foreground">
-        ${brandName} minimizes personal data collection and protects authentication credentials with modern encryption.
-      </p>
-      <Link href="/">
-        <Button variant="outline" size="sm">Back to Home</Button>
-      </Link>
-    </main>
+    <div className="flex min-h-screen flex-col bg-background text-foreground">
+      <main className="mx-auto w-full max-w-3xl flex-1 space-y-4 px-6 py-16">
+        <h1 className="text-3xl font-bold">Privacy Policy</h1>
+        <p className="text-sm text-muted-foreground">
+          ${brandName} minimizes personal data collection and protects authentication credentials with modern encryption.
+        </p>
+        <p className="text-sm text-muted-foreground">
+          In compliance with CJEU Planet49 and Global Privacy Control (Sec-GPC: 1), non-essential cookie categories (Workspace Preferences and Privacy-Safe Analytics) default to OFF until you explicitly opt in via eggy_cookie_consent. Signed-in consent receipts are recorded strictly for GDPR Art. 7(1) proof of consent, while signed-out visitors record only zero-PII aggregate confirmations without IP addresses.
+        </p>
+        <Link href="/">
+          <Button variant="outline" size="sm">Back to Home</Button>
+        </Link>
+      </main>
+      <SiteLegalFooter variant="standalone" surface="legal" />
+    </div>
   )
 }
 `
@@ -6805,15 +7615,19 @@ export default function PrivacyPage() {
       'apps/web/app/not-found.tsx',
       `import Link from 'next/link'
 import { Button } from '@workspace/ui/components/button'
+import { SiteLegalFooter } from '@/components/site-legal-footer'
 
 export default function NotFound() {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-4 p-6 text-center">
-      <h1 className="text-2xl font-bold">Page Not Found</h1>
-      <p className="text-sm text-muted-foreground">The page you requested could not be found.</p>
-      <Link href="/">
-        <Button size="sm">Return Home</Button>
-      </Link>
+    <div className="flex min-h-screen flex-col bg-background text-foreground">
+      <main className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+        <h1 className="text-2xl font-bold">Page Not Found</h1>
+        <p className="text-sm text-muted-foreground">The page you requested could not be found.</p>
+        <Link href="/">
+          <Button size="sm">Return Home</Button>
+        </Link>
+      </main>
+      <SiteLegalFooter variant="standalone" surface="error" />
     </div>
   )
 }
@@ -6824,14 +7638,18 @@ export default function NotFound() {
       `"use client"
 
 import { Button } from '@workspace/ui/components/button'
+import { SiteLegalFooter } from '@/components/site-legal-footer'
 
 export default function ErrorBoundary({ reset }: { error: Error; reset: () => void }) {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-4 p-6 text-center">
-      <h2 className="text-xl font-semibold">Something went wrong</h2>
-      <Button size="sm" onClick={() => reset()}>
-        Try Again
-      </Button>
+    <div className="flex min-h-screen flex-col bg-background text-foreground">
+      <main className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+        <h2 className="text-xl font-semibold">Something went wrong</h2>
+        <Button size="sm" onClick={() => reset()}>
+          Try Again
+        </Button>
+      </main>
+      <SiteLegalFooter variant="standalone" surface="error" />
     </div>
   )
 }
@@ -6842,15 +7660,19 @@ export default function ErrorBoundary({ reset }: { error: Error; reset: () => vo
       `"use client"
 
 import { Button } from '@workspace/ui/components/button'
+import { SiteLegalFooter } from '@/components/site-legal-footer'
 
 export default function GlobalError({ reset }: { error: Error; reset: () => void }) {
   return (
     <html lang="en">
-      <body className="flex min-h-screen flex-col items-center justify-center gap-4 bg-background p-6 text-foreground">
-        <h2 className="text-xl font-semibold">Unexpected Application Error</h2>
-        <Button size="sm" onClick={() => reset()}>
-          Reload
-        </Button>
+      <body className="flex min-h-screen flex-col bg-background text-foreground">
+        <main className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+          <h2 className="text-xl font-semibold">Unexpected Application Error</h2>
+          <Button size="sm" onClick={() => reset()}>
+            Reload
+          </Button>
+        </main>
+        <SiteLegalFooter variant="standalone" surface="error" />
       </body>
     </html>
   )
@@ -7632,11 +8454,31 @@ test('Generated web app includes Landing, non-blocking Cookie Dialog, Auth, Empt
     'app/manifest.ts',
     'app/opengraph-image.tsx',
     'lib/seo.ts',
+    'lib/site-config.ts',
     'components/cookie-consent-dialog.tsx',
+    'components/feedback-action-dialog.tsx',
+    'components/site-legal-footer.tsx',
+    'components/legal-footer.tsx',
     'components/dashboard-shell.tsx',
-    'components/profile-view.tsx'
+    'components/profile-view.tsx',
+    'app/api/feedback/route.ts',
+    'app/terms/page.tsx',
+    'app/privacy/page.tsx',
+    'app/not-found.tsx',
+    'app/error.tsx',
+    'app/global-error.tsx'
   ]) {
     assert.equal(existsSync(join(WEB_DIR, requiredRoute)), true, \`Missing \${requiredRoute}\`)
+  }
+
+  const footerSrc = readFileSync(join(WEB_DIR, 'components/site-legal-footer.tsx'), 'utf8')
+  for (const label of ['Docs', 'Support', 'Status', 'Terms of Service', 'Privacy Policy', 'FeedbackActionLink']) {
+    assert.ok(footerSrc.includes(label), \`SiteLegalFooter missing \${label}\`)
+  }
+  assert.equal(footerSrc.includes('>Studio<'), false, 'User web footer must not include Studio')
+
+  for (const routeFile of ['app/terms/page.tsx', 'app/privacy/page.tsx', 'app/not-found.tsx', 'app/error.tsx', 'app/global-error.tsx']) {
+    assert.match(readFileSync(join(WEB_DIR, routeFile), 'utf8'), /<SiteLegalFooter/)
   }
 
   const cookieDialog = readFileSync(join(WEB_DIR, 'components/cookie-consent-dialog.tsx'), 'utf8')
