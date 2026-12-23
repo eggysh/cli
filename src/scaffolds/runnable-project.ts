@@ -46,7 +46,17 @@ import {
   type ValidatedMarketplaceIconUpload
 } from '../eggy-preset-token.js'
 import { CliError } from '../auth.js'
-import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
+import {
+  buildBackofficeBlueprintMarkdown,
+  buildBackofficeEnvLines,
+  buildBackofficeScaffoldingBlocksTsx,
+  buildBackofficeVpnModuleTs,
+  buildRunnableBackofficeAppFiles
+} from '../blueprints/backoffice-scaffold.js'
+import {
+  resolveProjectLicenseLabel,
+  stampEggyGeneratedFileHeader,
+} from '../blueprints/generated-header.js'
 import type {
   AuthFeatureConfiguration,
   EmailFeatureConfiguration,
@@ -76,6 +86,7 @@ export interface RunnableProjectScaffoldOptions {
   owner: string
   repoName: string
   description: string
+  license?: string
   mainBranch: string
   devBranch: string
   hotfixBranch?: string | null
@@ -235,13 +246,35 @@ export function writeProjectFile(
   return true
 }
 
+let activeScaffoldLicense = 'MIT'
+
+function detectScaffoldTargetLicense(rootDir: string): string {
+  try {
+    const pkgPath = join(rootDir, 'package.json')
+    if (existsSync(pkgPath)) {
+      const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { license?: unknown }
+      if (typeof parsed.license === 'string' && parsed.license.trim()) {
+        return resolveProjectLicenseLabel(parsed.license)
+      }
+    }
+  } catch {
+    // Fallback to active scaffold license
+  }
+  return activeScaffoldLicense
+}
+
 function writeScaffoldFile(
   rootDir: string,
   relPath: string,
   content: string,
-  options?: { preserveExisting?: boolean; mode?: number }
+  options?: { preserveExisting?: boolean; mode?: number; license?: string }
 ): boolean {
-  const stamped = stampEggyGeneratedFileHeader(relPath, content)
+  const effectiveLicense = options?.license
+    ? resolveProjectLicenseLabel(options.license)
+    : activeScaffoldLicense || detectScaffoldTargetLicense(rootDir)
+  const stamped = stampEggyGeneratedFileHeader(relPath, content, {
+    license: effectiveLicense,
+  })
   return writeProjectFile(rootDir, relPath, stamped, options)
 }
 
@@ -1125,7 +1158,11 @@ export function createInitialAccountProfileState(): AccountProfileState {
 }
 
 function buildFallbackWorkspaceIconsTsx(): string {
-  return `import * as React from 'react'
+  return `/**
+ * Fallback monochrome stroke icons derived from Lucide (ISC License) / Feather (MIT License).
+ * Portions Copyright (c) Cole Bemis 2013-2022 (Feather, MIT) and Lucide Contributors 2022 (ISC).
+ */
+import * as React from 'react'
 
 type IconProps = React.SVGProps<SVGSVGElement>
 
@@ -1253,7 +1290,25 @@ export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElemen
 }
 
 export function CardHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn('flex flex-col gap-1.5 p-6', className)} {...props} />
+  return (
+    <div
+      className={cn(
+        'grid auto-rows-min grid-rows-[auto_auto] items-start gap-1.5 p-6 has-data-[slot=card-action]:grid-cols-[1fr_auto]',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export function CardAction({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return (
+    <div
+      data-slot="card-action"
+      className={cn('col-start-2 row-span-2 row-start-1 self-start justify-self-end', className)}
+      {...props}
+    />
+  )
 }
 
 export function CardTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
@@ -1510,6 +1565,440 @@ import { cn } from '../lib/utils'
 
 export function Separator({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return <div role="separator" className={cn('h-px w-full bg-border', className)} {...props} />
+}
+`
+    ],
+    [
+      'packages/ui/src/components/alert.tsx',
+      `import * as React from 'react'
+import { cn } from '../lib/utils'
+
+export function Alert({
+  className,
+  variant = 'default',
+  ...props
+}: React.HTMLAttributes<HTMLDivElement> & { variant?: 'default' | 'destructive' }) {
+  return (
+    <div
+      role="alert"
+      className={cn(
+        'grid gap-1 rounded-xl border p-4 text-sm',
+        variant === 'destructive'
+          ? 'border-destructive/40 bg-destructive/10 text-destructive'
+          : 'border-border bg-card text-card-foreground',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export function AlertTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
+  return <h5 className={cn('font-medium leading-none tracking-tight', className)} {...props} />
+}
+
+export function AlertDescription({ className, ...props }: React.HTMLAttributes<HTMLParagraphElement>) {
+  return <p className={cn('text-xs text-muted-foreground', className)} {...props} />
+}
+`
+    ],
+    [
+      'packages/ui/src/components/textarea.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { cn } from '../lib/utils'
+
+export const Textarea = React.forwardRef<
+  HTMLTextAreaElement,
+  React.TextareaHTMLAttributes<HTMLTextAreaElement>
+>(function Textarea({ className, ...props }, ref) {
+  return (
+    <textarea
+      ref={ref}
+      className={cn(
+        'flex min-h-24 w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground shadow-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
+        className
+      )}
+      {...props}
+    />
+  )
+})
+`
+    ],
+    [
+      'packages/ui/src/components/table.tsx',
+      `import * as React from 'react'
+import { cn } from '../lib/utils'
+
+export function Table({ className, ...props }: React.TableHTMLAttributes<HTMLTableElement>) {
+  return (
+    <div data-slot="table-container" className="relative w-full min-w-0 max-w-full overflow-x-auto">
+      <table data-slot="table" className={cn('w-full caption-bottom text-sm', className)} {...props} />
+    </div>
+  )
+}
+
+export function TableHeader({ className, ...props }: React.HTMLAttributes<HTMLTableSectionElement>) {
+  return <thead data-slot="table-header" className={cn('[&_tr]:border-b', className)} {...props} />
+}
+
+export function TableBody({ className, ...props }: React.HTMLAttributes<HTMLTableSectionElement>) {
+  return <tbody data-slot="table-body" className={cn('[&_tr:last-child]:border-0', className)} {...props} />
+}
+
+export function TableRow({ className, ...props }: React.HTMLAttributes<HTMLTableRowElement>) {
+  return (
+    <tr
+      data-slot="table-row"
+      className={cn('border-b border-border transition-colors hover:bg-muted/50', className)}
+      {...props}
+    />
+  )
+}
+
+export function TableHead({ className, ...props }: React.ThHTMLAttributes<HTMLTableCellElement>) {
+  return (
+    <th
+      data-slot="table-head"
+      className={cn('h-10 px-3 align-middle text-xs font-medium whitespace-nowrap text-muted-foreground', className)}
+      {...props}
+    />
+  )
+}
+
+export function TableCell({ className, ...props }: React.TdHTMLAttributes<HTMLTableCellElement>) {
+  return (
+    <td data-slot="table-cell" className={cn('p-3 align-middle whitespace-nowrap', className)} {...props} />
+  )
+}
+`
+    ],
+    [
+      'packages/ui/src/components/tabs.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { cn } from '../lib/utils'
+
+const TabsContext = React.createContext<{ value: string; setValue: (v: string) => void } | null>(null)
+
+export function Tabs({
+  defaultValue = '',
+  value,
+  onValueChange,
+  className,
+  children,
+}: {
+  defaultValue?: string
+  value?: string
+  onValueChange?: (val: string) => void
+  className?: string
+  children: React.ReactNode
+}) {
+  const [internal, setInternal] = React.useState(defaultValue)
+  const active = value ?? internal
+  const setValue = (v: string) => {
+    setInternal(v)
+    onValueChange?.(v)
+  }
+  return (
+    <TabsContext.Provider value={{ value: active, setValue }}>
+      <div data-slot="tabs" className={cn('grid min-w-0 grid-cols-1 gap-4', className)}>
+        {children}
+      </div>
+    </TabsContext.Provider>
+  )
+}
+
+export function TabsList({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return (
+    <div
+      data-slot="tabs-list"
+      className={cn(
+        'inline-flex h-9 max-w-full flex-nowrap items-center justify-start gap-1 overflow-x-auto overflow-y-hidden rounded-lg bg-muted p-1 text-muted-foreground',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export function TabsTrigger({
+  value,
+  className,
+  children,
+}: {
+  value: string
+  className?: string
+  children: React.ReactNode
+}) {
+  const ctx = React.useContext(TabsContext)
+  const active = ctx?.value === value
+  return (
+    <button
+      type="button"
+      data-slot="tabs-trigger"
+      data-state={active ? 'active' : 'inactive'}
+      onClick={() => ctx?.setValue(value)}
+      className={cn(
+        'inline-flex shrink-0 items-center justify-center rounded-md px-3 py-1 text-xs font-medium whitespace-nowrap transition-colors',
+        active ? 'bg-background text-foreground shadow-xs' : 'hover:text-foreground',
+        className
+      )}
+    >
+      {children}
+    </button>
+  )
+}
+
+export function TabsContent({
+  value,
+  className,
+  children,
+}: {
+  value: string
+  className?: string
+  children: React.ReactNode
+}) {
+  const ctx = React.useContext(TabsContext)
+  if (ctx?.value !== value) return null
+  return (
+    <div data-slot="tabs-content" className={cn('min-w-0', className)}>
+      {children}
+    </div>
+  )
+}
+`
+    ],
+    [
+      'packages/ui/src/components/sheet.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { cn } from '../lib/utils'
+
+const SheetCtx = React.createContext<{ open: boolean; onOpenChange?: (open: boolean) => void }>({
+  open: false,
+})
+
+export function Sheet({
+  open,
+  onOpenChange,
+  children,
+}: {
+  open: boolean
+  onOpenChange?: (open: boolean) => void
+  children: React.ReactNode
+}) {
+  return <SheetCtx.Provider value={{ open, onOpenChange }}>{children}</SheetCtx.Provider>
+}
+
+export function SheetContent({
+  side = 'right',
+  className,
+  children,
+}: {
+  side?: 'right' | 'left'
+  className?: string
+  children: React.ReactNode
+}) {
+  const { open, onOpenChange } = React.useContext(SheetCtx)
+  if (!open) return null
+  return (
+    <div className="fixed inset-0 z-50 flex">
+      <div
+        aria-hidden="true"
+        onClick={() => onOpenChange?.(false)}
+        className="fixed inset-0 bg-background/80 backdrop-blur-xs"
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        data-side={side}
+        className={cn(
+          'relative z-10 flex h-full w-full flex-col overflow-y-auto overflow-x-hidden border-border bg-card p-6 text-card-foreground shadow-xl',
+          side === 'right' ? 'ml-auto border-l sm:max-w-lg' : 'mr-auto border-r sm:max-w-lg',
+          className
+        )}
+      >
+        {children}
+      </div>
+    </div>
+  )
+}
+
+export function SheetHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div className={cn('grid gap-1.5 border-b border-border pb-4', className)} {...props} />
+}
+
+export function SheetTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
+  return <h3 className={cn('text-lg font-semibold tracking-tight', className)} {...props} />
+}
+
+export function SheetDescription({ className, ...props }: React.HTMLAttributes<HTMLParagraphElement>) {
+  return <p className={cn('text-sm text-muted-foreground', className)} {...props} />
+}
+`
+    ],
+    [
+      'packages/ui/src/components/sidebar.tsx',
+      `"use client"
+
+import * as React from 'react'
+import { cn } from '../lib/utils'
+
+interface SidebarContextValue {
+  open: boolean
+  setOpen: (open: boolean) => void
+  toggleSidebar: () => void
+}
+
+const SidebarContext = React.createContext<SidebarContextValue>({
+  open: true,
+  setOpen: () => {},
+  toggleSidebar: () => {},
+})
+
+export function useSidebar(): SidebarContextValue {
+  return React.useContext(SidebarContext)
+}
+
+export function SidebarProvider({
+  defaultOpen = true,
+  className,
+  children,
+}: {
+  defaultOpen?: boolean
+  cookieName?: string
+  keyboardShortcut?: boolean
+  className?: string
+  children: React.ReactNode
+}) {
+  const [open, setOpen] = React.useState(defaultOpen)
+  const toggleSidebar = React.useCallback(() => setOpen((v) => !v), [])
+  return (
+    <SidebarContext.Provider value={{ open, setOpen, toggleSidebar }}>
+      <div
+        data-slot="sidebar-wrapper"
+        className={cn('flex min-h-svh w-full min-w-0 bg-sidebar text-sidebar-foreground', className)}
+      >
+        {children}
+      </div>
+    </SidebarContext.Provider>
+  )
+}
+
+export function Sidebar({
+  side = 'left',
+  variant = 'inset',
+  collapsible = 'icon',
+  className,
+  children,
+}: {
+  side?: 'left' | 'right'
+  variant?: 'sidebar' | 'floating' | 'inset'
+  collapsible?: 'offcanvas' | 'icon' | 'none'
+  className?: string
+  children: React.ReactNode
+}) {
+  const { open } = useSidebar()
+  return (
+    <aside
+      data-slot="sidebar"
+      data-side={side}
+      data-variant={variant}
+      data-state={open ? 'expanded' : 'collapsed'}
+      data-collapsible={collapsible}
+      className={cn(
+        'hidden shrink-0 flex-col bg-sidebar text-sidebar-foreground transition-all md:flex',
+        open ? 'w-64' : 'w-14',
+        className
+      )}
+    >
+      {children}
+    </aside>
+  )
+}
+
+export function SidebarHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="sidebar-header" className={cn('flex flex-col gap-2', className)} {...props} />
+}
+
+export function SidebarContent({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="sidebar-content" className={cn('flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto', className)} {...props} />
+}
+
+export function SidebarFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="sidebar-footer" className={cn('flex flex-col gap-2', className)} {...props} />
+}
+
+export function SidebarGroup({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="sidebar-group" className={cn('flex flex-col gap-1 py-2', className)} {...props} />
+}
+
+export function SidebarGroupLabel({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="sidebar-group-label" className={cn('px-2 py-1 text-xs font-medium text-muted-foreground', className)} {...props} />
+}
+
+export function SidebarMenu({ className, ...props }: React.HTMLAttributes<HTMLUListElement>) {
+  return <ul data-slot="sidebar-menu" className={cn('flex flex-col gap-1', className)} {...props} />
+}
+
+export function SidebarMenuItem({ className, ...props }: React.HTMLAttributes<HTMLLIElement>) {
+  return <li data-slot="sidebar-menu-item" className={cn('list-none', className)} {...props} />
+}
+
+export function SidebarMenuButton({
+  isActive,
+  className,
+  ...props
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { isActive?: boolean }) {
+  return (
+    <button
+      type="button"
+      data-slot="sidebar-menu-button"
+      data-active={isActive ? 'true' : undefined}
+      className={cn(
+        'flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors',
+        isActive ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export function SidebarInset({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return (
+    <div
+      data-slot="sidebar-inset"
+      className={cn(
+        'relative flex min-w-0 flex-1 flex-col bg-background text-foreground md:m-2 md:rounded-xl md:border md:border-border md:shadow-xs',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export function SidebarTrigger({ className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  const { toggleSidebar } = useSidebar()
+  return (
+    <button
+      type="button"
+      data-slot="sidebar-trigger"
+      aria-label="Toggle Sidebar"
+      onClick={toggleSidebar}
+      className={cn(
+        'inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-background text-xs hover:bg-accent',
+        className
+      )}
+      {...props}
+    >
+      ☰
+    </button>
+  )
 }
 `
     ]
@@ -3386,8 +3875,18 @@ function buildNestCompatibleApiFiles(repoName: string, monorepo: boolean): Array
           type: 'module',
           scripts: {
             dev: 'node --watch src/main.ts',
+            lint: 'node --check src/main.ts && node --check test/api.test.mjs',
+            ...(!monorepo
+              ? {
+                  'check:security':
+                    'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs'
+                }
+              : {}),
             build: 'node --check src/main.ts',
             start: 'node src/main.ts',
+            'test:unit': 'node --test test/api.test.mjs',
+            'test:integration': 'node --test test/api.test.mjs',
+            'test:e2e': 'node --test test/api.test.mjs',
             test: 'node --test test/api.test.mjs'
           }
         },
@@ -3690,6 +4189,10 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
   const preserveExisting = Boolean(options.preserveExisting)
   const owner = options.owner.trim().replace(/^@+/, '')
   const repoName = options.repoName.trim()
+  const resolvedPkgLicense = resolveProjectLicenseLabel(options.license)
+  const previousScaffoldLicense = activeScaffoldLicense
+  activeScaffoldLicense = resolvedPkgLicense
+  try {
   const brandName = toDisplayBrandName(repoName)
   const repoUrl = `https://github.com/${owner}/${repoName}`
   const prodOrigin = options.domains?.production
@@ -3745,7 +4248,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       name: `@${npmOwner}/${npmRepo}`,
       version: '0.0.1',
       description: options.description,
-      license: 'MIT',
+      license: resolvedPkgLicense,
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
@@ -3764,7 +4267,14 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       },
       scripts: {
         check: 'node --check src/main.mjs && node scripts/verify-marketplace-readiness.mjs',
+        lint: 'node --check src/main.mjs && node --check test/action.test.mjs',
+        'check:security':
+          'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
         build: 'node --check src/main.mjs && node scripts/verify-marketplace-readiness.mjs',
+        'test:unit': 'node --test test/action.test.mjs',
+        'test:integration':
+          'node --test test/action.test.mjs && node scripts/verify-marketplace-readiness.mjs',
+        'test:e2e': 'node --test test/action.test.mjs',
         test: 'node --test test/action.test.mjs && node scripts/verify-marketplace-readiness.mjs'
       }
     }
@@ -3889,7 +4399,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       name: `@${npmOwner}/${npmRepo}`,
       version: '0.0.1',
       description: options.description,
-      license: 'MIT',
+      license: resolvedPkgLicense,
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
@@ -3919,7 +4429,14 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         start: 'node src/github-app.mjs',
         'github-apps:provision': 'node scripts/provision-github-apps.mjs',
         check: 'node --check src/github-app.mjs && node scripts/verify-marketplace-readiness.mjs',
+        lint: 'node --check src/github-app.mjs && node --check test/github-app.test.mjs',
+        'check:security':
+          'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
         build: 'node --check src/github-app.mjs && node scripts/verify-marketplace-readiness.mjs',
+        'test:unit': 'node --test test/github-app.test.mjs',
+        'test:integration':
+          'node --test test/github-app.test.mjs && node scripts/verify-marketplace-readiness.mjs',
+        'test:e2e': 'node --test test/github-app.test.mjs',
         test: 'node --test test/github-app.test.mjs && node scripts/verify-marketplace-readiness.mjs'
       }
     }
@@ -4073,14 +4590,20 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       name: `${npmRepo}-container`,
       version: '0.0.1',
       description: options.description,
-      license: 'MIT',
+      license: resolvedPkgLicense,
       type: 'module',
       private: true,
       engines: { node: '>=24.0.0' },
       packageManager: 'pnpm@10.30.0',
       scripts: {
         start: 'node src/index.mjs',
+        lint: 'node --check src/index.mjs && node --check test/index.test.mjs',
+        'check:security':
+          'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
         build: 'node --check src/index.mjs',
+        'test:unit': 'node --test test/index.test.mjs',
+        'test:integration': 'node --test test/index.test.mjs',
+        'test:e2e': 'node --test test/index.test.mjs',
         test: 'node --test test/index.test.mjs'
       }
     }
@@ -4190,7 +4713,7 @@ test('OCI container service exposes deterministic health payload', () => {
       name: effectivePkgName,
       version: '0.0.1',
       description: options.description,
-      license: 'MIT',
+      license: resolvedPkgLicense,
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
@@ -4211,7 +4734,17 @@ test('OCI container service exposes deterministic health payload', () => {
         registry: 'https://registry.npmjs.org'
       },
       scripts: {
+        lint: isCli
+          ? 'node --check src/index.mjs && node --check src/cli.mjs && node --check test/index.test.mjs'
+          : 'node --check src/index.mjs && node --check test/index.test.mjs',
+        'check:security':
+          'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
         build: 'node --check src/index.mjs',
+        'test:unit': 'node --test test/index.test.mjs',
+        'test:integration': 'node --test test/index.test.mjs',
+        'test:e2e': isCli
+          ? 'node src/cli.mjs Eggy && node --test test/index.test.mjs'
+          : 'node --test test/index.test.mjs',
         test: 'node --test test/index.test.mjs'
       }
     }
@@ -4333,8 +4866,14 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
             engines: { node: '>=24.0.0' },
             scripts: {
               dev: 'node --watch apps/api/src/main.ts',
+              lint: 'node --check apps/api/src/main.ts && node --check apps/api/test/api.test.mjs',
+              'check:security':
+                'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
               build: 'node --check apps/api/src/main.ts',
               start: 'node apps/api/src/main.ts',
+              'test:unit': 'node --test apps/api/test/api.test.mjs',
+              'test:integration': 'node --test apps/api/test/api.test.mjs',
+              'test:e2e': 'node --test apps/api/test/api.test.mjs',
               test: 'node --test apps/api/test/api.test.mjs'
             }
           },
@@ -4394,6 +4933,16 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
   }
 
   // 3. Fullstack / Frontend / Mobile (WebView) / Desktop (WebView) Monorepo
+  const hasBackoffice = Boolean(options.surfaces?.backoffice)
+  const backofficeOrigin = options.domains?.production
+    ? `https://backoffice.${options.domains.production.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')}`
+    : 'http://localhost:3005'
+  const rootTestTargets = [
+    'packages/core/test/core.test.mjs',
+    'apps/web/test/ui-surface.test.mjs',
+    ...(hasBackoffice ? ['apps/backoffice/test/backoffice.test.mjs'] : []),
+    ...(hasApi ? ['apps/api/test/api.test.mjs'] : [])
+  ]
   const allFiles: Array<[string, string]> = [
     [
       'package.json',
@@ -4406,21 +4955,37 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
           packageManager: 'pnpm@10.30.0',
           engines: { node: '>=24.0.0' },
           scripts: {
-            dev: hasApi ? 'node scripts/dev-fullstack.mjs' : 'pnpm --filter web dev',
-            ...(hasApi
+            dev: hasApi || hasBackoffice ? 'node scripts/dev-fullstack.mjs' : 'pnpm --filter web dev',
+            ...(hasApi || hasBackoffice
               ? {
                   'dev:web': 'pnpm --filter web dev',
-                  'dev:api': 'pnpm --filter api dev'
+                  ...(hasApi ? { 'dev:api': 'pnpm --filter api dev' } : {}),
+                  ...(hasBackoffice ? { 'dev:backoffice': 'pnpm --filter backoffice dev' } : {})
                 }
               : {}),
-            build: 'pnpm --filter web build',
+            build: hasBackoffice
+              ? 'pnpm --filter web build && pnpm --filter backoffice build'
+              : 'pnpm --filter web build',
+            ...(hasBackoffice
+              ? {
+                  'build:backoffice': 'pnpm --filter backoffice build',
+                  'backoffice:bootstrap-owner': 'node scripts/bootstrap-backoffice-owner.mjs'
+                }
+              : {}),
             start: 'pnpm --filter web start',
             ...(projectPublishesGitHubApp(projectType) || Boolean(options.includeGitHubApp)
               ? { 'github-apps:provision': 'node scripts/provision-github-apps.mjs' }
               : {}),
-            test: hasApi
-              ? 'node --test packages/core/test/core.test.mjs apps/web/test/ui-surface.test.mjs apps/api/test/api.test.mjs'
-              : 'node --test packages/core/test/core.test.mjs apps/web/test/ui-surface.test.mjs'
+            lint: 'eslint --max-warnings=0 .',
+            'check:security':
+              'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
+            'test:unit': 'node --test packages/core/test/core.test.mjs',
+            'test:component': hasBackoffice
+              ? 'node --test apps/web/test/ui-surface.test.mjs apps/backoffice/test/backoffice.test.mjs'
+              : 'node --test apps/web/test/ui-surface.test.mjs',
+            'test:integration': `node --test ${[...(hasApi ? ['apps/api/test/api.test.mjs'] : ['packages/core/test/core.test.mjs']), 'apps/web/test/ui-surface.test.mjs'].join(' ')}`,
+            'test:e2e': `node --test ${rootTestTargets.join(' ')}`,
+            test: `node --test ${rootTestTargets.join(' ')}`
           },
           devDependencies: {
             typescript: '^5.8.2',
@@ -4433,15 +4998,22 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         2
       )}\n`
     ],
-    ...(hasApi
+    ...(hasApi || hasBackoffice
       ? ([
           [
             'scripts/dev-fullstack.mjs',
             `import { spawn } from 'node:child_process'
 
 const children = [
-  spawn('pnpm', ['--filter', 'web', 'dev'], { stdio: 'inherit' }),
-  spawn('pnpm', ['--filter', 'api', 'dev'], { stdio: 'inherit' })
+  spawn('pnpm', ['--filter', 'web', 'dev'], { stdio: 'inherit' }),${
+              hasApi
+                ? "\n  spawn('pnpm', ['--filter', 'api', 'dev'], { stdio: 'inherit' }),"
+                : ''
+            }${
+              hasBackoffice
+                ? "\n  spawn('pnpm', ['--filter', 'backoffice', 'dev'], { stdio: 'inherit' }),"
+                : ''
+            }
 ]
 
 let shuttingDown = false
@@ -4499,15 +5071,16 @@ onlyBuiltDependencies:
         2
       )}\n`
     ],
+    ['packages/core/src/backoffice-vpn.ts', buildBackofficeVpnModuleTs()],
     [
       'packages/core/src/index.ts',
-      buildCorePackageIndexTs({
+      `${buildCorePackageIndexTs({
         brandName,
         isIndonesianRegion: Boolean(options.isIndonesianRegion ?? true),
         enableGithubOAuth,
         enableTelegramChannel,
         defaultPhoneE164: options.defaultPhoneE164
-      })
+      })}\nexport * from './backoffice-vpn.ts'\n`
     ],
     [
       'packages/core/test/core.test.mjs',
@@ -4696,6 +5269,9 @@ test('Smart phone normalization, masking, scrypt, TOTP 2FA, HMAC session/OTP, CS
             dev: 'next dev',
             build: 'next build',
             start: 'next start',
+            lint: 'eslint --max-warnings=0 .',
+            'test:unit': 'node --test test/ui-surface.test.mjs',
+            'test:component': 'node --test test/ui-surface.test.mjs',
             test: 'node --test test/ui-surface.test.mjs'
           },
           dependencies: {
@@ -5633,8 +6209,8 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en"${(options.defaultTheme ?? 'dark') === 'light' ? '' : ' className="dark"'} suppressHydrationWarning>
-      <body className={\`\${fontSans.variable} \${fontMono.variable} min-h-screen bg-background font-sans text-foreground antialiased\`}>
+    <html lang="en"${(options.defaultTheme ?? 'dark') === 'light' ? ' className="has-data-[variant=inset]:bg-sidebar"' : ' className="dark has-data-[variant=inset]:bg-sidebar"'} suppressHydrationWarning>
+      <body className={\`\${fontSans.variable} \${fontMono.variable} min-h-screen bg-background font-sans text-foreground antialiased has-data-[variant=inset]:bg-sidebar\`}>
         {children}
       </body>
     </html>
@@ -5825,7 +6401,7 @@ export default async function ProfilePage() {
 }
 `
     ],
-    ...(options.surfaces?.backoffice
+    ...(hasBackoffice
       ? ([
           [
             'apps/web/app/(dashboard)/backoffice/page.tsx',
@@ -5835,25 +6411,29 @@ import { Button } from '@workspace/ui/components/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@workspace/ui/components/card'
 
 export default function BackofficeAdminPage() {
+  const backofficeUrl = process.env.NEXT_PUBLIC_BACKOFFICE_URL || ${JSON.stringify(backofficeOrigin)}
   return (
-    <div className="space-y-6">
+    <div className="grid min-w-0 grid-cols-1 gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">${brandName} Backoffice</h1>
           <p className="text-sm text-muted-foreground">
-            Role-Based Access Control (RBAC) operator console for tenant administration, audit logs, and billing overrides.
+            Dedicated VPN-restricted operations app (apps/backoffice) with Passkey-primary login, Google SSO, Email + Password, 2FA/WA/TG/SMS OTP, Users &amp; Subscriptions directory, and Audit Logs.
           </p>
         </div>
-        <Badge variant="secondary">RBAC Protected</Badge>
+        <Badge variant="secondary">VPN + RBAC Protected</Badge>
       </div>
       <Card>
         <CardHeader>
-          <CardTitle>Operator Administration Console</CardTitle>
+          <CardTitle>Launch Dedicated Backoffice Console</CardTitle>
           <CardDescription>
-            Extend apps/web/app/(dashboard)/backoffice/page.tsx with internal admin workflows and step-up MFA checks.
+            Run pnpm dev:backoffice locally (port 3005) or open your VPN-restricted Backoffice URL below.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-wrap items-center gap-3">
+          <a href={backofficeUrl}>
+            <Button size="sm">Open Backoffice App</Button>
+          </a>
           <Link href="/dashboard">
             <Button size="sm" variant="outline">Back to Dashboard</Button>
           </Link>
@@ -5863,7 +6443,38 @@ export default function BackofficeAdminPage() {
   )
 }
 `
-          ]
+          ],
+          [
+            'eggy/BACKOFFICE_BLUEPRINT.md',
+            buildBackofficeBlueprintMarkdown({
+              brandName,
+              repoName,
+              presetCode: shadcn.presetCode,
+              defaultTheme: options.defaultTheme ?? 'dark',
+              backofficeOrigin
+            })
+          ],
+          [
+            'eggy/scaffolding/backoffice-ui-blocks.tsx',
+            buildBackofficeScaffoldingBlocksTsx({ brandName, iconImportSource })
+          ],
+          ...buildRunnableBackofficeAppFiles({
+            repoName,
+            brandName,
+            description: options.description,
+            owner,
+            mainBranch: options.mainBranch,
+            devBranch: options.devBranch,
+            hotfixBranch: options.hotfixBranch,
+            prodOrigin,
+            backofficeOrigin,
+            defaultTheme: options.defaultTheme ?? 'dark',
+            shadcn,
+            vercelDedupeBuilds: Boolean(options.vercelDedupeBuilds),
+            iconPackageName: iconPkgName,
+            iconPackageVersion: iconPkgVersion,
+            iconImportSource
+          })
         ] as Array<[string, string]>)
       : []),
     [
@@ -7334,5 +7945,35 @@ fn main() {
     preserveExisting
   )
 
+  if (hasBackoffice) {
+    const boEnvLines = buildBackofficeEnvLines({ backofficeOrigin })
+    const envFull = join(options.localPath, '.env.example')
+    if (existsSync(envFull)) {
+      const prevEnv = readFileSync(envFull, 'utf8')
+      const missingLines = boEnvLines.filter((line) => {
+        if (line.startsWith('#')) return !prevEnv.includes(line)
+        const key = line.split('=')[0]!
+        return !new RegExp(`^${key}=`, 'm').test(prevEnv)
+      })
+      if (missingLines.length > 0) {
+        writeScaffoldFile(
+          options.localPath,
+          '.env.example',
+          `${prevEnv.trimEnd()}\n\n${missingLines.join('\n')}\n`,
+          { preserveExisting: false }
+        )
+      }
+    } else if (
+      writeScaffoldFile(options.localPath, '.env.example', `${boEnvLines.join('\n')}\n`, {
+        preserveExisting
+      })
+    ) {
+      written.push('.env.example')
+    }
+  }
+
   return written
+  } finally {
+    activeScaffoldLicense = previousScaffoldLicense
+  }
 }

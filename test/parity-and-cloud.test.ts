@@ -4,6 +4,7 @@
  * @license MIT
  */
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -348,6 +349,72 @@ test('eggy create supports all Web App presets, emits Preset-Token, scaffolds mu
     assert.doesNotMatch(layoutContent, /className="dark"/)
     assert.ok(
       existsSync(join(scaffoldDir, 'apps/web/app/(dashboard)/backoffice/page.tsx'))
+    )
+    assert.ok(existsSync(join(scaffoldDir, 'scripts/bootstrap-backoffice-owner.mjs')))
+    assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/proxy.ts')))
+    assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/app/page.tsx')))
+    assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/components/backoffice-login-shell.tsx')))
+    assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/components/views/users-tab.tsx')))
+    assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/components/views/security-tab.tsx')))
+    assert.ok(existsSync(join(scaffoldDir, 'apps/backoffice/test/backoffice.test.mjs')))
+    assert.ok(existsSync(join(scaffoldDir, 'eggy/BACKOFFICE_BLUEPRINT.md')))
+    assert.ok(existsSync(join(scaffoldDir, 'eggy/scaffolding/backoffice-ui-blocks.tsx')))
+
+    const rootPkgJson = JSON.parse(readFileSync(join(scaffoldDir, 'package.json'), 'utf8')) as {
+      scripts?: Record<string, string>
+    }
+    assert.equal(
+      rootPkgJson.scripts?.['backoffice:bootstrap-owner'],
+      'node scripts/bootstrap-backoffice-owner.mjs'
+    )
+    const boSessionSrc = readFileSync(
+      join(scaffoldDir, 'apps/backoffice/lib/backoffice-session-server.ts'),
+      'utf8'
+    )
+    assert.ok(boSessionSrc.includes("BACKOFFICE_SESSION_COOKIE = 'bo_session'"))
+    assert.ok(boSessionSrc.includes('BACKOFFICE_TOTP_ISSUER'))
+    const boSecuritySrc = readFileSync(
+      join(scaffoldDir, 'apps/backoffice/components/views/security-tab.tsx'),
+      'utf8'
+    )
+    const s1 = boSecuritySrc.indexOf('Step 1 · Change Generated Initial Password')
+    const s2 = boSecuritySrc.indexOf('Step 2 · 3-Channel Phone OTP')
+    const s3 = boSecuritySrc.indexOf('Step 3 · 2FA / MFA Authenticator')
+    const s4 = boSecuritySrc.indexOf('Step 4 · Setup Passkey')
+    assert.ok(s1 > 0 && s2 > s1 && s3 > s2 && s4 > s3)
+
+    const boLoginSrc = readFileSync(
+      join(scaffoldDir, 'apps/backoffice/components/backoffice-login-shell.tsx'),
+      'utf8'
+    )
+    assert.match(boLoginSrc, /variant="default"[\s\S]{0,350}Sign in with a Passkey/)
+    assert.match(boLoginSrc, /variant="outline"[\s\S]{0,350}Continue with Google/)
+    assert.match(boLoginSrc, /type="submit"[\s\S]{0,160}variant="secondary"[\s\S]{0,240}Continue to Backoffice/)
+
+    // Run generated verifiers & Backoffice unit test directly on the scaffolded repository
+    execFileSync(process.execPath, [join(scaffoldDir, 'scripts/verify-production-readiness.mjs')], {
+      cwd: scaffoldDir,
+      stdio: 'pipe'
+    })
+    execFileSync(process.execPath, [join(scaffoldDir, 'scripts/verify-design-system.mjs')], {
+      cwd: scaffoldDir,
+      stdio: 'pipe'
+    })
+    execFileSync(
+      process.execPath,
+      [join(scaffoldDir, 'scripts/verify-nextjs-best-practices.mjs')],
+      {
+        cwd: scaffoldDir,
+        stdio: 'pipe'
+      }
+    )
+    execFileSync(
+      process.execPath,
+      ['--test', join(scaffoldDir, 'apps/backoffice/test/backoffice.test.mjs')],
+      {
+        cwd: scaffoldDir,
+        stdio: 'pipe'
+      }
     )
     assert.ok(existsSync(join(scaffoldDir, 'eggy/MULTI_DATABASE_ARCHITECTURE.md')))
     assert.ok(existsSync(join(scaffoldDir, 'eggy/PAYMENT_GATEWAYS_BLUEPRINT.md')))
@@ -807,4 +874,41 @@ test('GitHub App & GitHub Action CLI Parity: Preset-Token, Marketplace Flags, Cu
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })
   }
+})
+
+test('eggy create defaults Backoffice ON for fullstack (web+backend) and OFF for frontend-only or --no-backoffice', async () => {
+  const capturePlan = async (args: string[]) => {
+    const out: string[] = []
+    const err: string[] = []
+    const code = await runCli(['create', ...args, '--print-preset', '--json'], {
+      stdout: (line) => out.push(line),
+      stderr: (line) => err.push(line)
+    })
+    assert.equal(code, 0, `stderr: ${err.join('\n')}`)
+    return JSON.parse(out.join('\n')) as { eggy_preset_token: string }
+  }
+
+  const fullstackDefault = decodeEggyCreatePresetToken(
+    (await capturePlan(['--project-type', 'fullstack'])).eggy_preset_token
+  )
+  assert.equal(fullstackDefault.surfaces.backoffice, true)
+  assert.equal(fullstackDefault.domainConfig.enableBackoffice, true)
+
+  const frontendOnly = decodeEggyCreatePresetToken(
+    (await capturePlan(['--project-type', 'web-frontend'])).eggy_preset_token
+  )
+  assert.equal(frontendOnly.surfaces.backoffice, false)
+  assert.equal(frontendOnly.domainConfig.enableBackoffice, false)
+
+  const fullstackOptOut = decodeEggyCreatePresetToken(
+    (await capturePlan(['--project-type', 'fullstack', '--no-backoffice'])).eggy_preset_token
+  )
+  assert.equal(fullstackOptOut.surfaces.backoffice, false)
+  assert.equal(fullstackOptOut.domainConfig.enableBackoffice, false)
+
+  const frontendOptIn = decodeEggyCreatePresetToken(
+    (await capturePlan(['--project-type', 'web-frontend', '--backoffice'])).eggy_preset_token
+  )
+  assert.equal(frontendOptIn.surfaces.backoffice, true)
+  assert.equal(frontendOptIn.domainConfig.enableBackoffice, true)
 })

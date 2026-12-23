@@ -1435,7 +1435,7 @@ export async function runFullCreateWorkflow(
   }
   const resolvedAdditionalDatabases: EggyCreateAdditionalDatabase[] =
     rawOptions.additionalDatabases ?? decodedPreset?.additionalDatabases ?? []
-  const resolvedSurfaces: EggyCreateSurfaceSelection = {
+  let resolvedSurfaces: EggyCreateSurfaceSelection = {
     ...createDefaultSurfaceSelection(),
     ...(decodedPreset?.surfaces ?? {}),
     ...(rawOptions.surfaces ?? {})
@@ -1754,6 +1754,31 @@ export async function runFullCreateWorkflow(
       choices: ['yes', 'custom'] as const,
       defaultValue: 'yes'
     })) === 'yes'
+
+  const containsFullstack =
+    projectType === 'fullstack' ||
+    (effectiveArchitecture === 'custom' &&
+      Boolean(mergedCustomLayers.webFrontend && mergedCustomLayers.backendApi))
+
+  if (
+    rawOptions.surfaces?.backoffice === undefined &&
+    rawOptions.domainConfig?.enableBackoffice === undefined &&
+    decodedPreset === null
+  ) {
+    resolvedSurfaces = { ...resolvedSurfaces, backoffice: containsFullstack }
+    if (!options.yes && !useRecommendedDefaults && projectHasWebFrontend(projectType)) {
+      const includeBackofficeChoice = await prompter.askChoice({
+        label:
+          'Include Backoffice app (apps/backoffice — VPN-only admin console with Passkey-primary, Google & Password login)',
+        choices: containsFullstack ? (['yes', 'no'] as const) : (['no', 'yes'] as const),
+        defaultValue: containsFullstack ? 'yes' : 'no'
+      })
+      resolvedSurfaces = {
+        ...resolvedSurfaces,
+        backoffice: includeBackofficeChoice === 'yes'
+      }
+    }
+  }
 
   // Advanced repository & governance prompts run ONLY in `custom` mode (or use explicit CLI flags / recommended defaults)
   const defaultLocalDir = repoName === defaultRepoFromCwd ? '.' : repoName
@@ -2464,6 +2489,11 @@ export async function runFullCreateWorkflow(
     ...createDefaultDomainSubdomainConfig(),
     ...(decodedPreset?.domainConfig ?? {}),
     ...(rawOptions.domainConfig ?? {}),
+    ...(rawOptions.domainConfig?.enableBackoffice === undefined && decodedPreset === null
+      ? { enableBackoffice: Boolean(resolvedSurfaces.backoffice) }
+      : resolvedSurfaces.backoffice && rawOptions.domainConfig?.enableBackoffice !== false
+        ? { enableBackoffice: true }
+        : {}),
     rootDomain: rawDomainAnswer.trim() || rawOptions.domainConfig?.rootDomain || ''
   }
   const resolvedDomainSubdomains = mergedDomainConfig.rootDomain
@@ -3312,6 +3342,7 @@ export async function runFullCreateWorkflow(
             owner: canonicalOwner,
             repoName,
             description,
+            license,
             mainBranch,
             devBranch,
             hotfixBranch,

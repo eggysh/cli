@@ -55,6 +55,8 @@ async function withMockGitHub(
       handler(req, res, parsed)
     })
   })
+  server.keepAliveTimeout = 60_000
+  server.headersTimeout = 65_000
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
@@ -1148,7 +1150,7 @@ test('Full E2E: GitHub-signed initial commit (zero local push), Rulesets (signed
               env: gitTestEnv,
               stdio: 'pipe'
             }),
-          /forbidden lockfile; use pnpm exclusively/
+          /forbidden lockfile(?: detected)?; use pnpm exclusively/i
         )
         execFileSync('git', ['reset', 'HEAD', 'package-lock.json'], {
           cwd: localWebRepo,

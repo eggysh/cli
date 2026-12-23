@@ -1335,11 +1335,19 @@ function unpackV6DistGhBrand(
     CREATE_GITHUB_ACTION_BRANDING_COLORS[colIdx] ?? g.actionBrandingColor
 }
 
+function createLegacyPreBackofficeDefaultState(): EggyCreatePresetState {
+  const state = createDefaultEggyCreatePresetState()
+  state.domainConfig.enableBackoffice = false
+  state.surfaces.backoffice = false
+  return state
+}
+
 function buildInitialV6AtomDefaults(): number[] {
   const base42 = buildInitialV5AtomDefaults()
   const def = createDefaultEggyCreatePresetState()
   const defDist = createDefaultDistributionConfig()
-  base42[21] = 1 | 2 | 4 | 16 | 32
+  base42[21] = 1 | 2 | 4 | 8 | 16 | 32
+  base42[26] = 63
   return [
     ...base42,
     0b000011100011,
@@ -2508,7 +2516,7 @@ function applyPresetFreeTextExt(
 }
 
 function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
-  const state = createDefaultEggyCreatePresetState()
+  const state = createLegacyPreBackofficeDefaultState()
   const reader = new BitReader(payloadV4)
   const firstBit = reader.read(1)
   if (firstBit === 0) {
@@ -2932,7 +2940,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
 }
 
 function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
-  const state = createDefaultEggyCreatePresetState()
+  const state = createLegacyPreBackofficeDefaultState()
   const mode3 = Number(payloadV5 % 3n)
 
   if (mode3 === 0 || mode3 === 1) {
@@ -4170,14 +4178,14 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       payloadV2 >= 1n &&
       checksum16 === computeFnv1a16(`e2:${payloadV2.toString(36)}`)
     ) {
-      return createDefaultEggyCreatePresetState()
+      return createLegacyPreBackofficeDefaultState()
     }
     throw new CliError(
       'Invalid Eggy preset token checksum. The token appears truncated or modified.'
     )
   }
 
-  const state = createDefaultEggyCreatePresetState()
+  const state = createLegacyPreBackofficeDefaultState()
   const reader = new BitReader(payloadV3)
   const isAllDefault = reader.read(1) === 1
   if (isAllDefault) {
