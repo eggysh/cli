@@ -295,7 +295,10 @@ export async function pruneRemoteGarbageBranches(
     env
   } = options
   const log = options.log ?? (() => {})
-  const releaseStem = (options.releaseStem || 'release').replace(/\/+$/, '')
+  let releaseStem = options.releaseStem || 'release'
+  while (releaseStem.endsWith('/')) {
+    releaseStem = releaseStem.slice(0, -1)
+  }
   const deletedRemoteBranches: string[] = []
   const mergedPrHeadShaByRef = new Map<string, Set<string>>()
 
@@ -446,7 +449,9 @@ export async function pruneRemoteGarbageBranches(
     const isStaleReleasedEphemeral = isAlreadyReleasedEphemeral(branchName)
     const isEmptyOrMergedAncestor = isAlreadyAncestorOfStanding(`refs/remotes/origin/${branchName}`)
 
-    if (!isMergedPrTip && !isStaleReleasedEphemeral && !isEmptyOrMergedAncestor) {
+    // Preserve any branch (including already-released ephemeral branches) that still has unique unmerged commits not yet contained in standing base.
+    const isContainedReleasedEphemeral = isStaleReleasedEphemeral && isEmptyOrMergedAncestor
+    if (!isMergedPrTip && !isContainedReleasedEphemeral && !isEmptyOrMergedAncestor) {
       continue
     }
 
