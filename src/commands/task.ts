@@ -41,6 +41,11 @@ import {
   parseGitHubRepoFromRemoteUrl
 } from './push.js'
 import {
+  EGGY_MANDATORY_TASK_RULES,
+  ensureEggyTaskIssueBodyWithMandatoryChecklist,
+  type EggyMandatoryTaskRule
+} from '../eggy-blueprint.js'
+import {
   isSameRepoPullRequestHead,
   resolveRemoteHotfixBranchTarget
 } from './release.js'
@@ -406,6 +411,7 @@ export interface TaskWorkflowResult {
   assignedTo: string
   deletedLocalBranches: string[]
   preservedLocalBranches: Array<{ branch: string; reason: string }>
+  mandatoryTaskRules: readonly EggyMandatoryTaskRule[]
   warnings: string[]
   actor: AuthenticatedIdentity
 }
@@ -1251,6 +1257,7 @@ export async function runTaskWorkflow(
       assignedTo: 'dry-run',
       deletedLocalBranches: [],
       preservedLocalBranches: [],
+      mandatoryTaskRules: EGGY_MANDATORY_TASK_RULES,
       warnings,
       actor: {
         login: 'dry-run',
@@ -1736,7 +1743,11 @@ export async function runTaskWorkflow(
 
     // Step #4: Reuse orphaned open Issue with identical title (idempotent retry across paginated open issues) or create new GitHub Issue
     const desiredIssueBody = embedEggyTaskBaseMarker(
-      resolvedDesc.description,
+      ensureEggyTaskIssueBodyWithMandatoryChecklist(resolvedDesc.description, {
+        taskType: taskSpec.taskType,
+        branchName: taskSpec.branchName,
+        baseBranch: targetBaseBranch
+      }),
       targetBaseBranch,
       repoCfg.devBranch
     )
@@ -1771,7 +1782,15 @@ export async function runTaskWorkflow(
           options.description !== undefined || options.descriptionFile !== undefined
         const nextIssueBody = hasExplicitDescOverride
           ? desiredIssueBody
-          : embedEggyTaskBaseMarker(existingBody, targetBaseBranch, repoCfg.devBranch)
+          : embedEggyTaskBaseMarker(
+              ensureEggyTaskIssueBodyWithMandatoryChecklist(existingBody, {
+                taskType: taskSpec.taskType,
+                branchName: taskSpec.branchName,
+                baseBranch: targetBaseBranch
+              }),
+              targetBaseBranch,
+              repoCfg.devBranch
+            )
         if (nextIssueBody !== existingBody) {
           await client.request(`${repoPath}/issues/${createdIssue.number}`, {
             method: 'PATCH',
@@ -2140,6 +2159,14 @@ export async function runTaskWorkflow(
       cwd: repoRoot,
       env: gitLocalEnv
     })
+    try {
+      exec('git', ['config', `branch.${taskSpec.branchName}.eggyTaskStrictRules`, 'v1'], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+    } catch {
+      // Non-fatal if local config is read-only
+    }
     if (taskSpec.scope) {
       exec('git', ['config', `branch.${taskSpec.branchName}.eggyScope`, taskSpec.scope], {
         cwd: repoRoot,
@@ -2426,6 +2453,7 @@ export async function runTaskWorkflow(
       assignedTo: identity.login,
       deletedLocalBranches,
       preservedLocalBranches,
+      mandatoryTaskRules: EGGY_MANDATORY_TASK_RULES,
       warnings,
       actor: identity
     }

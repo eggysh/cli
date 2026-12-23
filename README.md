@@ -47,8 +47,8 @@ Full flag-by-flag documentation for every command lives on [`docs.eggy.sh/guides
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
-| **`eggy task [type] "<title>"`** | `branch`, `issue` | 10-step governed task bootstrap (or shorthand `eggy task "feat(ui): ..."`): conflict preflight, auto-stash (`--carry` default), context-aware base routing (`release/v*` & `hotfix/v*` **strictly accept non-breaking `fix/*` only**; any non-`fix`/breaking task always routes onto `dev`), immediate 1:1 Issue creation/reuse (`<!-- eggy-task-base: ... -->` on staging/hotfix), idempotent linked remote branch create-or-checkout, fetch/prune, local ephemeral cleanup, and task checkout |
-| **`eggy commit`** | `ci-local`, `checkpoint` | Sync remote/local base (`origin/<base>`), run fast uncommitted checks (`--check`), scan staged files for secrets/`50 MiB`/symlinks/nested `.git`/BiDi characters, and create a local Conventional Commit without pushing (`1 Prompt Completed = 1 Local Commit`) |
+| **`eggy task [type] "<title>"`** | `branch`, `issue` | 10-step governed task bootstrap (or shorthand `eggy task "feat(ui): ..."`): conflict preflight, auto-stash (`--carry` default), context-aware base routing (`release/v*` & `hotfix/v*` **strictly accept non-breaking `fix/*` only**; any non-`fix`/breaking task always routes onto `dev`), immediate 1:1 Issue creation/reuse embedding Eggy's **5 Strict Mandatory Task Rules** DoD checklist (`<!-- eggy-task-dod: v1 -->` + `<!-- eggy-task-base: ... -->` on staging/hotfix), idempotent linked remote branch create-or-checkout, fetch/prune, local ephemeral cleanup, and task checkout |
+| **`eggy commit`** | `ci-local`, `checkpoint` | Sync remote/local base (`origin/<base>`), run task-completion verification (`--check`: TypeScript, code lint via **ESLint** `eslint --max-warnings=0` by default, 100%-coverage unit/integration/component/E2E test suites, zero-risk security checks via `scripts/verify-security.mjs` & `scripts/verify-production-readiness.mjs`, plus test-presence & `README.md` hygiene checks), scan staged files for secrets/`50 MiB`/symlinks/nested `.git`/BiDi characters, and create a local Conventional Commit without pushing (`1 Prompt Completed = 1 Local Commit`) |
 | **`eggy push`** | `pr`, `ship` | Run `eggy commit`, push, open/update Draft PR (`1 Issue = 1 Branch = 1 PR`), gate CI & Codecov, promote Ready for Review, gate CodeRabbit & required approvals (or hand off with `--async`), squash-merge into `dev`/`release/v*`/`hotfix/v*`, auto-close Issue, delete remote & local task branch, unlock clean secondary worktrees, and return local workspace cleanly to `dev` |
 | **`eggy status`** | `st`, `info` | Fast local + remote telemetry: active branch, linked Issue, ahead/behind delta, local stash summary (`conflict` / `redundant`), `devQueueLock` status, parked Dependabot PR count, and next calculated SemVer tag |
 | **`eggy sync`** | `pull` | Fetch-first zero-stash fast-path, prune remotes & tags, detach clean secondary worktrees locking standing refs, fast-forward `main` & `dev`, prune squash-merged (`git merge-tree`) & remote-deleted local branches, prune stale remote merged/orphan branches (`--prune-remote` default), auto-clean redundant Eggy stashes (and redundant manual stashes with `--clean`), self-heal disabled Eggy Rulesets, and carry WIP edits (`--carry`) |
@@ -94,7 +94,8 @@ eggy create my-fullstack-app --project-type fullstack --yes
 # Adopt an existing polyglot repository into Eggy governance
 eggy init
 
-# Start a governed feature task, commit per prompt, and ship via squash-merge to dev
+# Start a governed feature task (embeds the 5 Strict Mandatory Eggy Task Rules checklist),
+# add unit/integration/E2E tests & update README.md if relevant, verify lint + tests + security, and ship
 eggy task feat "add team billing portal" --scope billing --desc "Implement workspace plan upgrades"
 eggy commit --check
 eggy push
@@ -123,7 +124,14 @@ eggy npm status
 
 ## Verification
 
+`@eggysh/cli` enforces **zero untested code** (100% of `src/**/*.ts` modules covered by unit tests, plus cross-command integration tests and compiled binary E2E tests), **ESLint** (`eslint --max-warnings=0`), and **zero-risk security checks** (`scripts/verify-security.mjs` + `scripts/verify-production-readiness.mjs`):
+
 ```sh
+pnpm check:security
+pnpm lint
+pnpm test:unit
+pnpm test:integration
+pnpm test:e2e
 pnpm verify
 ```
 
@@ -136,6 +144,8 @@ pnpm verify
 - [Support](./SUPPORT.md)
 - [Security Policy](./SECURITY.md)
 
-## License
+## License & Trademarks
 
-Copyright (c) 2026 Eggy. Author: [Muhammad Rendra](https://github.com/mnrendra). Licensed under the [MIT License](./LICENSE).
+Copyright (c) 2026 Eggy. Author: [Muhammad Rendra](https://github.com/mnrendra). Licensed under the [MIT License](./LICENSE). See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+
+All third-party product names and marks referenced in CLI commands or templates (including GitHub, Google, Apple, Microsoft, Meta, AWS, Vercel, Supabase, Neon, Cloudflare, Resend, Polar.sh, Stripe, Coolify, Tailscale, Docker, npm, and Tauri) are trademarks of their respective owners and are excluded from the MIT license grant. Eggy is an independent platform and is not affiliated with, sponsored by, or endorsed by any third-party provider.

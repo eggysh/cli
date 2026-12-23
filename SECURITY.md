@@ -25,3 +25,7 @@ Report vulnerabilities privately via GitHub's **[Private Vulnerability Reporting
 - Zero npm runtime dependencies (`node >= 24` built-in ESM + `fetch`).
 - Resolves credentials strictly from `GH_TOKEN` / `GITHUB_TOKEN` or `gh auth token` (`execFileSync` with fixed arguments, never `shell: true`, and never via CLI `--token` flags exposed in `ps`).
 - Enforces HTTPS on API endpoints, `redirect: "error"` so `Authorization` headers never follow HTTP redirects, and bounded `AbortSignal.timeout` on every request.
+
+## Good-Faith Security Researcher Legal Safe Harbor
+
+Eggy authorizes good-faith, non-destructive security research conducted against `@eggysh/cli` and Eggy services when researchers avoid accessing other users' data, avoid DoS/spam, and report findings privately with a reasonable remediation window. Compliant research is considered authorized under applicable computer-security laws (including CFAA, DMCA § 1201, and Indonesia UU ITE).

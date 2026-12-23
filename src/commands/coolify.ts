@@ -3331,9 +3331,23 @@ export async function runCoolifyWorkflow(
       assertNotSymlinkTarget(cloudInitDiskPath, cwd)
       mkdirSync(dirname(cloudInitDiskPath), { recursive: true })
       assertNotSymlinkTarget(cloudInitDiskPath, cwd)
+      let detectedLicense = 'MIT'
+      try {
+        const pkgPath = join(cwd, 'package.json')
+        if (existsSync(pkgPath)) {
+          const parsedPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { license?: unknown }
+          if (typeof parsedPkg.license === 'string' && parsedPkg.license.trim()) {
+            detectedLicense = parsedPkg.license.trim()
+          }
+        }
+      } catch {
+        // Fallback to MIT
+      }
       writeFileSync(
         cloudInitDiskPath,
-        stampEggyGeneratedFileHeader('infra/coolify-cloud-init.yaml', bundle.cloudInitYaml),
+        stampEggyGeneratedFileHeader('infra/coolify-cloud-init.yaml', bundle.cloudInitYaml, {
+          license: detectedLicense,
+        }),
         'utf8'
       )
       const provisioned = await provisionCloudVmInstance({
@@ -3875,10 +3889,26 @@ export async function runCoolifyWorkflow(
       }
       mkdirSync(dirname(full), { recursive: true })
       assertNotSymlinkTarget(full, cwd)
-      writeFileSync(full, stampEggyGeneratedFileHeader(relPath, content), {
-        encoding: 'utf8',
-        ...(relPath.endsWith('.sh') ? { mode: 0o755 } : {})
-      })
+      let detectedLicense = 'MIT'
+      try {
+        const pkgPath = join(cwd, 'package.json')
+        if (existsSync(pkgPath)) {
+          const parsedPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { license?: unknown }
+          if (typeof parsedPkg.license === 'string' && parsedPkg.license.trim()) {
+            detectedLicense = parsedPkg.license.trim()
+          }
+        }
+      } catch {
+        // Fallback to MIT
+      }
+      writeFileSync(
+        full,
+        stampEggyGeneratedFileHeader(relPath, content, { license: detectedLicense }),
+        {
+          encoding: 'utf8',
+          ...(relPath.endsWith('.sh') ? { mode: 0o755 } : {})
+        }
+      )
       writtenFiles.push(relPath)
     }
 

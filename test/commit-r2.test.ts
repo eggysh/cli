@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -394,6 +394,130 @@ test('untrusted repositories never silently disable explicitly configured custom
       headBefore
     )
     assert.equal(existsSync(marker), false, 'untrusted hook scripts must never execute')
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('eggy commit --check executes workspace unit/integration/component/E2E suites, ESLint (flat & legacy), security checks, & requireTaskTests gate', async () => {
+  const { sandbox, repoDir, gitEnv, exec } = createSandboxRepo('eggy-commit-r2-strict-rules-')
+  try {
+    initGovernedRepo(repoDir, gitEnv, 'feat/strict-task-checks')
+    execFileSync('git', ['config', '--local', 'eggy.hooksTrusted', 'true'], {
+      cwd: repoDir,
+      env: gitEnv
+    })
+
+    // 1. Configure package.json with unit, integration, component, e2e, and check:security scripts + legacy .eslintrc.json + stub local eslint binary
+    const suiteLogPath = join(sandbox, 'suite-invocations.log')
+    mkdirSync(join(repoDir, 'node_modules/eslint/bin'), { recursive: true })
+    mkdirSync(join(repoDir, 'scripts'), { recursive: true })
+    mkdirSync(join(repoDir, 'src'), { recursive: true })
+    mkdirSync(join(repoDir, 'test'), { recursive: true })
+
+    writeFileSync(join(repoDir, '.eslintrc.json'), '{"root":true}\n', 'utf8')
+    writeFileSync(
+      join(repoDir, 'node_modules/eslint/bin/eslint.js'),
+      `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(suiteLogPath)}, 'eslint:' + process.argv.slice(2).join(' ') + '\\n')
+if (process.argv.some((a) => a.includes('bad-lint.mjs'))) {
+  console.error('ESLint violation in bad-lint.mjs')
+  process.exit(1)
+}
+`,
+      { mode: 0o755 }
+    )
+    writeFileSync(
+      join(repoDir, 'scripts/verify-production-readiness.mjs'),
+      `import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(suiteLogPath)}, 'verify-production-readiness\\n')
+`,
+      'utf8'
+    )
+    writeFileSync(
+      join(repoDir, 'scripts/run-suite.mjs'),
+      `import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(suiteLogPath)}, 'suite:' + (process.argv[2] || 'unknown') + '\\n')
+`,
+      'utf8'
+    )
+    writeFileSync(
+      join(repoDir, 'package.json'),
+      `${JSON.stringify(
+        {
+          name: 'strict-rules-fixture',
+          type: 'module',
+          scripts: {
+            'test:unit': 'node scripts/run-suite.mjs unit',
+            'test:integration': 'node scripts/run-suite.mjs integration',
+            'test:component': 'node scripts/run-suite.mjs component',
+            'test:e2e': 'node scripts/run-suite.mjs e2e',
+            'check:security': 'node scripts/run-suite.mjs security'
+          }
+        },
+        null,
+        2
+      )}\n`,
+      'utf8'
+    )
+    writeFileSync(
+      join(repoDir, '.github/eggy.json'),
+      `${JSON.stringify({ mainBranch: 'main', devBranch: 'dev', requireTaskTests: true }, null, 2)}\n`,
+      'utf8'
+    )
+    execFileSync('git', ['add', '-A'], { cwd: repoDir, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'chore: setup strict task suites'], {
+      cwd: repoDir,
+      env: gitEnv
+    })
+
+    // 2. Modifying production source without adding/updating a test fails closed when `requireTaskTests: true`
+    writeFileSync(join(repoDir, 'src/widget.mjs'), 'export const widget = () => "ok"\n', 'utf8')
+    const missingTestErr: string[] = []
+    const blockedNoTest = await runCli(['commit', '--check', '--no-sync', '-m', 'feat: add widget'], {
+      cwd: repoDir,
+      env: gitEnv,
+      exec,
+      stdout: () => {},
+      stderr: (l) => missingTestErr.push(l)
+    })
+    assert.equal(blockedNoTest, 1)
+    assert.match(missingTestErr.join('\n'), /Eggy Strict Task Rule #1/)
+
+    // 3. Adding a unit test file satisfies Rule #1 and runs ESLint + security check + unit/integration/component/e2e suites
+    writeFileSync(join(repoDir, 'test/widget.test.mjs'), 'export const ok = true\n', 'utf8')
+    writeFileSync(suiteLogPath, '', 'utf8')
+    const passErr: string[] = []
+    const passed = await runCli(['commit', '--check', '--no-sync', '-m', 'feat: add widget with tests'], {
+      cwd: repoDir,
+      env: gitEnv,
+      exec,
+      stdout: () => {},
+      stderr: (l) => passErr.push(l)
+    })
+    assert.equal(passed, 0, passErr.join('\n'))
+    const logText = readFileSync(suiteLogPath, 'utf8')
+    assert.match(logText, /^eslint:/m)
+    assert.match(logText, /^suite:security$/m)
+    assert.match(logText, /^suite:unit$/m)
+    assert.match(logText, /^suite:integration$/m)
+    assert.match(logText, /^suite:component$/m)
+    assert.match(logText, /^suite:e2e$/m)
+    assert.match(logText, /^verify-production-readiness$/m)
+
+    // 4. Failing ESLint blocks `eggy commit --check`
+    writeFileSync(join(repoDir, 'src/bad-lint.mjs'), 'export const bad = 1\n', 'utf8')
+    const lintFailErr: string[] = []
+    const blockedLint = await runCli(['commit', '--check', '--no-sync', '-m', 'feat: bad lint'], {
+      cwd: repoDir,
+      env: gitEnv,
+      exec,
+      stdout: () => {},
+      stderr: (l) => lintFailErr.push(l)
+    })
+    assert.equal(blockedLint, 1)
+    assert.match(lintFailErr.join('\n'), /Incremental ESLint check failed/)
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }

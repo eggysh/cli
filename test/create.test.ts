@@ -311,9 +311,14 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       readFileSync(join(rootActions, 'LICENSE'), 'utf8'),
       /Copyright \(c\) 2026 Muhammad Rendra/
     )
+    assert.equal(
+      readFileSync(join(rootActions, 'LICENSE'), 'utf8').includes('Eggy (https://eggy.sh)'),
+      false,
+      'Customer LICENSE file must remain pure SPDX without appended Eggy copyright ownership'
+    )
     assert.match(
-      readFileSync(join(rootActions, 'LICENSE'), 'utf8'),
-      /Copyright \(c\) 2026 Eggy \(https:\/\/eggy\.sh\), licensed under MIT\./
+      readFileSync(join(rootActions, '.gitignore'), 'utf8'),
+      /Blueprint engine Copyright \(c\) 2026 Eggy \(https:\/\/eggy\.sh\) \(MIT License\)\./
     )
 
     const scaffoldedActions = writeCommonScaffoldingFiles({
@@ -326,7 +331,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       botReviewer: 'coderabbit',
       mode: 'actions'
     })
-    assert.equal(scaffoldedActions.length, 42)
+    assert.equal(scaffoldedActions.length, 43)
     assert.match(
       readFileSync(join(rootActions, '.github/workflows/ci.yml'), 'utf8'),
       /Copyright \(c\) \d{4} Eggy \(https:\/\/eggy\.sh\)/
@@ -434,7 +439,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       mode: 'app',
       preserveExisting: true
     })
-    assert.equal(scaffoldedApp.length, 37)
+    assert.equal(scaffoldedApp.length, 38)
     assert.equal(existsSync(join(rootApp, '.github/release.yml')), true)
     assert.equal(existsSync(join(rootApp, '.github/workflows/package.yml')), true)
     assert.equal(readFileSync(join(rootApp, 'AGENTS.md'), 'utf8'), '# Custom User Agents\n')
@@ -922,7 +927,7 @@ test('Official shadcn preset codec & web-frontend scaffolding generate executabl
       devBranch: 'dev',
       projectType: 'web-frontend'
     })
-    assert.equal(written.length, 55)
+    assert.equal(written.length, 56)
     assert.deepEqual(
       written,
       getScaffoldingPaths('actions', { projectType: 'web-frontend', monorepo: true })
@@ -2019,7 +2024,7 @@ test('CLI 4-Stage Multi-Target Distribution Parity: Docker Image projectType, cu
       desktopConfig: dist.desktop,
     }),
   ]) {
-    assert.match(yaml, /^permissions:\n  contents: read/m)
+    assert.match(yaml, /^permissions:\n {2}contents: read/m)
     const uses = [...yaml.matchAll(/uses:\s+([^\s#]+)/g)]
     assert.ok(uses.length > 0)
     for (const u of uses) {
@@ -2115,7 +2120,7 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
     autoUpdater: true
   })
   assert.equal(/^\s*desc\s+"/m.test(cask), false)
-  assert.match(cask, /^  desc 'Desc #\{system\("id"\)\}'/m)
+  assert.match(cask, /^ {2}desc 'Desc #\{system\("id"\)\}'/m)
 
   const dlRoute = buildDesktopDownloadRouteTsContent({
     desktopAppId: 'com.mnrendra.clidesk.desktop',

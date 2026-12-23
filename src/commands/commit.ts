@@ -165,6 +165,7 @@ export const DEFAULT_COMMIT_ALLOWED_TYPES = DEFAULT_PUSH_ALLOWED_TYPES
 
 export const LOCAL_GOVERNANCE_VERIFIERS = [
   'scripts/verify-production-readiness.mjs',
+  'scripts/verify-security.mjs',
   'scripts/verify-design-system.mjs',
   'scripts/verify-nextjs-best-practices.mjs',
   'scripts/verify-backend-architecture.mjs',
@@ -194,6 +195,7 @@ export interface PushRepoConfig {
   allowedTypes: string[]
   requiredChecks: string[]
   expectedRequiredChecks: string[]
+  requireTaskTests: boolean
   gitopsMode: 'app' | 'actions'
   reviewer: ReviewerFeatureConfiguration
   tester: TesterFeatureConfiguration
@@ -1226,6 +1228,7 @@ export function loadRepoEggyPushConfig(
     allowedTypes,
     requiredChecks,
     expectedRequiredChecks,
+    requireTaskTests: rawObj.requireTaskTests === true,
     gitopsMode,
     reviewer,
     tester,
@@ -2497,7 +2500,7 @@ function resolveSafeNodeToolInvocation(
   jsEntryRelSegments: readonly string[],
   posixBinName: string
 ): { bin: string; prefixArgs: string[] } | null {
-  // Prefer cross-platform JS entrypoint via `process.execPath` (works on Windows, macOS, & Linux without shell:true!)
+  // Prefer cross-platform JS entrypoint via `process.execPath` (works on Windows, macOS, & Linux without invoking a shell!)
   for (const dirAbs of searchDirsAbs) {
     const jsCandidate = join(dirAbs, 'node_modules', ...jsEntryRelSegments)
     if (isPathContainedInRepoRoot(rootReal, jsCandidate)) {
@@ -2515,13 +2518,183 @@ function resolveSafeNodeToolInvocation(
   return null
 }
 
-function hasEslintFlatConfigInDir(dirAbs: string): boolean {
-  return (
+function hasEslintConfigInDir(dirAbs: string): boolean {
+  if (
     existsSync(join(dirAbs, 'eslint.config.js')) ||
     existsSync(join(dirAbs, 'eslint.config.mjs')) ||
     existsSync(join(dirAbs, 'eslint.config.cjs')) ||
-    existsSync(join(dirAbs, 'eslint.config.ts'))
-  )
+    existsSync(join(dirAbs, 'eslint.config.ts')) ||
+    existsSync(join(dirAbs, 'eslint.config.mts')) ||
+    existsSync(join(dirAbs, 'eslint.config.cts')) ||
+    existsSync(join(dirAbs, '.eslintrc')) ||
+    existsSync(join(dirAbs, '.eslintrc.js')) ||
+    existsSync(join(dirAbs, '.eslintrc.cjs')) ||
+    existsSync(join(dirAbs, '.eslintrc.json')) ||
+    existsSync(join(dirAbs, '.eslintrc.yml')) ||
+    existsSync(join(dirAbs, '.eslintrc.yaml'))
+  ) {
+    return true
+  }
+  const pkgPath = join(dirAbs, 'package.json')
+  if (existsSync(pkgPath)) {
+    try {
+      const lst = lstatSync(pkgPath)
+      if (!lst.isSymbolicLink() && lst.isFile() && lst.size <= 1024 * 1024) {
+        const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { eslintConfig?: unknown }
+        if (parsed.eslintConfig && typeof parsed.eslintConfig === 'object') {
+          return true
+        }
+      }
+    } catch {
+      // Ignore malformed package.json
+    }
+  }
+  return false
+}
+
+const CODE_TASK_BRANCH_TYPES = new Set(['feat', 'fix', 'security', 'perf', 'refactor'])
+const AUTOMATED_TEST_PATH_RE =
+  /(?:^|\/)(?:tests?|__tests__|e2e)\/|\.(?:test|spec)\.[a-z0-9]+$/i
+const DOC_OR_META_ONLY_PATH_RE =
+  /\.(?:md|markdown|mdx|txt|rst|adoc|png|jpe?g|gif|webp|ico|svg|pdf)$/i
+const CODE_OR_TEST_EXT_SET = new Set([
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.jsx',
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts'
+])
+const DEFAULT_NPM_NO_TEST_SPECIFIED_RE = /no test specified/i
+
+function isAutomatedTestFilePath(relPath: string): boolean {
+  return AUTOMATED_TEST_PATH_RE.test(relPath.replace(/\\/g, '/'))
+}
+
+function isProductionSourceFilePath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, '/')
+  if (!norm || isAutomatedTestFilePath(norm) || DOC_OR_META_ONLY_PATH_RE.test(norm)) return false
+  if (norm.startsWith('.github/') || norm.startsWith('.githooks/') || norm.startsWith('eggy/')) {
+    return false
+  }
+  return CODE_OR_TEST_EXT_SET.has(extname(norm.toLowerCase()))
+}
+
+function readSafeWorkspacePackageJson(
+  rootReal: string,
+  dirAbs: string
+): {
+  scripts: Record<string, string>
+  hasDeps: boolean
+  packageManager?: string
+} | null {
+  const pkgPath = join(dirAbs, 'package.json')
+  if (!isPathContainedInRepoRoot(rootReal, pkgPath)) return null
+  try {
+    const lst = lstatSync(pkgPath)
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 1024 * 1024) return null
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      scripts?: Record<string, unknown>
+      dependencies?: Record<string, unknown>
+      devDependencies?: Record<string, unknown>
+      packageManager?: unknown
+    }
+    const scripts: Record<string, string> = {}
+    if (parsed.scripts && typeof parsed.scripts === 'object' && !Array.isArray(parsed.scripts)) {
+      for (const [k, v] of Object.entries(parsed.scripts)) {
+        if (typeof v === 'string' && v.trim()) {
+          scripts[k] = v.trim()
+        }
+      }
+    }
+    const hasDeps =
+      (Boolean(parsed.dependencies) && Object.keys(parsed.dependencies ?? {}).length > 0) ||
+      (Boolean(parsed.devDependencies) && Object.keys(parsed.devDependencies ?? {}).length > 0)
+    return {
+      scripts,
+      hasDeps,
+      packageManager:
+        typeof parsed.packageManager === 'string' ? parsed.packageManager.trim() : undefined
+    }
+  } catch {
+    return null
+  }
+}
+
+function resolveSafePackageManagerRunner(
+  repoRoot: string,
+  rootPkgManager?: string,
+  env: NodeJS.ProcessEnv = process.env
+): { bin: string; buildArgs: (scriptName: string) => string[]; label: string } | null {
+  let pm: 'pnpm' | 'yarn' | 'npm' = 'npm'
+  if (
+    existsSync(join(repoRoot, 'pnpm-lock.yaml')) ||
+    existsSync(join(repoRoot, 'pnpm-workspace.yaml')) ||
+    rootPkgManager?.startsWith('pnpm@')
+  ) {
+    pm = 'pnpm'
+  } else if (existsSync(join(repoRoot, 'yarn.lock')) || rootPkgManager?.startsWith('yarn@')) {
+    pm = 'yarn'
+  }
+
+  if (process.platform === 'win32') {
+    const npmExecPath = env.npm_execpath?.trim()
+    if (npmExecPath && /\.(?:c|m)?js$/i.test(npmExecPath) && existsSync(npmExecPath)) {
+      return {
+        bin: process.execPath,
+        buildArgs: (scriptName) => [npmExecPath, 'run', scriptName],
+        label: pm
+      }
+    }
+    const corepackCandidate = join(dirname(process.execPath), 'node_modules', 'corepack', 'dist', `${pm}.js`)
+    if (existsSync(corepackCandidate)) {
+      return {
+        bin: process.execPath,
+        buildArgs: (scriptName) => [corepackCandidate, 'run', scriptName],
+        label: pm
+      }
+    }
+    const npmCliCandidate = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    if (existsSync(npmCliCandidate)) {
+      return {
+        bin: process.execPath,
+        buildArgs: (scriptName) => [npmCliCandidate, 'run', scriptName],
+        label: 'npm'
+      }
+    }
+    return null
+  }
+
+  return {
+    bin: pm,
+    buildArgs: (scriptName) => ['run', scriptName],
+    label: pm
+  }
+}
+
+function selectWorkspaceTestScripts(scripts: Record<string, string>): string[] {
+  const granularOrder = ['test:unit', 'test:integration', 'test:component', 'test:e2e'] as const
+  const selected: string[] = []
+  const rawMainTest = scripts.test?.trim() ?? ''
+  const hasRealMainTest = Boolean(rawMainTest && !DEFAULT_NPM_NO_TEST_SPECIFIED_RE.test(rawMainTest))
+
+  if (scripts['test:unit']) {
+    selected.push('test:unit')
+  } else if (hasRealMainTest) {
+    selected.push('test')
+  }
+
+  for (const suiteKey of granularOrder) {
+    if (suiteKey === 'test:unit') continue
+    if (!scripts[suiteKey]) continue
+    if (selected.includes('test') && rawMainTest.includes(suiteKey)) {
+      continue
+    }
+    selected.push(suiteKey)
+  }
+  return selected
 }
 
 /**
@@ -2816,7 +2989,7 @@ export async function runFastUncommittedFileChecks(options: {
     }
 
     if (runDeepChecks && repoTrusted) {
-      if (ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.ts' || ext === '.tsx') {
+      if (CODE_OR_TEST_EXT_SET.has(ext)) {
         lintTargets.push(relPath)
       }
       if (/\.(?:test|spec)\.(?:mjs|cjs|js)$/.test(lower)) {
@@ -2827,6 +3000,12 @@ export async function runFastUncommittedFileChecks(options: {
         const candidates = [
           `test/${stem}.test.mjs`,
           `test/${stem}.test.js`,
+          `test/unit/${stem}.test.mjs`,
+          `test/unit/${stem}.test.js`,
+          `test/integration/${stem}.test.mjs`,
+          `test/integration/${stem}.test.js`,
+          `test/component/${stem}.test.mjs`,
+          `test/component/${stem}.test.js`,
           ...(dirRel && dirRel !== '.' ? [`${dirRel}/${stem}.test.mjs`, `${dirRel}/${stem}.test.js`] : [])
         ]
         for (const candidateTest of candidates) {
@@ -2907,14 +3086,15 @@ export async function runFastUncommittedFileChecks(options: {
       }
     }
 
+    const eslintCheckedWorkspaces = new Set<string>()
     if (lintTargets.length > 0) {
       const lintGroups = new Map<string, string[]>()
-      const hasRootEslint = hasEslintFlatConfigInDir(repoRoot)
+      const hasRootEslint = hasEslintConfigInDir(repoRoot)
       for (const relPath of lintTargets) {
         let walkRel = dirname(relPath).replace(/\\/g, '/')
         let matchedWs: string | null = null
         while (walkRel && walkRel !== '.') {
-          if (hasEslintFlatConfigInDir(join(repoRoot, walkRel))) {
+          if (hasEslintConfigInDir(join(repoRoot, walkRel))) {
             matchedWs = walkRel
             break
           }
@@ -2967,6 +3147,7 @@ export async function runFastUncommittedFileChecks(options: {
               }
             )
           }
+          eslintCheckedWorkspaces.add(wsRel)
         } catch (err) {
           throw new CliError(
             `Incremental ESLint check failed on uncommitted files (${scopeLabel}):\n${formatDiagnosticExecError(err)}`
@@ -2975,7 +3156,151 @@ export async function runFastUncommittedFileChecks(options: {
       }
     }
 
+    // Security scan on uncommitted files during `--check` (Trojan Source BiDi + sensitive paths)
+    if (!stagedIndex) {
+      for (const relPath of safeExistingFiles) {
+        const normRel = relPath.replace(/\\/g, '/')
+        if (isForbiddenSecretFilePath(normRel)) {
+          throw new CliError(
+            `Security check failed: sensitive credential/private-key file '${relPath}' detected in uncommitted changes.`
+          )
+        }
+        if (isAllowedEnvTemplatePath(normRel)) continue
+        const absPath = join(repoRoot, relPath)
+        try {
+          const text = readFileSync(absPath, 'utf8')
+          if (text.includes('\0')) continue
+          if (TROJAN_SOURCE_BIDI_RE.test(text)) {
+            throw new CliError(
+              `Security check failed in '${relPath}': bidirectional Unicode control character / Trojan Source CVE-2021-42574 detected.`
+            )
+          }
+        } catch (err) {
+          if (err instanceof CliError) throw err
+        }
+      }
+    }
+
+    // Workspace-aware package.json lint fallback, security scripts, and unit/integration/component/E2E test suites
+    const workspacesTestedByPackageScripts = new Set<string>()
+    const activeCheckRoot = safeSubprocessEnv.EGGY_RUNNING_COMMIT_CHECKS
+    const isSameRepoRecursiveCheck =
+      activeCheckRoot === '1' || activeCheckRoot === rootReal
+    if (!isSameRepoRecursiveCheck && lintTargets.length > 0) {
+      const affectedPkgDirs = new Set<string>()
+      for (const relPath of lintTargets) {
+        let walkRel = dirname(relPath).replace(/\\/g, '/')
+        let matchedPkgDir: string | null = null
+        while (true) {
+          const checkDir = walkRel === '.' || walkRel === '' ? '.' : walkRel
+          const candidatePkg =
+            checkDir === '.' ? join(repoRoot, 'package.json') : join(repoRoot, checkDir, 'package.json')
+          if (existsSync(candidatePkg)) {
+            matchedPkgDir = checkDir
+            break
+          }
+          if (checkDir === '.') break
+          const parent = dirname(checkDir).replace(/\\/g, '/')
+          walkRel = parent === checkDir ? '.' : parent
+        }
+        if (matchedPkgDir) {
+          affectedPkgDirs.add(matchedPkgDir)
+        }
+      }
+      // In a monorepo, avoid running both root '.' and sub-workspaces redundantly when root '.' is already selected
+      const targetPkgDirs =
+        isMonorepoWorkspace && affectedPkgDirs.has('.')
+          ? ['.']
+          : [...affectedPkgDirs].sort()
+
+      const rootPkgMeta = readSafeWorkspacePackageJson(rootReal, repoRoot)
+      const pmRunner = resolveSafePackageManagerRunner(
+        repoRoot,
+        rootPkgMeta?.packageManager,
+        safeSubprocessEnv
+      )
+      const childCheckEnv: NodeJS.ProcessEnv = {
+        ...safeSubprocessEnv,
+        EGGY_RUNNING_COMMIT_CHECKS: rootReal
+      }
+
+      for (const wsRel of targetPkgDirs) {
+        const wsAbs = wsRel === '.' ? repoRoot : join(repoRoot, wsRel)
+        const pkgMeta = readSafeWorkspacePackageJson(rootReal, wsAbs)
+        if (!pkgMeta) continue
+        const scopeLabel = wsRel === '.' ? 'repository' : wsRel
+        const hasNodeModules =
+          existsSync(join(wsAbs, 'node_modules')) || existsSync(join(repoRoot, 'node_modules'))
+
+        const runPkgScript = async (scriptName: string, category: string, timeoutMs: number): Promise<boolean> => {
+          const scriptCmd = pkgMeta.scripts[scriptName]
+          if (!scriptCmd) return false
+          const isPureNodeScript = /^node(?:\s|$)/.test(scriptCmd)
+          if (pkgMeta.hasDeps && !hasNodeModules && !isPureNodeScript) {
+            warnings?.push(
+              `Skipped ${category} script '${scriptName}' (${scopeLabel}): dependencies are not installed yet (run 'pnpm install' first).`
+            )
+            return false
+          }
+          if (!pmRunner) {
+            warnings?.push(
+              `Skipped ${category} script '${scriptName}' (${scopeLabel}): no safe Node package manager runner available.`
+            )
+            return false
+          }
+          log(`Running ${category} ('${pmRunner.label} run ${scriptName}' in ${scopeLabel})...`)
+          try {
+            await runCommandSyncWithDiagnosticCapture(
+              pmRunner.bin,
+              pmRunner.buildArgs(scriptName),
+              {
+                cwd: wsAbs,
+                env: childCheckEnv,
+                timeoutMs,
+                maxBuffer: 16 * 1024 * 1024,
+                label: `${scriptName} (${scopeLabel})`,
+                log
+              }
+            )
+            return true
+          } catch (err) {
+            throw new CliError(
+              `${category} ('${scriptName}' in ${scopeLabel}) failed:\n${formatDiagnosticExecError(err)}`
+            )
+          }
+        }
+
+        // Fallback lint script when ESLint wasn't already run directly for this workspace
+        if (!eslintCheckedWorkspaces.has(wsRel) && pkgMeta.scripts.lint) {
+          await runPkgScript('lint', 'Lint check', 120_000)
+        }
+
+        // Configured repository security script (`check:security` / `security:check`)
+        for (const secScript of ['check:security', 'security:check'] as const) {
+          if (pkgMeta.scripts[secScript]) {
+            await runPkgScript(secScript, 'Security check', 120_000)
+          }
+        }
+
+        // Unit, integration, component, and E2E test suites
+        const testScripts = selectWorkspaceTestScripts(pkgMeta.scripts)
+        for (const testScript of testScripts) {
+          const ran = await runPkgScript(testScript, `Test suite`, 300_000)
+          if (ran) {
+            workspacesTestedByPackageScripts.add(wsRel)
+          }
+        }
+      }
+    }
+
     for (const testRel of directTestFiles) {
+      const normTest = testRel.replace(/\\/g, '/')
+      const alreadyCoveredByWsSuite =
+        workspacesTestedByPackageScripts.has('.') ||
+        [...workspacesTestedByPackageScripts].some(
+          (ws) => ws !== '.' && normTest.startsWith(`${ws}/`)
+        )
+      if (alreadyCoveredByWsSuite) continue
       const absTest = join(repoRoot, testRel)
       if (!isPathContainedInRepoRoot(rootReal, absTest)) continue
       log(`Running targeted unit test '${testRel}' for uncommitted changes...`)
@@ -3922,7 +4247,7 @@ export async function runCommitWorkflow(
       env: gitLocalEnv,
       log
     })
-    if (hooksActivated && repoTrusted) {
+    if ((hooksActivated || Boolean(options.runUncommittedChecks)) && repoTrusted) {
       await runLocalGovernanceVerifiers({
         repoRoot,
         env: gitLocalEnv,
@@ -3930,6 +4255,42 @@ export async function runCommitWorkflow(
         log
       })
       localVerifiersAlreadyRan = true
+    }
+
+    // Eggy Strict Task Rules #1 & #2 check: ensure automated tests accompany code changes on governed task branches
+    if (
+      !isSystemSyncBranch &&
+      CODE_TASK_BRANCH_TYPES.has(branchSpec.baseType) &&
+      (repoCfg.requireTaskTests || Boolean(options.runUncommittedChecks) || commandName === 'eggy push')
+    ) {
+      const cumulativeBranchPaths = new Set<string>(preCommitCandidateFiles)
+      if (baseSyncRef) {
+        try {
+          const branchDeltaRaw = exec(
+            'git',
+            ['diff', '-z', '--name-only', `${baseSyncRef}...HEAD`],
+            { cwd: repoRoot, env: gitLocalEnv }
+          )
+          for (const p of branchDeltaRaw.split('\0')) {
+            if (p) cumulativeBranchPaths.add(p)
+          }
+        } catch {
+          // Ignore when baseSyncRef has no common ancestor yet
+        }
+      }
+      const allBranchPaths = [...cumulativeBranchPaths]
+      const hasProductionCodeChanges = allBranchPaths.some((p) => isProductionSourceFilePath(p))
+      const hasAutomatedTestChanges = allBranchPaths.some((p) => isAutomatedTestFilePath(p))
+      if (hasProductionCodeChanges && !hasAutomatedTestChanges) {
+        if (repoCfg.requireTaskTests) {
+          throw new CliError(
+            `Eggy Strict Task Rule #1 ('requireTaskTests: true' in .github/eggy.json): production source code changed on '${currentBranch}' without any unit/integration/component/E2E test file changes. Add or update automated tests before running '${commandName}'.`
+          )
+        }
+        warnings.push(
+          `Task Hygiene (Eggy Strict Rules #1 & #2): No automated test files modified on '${currentBranch}' yet — add/update unit (+ integration/component/E2E) tests, and update README.md if user-facing behavior changed.`
+        )
+      }
     }
   }
 
@@ -4401,10 +4762,14 @@ export async function runCommitWorkflow(
       deferredSigint = true
     }
     process.on('SIGINT', onSigint)
+    let primaryError: unknown = null
+    let restoreError: unknown = null
+    let fnResult!: T
     try {
-      const res = fn()
+      fnResult = fn()
       syncSucceeded = true
-      return res
+    } catch (err) {
+      primaryError = err
     } finally {
       process.off('SIGINT', onSigint)
       if (createdStash && stashAfter) {
@@ -4432,18 +4797,22 @@ export async function runCommitWorkflow(
               env: gitLocalEnv
             })
           } catch (popErr) {
-            assertNoLocalConflictsOrInProgressGitOp({
-              repoRoot,
-              exec,
-              env: gitLocalEnv,
-              devBranch: targetBaseBranch,
-              stageLabel: `restoring unstaged changes after ${stageDesc}`,
-              commandName,
-              localChangesAlreadyCommitted: commitCreated
-            })
-            throw new CliError(
-              `Failed to restore unstaged changes after ${stageDesc} (your work is safe in '${targetSelector}'; run 'eggy stash pop ${targetSelector}'): ${formatGitExecError(popErr)}`
-            )
+            try {
+              assertNoLocalConflictsOrInProgressGitOp({
+                repoRoot,
+                exec,
+                env: gitLocalEnv,
+                devBranch: targetBaseBranch,
+                stageLabel: `restoring unstaged changes after ${stageDesc}`,
+                commandName,
+                localChangesAlreadyCommitted: commitCreated
+              })
+              restoreError = new CliError(
+                `Failed to restore unstaged changes after ${stageDesc} (your work is safe in '${targetSelector}'; run 'eggy stash pop ${targetSelector}'): ${formatGitExecError(popErr)}`
+              )
+            } catch (conflictErr) {
+              restoreError = conflictErr
+            }
           }
         } else {
           warnings.push(
@@ -4455,6 +4824,13 @@ export async function runCommitWorkflow(
         process.kill(process.pid, 'SIGINT')
       }
     }
+    if (primaryError !== null) {
+      throw primaryError
+    }
+    if (restoreError !== null) {
+      throw restoreError
+    }
+    return fnResult
   }
 
   if (!options.noSync && baseSyncSource === 'remote' && remoteBranchSha && !isCommitAncestorOfHead(remoteBranchSha)) {
@@ -4725,7 +5101,7 @@ export async function runCommitWorkflow(
       env: gitLocalEnv,
       log
     })
-    if (hooksActivated && repoTrusted) {
+    if ((hooksActivated || Boolean(options.runUncommittedChecks)) && repoTrusted) {
       await runLocalGovernanceVerifiers({
         repoRoot,
         env: gitLocalEnv,

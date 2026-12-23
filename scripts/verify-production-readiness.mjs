@@ -23,6 +23,8 @@ for (const reqFile of [
   "eggy/FEATURES_SETUP.md",
   "eggy/scaffolding/integrations-blueprint.ts",
   "eggy/scaffolding/playwright.config.ts",
+  "scripts/verify-security.mjs",
+  "eslint.config.mjs",
   "SECURITY.md",
   "AGENTS.md",
   "CLAUDE.md",
@@ -76,6 +78,8 @@ if (existsSync(codeownersFull)) {
     "/SECURITY.md",
     "/eggy/PRODUCTION_READINESS.md",
     "/scripts/verify-production-readiness.mjs",
+    "/scripts/verify-security.mjs",
+    "/eslint.config.mjs",
   ]) {
     if (!co.includes(protectedEntry)) {
       fail(`.github/CODEOWNERS: must protect '${protectedEntry}'.`);
@@ -150,11 +154,19 @@ if (existsSync(workflowsDir)) {
   if (!existsSync(copyrightSpec)) {
     fail("Missing required internal governance spec: eggy/COPYRIGHT_AND_AUTHOR.md");
   }
+  const legalSpec = join(ROOT_DIR, "eggy/LEGAL_COMPLIANCE.md");
+  if (!existsSync(legalSpec)) {
+    fail("Missing required internal governance spec: eggy/LEGAL_COMPLIANCE.md");
+  }
   for (const [docRel, marker] of [
     ["AGENTS.md", "eggy/COPYRIGHT_AND_AUTHOR.md"],
     ["CLAUDE.md", "@eggy/COPYRIGHT_AND_AUTHOR.md"],
     ["GEMINI.md", "@eggy/COPYRIGHT_AND_AUTHOR.md"],
     [".github/copilot-instructions.md", "eggy/COPYRIGHT_AND_AUTHOR.md"],
+    ["AGENTS.md", "eggy/LEGAL_COMPLIANCE.md"],
+    ["CLAUDE.md", "@eggy/LEGAL_COMPLIANCE.md"],
+    ["GEMINI.md", "@eggy/LEGAL_COMPLIANCE.md"],
+    [".github/copilot-instructions.md", "eggy/LEGAL_COMPLIANCE.md"],
   ]) {
     const docFull = join(ROOT_DIR, docRel);
     if (existsSync(docFull) && !readFileSync(docFull, "utf8").includes(marker)) {
@@ -187,7 +199,7 @@ if (existsSync(workflowsDir)) {
         rel.startsWith("src/components/ui/") ||
         rel.startsWith("apps/api/prisma/migrations/");
 
-      let text = "";
+      let text;
       try {
         const buf = readFileSync(full);
         if (buf.includes(0)) continue;

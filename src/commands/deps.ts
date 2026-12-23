@@ -1622,7 +1622,7 @@ export async function runDepsWorkflow(
       headSha = typeof currentPr.head?.sha === 'string' ? currentPr.head.sha : headSha
     }
 
-    if (Boolean(currentPr.draft)) {
+    if (currentPr.draft) {
       log(`Promoting Draft PR #${target.number} to Ready for Review...`)
       const nodeId = typeof currentPr.node_id === 'string' ? currentPr.node_id : target.nodeId
       if (nodeId && client.graphql) {

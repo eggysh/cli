@@ -42,6 +42,7 @@ import {
   pushManagedEggyStash,
   restoreManagedEggyStash
 } from '../branch-hygiene.js'
+import { ensureEggyTaskIssueBodyWithMandatoryChecklist } from '../eggy-blueprint.js'
 import { embedEggyTaskBaseMarker, MAX_TASK_TITLE_LENGTH } from './task.js'
 
 export interface NormalizedHotfixTarget {
@@ -591,18 +592,25 @@ export async function runHotfixWorkflow(
   if (!matchedIssue && createIssue) {
     log(`Creating hotfix GitHub Issue '${normalized.issueTitle}'...`)
     const hotfixIssueBody = embedEggyTaskBaseMarker(
-      [
-        '## Summary',
-        '',
-        customDescription ||
-          `Urgent production hotfix on \`${normalized.fixBranch}\` targeting \`${hotfixBranch}\` (branched from \`${mainBranch}\` @ \`${mainSha.slice(0, 7)}\`).`,
-        '',
-        '## Delivery Flow',
-        '',
-        `1. Implement & verify fix on \`${normalized.fixBranch}\` (local commits may be unsigned).`,
-        `2. Run \`eggy push\` to Squash & Merge \`${normalized.fixBranch} -> ${hotfixBranch}\` (creates a GitHub-signed \`Verified\` commit on \`${hotfixBranch}\`).`,
-        `3. Run \`eggy production --hotfix\` to merge \`${hotfixBranch} -> ${mainBranch}\` via Signed Merge Commit (\`release: v<patch>\`), automatically delete ephemeral \`${hotfixBranch}\`, deploy Production, and sync 100% of \`${mainBranch}\` commit hashes back into \`${repoCfg.devBranch}\`.`
-      ].join('\n'),
+      ensureEggyTaskIssueBodyWithMandatoryChecklist(
+        [
+          '## Summary',
+          '',
+          customDescription ||
+            `Urgent production hotfix on \`${normalized.fixBranch}\` targeting \`${hotfixBranch}\` (branched from \`${mainBranch}\` @ \`${mainSha.slice(0, 7)}\`).`,
+          '',
+          '## Delivery Flow',
+          '',
+          `1. Implement & verify fix on \`${normalized.fixBranch}\` (local commits may be unsigned).`,
+          `2. Run \`eggy push\` to Squash & Merge \`${normalized.fixBranch} -> ${hotfixBranch}\` (creates a GitHub-signed \`Verified\` commit on \`${hotfixBranch}\`).`,
+          `3. Run \`eggy production --hotfix\` to merge \`${hotfixBranch} -> ${mainBranch}\` via Signed Merge Commit (\`release: v<patch>\`), automatically delete ephemeral \`${hotfixBranch}\`, deploy Production, and sync 100% of \`${mainBranch}\` commit hashes back into \`${repoCfg.devBranch}\`.`
+        ].join('\n'),
+        {
+          taskType: 'fix',
+          branchName: normalized.fixBranch,
+          baseBranch: hotfixBranch
+        }
+      ),
       hotfixBranch,
       repoCfg.devBranch
     )
