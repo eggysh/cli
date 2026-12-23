@@ -215,6 +215,7 @@ import {
   runStatusWorkflow,
   runSyncWorkflow
 } from './commands/ops.js'
+import { runStashWorkflow, type StashSubcommand } from './commands/stash.js'
 import { runDepsWorkflow, type DepsSubaction } from './commands/deps.js'
 import {
   runNpmApproveWorkflow,
@@ -3447,6 +3448,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'sync-dev': { type: 'boolean' },
             'sync-main': { type: 'boolean' },
             'allow-failing-source': { type: 'boolean' },
+            'ignore-stashes': { type: 'boolean' },
             merge: { type: 'boolean' },
             stage: { type: 'boolean' },
             'draft-only': { type: 'boolean' },
@@ -3532,6 +3534,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           syncDev: Boolean(values['sync-dev']),
           syncMain: Boolean(values['sync-main']),
           allowFailingSource: Boolean(values['allow-failing-source']),
+          ignoreStashes: Boolean(values['ignore-stashes']),
           healthFetch: io?.fetchImpl,
           domain: values.domain as string | undefined,
           mergeToMain: Boolean(values.merge),
@@ -3767,6 +3770,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             hotfix: { type: 'boolean' },
             'sync-main': { type: 'boolean' },
             'allow-draft': { type: 'boolean' },
+            'ignore-stashes': { type: 'boolean' },
             'wait-deploy': { type: 'boolean' },
             'health-check': { type: 'boolean' },
             'health-path': { type: 'string' },
@@ -3833,6 +3837,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           hotfix: Boolean(values.hotfix),
           syncMain: Boolean(values['sync-main']),
           allowDraft: Boolean(values['allow-draft']),
+          ignoreStashes: Boolean(values['ignore-stashes']),
           waitDeploy: Boolean(values['wait-deploy']),
           healthCheck: Boolean(values['health-check'] || values['health-path']),
           healthPath: values['health-path'] as string | undefined,
@@ -4667,6 +4672,16 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         }`
       )
       stdout(`Sync vs ${stripControlChars(result.devBranch)} : +${result.aheadOfDev} ahead / -${result.behindDev} behind`)
+      if (result.stashCount > 0) {
+        const parts = [`${result.stashCount} total`]
+        if (result.conflictAutoStashCount > 0) {
+          parts.push(`${result.conflictAutoStashCount} unapplied Eggy auto-stash`)
+        }
+        if (result.redundantStashCount > 0) {
+          parts.push(`${result.redundantStashCount} redundant (safe to clean)`)
+        }
+        stdout(`Stashes      : ${parts.join(', ')} — run 'eggy stash list'`)
+      }
       stdout(
         `Queue State  : ${
           result.devQueueLocked
@@ -4992,7 +5007,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'dev-branch': { type: 'string' },
             carry: { type: 'boolean' },
             'no-carry': { type: 'boolean' },
+            clean: { type: 'boolean' },
             resolve: { type: 'boolean' },
+            'prune-remote': { type: 'boolean' },
+            'no-prune-remote': { type: 'boolean' },
             'dry-run': { type: 'boolean' },
             json: { type: 'boolean' },
             help: { type: 'boolean', short: 'h' }
@@ -5004,11 +5022,16 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       if (parsed.values.carry && parsed.values['no-carry']) {
         throw new CliError('Cannot specify both --carry and --no-carry.')
       }
+      if (parsed.values['prune-remote'] && parsed.values['no-prune-remote']) {
+        throw new CliError('Cannot specify both --prune-remote and --no-prune-remote.')
+      }
       const result = await runSyncWorkflow({
         cwd: io?.cwd,
         devBranch: parsed.values['dev-branch'] as string | undefined,
         carry: parsed.values['no-carry'] ? false : true,
+        clean: Boolean(parsed.values.clean),
         resolve: Boolean(parsed.values.resolve),
+        pruneRemote: parsed.values['no-prune-remote'] ? false : true,
         dryRun: Boolean(parsed.values['dry-run']),
         env,
         exec: io?.exec,
@@ -5026,8 +5049,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         )
         return 0
       }
+      const prunedRemoteCount = result.deletedRemoteBranches?.length ?? 0
+      const prunedStashCount = result.prunedRedundantStashes ?? 0
       stdout(
-        `✅ Synced '${stripControlChars(result.devBranch)}' (${result.devSha.slice(0, 7)}) and pruned ${result.deletedLocalBranches.length} merged local branch(es)!`
+        `✅ Synced '${stripControlChars(result.devBranch)}' (${result.devSha.slice(0, 7)}) and pruned ${result.deletedLocalBranches.length} merged local branch(es)${prunedRemoteCount > 0 ? ` + ${prunedRemoteCount} stale remote branch(es)` : ''}${prunedStashCount > 0 ? ` + ${prunedStashCount} redundant stash(es)` : ''}!`
       )
       for (const preserved of result.preservedLocalBranches) {
         stdout(
@@ -5042,6 +5067,151 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         )
       }
       return 0
+    }
+
+    if (argv[0] === 'stash' || argv[0] === 'stashes') {
+      const rest = argv.slice(1)
+      if (rest.includes('-h') || rest.includes('--help')) {
+        stdout(getTopicHelp('stash'))
+        return 0
+      }
+      let parsed: ReturnType<typeof parseArgs>
+      try {
+        parsed = parseArgs({
+          args: rest,
+          allowPositionals: true,
+          strict: true,
+          options: {
+            stash: { type: 'string' },
+            'eggy-only': { type: 'boolean' },
+            force: { type: 'boolean', short: 'f' },
+            scope: { type: 'string', short: 's' },
+            breaking: { type: 'boolean', short: 'b' },
+            repo: { type: 'string' },
+            'dev-branch': { type: 'string' },
+            'dry-run': { type: 'boolean' },
+            json: { type: 'boolean' },
+            help: { type: 'boolean', short: 'h' }
+          }
+        })
+      } catch (err) {
+        throw new CliError(err instanceof Error ? err.message : String(err))
+      }
+      const pos = parsed.positionals
+      const firstPos = (pos[0] ?? 'list').trim().toLowerCase()
+      const validActions: readonly StashSubcommand[] = [
+        'list',
+        'show',
+        'clean',
+        'apply',
+        'pop',
+        'drop',
+        'branch'
+      ]
+      if (!validActions.includes(firstPos as StashSubcommand)) {
+        throw new CliError(
+          `Unknown 'eggy stash' action '${stripControlChars(firstPos)}'. Expected one of: ${validActions.join(', ')}.`
+        )
+      }
+      const action = firstPos as StashSubcommand
+      const isTty = io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
+      let ownedStashPrompter: Prompter | null = null
+      const activeStashPrompter =
+        parsed.values.json || !isTty
+          ? undefined
+          : io?.prompter ??
+            (() => {
+              ownedStashPrompter = createReadlinePrompter()
+              return ownedStashPrompter
+            })()
+      try {
+        const result = await runStashWorkflow({
+          cwd: io?.cwd,
+          action,
+          selector:
+            action === 'branch'
+              ? (parsed.values.stash as string | undefined)
+              : (pos[1] ?? (parsed.values.stash as string | undefined)),
+          eggyOnly: Boolean(parsed.values['eggy-only']),
+          force: Boolean(parsed.values.force),
+          taskType: action === 'branch' ? pos[1] : undefined,
+          taskTitle: action === 'branch' ? pos.slice(2).join(' ').trim() || undefined : undefined,
+          scope: parsed.values.scope as string | undefined,
+          breaking: Boolean(parsed.values.breaking),
+          repo: parsed.values.repo as string | undefined,
+          devBranch: parsed.values['dev-branch'] as string | undefined,
+          dryRun: Boolean(parsed.values['dry-run']),
+          prompter: activeStashPrompter,
+          isInteractiveTty: isTty,
+          env,
+          exec: io?.exec,
+          readGhCliToken: io?.readGhCliToken,
+          log: parsed.values.json ? () => {} : (msg) => stderr(`→ ${msg}`)
+        })
+        if (parsed.values.json) {
+          stdout(JSON.stringify(result, null, 2))
+          return 0
+        }
+        for (const w of result.warnings) stderr(`Warning: ${stripControlChars(w)}`)
+        if (action === 'list') {
+          if (result.stashes.length === 0) {
+            stdout('✅ Local stash list is completely clean (0 stashes).')
+            return 0
+          }
+          stdout(
+            `Found ${result.summary.stashCount} stash(es) (${result.summary.conflictAutoStashCount} Eggy conflict/auto, ${result.summary.parkedAutoStashCount} parked --no-carry, ${result.summary.manualStashCount} manual, ${result.summary.redundantStashCount} redundant):`
+          )
+          for (const s of result.stashes) {
+            const tag = s.redundant
+              ? `[REDUNDANT in ${stripControlChars(s.redundantIn ?? 'origin/dev')}]`
+              : s.originKind === 'eggy-conflict' || s.originKind === 'eggy-auto'
+                ? '[EGGY-CONFLICT]'
+                : s.originKind === 'eggy-parked'
+                  ? '[EGGY-PARKED]'
+                  : '[MANUAL]'
+            stdout(
+              `  ${s.selector}  ${tag}  ${stripControlChars(s.subject)} (${s.changedFiles.length} file(s))`
+            )
+          }
+          return 0
+        }
+        if (action === 'clean') {
+          const count = result.pruned?.length ?? 0
+          stdout(
+            parsed.values['dry-run']
+              ? `🔍 Stash Clean Dry-Run — ${count} redundant stash(es) eligible for safe removal; ${result.summary.stashCount} non-redundant stash(es) protected.`
+              : `✅ Pruned ${count} mathematically redundant stash(es); ${result.summary.stashCount} remaining.`
+          )
+          return 0
+        }
+        if (action === 'show') {
+          if (result.diffOutput?.trim()) {
+            stdout(result.diffOutput.trimEnd())
+          }
+          if (result.untrackedFiles && result.untrackedFiles.length > 0) {
+            stdout('')
+            stdout(`Untracked files in stash (${result.untrackedFiles.length}):`)
+            for (const f of result.untrackedFiles) stdout(`  + ${stripControlChars(f)}`)
+          }
+          return 0
+        }
+        if (action === 'apply' || action === 'pop') {
+          stdout(
+            `✅ ${action === 'pop' ? 'Popped' : 'Applied'} '${result.selected?.selector ?? 'stash@{0}'}' onto '${stripControlChars(result.currentBranch)}'.`
+          )
+          return 0
+        }
+        if (action === 'drop') {
+          stdout(`✅ Dropped '${result.selected?.selector ?? 'stash@{0}'}' (OID-verified).`)
+          return 0
+        }
+        stdout(
+          `✅ Promoted '${result.selected?.selector ?? 'stash@{0}'}' onto governed branch '${stripControlChars(result.currentBranch)}'${result.taskResult ? ` (Issue #${result.taskResult.issue.number})` : ''}!`
+        )
+        return 0
+      } finally {
+        ;(ownedStashPrompter as Prompter | null)?.close()
+      }
     }
 
     if (argv[0] === 'rollback') {
@@ -5740,28 +5910,45 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       const releaseOption =
         explicitReleaseBranch !== undefined ? String(explicitReleaseBranch) : resolvedReleaseFlag
 
-      const result = await runTaskWorkflow({
-        taskType: resolvedTaskType,
-        taskTitle: resolvedTaskTitle,
-        scope: resolvedScope,
-        breaking: resolvedBreaking,
-        hotfix: resolvedHotfix,
-        release: releaseOption || undefined,
-        releaseBranch: explicitReleaseBranch,
-        cherryPick: values['cherry-pick'] as string | undefined,
-        carryChanges: values['no-carry'] ? false : true,
-        dryRun: Boolean(values['dry-run']),
-        description: resolvedDesc,
-        descriptionFile: values['desc-file'] as string | undefined,
-        cwd: io?.cwd,
-        repo: values.repo as string | undefined,
-        devBranch: values['dev-branch'] as string | undefined,
-        timeoutMs: values['timeout-ms'] as string | undefined,
-        env,
-        exec: io?.exec,
-        readGhCliToken: io?.readGhCliToken,
-        log: values.json ? () => {} : (msg) => stderr(`→ ${msg}`)
-      })
+      let ownedCarryPrompter: Prompter | null = null
+      const carryConflictPrompter =
+        values.json || !isTty
+          ? undefined
+          : io?.prompter ??
+            (() => {
+              ownedCarryPrompter = createReadlinePrompter()
+              return ownedCarryPrompter
+            })()
+
+      let result: Awaited<ReturnType<typeof runTaskWorkflow>>
+      try {
+        result = await runTaskWorkflow({
+          taskType: resolvedTaskType,
+          taskTitle: resolvedTaskTitle,
+          scope: resolvedScope,
+          breaking: resolvedBreaking,
+          hotfix: resolvedHotfix,
+          release: releaseOption || undefined,
+          releaseBranch: explicitReleaseBranch,
+          cherryPick: values['cherry-pick'] as string | undefined,
+          carryChanges: values['no-carry'] ? false : true,
+          dryRun: Boolean(values['dry-run']),
+          description: resolvedDesc,
+          descriptionFile: values['desc-file'] as string | undefined,
+          cwd: io?.cwd,
+          repo: values.repo as string | undefined,
+          devBranch: values['dev-branch'] as string | undefined,
+          timeoutMs: values['timeout-ms'] as string | undefined,
+          prompter: carryConflictPrompter,
+          isInteractiveTty: isTty && !values.json,
+          env,
+          exec: io?.exec,
+          readGhCliToken: io?.readGhCliToken,
+          log: values.json ? () => {} : (msg) => stderr(`→ ${msg}`)
+        })
+      } finally {
+        ;(ownedCarryPrompter as Prompter | null)?.close()
+      }
 
       if (values.json) {
         stdout(JSON.stringify(result, null, 2))

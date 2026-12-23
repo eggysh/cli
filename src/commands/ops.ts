@@ -53,6 +53,8 @@ import {
   type GovernanceAccountMode
 } from '../github.js'
 import {
+  renderPostCheckoutHook,
+  renderPostMergeHook,
   renderPreCommitHook,
   renderPreMergeCommitHook,
   renderPrePushHook,
@@ -61,6 +63,16 @@ import {
 } from '../templates.js'
 import { parseRepoTarget, validateBranchNameInput, validateEggyAppInput } from './create.js'
 import { embedEggyTaskBaseMarker } from './task.js'
+import {
+  inspectRepositoryStashes,
+  isLocalBranchSafelyMerged,
+  pruneRedundantStashes,
+  pruneRemoteGarbageBranches,
+  pruneWorktreesAndReleaseCleanLocks,
+  pushManagedEggyStash,
+  restoreManagedEggyStash,
+  summarizeRepositoryStashes
+} from '../branch-hygiene.js'
 import {
   detectInProgressGitOperation,
   detectLocalConflicts,
@@ -95,7 +107,11 @@ function stripControlChars(raw: string): string {
 }
 
 function buildLocalGitSubprocessEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const clean: NodeJS.ProcessEnv = { ...baseEnv, GIT_TERMINAL_PROMPT: '0' }
+  const clean: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    GIT_TERMINAL_PROMPT: '0',
+    EGGY_INTERNAL_GIT_OP: '1'
+  }
   for (const key of [
     'GH_TOKEN',
     'GITHUB_TOKEN',
@@ -762,18 +778,15 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       2
     )}\n`
   )
-  const rawCodeRabbitYaml = buildCodeRabbitYamlContent({
-    reviewer: { provider: 'coderabbit', plan: 'free', reviewDrafts: false },
-    mainBranch,
-    devBranch,
-    releaseBranch: 'release/v*',
-    hotfixBranch: 'hotfix/v*',
-    isPublic: true
-  })
   writeIfAllowed(
     '.coderabbit.yaml',
-    rawCodeRabbitYaml.replace(/^(\s*-\s*)"(\^.*\$)"$/gm, (_m, prefix: string, rx: string) => {
-      return `${prefix}${JSON.stringify(rx)}`
+    buildCodeRabbitYamlContent({
+      reviewer: { provider: 'coderabbit', plan: 'free', reviewDrafts: false },
+      mainBranch,
+      devBranch,
+      releaseBranch: 'release/v*',
+      hotfixBranch: 'hotfix/v*',
+      isPublic: true
     })
   )
   writeIfAllowed(
@@ -837,6 +850,16 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     renderReferenceTransactionHook(devBranch, [mainBranch, 'hotfix', 'release']),
     true
   )
+  writeIfAllowed(
+    '.githooks/post-checkout',
+    renderPostCheckoutHook(mainBranch, devBranch),
+    true
+  )
+  writeIfAllowed(
+    '.githooks/post-merge',
+    renderPostMergeHook(mainBranch, devBranch),
+    true
+  )
 
   const initGitflowStrictMd = buildEggyGitflowStrictMarkdown({
     repoName: parsedRemote.repo,
@@ -855,13 +878,14 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     `   - Never commit directly on \`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, or \`hotfix/*\`, and NEVER run manual \`git checkout -b\` or \`git switch -c\`.`,
     '   - `release/*` (`release/v*`) and `hotfix/v*` strictly accept **ONLY non-breaking `fix/*` (`fix: <summary>`)** task branches (`eggy task fix "<summary>" --release` or `eggy task fix "<summary>" --hotfix`).',
     `   - Whenever the user prompts **ANY non-\`fix\` task** (\`feat\`, \`docs\`, \`refactor\`, \`perf\`, \`chore\`, \`test\`, \`ci\`, \`build\`, \`style\`, \`security\`, \`revert\`, or any breaking \`!\` change) — **even while checked out on \`release/*\`, \`hotfix/v*\`, \`${mainBranch}\`, \`${devBranch}\`, or an active \`fix/*\` staging/hotfix branch** — immediately run \`eggy task <type> "<short-task-title>"\` (append \`--carry\` only if moving uncommitted edits belonging to that task) so Eggy immediately creates/links the 1:1 GitHub Issue and creates-or-checkouts \`<type>/<slug>\` from \`origin/${devBranch}\`.`,
-    `   - Keep only standing branches (\`${mainBranch}\` and \`${devBranch}\`) locally once task branches merge.`,
+    `   - Keep only standing branches (\`${mainBranch}\` and \`${devBranch}\`) locally once task branches merge (except unrelated local branches that still contain unmerged commits).`,
     '2. **Pass 100% Verification Checks:** Run the repository test, security, typecheck, and lint suite and ensure **100% pass**.',
     `3. **1 Completed Prompt = 1 New Local Commit (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing), run \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`) **before** ending your reply:`,
     `   - Syncs latest \`origin/<baseBranch>\` first (\`origin/${devBranch}\` for \`${devBranch}\` tasks, \`origin/release/v*\` for \`--release\` \`fix/*\` tasks, or \`origin/hotfix/v*\` for \`--hotfix\` \`fix/*\` tasks; falling back to local \`<baseBranch>\` when offline).`,
     '   - If merge conflicts (`<<<<<<< / ======= / >>>>>>>`) occur, resolve every conflict semantically preserving both upstream and branch intent, re-run non-committing scoped checks, then run `eggy commit --check` once.',
     '   - Runs fast uncommitted checks and creates **1 new local Conventional Commit** without pushing.',
     '4. **Never Auto-Push, Release, or Deploy:** Never execute `eggy push`, `git push`, `eggy release`, `eggy production`, or ad-hoc deployments unless explicitly requested by the user.',
+    `5. **Zero-Garbage-Branch & Worktree Hygiene:** After explicit pushes/releases/syncs (\`eggy push\`, \`eggy production\`, \`eggy sync --clean\`), ensure idle local clones keep only \`${mainBranch}\` and \`${devBranch}\` (except unrelated local branches that still contain unmerged commits) with zero leftover merged branches or abandoned linked \`git worktree\` directories (verify no work remains to preserve, remove via \`git worktree remove\`, then \`git worktree prune\`).`,
     ''
   ].join('\n')
 
@@ -873,6 +897,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     '',
     `- **Strict Eggy GitFlow & \`release/*\` / \`hotfix/v*\` \`fix/*\`-Only Routing (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`):** Never commit directly on protected branches (\`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, \`hotfix/*\`), never create branches manually via \`git checkout -b\` / \`git switch -c\`, and never push, tag, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user. \`release/*\` and \`hotfix/v*\` strictly accept **non-breaking \`fix/*\`** branches only (\`eggy task fix "<summary>" --release\` / \`--hotfix\`); whenever the user prompts any non-\`fix\` task — even while on \`release/*\`, \`hotfix/v*\`, \`${mainBranch}\`, \`${devBranch}\`, or a \`fix/*\` staging/hotfix branch — automatically run \`eggy task <type> "<summary>"\` to create the 1:1 GitHub Issue immediately and create-or-checkout \`<type>/<slug>\` from \`origin/${devBranch}\`, keeping only standing \`${mainBranch}\` and \`${devBranch}\` branches locally once tasks merge.`,
     `- **Mandatory \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) and **100%** of tests/checks pass: sync \`origin/<baseBranch>\` first (falling back to local \`<baseBranch>\` only when offline, and resolving any conflicts semantically), run fast non-committing scoped checks, and **before ending your reply**, auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** (or \`npx --yes @eggysh/cli commit --check ...\` if \`eggy\` is not globally in \`PATH\`, without pushing).`,
+    `- **Zero-Garbage-Branch & Worktree Hygiene:** When idle after explicit \`eggy push\` / \`eggy production\` / \`eggy sync --clean\`, keep only \`${mainBranch}\` and \`${devBranch}\` locally (except unrelated local branches that still contain unmerged commits) with zero stale merged branches or abandoned \`git worktree\` locks.`,
     ''
   ].join('\n')
 
@@ -1023,6 +1048,10 @@ export interface StatusWorkflowResult {
   inProgressGitOperation: string | null
   aheadOfDev: number
   behindDev: number
+  stashCount: number
+  eggyAutoStashCount: number
+  conflictAutoStashCount: number
+  redundantStashCount: number
   commitsSinceLatestTag: number
   bumpType: string
   latestTag: string | null
@@ -1226,6 +1255,16 @@ export async function runStatusWorkflow(
     }
   }
 
+  const stashSummary = summarizeRepositoryStashes(
+    inspectRepositoryStashes({
+      repoRoot,
+      mainBranch: cfg.mainBranch,
+      devBranch: cfg.devBranch,
+      exec,
+      env: localGitEnv
+    })
+  )
+
   const isOnProtectedBase =
     currentBranch === cfg.mainBranch ||
     currentBranch === cfg.devBranch ||
@@ -1236,13 +1275,17 @@ export async function runStatusWorkflow(
   const nextRecommendedCommand =
     conflicts.length > 0 || inProgressOp
       ? 'Resolve local Git conflicts first, then re-run eggy status'
-      : isOnProtectedBase
-        ? currentBranch === cfg.devBranch && commitSubjects.length > 0
-          ? 'eggy task (start a new work branch) or eggy release (stage next SemVer release)'
-          : 'eggy task (start a governed Issue + linked work branch)'
-        : dirty.length > 0 || aheadOfDev > 0 || behindDev > 0
-          ? 'eggy push'
-          : 'Implement your changes, then run eggy push'
+      : stashSummary.conflictAutoStashCount > 0
+        ? 'eggy stash list (inspect unapplied Eggy auto-stash before release)'
+        : stashSummary.redundantStashCount > 0
+          ? 'eggy stash clean (or eggy sync --clean to remove redundant stashes)'
+          : isOnProtectedBase
+            ? currentBranch === cfg.devBranch && commitSubjects.length > 0
+              ? 'eggy task (start a new work branch) or eggy release (stage next SemVer release)'
+              : 'eggy task (start a governed Issue + linked work branch)'
+            : dirty.length > 0 || aheadOfDev > 0 || behindDev > 0
+              ? 'eggy push'
+              : 'Implement your changes, then run eggy push'
 
   return {
     repository,
@@ -1258,6 +1301,10 @@ export async function runStatusWorkflow(
     inProgressGitOperation: inProgressOp,
     aheadOfDev,
     behindDev,
+    stashCount: stashSummary.stashCount,
+    eggyAutoStashCount: stashSummary.eggyAutoStashCount,
+    conflictAutoStashCount: stashSummary.conflictAutoStashCount,
+    redundantStashCount: stashSummary.redundantStashCount,
     commitsSinceLatestTag: commitSubjects.length,
     bumpType: versionPlan.bump,
     latestTag: versionPlan.previousTag,
@@ -1275,7 +1322,9 @@ export interface SyncWorkflowOptions {
   repo?: string
   devBranch?: string
   carry?: boolean
+  clean?: boolean
   resolve?: boolean
+  pruneRemote?: boolean
   dryRun?: boolean
   env?: NodeJS.ProcessEnv
   exec?: ExecRunner
@@ -1291,7 +1340,9 @@ export interface SyncWorkflowResult {
   devSha: string
   stashed: boolean
   stashRestored: boolean
+  prunedRedundantStashes?: number
   deletedLocalBranches: string[]
+  deletedRemoteBranches?: string[]
   preservedLocalBranches: Array<{ branch: string; reason: string }>
   reactivatedRulesets?: string[]
   resolvedSyncBranch?: string
@@ -1444,21 +1495,7 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     }
   }
 
-  let stashed = false
-  let stashRestored = false
-  if (dirty.length > 0) {
-    log('Stashing uncommitted local changes before sync...')
-    exec(
-      'git',
-      ['stash', 'push', '--include-untracked', '-m', `eggy: sync auto-stash on ${currentBranch}`],
-      {
-        cwd: repoRoot,
-        env: localGitEnv
-      }
-    )
-    stashed = true
-  }
-
+  // Fetch-First Zero-Stash Fast-Path: fetch remotes BEFORE ever stashing (fetching never mutates working tree!)
   log('Fetching remote branches & tags with --prune...')
   try {
     exec('git', [...credArgs, 'fetch', '--all', '--prune', '--tags'], {
@@ -1467,26 +1504,55 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     })
   } catch {
     try {
-      warnings.push(
-        "Secondary remote fetch failed; synchronized strictly against primary 'origin' remote."
-      )
-      exec('git', [...credArgs, 'fetch', 'origin', '--prune', '--tags'], {
+      exec('git', [...credArgs, 'fetch', '--all', '--prune', '--tags', '--force'], {
         cwd: repoRoot,
         env: gitNetEnv
       })
-    } catch (originFetchErr) {
-      if (stashed) {
-        try {
-          exec('git', ['stash', 'pop'], { cwd: repoRoot, env: localGitEnv })
-        } catch {
-          // Leave stash entry intact if pop fails
-        }
-      }
-      throw originFetchErr
+    } catch {
+      warnings.push(
+        "Secondary remote fetch failed; synchronized strictly against primary 'origin' remote."
+      )
+      exec('git', [...credArgs, 'fetch', 'origin', '--prune', '--tags', '--force'], {
+        cwd: repoRoot,
+        env: gitNetEnv
+      })
     }
   }
 
+  let stashed = false
+  let stashOid = ''
+  let stashRestored = false
+  const carrySync = options.carry ?? true
+  const syncStashMessage = carrySync
+    ? `eggy: sync auto-stash on ${currentBranch}`
+    : `eggy: sync auto-stash on ${currentBranch} [no-carry]`
+  const ensureStashedBeforeHeadMutation = (): void => {
+    if (stashed || dirty.length === 0) return
+    log('Stashing uncommitted local changes before sync...')
+    const pushed = pushManagedEggyStash({
+      repoRoot,
+      message: syncStashMessage,
+      exec,
+      env: localGitEnv
+    })
+    stashed = pushed.created
+    stashOid = pushed.oid
+  }
+
+  if (dirty.length > 0 && (!carrySync || Boolean(options.resolve))) {
+    ensureStashedBeforeHeadMutation()
+  }
+
+  // Prune stale worktree entries & release clean secondary worktrees locking standing branches
+  pruneWorktreesAndReleaseCleanLocks({
+    repoRoot,
+    targetBranches: [cfg.mainBranch, cfg.devBranch],
+    exec,
+    env: localGitEnv
+  })
+
   const deletedLocalBranches: string[] = []
+  const deletedRemoteBranches: string[] = []
   const preservedLocalBranches: Array<{ branch: string; reason: string }> = []
 
   for (const branchToFf of [cfg.mainBranch, cfg.devBranch]) {
@@ -1496,6 +1562,20 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
         env: localGitEnv
       }).trim()
       if (branchToFf === currentBranch) {
+        let localHeadSha = ''
+        try {
+          localHeadSha = exec('git', ['rev-parse', 'HEAD'], {
+            cwd: repoRoot,
+            env: localGitEnv
+          }).trim()
+        } catch {
+          localHeadSha = ''
+        }
+        if (localHeadSha && localHeadSha === remoteSha) {
+          // Zero-Stash Fast-Path: HEAD already matches `origin/<branchToFf>` — skip merge/reset & avoid unnecessary stashing!
+          continue
+        }
+        ensureStashedBeforeHeadMutation()
         try {
           exec('git', ['merge', '--ff-only', `origin/${branchToFf}`], {
             cwd: repoRoot,
@@ -1577,6 +1657,59 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     env: localGitEnv
   }).trim()
 
+  let reactivatedRulesets: string[] = []
+  let mergedPrHeadShaByRef = new Map<string, Set<string>>()
+  const originGhRepo = parseGitHubRepoFromRemoteUrl(safeOriginUrl)
+  if (resolvedSyncToken && (options.fetch || (env.GITHUB_API_URL ?? '').trim() || Boolean(originGhRepo))) {
+    try {
+      const parsedGhRepo = options.repo
+        ? (() => {
+            const t = parseRepoTarget(options.repo)
+            return t.owner ? { owner: t.owner, repo: t.name } : null
+          })()
+        : originGhRepo
+      if (parsedGhRepo) {
+        const ghClient = createGitHubClient({
+          token: resolvedSyncToken,
+          apiUrl: env.GITHUB_API_URL,
+          timeoutMs: 3_500,
+          fetch: options.fetch
+        })
+        const ghRepoPath = `/repos/${encodeURIComponent(parsedGhRepo.owner)}/${encodeURIComponent(parsedGhRepo.repo)}`
+        if (options.pruneRemote !== false) {
+          const remotePrune = await pruneRemoteGarbageBranches({
+            client: ghClient,
+            repoPath: ghRepoPath,
+            repoRoot,
+            mainBranch: cfg.mainBranch,
+            devBranch: cfg.devBranch,
+            hotfixBranch: cfg.hotfixBranch,
+            dependabotPoolBranch: cfg.dependabotPoolBranch,
+            activeLocalBranch: currentBranch,
+            exec,
+            env: localGitEnv,
+            log
+          })
+          deletedRemoteBranches.push(...remotePrune.deletedRemoteBranches)
+          mergedPrHeadShaByRef = remotePrune.mergedPrHeadShaByRef
+        }
+        reactivatedRulesets = await selfHealDisabledEggyRulesets({
+          client: ghClient,
+          repoPath: ghRepoPath,
+          mainBranch: cfg.mainBranch,
+          devBranch: cfg.devBranch
+        })
+        if (reactivatedRulesets.length > 0) {
+          warnings.push(
+            `Self-healed ${reactivatedRulesets.length} disabled Eggy governance ruleset(s) back to active: ${reactivatedRulesets.join(', ')}.`
+          )
+        }
+      }
+    } catch {
+      // Non-fatal offline / limited-scope token fallback
+    }
+  }
+
   const isEphemeralStagingOrPoolBranch = (name: string): boolean => {
     if (
       name === 'release' ||
@@ -1596,11 +1729,18 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
   }
 
   let effectiveCurrentBranch = currentBranch
-  if (
+  const currentMergedShas = mergedPrHeadShaByRef.get(effectiveCurrentBranch)
+  const shouldLeaveCurrentBranch =
     effectiveCurrentBranch !== cfg.mainBranch &&
     effectiveCurrentBranch !== cfg.devBranch &&
-    isEphemeralStagingOrPoolBranch(effectiveCurrentBranch)
-  ) {
+    (isEphemeralStagingOrPoolBranch(effectiveCurrentBranch) ||
+      Boolean(
+        currentMergedShas &&
+          currentMergedShas.size > 0 &&
+          !existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${effectiveCurrentBranch}`)
+      ))
+  if (shouldLeaveCurrentBranch) {
+    ensureStashedBeforeHeadMutation()
     try {
       exec('git', ['checkout', cfg.devBranch, '--'], { cwd: repoRoot, env: localGitEnv })
       effectiveCurrentBranch = cfg.devBranch
@@ -1615,58 +1755,60 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
 
   const rawBranches = exec(
     'git',
-    ['for-each-ref', '--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)', 'refs/heads'],
+    [
+      'for-each-ref',
+      '--format=%(refname:short)\t%(objectname)\t%(upstream:short)\t%(upstream:track)',
+      'refs/heads'
+    ],
     { cwd: repoRoot, env: localGitEnv }
   )
   for (const line of rawBranches.split(/\r?\n/)) {
     if (!line.trim()) continue
-    const [localName = '', upstream = '', track = ''] = line.split('\t')
+    const [localName = '', localSha = '', upstream = '', track = ''] = line.split('\t')
     if (!localName || protectedSet.has(localName)) continue
     const isEphemeralLocal = isEphemeralStagingOrPoolBranch(localName)
+    const remoteCounterpartExists = existsRemoteRef(
+      exec,
+      repoRoot,
+      localGitEnv,
+      `origin/${localName}`
+    )
     const isGone =
-      track.includes('[gone]') || (upstream && !existsRemoteRef(exec, repoRoot, localGitEnv, upstream))
-    if (!isGone && !isEphemeralLocal) continue
+      track.includes('[gone]') ||
+      (Boolean(upstream) && !existsRemoteRef(exec, repoRoot, localGitEnv, upstream))
+    const mergedShasForBranch = mergedPrHeadShaByRef.get(localName)
+    const confirmedMergedOnRemote = Boolean(
+      mergedShasForBranch && mergedShasForBranch.size > 0 && !remoteCounterpartExists
+    )
+    const cleanUntrackedCandidate = Boolean(options.clean && !remoteCounterpartExists)
+
+    if (!isGone && !isEphemeralLocal && !confirmedMergedOnRemote && !cleanUntrackedCandidate) {
+      continue
+    }
 
     const cmpBases = [
-      ...(existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${localName}`)
-        ? [`origin/${localName}`]
-        : []),
+      ...(remoteCounterpartExists ? [`origin/${localName}`] : []),
       `origin/${cfg.devBranch}`,
       ...(existsRemoteRef(exec, repoRoot, localGitEnv, `origin/${cfg.mainBranch}`)
         ? [`origin/${cfg.mainBranch}`]
         : [])
     ]
-    let safelyMerged = false
-    for (const cmpBase of cmpBases) {
-      try {
-        exec('git', ['merge-base', '--is-ancestor', localName, cmpBase], {
-          cwd: repoRoot,
-          env: localGitEnv
-        })
-        safelyMerged = true
-        break
-      } catch {
-        try {
-          const localMerges = exec('git', ['rev-list', '--merges', `${cmpBase}..${localName}`], {
-            cwd: repoRoot,
-            env: localGitEnv
-          }).trim()
-          if (localMerges.length === 0) {
-            const cherryOut = exec('git', ['cherry', cmpBase, localName], {
-              cwd: repoRoot,
-              env: localGitEnv
-            }).trim()
-            if (!cherryOut.split(/\r?\n/).some((l) => l.trim().startsWith('+ '))) {
-              safelyMerged = true
-              break
-            }
-          }
-        } catch {
-          // Try next base
-        }
-      }
-    }
+    const safelyMerged = isLocalBranchSafelyMerged({
+      repoRoot,
+      branch: localName,
+      branchSha: localSha,
+      comparisonBases: cmpBases,
+      mergedRemoteShas: mergedShasForBranch,
+      exec,
+      env: localGitEnv
+    })
     if (safelyMerged) {
+      pruneWorktreesAndReleaseCleanLocks({
+        repoRoot,
+        targetBranches: [localName],
+        exec,
+        env: localGitEnv
+      })
       try {
         exec('git', ['branch', '-D', '--', localName], { cwd: repoRoot, env: localGitEnv })
         deletedLocalBranches.push(localName)
@@ -1676,7 +1818,7 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
           reason: `could not remove local branch '${localName}'`
         })
       }
-    } else {
+    } else if (isGone || isEphemeralLocal || confirmedMergedOnRemote) {
       preservedLocalBranches.push({
         branch: localName,
         reason: `contains unmerged local commits not yet in 'origin/${cfg.devBranch}'`
@@ -1684,61 +1826,46 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     }
   }
 
-  if (stashed && (options.carry ?? true)) {
-    try {
-      exec('git', ['stash', 'pop'], { cwd: repoRoot, env: localGitEnv })
+  if (stashed && carrySync && stashOid) {
+    const restoreRes = await restoreManagedEggyStash({
+      repoRoot,
+      oid: stashOid,
+      message: syncStashMessage,
+      mainBranch: cfg.mainBranch,
+      devBranch: cfg.devBranch,
+      targetBranch: effectiveCurrentBranch,
+      exec,
+      env: localGitEnv,
+      log
+    })
+    if (restoreRes.outcome === 'applied' || restoreRes.outcome === 'dropped-redundant') {
       stashRestored = true
-    } catch {
+    } else if (restoreRes.outcome === 'parked-conflict') {
       stashRestored = false
-      try {
-        const unmerged = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
-          cwd: repoRoot,
-          env: localGitEnv
-        }).trim()
-        if (unmerged.length > 0) {
-          exec('git', ['reset', '--merge'], { cwd: repoRoot, env: localGitEnv })
-        }
-      } catch {
-        // Best-effort cleanup of half-applied conflict markers without discarding newer edits
-      }
       warnings.push(
-        "Auto-stashed local changes conflicted when re-applying; your changes remain safely stored in 'git stash list' (run 'git stash pop' manually)."
+        `Auto-stashed local changes conflicted when re-applying; your changes remain safely stored in 'git stash list' as '${restoreRes.selector ?? 'stash@{0}'}' (inspect via 'eggy stash list').`
       )
     }
   }
 
-  let reactivatedRulesets: string[] = []
-  const originGhRepo = parseGitHubRepoFromRemoteUrl(safeOriginUrl)
-  if (resolvedSyncToken && (options.fetch || (env.GITHUB_API_URL ?? '').trim() || Boolean(originGhRepo))) {
-    try {
-      const parsedGhRepo = options.repo
-        ? (() => {
-            const t = parseRepoTarget(options.repo)
-            return t.owner ? { owner: t.owner, repo: t.name } : null
-          })()
-        : originGhRepo
-      if (parsedGhRepo) {
-        const ghClient = createGitHubClient({
-          token: resolvedSyncToken,
-          apiUrl: env.GITHUB_API_URL,
-          timeoutMs: 3_500,
-          fetch: options.fetch
-        })
-        reactivatedRulesets = await selfHealDisabledEggyRulesets({
-          client: ghClient,
-          repoPath: `/repos/${encodeURIComponent(parsedGhRepo.owner)}/${encodeURIComponent(parsedGhRepo.repo)}`,
-          mainBranch: cfg.mainBranch,
-          devBranch: cfg.devBranch
-        })
-        if (reactivatedRulesets.length > 0) {
-          warnings.push(
-            `Self-healed ${reactivatedRulesets.length} disabled Eggy governance ruleset(s) back to active: ${reactivatedRulesets.join(', ')}.`
-          )
-        }
-      }
-    } catch {
-      // Non-fatal offline / limited-scope token fallback
-    }
+  // Sweep mathematically redundant stashes (Eggy auto-stashes always; manual redundant stashes on `--clean`)
+  const stashPruneRes = pruneRedundantStashes({
+    repoRoot,
+    mainBranch: cfg.mainBranch,
+    devBranch: cfg.devBranch,
+    includeManual: Boolean(options.clean),
+    exec,
+    env: localGitEnv,
+    log
+  })
+  const prunedRedundantStashes = stashPruneRes.pruned.length
+  const remainingUnappliedEggy = stashPruneRes.remaining.filter(
+    (s) => s.originKind === 'eggy-conflict' || s.originKind === 'eggy-auto'
+  )
+  if (remainingUnappliedEggy.length > 0 && !stashed) {
+    warnings.push(
+      `${remainingUnappliedEggy.length} unapplied Eggy auto-stash entry remains in 'git stash list' (inspect via 'eggy stash list').`
+    )
   }
 
   let resolvedSyncBranch: string | undefined
@@ -1976,7 +2103,9 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
     devSha,
     stashed,
     stashRestored,
+    ...(prunedRedundantStashes > 0 ? { prunedRedundantStashes } : {}),
     deletedLocalBranches,
+    ...(deletedRemoteBranches.length > 0 ? { deletedRemoteBranches } : {}),
     preservedLocalBranches,
     ...(reactivatedRulesets.length > 0 ? { reactivatedRulesets } : {}),
     ...(resolvedSyncBranch ? { resolvedSyncBranch } : {}),

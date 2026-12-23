@@ -16,6 +16,13 @@ import {
   type CreatedIssue
 } from '../github.js'
 import {
+  isLocalBranchSafelyMerged,
+  pruneRedundantStashes,
+  pruneWorktreesAndReleaseCleanLocks,
+  pushManagedEggyStash,
+  restoreManagedEggyStash
+} from '../branch-hygiene.js'
+import {
   assertNoLocalConflictsOrInProgressGitOp,
   DEFAULT_PUSH_ALLOWED_TYPES,
   deriveCommitTitleFromBranch,
@@ -2994,54 +3001,18 @@ export async function runPushWorkflow(
   const dirtyAfterMerge =
     exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: gitLocalEnv }).trim().length > 0
   let postMergeStashed = false
-  const readTopStashOid = (): string => {
-    try {
-      return exec('git', ['rev-parse', '--verify', '--quiet', 'refs/stash'], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      }).trim()
-    } catch {
-      return ''
-    }
-  }
-  const restorePostMergeStashIfNeeded = (branchLabel: string): void => {
-    if (!postMergeStashed) return
-    postMergeStashed = false
-    try {
-      exec('git', ['stash', 'pop'], { cwd: repoRoot, env: gitLocalEnv })
-    } catch (popErr) {
-      try {
-        const unmerged = exec('git', ['diff', '--name-only', '--diff-filter=U'], {
-          cwd: repoRoot,
-          env: gitLocalEnv
-        }).trim()
-        if (unmerged.length > 0) {
-          exec('git', ['reset', '--merge'], { cwd: repoRoot, env: gitLocalEnv })
-        }
-      } catch {
-        // Best-effort cleanup of half-applied conflict markers without discarding newer edits
-      }
-      warnings.push(
-        `Auto-stashed post-merge working tree changes conflicted onto '${branchLabel}' (${formatGitExecError(popErr)}); your changes remain safe in 'git stash list'.`
-      )
-    }
-  }
+  let postMergeStashOid = ''
+  const postMergeStashMsg = `eggy: post-merge auto-stash from ${currentBranch}`
   if (dirtyAfterMerge) {
     try {
-      const beforeStashOid = readTopStashOid()
-      exec(
-        'git',
-        [
-          'stash',
-          'push',
-          '--include-untracked',
-          '-m',
-          `eggy: post-merge auto-stash from ${currentBranch}`
-        ],
-        { cwd: repoRoot, env: gitLocalEnv }
-      )
-      const afterStashOid = readTopStashOid()
-      postMergeStashed = Boolean(afterStashOid && afterStashOid !== beforeStashOid)
+      const pushed = pushManagedEggyStash({
+        repoRoot,
+        message: postMergeStashMsg,
+        exec,
+        env: gitLocalEnv
+      })
+      postMergeStashed = pushed.created
+      postMergeStashOid = pushed.oid
     } catch {
       warnings.push(
         `Local working tree gained uncommitted changes while waiting for PR #${prNumber}; skipped automatic checkout to '${repoCfg.devBranch}' to protect your files.`
@@ -3121,8 +3092,35 @@ export async function runPushWorkflow(
       postMergeCheckoutBranch = targetBaseBranch
     }
 
+    pruneWorktreesAndReleaseCleanLocks({
+      repoRoot,
+      targetBranches: [repoCfg.devBranch, repoCfg.mainBranch, currentBranch],
+      exec,
+      env: gitLocalEnv
+    })
+
+    let checkedOutPostMerge = false
     if (hasLocalRef(postMergeCheckoutBranch)) {
-      exec('git', ['checkout', postMergeCheckoutBranch, '--'], { cwd: repoRoot, env: gitLocalEnv })
+      try {
+        exec('git', ['checkout', postMergeCheckoutBranch, '--'], { cwd: repoRoot, env: gitLocalEnv })
+        checkedOutPostMerge = true
+      } catch (checkoutErr) {
+        // If another dirty worktree still holds `postMergeCheckoutBranch`, detach at `origin/<postMergeCheckoutBranch>`
+        // so we can still delete the just-merged `currentBranch` cleanly instead of leaving it behind.
+        if (hasRemoteRef(postMergeCheckoutBranch)) {
+          exec('git', ['checkout', '--detach', `refs/remotes/origin/${postMergeCheckoutBranch}`], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+          warnings.push(
+            `Detached HEAD at 'origin/${postMergeCheckoutBranch}' because '${postMergeCheckoutBranch}' is locked by another worktree (${formatGitExecError(checkoutErr)}).`
+          )
+          postMergeCheckoutBranch = 'HEAD'
+          checkedOutPostMerge = true
+        } else {
+          throw checkoutErr
+        }
+      }
     } else {
       exec(
         'git',
@@ -3135,11 +3133,12 @@ export async function runPushWorkflow(
         ],
         { cwd: repoRoot, env: gitLocalEnv }
       )
+      checkedOutPostMerge = true
     }
     activeBranchOnSyncFailure = postMergeCheckoutBranch
 
     // Pull `origin/<postMergeCheckoutBranch>` (--ff-only) FIRST before deleting `<currentBranch>` so zero work can be lost!
-    if (hasRemoteRef(postMergeCheckoutBranch)) {
+    if (checkedOutPostMerge && postMergeCheckoutBranch !== 'HEAD' && hasRemoteRef(postMergeCheckoutBranch)) {
       try {
         exec('git', [...credArgs, 'pull', '--ff-only', 'origin', postMergeCheckoutBranch], {
           cwd: repoRoot,
@@ -3225,7 +3224,6 @@ export async function runPushWorkflow(
       }
     }
   } catch (syncErr) {
-    restorePostMergeStashIfNeeded(activeBranchOnSyncFailure)
     warnings.push(
       `PR #${prNumber} was squash-merged into '${targetBaseBranch}', but local post-merge checkout/pull could not complete (${formatGitExecError(syncErr)}). Run 'git fetch --prune origin' to sync manually.`
     )
@@ -3338,41 +3336,22 @@ export async function runPushWorkflow(
         ...(remoteRefsSet.has(`origin/${repoCfg.mainBranch}`) ? [`origin/${repoCfg.mainBranch}`] : [])
       ]
 
-      let safelyApplied = false
-      for (const cmpBase of comparisonBases) {
-        try {
-          exec('git', ['merge-base', '--is-ancestor', branchName, cmpBase], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          })
-          safelyApplied = true
-          break
-        } catch {
-          try {
-            const localMerges = exec('git', ['rev-list', '--merges', `${cmpBase}..${branchName}`], {
-              cwd: repoRoot,
-              env: gitLocalEnv
-            }).trim()
-            if (localMerges.length === 0) {
-              const cherryOut = exec('git', ['cherry', cmpBase, branchName], {
-                cwd: repoRoot,
-                env: gitLocalEnv
-              }).trim()
-              const hasUnappliedCommit = cherryOut
-                .split(/\r?\n/)
-                .some((line) => line.trim().startsWith('+ '))
-              if (!hasUnappliedCommit) {
-                safelyApplied = true
-                break
-              }
-            }
-          } catch {
-            // Try next base
-          }
-        }
-      }
+      const safelyApplied = isLocalBranchSafelyMerged({
+        repoRoot,
+        branch: branchName,
+        branchSha,
+        comparisonBases,
+        exec,
+        env: gitLocalEnv
+      })
 
       if (safelyApplied) {
+        pruneWorktreesAndReleaseCleanLocks({
+          repoRoot,
+          targetBranches: [branchName],
+          exec,
+          env: gitLocalEnv
+        })
         try {
           exec('git', ['branch', '-D', '--', branchName], { cwd: repoRoot, env: gitLocalEnv })
           deletedLocalBranches.push(branchName)
@@ -3399,131 +3378,163 @@ export async function runPushWorkflow(
 
   let checkedOutBranch = postMergeCheckoutBranch
   if (validatedNextBranch) {
-    try {
-      const nextSpec = validateWorkBranchForPush(validatedNextBranch, repoCfg.allowedTypes)
-      const nextBase =
-        nextSpec.baseType !== 'fix' || nextSpec.breaking ? repoCfg.devBranch : targetBaseBranch
-      const nextIssueTitle = deriveCommitTitleFromBranch(validatedNextBranch)
-      const baseNextDesc = `Track implementation and delivery for branch \`${validatedNextBranch}\` (\`${nextIssueTitle}\`).`
-      const nextIssueBody =
-        nextBase !== repoCfg.devBranch
-          ? `<!-- eggy-task-base: ${nextBase} -->\n${baseNextDesc}`
-          : baseNextDesc
+    const nextSpec = validateWorkBranchForPush(validatedNextBranch, repoCfg.allowedTypes)
+    const nextBase =
+      nextSpec.baseType !== 'fix' || nextSpec.breaking ? repoCfg.devBranch : targetBaseBranch
+    const nextIssueTitle = deriveCommitTitleFromBranch(validatedNextBranch)
+    const baseNextDesc = `Track implementation and delivery for branch \`${validatedNextBranch}\` (\`${nextIssueTitle}\`).`
+    const nextIssueBody =
+      nextBase !== repoCfg.devBranch
+        ? `<!-- eggy-task-base: ${nextBase} -->\n${baseNextDesc}`
+        : baseNextDesc
 
-      let nextIssue: CreatedIssue | null = null
-      const openNextIssues = await listOpenRepositoryIssues(client, repoPath)
-      if (openNextIssues.ok) {
-        const found =
-          openNextIssues.items.find(
-            (it) =>
-              typeof it.number === 'number' &&
-              typeof it.title === 'string' &&
-              it.title.trim() === nextIssueTitle
-          ) ??
-          openNextIssues.items.find(
-            (it) =>
-              typeof it.number === 'number' &&
-              typeof it.title === 'string' &&
-              it.title.trim().toLowerCase() === nextIssueTitle.toLowerCase()
-          )
-        if (found && typeof found.number === 'number') {
-          nextIssue = {
-            number: found.number,
-            nodeId: typeof found.node_id === 'string' ? found.node_id : '',
-            title: typeof found.title === 'string' ? found.title.trim() : nextIssueTitle,
-            htmlUrl: typeof found.html_url === 'string' ? found.html_url : ''
-          }
+    let nextIssue: CreatedIssue | null = null
+    const openNextIssues = await listOpenRepositoryIssues(client, repoPath)
+    if (openNextIssues.ok) {
+      const found =
+        openNextIssues.items.find(
+          (it) =>
+            typeof it.number === 'number' &&
+            typeof it.title === 'string' &&
+            it.title.trim() === nextIssueTitle
+        ) ??
+        openNextIssues.items.find(
+          (it) =>
+            typeof it.number === 'number' &&
+            typeof it.title === 'string' &&
+            it.title.trim().toLowerCase() === nextIssueTitle.toLowerCase()
+        )
+      if (found && typeof found.number === 'number') {
+        nextIssue = {
+          number: found.number,
+          nodeId: typeof found.node_id === 'string' ? found.node_id : '',
+          title: typeof found.title === 'string' ? found.title.trim() : nextIssueTitle,
+          htmlUrl: typeof found.html_url === 'string' ? found.html_url : ''
         }
       }
-      if (!nextIssue) {
-        nextIssue = await client.createIssue!(owner, repo, nextIssueTitle, nextIssueBody)
-      }
-      if (nextIssue && nextIssue.number >= 1) {
-        await client
-          .request(`${repoPath}/issues/${nextIssue.number}/assignees`, {
-            method: 'POST',
-            body: { assignees: [identity.login] }
-          })
-          .catch(() => undefined)
-      }
+    }
+    if (!nextIssue) {
+      nextIssue = await client.createIssue!(owner, repo, nextIssueTitle, nextIssueBody)
+    }
+    if (nextIssue && nextIssue.number >= 1) {
+      await client
+        .request(`${repoPath}/issues/${nextIssue.number}/assignees`, {
+          method: 'POST',
+          body: { assignees: [identity.login] }
+        })
+        .catch(() => undefined)
+    }
 
-      let remoteNextBaseSha = ''
-      if (nextBase === targetBaseBranch && mergedSha) {
-        remoteNextBaseSha = mergedSha
-      } else {
-        try {
-          remoteNextBaseSha = await client.getBranchSha!(owner, repo, nextBase)
-        } catch {
-          remoteNextBaseSha = exec('git', ['rev-parse', `refs/remotes/origin/${nextBase}`], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          }).trim()
-        }
-      }
-
-      await client.createLinkedBranch!({
-        owner,
-        repo,
-        issueNodeId: nextIssue.nodeId || undefined,
-        issueNumber: nextIssue.number,
-        baseSha: remoteNextBaseSha,
-        branchName: validatedNextBranch,
-        requireIssueLink: true
-      })
-
-      let hasLocalNext = false
+    let remoteNextBaseSha = ''
+    if (nextBase === targetBaseBranch && mergedSha) {
+      remoteNextBaseSha = mergedSha
+    } else {
       try {
-        exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${validatedNextBranch}`], {
+        remoteNextBaseSha = await client.getBranchSha!(owner, repo, nextBase)
+      } catch {
+        remoteNextBaseSha = exec('git', ['rev-parse', `refs/remotes/origin/${nextBase}`], {
           cwd: repoRoot,
           env: gitLocalEnv
-        })
-        hasLocalNext = true
-      } catch {
-        hasLocalNext = false
+        }).trim()
       }
-      if (hasLocalNext) {
-        throw new CliError(
-          `Local branch '${validatedNextBranch}' already exists; refusing to overwrite it with --next. Check out, rename, or delete it first.`
-        )
-      }
+    }
 
-      exec(
-        'git',
-        [
-          ...credArgs,
-          'fetch',
-          'origin',
-          `+refs/heads/${validatedNextBranch}:refs/remotes/origin/${validatedNextBranch}`
-        ],
-        { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+    await client.createLinkedBranch!({
+      owner,
+      repo,
+      issueNodeId: nextIssue.nodeId || undefined,
+      issueNumber: nextIssue.number,
+      baseSha: remoteNextBaseSha,
+      branchName: validatedNextBranch,
+      requireIssueLink: true
+    })
+
+    let hasLocalNext = false
+    try {
+      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${validatedNextBranch}`], {
+        cwd: repoRoot,
+        env: gitLocalEnv
+      })
+      hasLocalNext = true
+    } catch {
+      hasLocalNext = false
+    }
+    if (hasLocalNext) {
+      throw new CliError(
+        `Local branch '${validatedNextBranch}' already exists; refusing to overwrite it with --next. Check out, rename, or delete it first.`
       )
+    }
+
+    exec(
+      'git',
+      [
+        ...credArgs,
+        'fetch',
+        'origin',
+        `+refs/heads/${validatedNextBranch}:refs/remotes/origin/${validatedNextBranch}`
+      ],
+      { cwd: repoRoot, env: gitNetEnv, timeoutMs: gitNetworkTimeoutMs }
+    )
+    exec(
+      'git',
+      ['checkout', '-b', validatedNextBranch, '--track', `origin/${validatedNextBranch}`],
+      { cwd: repoRoot, env: gitLocalEnv }
+    )
+    exec('git', ['config', `branch.${validatedNextBranch}.eggyBase`, nextBase], {
+      cwd: repoRoot,
+      env: gitLocalEnv
+    })
+    exec('git', ['config', `branch.${validatedNextBranch}.eggyTitle`, nextIssueTitle], {
+      cwd: repoRoot,
+      env: gitLocalEnv
+    })
+    if (nextIssue.number >= 1) {
       exec(
         'git',
-        ['checkout', '-b', validatedNextBranch, '--track', `origin/${validatedNextBranch}`],
+        ['config', `branch.${validatedNextBranch}.eggyIssue`, String(nextIssue.number)],
         { cwd: repoRoot, env: gitLocalEnv }
       )
-      exec('git', ['config', `branch.${validatedNextBranch}.eggyBase`, nextBase], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      exec('git', ['config', `branch.${validatedNextBranch}.eggyTitle`, nextIssueTitle], {
-        cwd: repoRoot,
-        env: gitLocalEnv
-      })
-      if (nextIssue.number >= 1) {
-        exec(
-          'git',
-          ['config', `branch.${validatedNextBranch}.eggyIssue`, String(nextIssue.number)],
-          { cwd: repoRoot, env: gitLocalEnv }
-        )
-      }
-      checkedOutBranch = validatedNextBranch
-      log(`Checked out remote-created work branch '${validatedNextBranch}' from '${nextBase}'.`)
-    } finally {
-      restorePostMergeStashIfNeeded(checkedOutBranch)
     }
-  } else {
-    restorePostMergeStashIfNeeded(checkedOutBranch)
+    checkedOutBranch = validatedNextBranch
+    log(`Checked out remote-created work branch '${validatedNextBranch}' from '${nextBase}'.`)
+  }
+
+  if (postMergeStashed && postMergeStashOid) {
+    const restoreRes = await restoreManagedEggyStash({
+      repoRoot,
+      oid: postMergeStashOid,
+      message: postMergeStashMsg,
+      mainBranch: repoCfg.mainBranch,
+      devBranch: repoCfg.devBranch,
+      targetBranch: checkedOutBranch,
+      exec,
+      env: gitLocalEnv,
+      log
+    })
+    if (restoreRes.outcome === 'parked-conflict') {
+      warnings.push(
+        `Auto-stashed post-merge working tree changes conflicted onto '${checkedOutBranch}' (${restoreRes.errorMessage || 'merge conflict'}); your changes remain safe in 'git stash list' as '${restoreRes.selector ?? 'stash@{0}'}' (inspect via 'eggy stash list').`
+      )
+    }
+  }
+
+  // Sweep any Eggy auto-stashes now 100% redundant in `origin/<devBranch>` or `origin/<mainBranch>`
+  const postMergePrune = pruneRedundantStashes({
+    repoRoot,
+    mainBranch: repoCfg.mainBranch,
+    devBranch: repoCfg.devBranch,
+    includeManual: false,
+    exec,
+    env: gitLocalEnv,
+    log
+  })
+  const remainingUnappliedEggy = postMergePrune.remaining.filter(
+    (s) => s.originKind === 'eggy-conflict' || s.originKind === 'eggy-auto'
+  )
+  if (remainingUnappliedEggy.length > 0) {
+    warnings.push(
+      `${remainingUnappliedEggy.length} unapplied Eggy auto-stash entry remains in 'git stash list' (run 'eggy stash list' or 'eggy sync --clean').`
+    )
   }
 
   return {

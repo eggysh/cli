@@ -1,7 +1,7 @@
 {
   "name": "@eggysh/cli",
-  "version": "0.0.1",
-  "description": "Zero-dependency Node 24 CLI (eggy) to create, initialize, harden, govern, and deploy GitHub repositories with signed GitFlow releases.",
+  "version": "0.0.0-development",
+  "description": "Eggy CLI to create, manage, and release projects effortlessly.",
   "type": "module",
   "license": "MIT",
   "author": {

@@ -9,10 +9,13 @@ export {
 } from './auth.js'
 export {
   assertPublicDnsResolution,
+  buildEggyDocsUrl,
   buildRulesetPayloads,
   checkOnlineAndApiAvailability,
   createGitHubClient,
   DEFAULT_EGGY_APP_SLUG,
+  EGGY_DOCS_DOMAINS,
+  EGGY_LOCAL_DOCS_ORIGIN,
   encodeRefPath,
   formatUnsupportedPrivateRepoRulesetsMessage,
   GITHUB_ACTIONS_INTEGRATION_ID,
@@ -20,6 +23,8 @@ export {
   KNOWN_EGGY_GITHUB_APPS,
   normalizeApiUrl,
   parseTimeoutMs,
+  resolveEggyDocsOrigin,
+  resolveEggyDocsStage,
   resolveEnvironmentBypassAppIds,
   resolveEnvironmentEggyAppId,
   resolveKnownEggyAppId,
@@ -28,6 +33,7 @@ export {
   type AuthenticatedIdentity,
   type BranchRulesetOptions,
   type CreatedIssue,
+  type EggyDocsStage,
   type GitHubAppInstallResult,
   type GitHubAppInstallStatus,
   type GitHubClient,
@@ -59,6 +65,8 @@ export {
   getScaffoldingPaths,
   renderInitialReadme,
   renderLicenseText,
+  renderPostCheckoutHook,
+  renderPostMergeHook,
   renderPreCommitHook,
   renderPreMergeCommitHook,
   renderPrePushHook,
@@ -72,6 +80,35 @@ export {
   type LicenseKind,
   type ScaffoldingOptions
 } from './templates.js'
+export {
+  classifyStashOriginKind,
+  dropStashVerifiedByOid,
+  findStashSelectorByOid,
+  inspectRepositoryStashes,
+  isLocalBranchSafelyMerged,
+  isStashMathematicallyRedundant,
+  markManagedStashConflict,
+  pruneRedundantStashes,
+  pruneRemoteGarbageBranches,
+  pruneWorktreesAndReleaseCleanLocks,
+  pushManagedEggyStash,
+  restoreManagedEggyStash,
+  summarizeRepositoryStashes,
+  type InspectedStashEntry,
+  type PruneRedundantStashesOptions,
+  type PruneRedundantStashesResult,
+  type RepositoryStashSummary,
+  type RestoreManagedStashOutcome,
+  type RestoreManagedStashResult,
+  type StashOriginKind
+} from './branch-hygiene.js'
+export {
+  normalizeStashSelectorInput,
+  runStashWorkflow,
+  type StashSubcommand,
+  type StashWorkflowOptions,
+  type StashWorkflowResult
+} from './commands/stash.js'
 export {
   createReadlinePrompter,
   createStaticPrompter,

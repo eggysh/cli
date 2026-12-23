@@ -74,9 +74,14 @@ export function defaultExecRunner(
     }
     return str
   })
+  const baseExecEnv = options?.env ?? process.env
+  const effectiveEnv =
+    safeBinary === 'git' && baseExecEnv.EGGY_INTERNAL_GIT_OP === undefined
+      ? { ...baseExecEnv, EGGY_INTERNAL_GIT_OP: '1' }
+      : baseExecEnv
   return execFileSync(safeBinary, safeArgs, {
     cwd: options?.cwd,
-    env: options?.env ?? process.env,
+    env: effectiveEnv,
     shell: false,
     encoding: 'utf8',
     maxBuffer: options?.maxBuffer ?? 64 * 1024 * 1024,
@@ -495,7 +500,8 @@ export function fetchPruneAndCheckoutFeature(options: {
     ...baseEnv,
     GH_TOKEN: options.token,
     GH_HOST: options.hostname || 'github.com',
-    GIT_TERMINAL_PROMPT: '0'
+    GIT_TERMINAL_PROMPT: '0',
+    EGGY_INTERNAL_GIT_OP: '1'
   }
 
   try {

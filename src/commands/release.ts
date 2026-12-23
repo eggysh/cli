@@ -25,6 +25,12 @@ import {
   type AuthenticatedIdentity,
   type CreatedIssue
 } from '../github.js'
+import {
+  inspectRepositoryStashes,
+  isLocalBranchSafelyMerged,
+  pruneRedundantStashes,
+  pruneWorktreesAndReleaseCleanLocks
+} from '../branch-hygiene.js'
 import { selfHealDisabledEggyRulesets } from './ops.js'
 import {
   encodeTier3SyncMetaComment,
@@ -144,6 +150,8 @@ export interface ReleaseWorkflowOptions {
   calledFromProduction?: boolean
   /** Auto-confirm computed release version when `--yes` was explicitly supplied by caller. */
   autoConfirmWhenYes?: boolean
+  /** Allow proceeding with `eggy release` / `eggy production` even when unapplied `[conflict]` Eggy auto-stashes remain in `git stash list`. */
+  ignoreStashes?: boolean
   waitTimeoutMs?: number
   pollIntervalMs?: number
   timeoutMs?: string | number
@@ -1079,7 +1087,6 @@ export interface ResolvedRemoteHotfixTarget {
   existingSha: string | null
   aheadOfMain: number
   behindMain: number
-  compareFailed?: boolean
   staleBranchesToPrune: string[]
 }
 
@@ -1308,7 +1315,6 @@ export async function resolveRemoteHotfixBranchTarget(options: {
           existingSha: sha,
           aheadOfMain: 0,
           behindMain: 0,
-          compareFailed: true,
           staleBranchesToPrune
         }
       }
@@ -2489,6 +2495,54 @@ export async function runReleaseWorkflow(
       devBranch,
       actionLabel: options.calledFromProduction ? 'production' : 'release'
     })
+
+    // Pre-flight Zero-Orphan-Stash sweep & unapplied `[conflict]` Eggy auto-stash gate
+    try {
+      exec('git', [...credArgs, 'fetch', 'origin', mainBranch, devBranch], {
+        cwd: repoRoot,
+        env: gitNetEnv
+      })
+    } catch {
+      // Best-effort offline/mock fetch; inspectRepositoryStashes evaluates existing standing remote refs
+    }
+    const stashSweep = pruneRedundantStashes({
+      repoRoot,
+      mainBranch,
+      devBranch,
+      includeManual: false,
+      exec,
+      env: gitLocalEnv,
+      log
+    })
+    const remainingStashes =
+      stashSweep.remaining.length > 0
+        ? stashSweep.remaining
+        : inspectRepositoryStashes({ repoRoot, mainBranch, devBranch, exec, env: gitLocalEnv })
+    const unappliedConflictStashes = remainingStashes.filter(
+      (s) => s.originKind === 'eggy-conflict' || s.originKind === 'eggy-auto'
+    )
+    const parkedNoCarryStashes = remainingStashes.filter((s) => s.originKind === 'eggy-parked')
+    if (unappliedConflictStashes.length > 0 && !options.ignoreStashes) {
+      const first = unappliedConflictStashes[0]!
+      const fileHint =
+        first.changedFiles.length > 0
+          ? ` touching ${first.changedFiles.slice(0, 4).join(', ')}${first.changedFiles.length > 4 ? ` (+${first.changedFiles.length - 4} more)` : ''}`
+          : ''
+      if (options.hotfix) {
+        warnings.push(
+          `Emergency hotfix proceeding with ${unappliedConflictStashes.length} unapplied Eggy auto-stash(es) in 'git stash list' (${first.selector}: '${first.subject}'${fileHint}). Inspect later with 'eggy stash list'.`
+        )
+      } else {
+        throw new CliError(
+          `Pre-flight blocked: ${unappliedConflictStashes.length} unapplied Eggy auto-stash(es) remain in 'git stash list' (${first.selector}: '${first.subject}'${fileHint}). Inspect/resolve with 'eggy stash list', 'eggy stash apply ${first.selector}', or 'eggy stash drop ${first.selector}', or pass '--ignore-stashes' to proceed.`
+        )
+      }
+    }
+    if (parkedNoCarryStashes.length > 0) {
+      warnings.push(
+        `Reminder: ${parkedNoCarryStashes.length} intentionally parked '--no-carry' stash(es) remain in 'git stash list' (inspect anytime with 'eggy stash list').`
+      )
+    }
   }
 
   async function fetchPaginatedArray<T>(
@@ -2798,10 +2852,17 @@ export async function runReleaseWorkflow(
           const m = shortName.match(RELEASE_BRANCH_RE) ?? shortName.match(configuredReleaseRe)
           const oldVer = m?.[1]
           if (oldVer && compareReleaseSemver(oldVer, latestTagBeforeStage) <= 0) {
-            const msg = `Existing release branch '${shortName}' has version 'v${oldVer}' <= latest tag 'v${latestTagBeforeStage.version}'; cutting next monotonic release branch instead.`
+            const msg = `Existing release branch '${shortName}' has version 'v${oldVer}' <= latest tag 'v${latestTagBeforeStage.version}'; pruning stale branch and cutting next monotonic release branch instead.`
             if (!warnings.includes(msg)) {
               warnings.push(msg)
               log(`Warning: ${msg}`)
+            }
+            if (!options.dryRun) {
+              await client
+                .request(`${repoPath}/git/refs/heads/${encodeRefPath(shortName)}`, {
+                  method: 'DELETE'
+                })
+                .catch(() => undefined)
             }
           }
         }
@@ -2837,13 +2898,8 @@ export async function runReleaseWorkflow(
         exec,
         localGitEnv: gitLocalEnv,
         knownTagNames: allTags
-      })
-      if (hfProbe.compareFailed) {
-        throw new CliError(
-          `Unable to verify active hotfix comparison for '${hfProbe.branchName}' against '${mainBranch}'; refusing to bypass hotfix priority lock.`
-        )
-      }
-      if (hfProbe.existsOnRemote && hfProbe.aheadOfMain > 0) {
+      }).catch(() => null)
+      if (hfProbe && hfProbe.existsOnRemote && hfProbe.aheadOfMain > 0) {
         blockingHotfixRef = hfProbe.branchName
       }
     }
@@ -2900,12 +2956,7 @@ export async function runReleaseWorkflow(
     baseBranch: string,
     headBranch: string,
     baseKnownSha: string
-  ): Promise<{
-    aheadBy: number
-    behindBy: number
-    commits: ReleaseCommitEntry[]
-    allRawCommits: Array<ReleaseCommitEntry & { parentCount: number }>
-  }> {
+  ): Promise<{ aheadBy: number; behindBy: number; commits: ReleaseCommitEntry[] }> {
     const cmp = await client.request<{
       ahead_by?: unknown
       behind_by?: unknown
@@ -2974,24 +3025,20 @@ export async function runReleaseWorkflow(
     }
 
     const parsedCommits: ReleaseCommitEntry[] = []
-    const allRawCommits: Array<ReleaseCommitEntry & { parentCount: number }> = []
     for (const raw of rawCommitItems) {
       const sha = typeof raw?.sha === 'string' ? raw.sha.trim() : ''
       const message = typeof raw?.commit?.message === 'string' ? raw.commit.message.trim() : ''
       const parentCount = Array.isArray(raw?.parents) ? raw.parents.length : 1
-      if (!sha) continue
+      if (!sha || parentCount > 1) continue
       const [firstLine = '', ...rest] = message.split(/\r?\n/)
       const subject = firstLine.trim()
-      const entry = {
+      if (/^chore:\s+sync\s+/i.test(subject) || /^release:\s+v/i.test(subject)) continue
+      parsedCommits.push({
         sha,
         subject: subject || 'commit',
         body: rest.join('\n').trim(),
         message
-      }
-      allRawCommits.push({ ...entry, parentCount })
-      if (parentCount > 1) continue
-      if (/^chore:\s+sync\s+/i.test(subject) || /^release:\s+v/i.test(subject)) continue
-      parsedCommits.push(entry)
+      })
     }
 
     if (parsedCommits.length === 0 && rawCommitItems.length > 0) {
@@ -3009,7 +3056,7 @@ export async function runReleaseWorkflow(
       }
     }
 
-    return { aheadBy: ahead, behindBy: behind, commits: parsedCommits, allRawCommits }
+    return { aheadBy: ahead, behindBy: behind, commits: parsedCommits }
   }
 
   // Guard 1: Check open child fix PRs targeting `<sourceBranch>` (`release/vX.Y.Z` OR `hotfix`!)
@@ -3103,20 +3150,13 @@ export async function runReleaseWorkflow(
               `Refusing '--sync-dev': unresolved '${mainBranch} -> ${devBranch}' sync conflict PR #${unresolvedSyncPr.number} ('${String(unresolvedSyncPr.head?.ref ?? '')}') is still open on '${devBranch}'. Resolve and merge it via 'eggy push' first.`
             )
           }
-          const pinnedDevSha = await client.getBranchSha!(owner, repo, devBranch)
           const stagedToDevDelta = await parseAndGatherReleaseCommits(
             existingStagedPr.headRef,
-            pinnedDevSha,
+            devBranch,
             sourceBranchSha
           )
-          if (stagedToDevDelta.aheadBy > 0 && stagedToDevDelta.allRawCommits.length < stagedToDevDelta.aheadBy) {
-            throw new CliError(
-              `Refusing '--sync-dev' into staged release branch '${existingStagedPr.headRef}': unable to inspect all ${stagedToDevDelta.aheadBy} commit(s) between '${existingStagedPr.headRef}' and '${pinnedDevSha.slice(0, 7)}'.`
-            )
-          }
-          const offendingDeltaCommit = stagedToDevDelta.allRawCommits.find(
+          const offendingDeltaCommit = stagedToDevDelta.commits.find(
             (c) =>
-              c.parentCount > 1 ||
               !/^fix(?:\([a-z0-9._-]{1,32}\))?:\s+\S/i.test(c.subject) ||
               /BREAKING[ -]CHANGE:/i.test(c.message)
           )
@@ -3146,7 +3186,7 @@ export async function runReleaseWorkflow(
               )
             }
           }
-          const devFullCmp = await parseAndGatherReleaseCommits(mainBranch, pinnedDevSha, mainBranchSha)
+          const devFullCmp = await parseAndGatherReleaseCommits(mainBranch, devBranch, mainBranchSha)
           if (devFullCmp.behindBy > 0 && !options.syncMain) {
             throw new CliError(
               `Refusing '--sync-dev': '${devBranch}' is behind '${mainBranch}' by ${devFullCmp.behindBy} commit(s). Sync '${mainBranch}' into '${devBranch}' first (or pass '--sync-main').`
@@ -3161,12 +3201,52 @@ export async function runReleaseWorkflow(
             explicitVersion: options.explicitVersion ?? null
           })
           if (devCalculatedPlan.nextVersion !== existingStagedPr.version) {
-            throw new CliError(
-              `New commits on '${devBranch}' change the required release SemVer from 'v${existingStagedPr.version}' to '${devCalculatedPlan.nextTag}' (${devCalculatedPlan.reason}). Close Pull Request #${existingStagedPr.number} ('${existingStagedPr.headRef}') first, then run 'eggy release' to stage '${devCalculatedPlan.nextTag}'.`
-            )
+            if (devBehindStaged === 0 && !options.dryRun) {
+              const oldPrNum = existingStagedPr.number
+              const oldRef = existingStagedPr.headRef
+              const oldTitle = `release: v${existingStagedPr.version}`
+              log(
+                `Superseding staged Release PR #${oldPrNum} ('${oldRef}') -> '${devCalculatedPlan.nextTag}' (${devCalculatedPlan.reason}) with 0 unmerged UAT commits...`
+              )
+              await client
+                .request(`${repoPath}/pulls/${oldPrNum}`, {
+                  method: 'PATCH',
+                  body: { state: 'closed' }
+                })
+                .catch(() => undefined)
+              const openIssuesForSupersede = await listOpenRepositoryIssues(client, repoPath, 3)
+              if (openIssuesForSupersede.ok) {
+                const supersededIssue = openIssuesForSupersede.items.find(
+                  (it) =>
+                    typeof it.number === 'number' &&
+                    typeof it.title === 'string' &&
+                    it.title.trim() === oldTitle
+                )
+                if (supersededIssue && typeof supersededIssue.number === 'number') {
+                  await client
+                    .request(`${repoPath}/issues/${supersededIssue.number}`, {
+                      method: 'PATCH',
+                      body: { state: 'closed', state_reason: 'not_planned' }
+                    })
+                    .catch(() => undefined)
+                }
+              }
+              await client
+                .request(`${repoPath}/git/refs/heads/${encodeRefPath(oldRef)}`, {
+                  method: 'DELETE'
+                })
+                .catch(() => undefined)
+              existingStagedPr = null
+              sourceBranch = devBranch
+              sourceBranchSha = await client.getBranchSha!(owner, repo, devBranch)
+            } else {
+              throw new CliError(
+                `New commits on '${devBranch}' change the required release SemVer from 'v${existingStagedPr.version}' to '${devCalculatedPlan.nextTag}' (${devCalculatedPlan.reason}). Close Pull Request #${existingStagedPr.number} ('${existingStagedPr.headRef}') first, then run 'eggy release' to stage '${devCalculatedPlan.nextTag}'.`
+              )
+            }
           }
           if (existingStagedPr && !options.dryRun) {
-          const latestDevSha = pinnedDevSha
+          const latestDevSha = await client.getBranchSha!(owner, repo, devBranch)
           if (devBehindStaged === 0) {
             log(
               `Fast-forwarding '${existingStagedPr.headRef}' (${sourceBranchSha.slice(0, 7)} -> ${latestDevSha.slice(0, 7)}) with ${devAheadOfStaged} new commit(s) from '${devBranch}' (--sync-dev)...`
@@ -3790,7 +3870,7 @@ export async function runReleaseWorkflow(
             title: releaseTitle,
             body: prBody,
             htmlUrl: prHtmlUrl,
-            draft: prIsDraft,
+            draft: true,
             merged: false,
             mergedSha: null
           },
@@ -5414,6 +5494,13 @@ export async function runReleaseWorkflow(
       env: gitNetEnv
     })
 
+    pruneWorktreesAndReleaseCleanLocks({
+      repoRoot,
+      targetBranches: [mainBranch, devBranch, releaseBranch],
+      exec,
+      env: gitLocalEnv
+    })
+
     const hasUnpushedLocalPatches = (localRef: string, remoteRef: string): boolean => {
       try {
         exec('git', ['merge-base', '--is-ancestor', localRef, remoteRef], {
@@ -5570,20 +5657,20 @@ export async function runReleaseWorkflow(
           (localName === repoCfg.hotfixBranch || localName.startsWith(`${repoCfg.hotfixBranch}/`)))
       const isGone = track.includes('[gone]') || (upstream.startsWith('origin/') && track.includes('gone'))
       if (!isEphemeral && !isGone) continue
-      let safeToDelete = false
-      for (const cmpBase of [`refs/remotes/origin/${devBranch}`, `refs/remotes/origin/${mainBranch}`]) {
-        try {
-          exec('git', ['merge-base', '--is-ancestor', localName, cmpBase], {
-            cwd: repoRoot,
-            env: gitLocalEnv
-          })
-          safeToDelete = true
-          break
-        } catch {
-          // Try next standing base
-        }
-      }
+      const safeToDelete = isLocalBranchSafelyMerged({
+        repoRoot,
+        branch: localName,
+        comparisonBases: [`refs/remotes/origin/${devBranch}`, `refs/remotes/origin/${mainBranch}`],
+        exec,
+        env: gitLocalEnv
+      })
       if (safeToDelete) {
+        pruneWorktreesAndReleaseCleanLocks({
+          repoRoot,
+          targetBranches: [localName],
+          exec,
+          env: gitLocalEnv
+        })
         try {
           exec('git', ['branch', '-D', '--', localName], { cwd: repoRoot, env: gitLocalEnv })
           deletedLocalBranches.push(localName)
@@ -5663,6 +5750,7 @@ export interface ProductionWorkflowOptions {
   confirmToken?: string
   yes?: boolean
   dryRun?: boolean
+  ignoreStashes?: boolean
   waitTimeoutMs?: number
   pollIntervalMs?: number
   timeoutMs?: string | number
@@ -5958,6 +6046,7 @@ export async function runProductionWorkflow(
     confirmToken: resolvedConfirmToken,
     autoConfirmWhenYes: Boolean(options.yes),
     dryRun: options.dryRun,
+    ignoreStashes: Boolean(options.ignoreStashes),
     mergeToMain: true,
     calledFromProduction: true,
     waitTimeoutMs: options.waitTimeoutMs,
