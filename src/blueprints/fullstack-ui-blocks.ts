@@ -64,7 +64,7 @@ import { Switch } from "@workspace/ui/components/switch"
 import { Textarea } from "@workspace/ui/components/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@workspace/ui/components/tooltip"
 import { cn } from "@workspace/ui/lib/utils"
-import { ArrowLeftIcon, BellIcon, BotIcon, CheckIcon, CookieIcon, CopyIcon, ExternalLinkIcon, FingerprintIcon, KeyRoundIcon, Loader2Icon, MoonIcon, PanelRightCloseIcon, PencilIcon, PlusIcon, RocketIcon, ShieldCheckIcon, SlidersHorizontalIcon, SmartphoneIcon, SunIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
+import { ArrowLeftIcon, BellIcon, BotIcon, CheckIcon, CookieIcon, CopyIcon, DownloadIcon, ExternalLinkIcon, FingerprintIcon, KeyRoundIcon, Loader2Icon, MoonIcon, PanelRightCloseIcon, PencilIcon, PlusIcon, RocketIcon, ShieldCheckIcon, SlidersHorizontalIcon, SmartphoneIcon, SunIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
 
 export function DoubleSubmitGuard() {
   React.useEffect(() => {
@@ -1398,18 +1398,26 @@ export function PasskeysAndMfaSecurityCard({
   passkeys,
   totpEnabled,
   recoveryCodesRemaining = 0,
+  freshRecoveryCodes = null,
+  totpIssuer = "${brandTitle}",
+  accountEmail,
   showOptionalTurnstileLink = false,
   onAddPasskey,
   onRenamePasskey,
   onRemovePasskey,
+  onDismissRecoveryCodes,
 }: {
   passkeys: PasskeyItemSummary[]
   totpEnabled: boolean
   recoveryCodesRemaining?: number
+  freshRecoveryCodes?: string[] | null
+  totpIssuer?: string
+  accountEmail?: string
   showOptionalTurnstileLink?: boolean
   onAddPasskey: (label?: string) => Promise<void>
   onRenamePasskey: (id: string, nextName: string) => Promise<void>
   onRemovePasskey: (id: string) => Promise<void>
+  onDismissRecoveryCodes?: () => void
 }) {
   const [newLabel, setNewLabel] = React.useState("")
   const [adding, setAdding] = React.useState(false)
@@ -1417,9 +1425,51 @@ export function PasskeysAndMfaSecurityCard({
   const [editingName, setEditingName] = React.useState("")
   const [renamingIds, setRenamingIds] = React.useState<Record<string, boolean>>({})
   const [removingIds, setRemovingIds] = React.useState<Record<string, boolean>>({})
+  const [hasSavedRecoveryCodes, setHasSavedRecoveryCodes] = React.useState(false)
+  const [dismissedCodesKey, setDismissedCodesKey] = React.useState<string | null>(null)
   const addingLockRef = React.useRef(false)
   const renamingLockSetRef = React.useRef<Set<string>>(new Set())
   const removingLockSetRef = React.useRef<Set<string>>(new Set())
+
+  const activeCodesKey =
+    Array.isArray(freshRecoveryCodes) && freshRecoveryCodes.length > 0
+      ? freshRecoveryCodes.join("|")
+      : null
+
+  React.useEffect(() => {
+    setHasSavedRecoveryCodes(false)
+  }, [activeCodesKey])
+
+  const visibleRecoveryCodes =
+    activeCodesKey && activeCodesKey !== dismissedCodesKey && Array.isArray(freshRecoveryCodes)
+      ? freshRecoveryCodes
+      : []
+
+  function handleDownloadRecoveryCodes() {
+    if (visibleRecoveryCodes.length === 0 || typeof window === "undefined") return
+    const lines = [
+      \`\${totpIssuer} — 2FA Backup Recovery Codes\`,
+      "===========================================",
+      ...(accountEmail ? [\`Account: \${accountEmail}\`] : []),
+      \`Generated: \${new Date().toISOString()}\`,
+      "",
+      "Store these single-use backup codes in a password manager.",
+      "Each code can be used once if you lose access to your Authenticator App.",
+      "",
+      ...visibleRecoveryCodes.map((code, idx) => \`\${String(idx + 1).padStart(2, " ")}. \${code}\`),
+      "",
+    ]
+    const blob = new Blob([lines.join("\\n")], { type: "text/plain;charset=utf-8" })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement("a")
+    link.href = url
+    link.download = "2fa-recovery-codes.txt"
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+    setHasSavedRecoveryCodes(true)
+  }
 
   return (
     <Card>
@@ -1501,6 +1551,75 @@ export function PasskeysAndMfaSecurityCard({
             {adding ? "Waiting for device..." : "Add Passkey"}
           </Button>
         </form>
+
+        {visibleRecoveryCodes.length > 0 && (
+          <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/30 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-sm font-medium text-foreground">
+                  Save Your 10 Single-Use 2FA Backup Recovery Codes
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  Store these codes safely. Each code works once and will not be shown again.
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={anyPasskeyBusy}
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(visibleRecoveryCodes.join("\\n"))
+                    setHasSavedRecoveryCodes(true)
+                  }}
+                >
+                  <CopyIcon data-icon="inline-start" />
+                  Copy All
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={anyPasskeyBusy}
+                  onClick={handleDownloadRecoveryCodes}
+                >
+                  <DownloadIcon data-icon="inline-start" />
+                  Download .txt
+                </Button>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 font-mono text-xs sm:grid-cols-5">
+              {visibleRecoveryCodes.map((code) => (
+                <code
+                  key={code}
+                  className="rounded-md border border-border bg-background px-2 py-1 text-center font-semibold tracking-wider text-foreground"
+                >
+                  {code}
+                </code>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
+              <span className="text-xs text-muted-foreground">
+                Copy or download your backup codes first to unlock confirmation.
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled={!hasSavedRecoveryCodes || anyPasskeyBusy}
+                onClick={() => {
+                  setDismissedCodesKey(activeCodesKey)
+                  setHasSavedRecoveryCodes(false)
+                  onDismissRecoveryCodes?.()
+                }}
+              >
+                <CheckIcon data-icon="inline-start" />
+                I&apos;ve Saved My Backup Codes
+              </Button>
+            </div>
+          </div>
+        )}
 
         {passkeys.length > 0 && (
           <div className="flex flex-col gap-2">

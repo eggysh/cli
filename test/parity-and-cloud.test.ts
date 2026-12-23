@@ -948,6 +948,23 @@ test('eggy create defaults Backoffice ON for fullstack (web+backend) and OFF for
     assert.match(coreIdxSrc, /if \(parts\.length === 6\)/)
     assert.match(bootstrapSrc, /const saltBuf = randomBytes\(16\)/)
     assert.match(bootstrapSrc, /scryptSync\(password, saltBuf, 64/)
+    assert.equal(bootstrapSrc.includes('text-transform:uppercase'), false)
+
+    const authClientSrc = readFileSync(
+      join(tempRoot, 'apps/web/components/auth-card.tsx'),
+      'utf8'
+    )
+    assert.match(authClientSrc, /disabled=\{busyAction !== null\}/)
+    assert.equal(authClientSrc.includes("disabled={busyAction === 'passkey'}"), false)
+
+    const profileClientSrc = readFileSync(
+      join(tempRoot, 'apps/web/components/profile-view.tsx'),
+      'utf8'
+    )
+    assert.match(profileClientSrc, /hasSavedRecoveryCodes/)
+    assert.match(profileClientSrc, /disabled=\{!hasSavedRecoveryCodes\}/)
+    assert.match(profileClientSrc, /I&apos;ve Saved My Backup Codes/)
+    assert.equal(profileClientSrc.includes('ch.toUpperCase()'), false)
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })
   }
