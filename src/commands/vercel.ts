@@ -1820,8 +1820,54 @@ export async function runVercelWorkflow(
         chmodSync(ownerEnvPath, 0o600)
 
         const staffStorePath = join(cwd, '.eggy-backoffice-staff.json')
+        let existingStaff: Array<Record<string, unknown>> = []
+        let existingRemovedIds: string[] = []
+        let existingRevokedBefore: Record<string, number> = {}
+        let existingRevokedSids: string[] = []
+        if (existsSync(staffStorePath)) {
+          try {
+            const parsed = JSON.parse(readFileSync(staffStorePath, 'utf8')) as Record<string, unknown> | Array<Record<string, unknown>>
+            let rawStaff: Array<Record<string, unknown>> = []
+            if (Array.isArray(parsed)) {
+              rawStaff = parsed.filter((item) => Boolean(item && typeof item === 'object'))
+            } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.staff)) {
+              rawStaff = (parsed.staff as Array<Record<string, unknown>>).filter((item) => Boolean(item && typeof item === 'object'))
+              if (Array.isArray(parsed.removedStaffIds)) {
+                existingRemovedIds = parsed.removedStaffIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+              }
+              if (parsed.revokedStaffBefore && typeof parsed.revokedStaffBefore === 'object') {
+                existingRevokedBefore = parsed.revokedStaffBefore as Record<string, number>
+              }
+              if (Array.isArray(parsed.revokedSessionIds)) {
+                existingRevokedSids = parsed.revokedSessionIds.filter((sid): sid is string => typeof sid === 'string' && sid.length > 0)
+              }
+            } else if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
+              rawStaff = [parsed]
+            }
+            existingStaff = rawStaff.map((item, idx) =>
+              typeof item.id === 'string' && item.id.trim()
+                ? item
+                : { ...item, id: `bo_staff_${idx + 1}` }
+            )
+          } catch {
+            throw new Error(
+              'Existing staff store is unreadable. Repair or move .eggy-backoffice-staff.json before provisioning.'
+            )
+          }
+        }
+        const emailIdx = existingStaff.findIndex(
+          (item) => String(item.email || '').toLowerCase() === ownerEmail
+        )
+        const ownerIdx =
+          emailIdx >= 0
+            ? emailIdx
+            : existingStaff.findIndex((item) => item.id === 'bo_owner_01')
+        const resolvedOwnerId =
+          ownerIdx >= 0 && typeof existingStaff[ownerIdx]?.id === 'string' && String(existingStaff[ownerIdx]!.id).trim()
+            ? String(existingStaff[ownerIdx]!.id)
+            : 'bo_owner_01'
         const staffRecord = {
-          id: 'bo_owner_01',
+          id: resolvedOwnerId,
           name: 'Project Owner',
           username: 'owner',
           email: ownerEmail,
@@ -1838,7 +1884,16 @@ export async function runVercelWorkflow(
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
         }
-        writeFileSync(staffStorePath, `${JSON.stringify(staffRecord, null, 2)}\n`, { mode: 0o600 })
+        const nextStaff = [...existingStaff]
+        if (ownerIdx >= 0) nextStaff[ownerIdx] = staffRecord
+        else nextStaff.unshift(staffRecord)
+        const nextSnapshot = {
+          staff: nextStaff,
+          removedStaffIds: existingRemovedIds.filter((id) => id !== staffRecord.id),
+          revokedStaffBefore: existingRevokedBefore,
+          revokedSessionIds: existingRevokedSids
+        }
+        writeFileSync(staffStorePath, `${JSON.stringify(nextSnapshot, null, 2)}\n`, { mode: 0o600 })
         chmodSync(staffStorePath, 0o600)
         readiness.backofficeOwnerBootstrapped = true
 
