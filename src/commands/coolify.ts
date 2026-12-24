@@ -32,6 +32,7 @@ import {
   type CoolifyCloudProvider
 } from '../cloud-providers.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
+import { createGitHubClient, inspectRemoteRepositoryProtection } from '../github.js'
 import type { Prompter } from '../prompts.js'
 import { parseGitHubRepoFromRemoteUrl } from './push.js'
 
@@ -4045,6 +4046,34 @@ export async function runCoolifyWorkflow(
       : openCoolifyUrlInBrowser(finalCoolifyUrl, exec)
     if (browserOpened) {
       openedBrowserUrl = finalCoolifyUrl
+    }
+  }
+
+  // Best-effort remote branch protection warning on live Coolify provisioning
+  const ghTokenForProtectionCheck = (env.GH_TOKEN || env.GITHUB_TOKEN || '').trim()
+  if (!options.scaffoldOnly && repository && ghTokenForProtectionCheck) {
+    const [repoOwner, repoName] = repository.split('/')
+    if (repoOwner && repoName) {
+      try {
+        const ghClient = createGitHubClient({
+          token: ghTokenForProtectionCheck,
+          apiUrl: env.GITHUB_API_URL,
+          graphqlUrl: env.GITHUB_GRAPHQL_URL,
+          fetch: fetchFn
+        })
+        const prot = await inspectRemoteRepositoryProtection(ghClient, {
+          owner: repoOwner,
+          repo: repoName,
+          mainBranch,
+          devBranch: 'dev'
+        })
+        if (prot.warning) {
+          warnings.push(prot.warning)
+          log(`⚠️  ${prot.warning}`)
+        }
+      } catch {
+        // Non-fatal: Coolify provisioning always proceeds
+      }
     }
   }
 

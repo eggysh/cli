@@ -1033,6 +1033,144 @@ export async function checkNpmRegistryAvailability(options?: {
   }
 }
 
+export function isGitHubRulesetPlanRestrictionError(status: number, message: unknown): boolean {
+  if (status !== 403) return false
+  const text = String(message ?? '')
+  return /upgrade to github|make this repository public|rulesets?\b.*not (?:available|supported)|not (?:available|supported).*(?:current )?plan|enable this feature/i.test(
+    text
+  )
+}
+
+export function isGitHubDraftPrPlanRestrictionError(status: number, message: unknown): boolean {
+  if (status !== 403 && status !== 422 && status !== 200) return false
+  const text = String(message ?? '')
+  return /draft pull requests?\b.*not (?:supported|available)|not supported.*current plan|upgrade to github|make this repository public/i.test(
+    text
+  )
+}
+
+export function formatUnprotectedRepositoryWarning(params: {
+  repository: string
+  mode: GovernanceAccountMode
+  mainBranch: string
+  devBranch: string
+  isPrivate?: boolean
+  unprotectedBranches?: readonly string[]
+  planRestricted?: boolean
+}): string {
+  const owner = params.repository.split('/')[0] || params.repository
+  const branchList = (
+    params.unprotectedBranches && params.unprotectedBranches.length > 0
+      ? params.unprotectedBranches
+      : [params.mainBranch, params.devBranch]
+  )
+    .map((b) => `'${b}'`)
+    .join(', ')
+
+  if (params.isPrivate !== false || params.planRestricted) {
+    const upgradeTarget =
+      params.mode === 'organization'
+        ? `Upgrade organization '${owner}' to GitHub Team/Enterprise`
+        : `Upgrade '${owner}' to GitHub Pro`
+    return `UNPROTECTED PRIVATE REPOSITORY WARNING: '${params.repository}' is proceeding without GitHub Branch & Tag Rulesets on ${branchList} (GitHub Free blocks Rulesets on private repositories). Eggy software GitFlow guards & local .githooks remain active and auto-delete-branch-on-merge is disabled to protect '${params.devBranch}', but server-side GitHub branch protection is NOT active. ${upgradeTarget} (or make '${params.repository}' public) and run 'eggy init' (or comment '/eggy setup') to lock zero-bypass protection.`
+  }
+
+  return `UNPROTECTED REPOSITORY WARNING: '${params.repository}' is proceeding while required branch(es) (${branchList}) are unprotected on GitHub. GitHub Branch & Tag Rulesets are 100% free ($0) on public repositories — run 'eggy init' (or comment '/eggy setup') to lock zero-bypass branch & tag protection.`
+}
+
+export interface RemoteRepositoryProtectionStatus {
+  isPrivate: boolean | null
+  ownerMode: GovernanceAccountMode
+  unprotectedBranches: string[]
+  planRestricted: boolean
+  warning: string | null
+}
+
+export async function inspectRemoteRepositoryProtection(
+  client: Pick<GitHubClient, 'request'>,
+  params: {
+    owner: string
+    repo: string
+    mainBranch: string
+    devBranch: string
+    branchesToCheck?: readonly string[]
+    fallbackMode?: GovernanceAccountMode
+    checkRulesetsEndpoint?: boolean
+  }
+): Promise<RemoteRepositoryProtectionStatus> {
+  const fullRepo = `${params.owner}/${params.repo}`
+  const repoPath = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}`
+  const branchesToCheck = Array.from(
+    new Set(
+      (params.branchesToCheck && params.branchesToCheck.length > 0
+        ? params.branchesToCheck
+        : [params.mainBranch, params.devBranch]
+      ).filter(Boolean)
+    )
+  )
+  let isPrivate: boolean | null = null
+  let ownerMode: GovernanceAccountMode = params.fallbackMode ?? 'personal'
+  let planRestricted = false
+  const unprotectedBranches: string[] = []
+
+  try {
+    if (params.checkRulesetsEndpoint) {
+      const rsRes = await client.request<unknown>(`${repoPath}/rulesets?per_page=100`)
+      if (isGitHubRulesetPlanRestrictionError(rsRes.status, rsRes.errorMessage)) {
+        planRestricted = true
+      }
+    }
+    for (const br of branchesToCheck) {
+      const brRes = await client.request<{ protected?: unknown }>(
+        `${repoPath}/branches/${encodeRefPath(br)}`
+      )
+      if (brRes.ok && brRes.data && typeof brRes.data === 'object' && brRes.data.protected === false) {
+        unprotectedBranches.push(br)
+      }
+    }
+    if (planRestricted || unprotectedBranches.length > 0) {
+      const repoRes = await client.request<{ private?: unknown; owner?: { type?: unknown } }>(
+        repoPath
+      )
+      if (repoRes.ok && repoRes.data && typeof repoRes.data === 'object') {
+        if (typeof repoRes.data.private === 'boolean') {
+          isPrivate = repoRes.data.private
+        }
+        if (String(repoRes.data.owner?.type || '').toLowerCase() === 'organization') {
+          ownerMode = 'organization'
+        }
+      }
+      const warning = formatUnprotectedRepositoryWarning({
+        repository: fullRepo,
+        mode: ownerMode,
+        mainBranch: params.mainBranch,
+        devBranch: params.devBranch,
+        isPrivate: isPrivate ?? planRestricted,
+        unprotectedBranches:
+          unprotectedBranches.length > 0 ? unprotectedBranches : [params.mainBranch, params.devBranch],
+        planRestricted
+      })
+      return {
+        isPrivate,
+        ownerMode,
+        unprotectedBranches,
+        planRestricted,
+        warning
+      }
+    }
+  } catch {
+    // Non-blocking best-effort inspection
+  }
+
+  return {
+    isPrivate,
+    ownerMode,
+    unprotectedBranches: [],
+    planRestricted: false,
+    warning: null
+  }
+}
+
 export function formatUnsupportedPrivateRepoRulesetsMessage(params: {
   repository: string
   mode: GovernanceAccountMode
@@ -2014,23 +2152,23 @@ export function createGitHubClient(options: {
         }
       }
 
-      if (
-        res.status === 403 &&
-        /upgrade to github pro|make this repository public/i.test(res.errorMessage)
-      ) {
+      if (isGitHubRulesetPlanRestrictionError(res.status, res.errorMessage)) {
         // Safety rollback: disable delete_branch_on_merge so merging `dev -> main` never deletes an unprotected `dev` branch!
         await request(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
           method: 'PATCH',
           body: { delete_branch_on_merge: false }
         })
-        throw new CliError(
-          formatUnsupportedPrivateRepoRulesetsMessage({
+        warnings.push(
+          formatUnprotectedRepositoryWarning({
             repository: `${owner}/${repo}`,
             mode: rulesetOpts.mode,
             mainBranch: rulesetOpts.mainBranch,
-            devBranch: rulesetOpts.devBranch
+            devBranch: rulesetOpts.devBranch,
+            isPrivate: true,
+            planRestricted: true
           })
         )
+        return { applied: false, warnings, rulesetIdsByName }
       }
 
       if (!res.ok) {
