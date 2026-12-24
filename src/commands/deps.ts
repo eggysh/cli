@@ -1563,175 +1563,220 @@ export async function runDepsWorkflow(
     })
 
     const processedPool: DepsActionItemResult[] = []
-    for (let i = 0; i < selectedPoolPrs.length; i += 1) {
-      const target = selectedPoolPrs[i]!
-      const rebaseCmd = resolveRebaseCommandForBot(target.authorLogin)
-      const freshRes = await poolClient.request<RawDepsPull>(`${repoPath}/pulls/${target.number}`)
-      if (!freshRes.ok || !freshRes.data) {
-        throw new CliError(`Failed to reload Pull Request #${target.number} (${freshRes.errorMessage}).`)
-      }
-      let currentPr = freshRes.data
-      if (String(currentPr.state || '').toLowerCase() !== 'open' || currentPr.merged === true) {
-        processedPool.push({
-          number: target.number,
-          title: target.title,
-          action: 'skipped',
-          headSha: target.headSha,
-          htmlUrl: target.htmlUrl
-        })
-        continue
-      }
+    const attemptedPoolPrs = new Set<number>()
+    let pendingPoolPrs = [...selectedPoolPrs].sort((a, b) => a.number - b.number)
+    let passCount = 0
 
-      let headSha = typeof currentPr.head?.sha === 'string' ? currentPr.head.sha : target.headSha
-      const needsRebase =
-        syncOutcome.status !== 'up-to-date' ||
-        currentPr.mergeable === false ||
-        currentPr.mergeable_state === 'behind' ||
-        currentPr.mergeable_state === 'dirty' ||
-        i > 0
+    while (pendingPoolPrs.length > 0 && passCount < 3) {
+      passCount += 1
+      for (let i = 0; i < pendingPoolPrs.length; i += 1) {
+        const target = pendingPoolPrs[i]!
+        attemptedPoolPrs.add(target.number)
+        const rebaseCmd = resolveRebaseCommandForBot(target.authorLogin)
 
-      if (needsRebase) {
-        // Convert non-Draft bot PR to Draft before rebasing so gitops validate passes cleanly on synchronize
-        const nodeId = typeof currentPr.node_id === 'string' ? currentPr.node_id : target.nodeId
-        if (!currentPr.draft && nodeId && client.graphql) {
-          const toDraft = await client
-            .graphql(
-              `mutation($pullRequestId: ID!) {
-                convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
-                  pullRequest { id isDraft }
-                }
-              }`,
-              { pullRequestId: nodeId }
-            )
-            .catch(() => ({ ok: false }))
-          if (toDraft.ok) {
-            currentPr = { ...currentPr, draft: true }
+        // Park sibling open non-Draft bot PRs targeting `targetPool` as Draft so
+        // `chore/dependabot`'s 1-active-PR FIFO queue lock never blocks `validate`.
+        if (client.graphql) {
+          for (const sibling of pendingPoolPrs) {
+            if (sibling.number === target.number || sibling.draft || !sibling.nodeId) continue
+            const parkedSibling = await client
+              .graphql(
+                `mutation($pullRequestId: ID!) {
+                  convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
+                    pullRequest { id isDraft }
+                  }
+                }`,
+                { pullRequestId: sibling.nodeId }
+              )
+              .catch(() => ({ ok: false }))
+            if (parkedSibling.ok) {
+              sibling.draft = true
+            }
           }
         }
-        log(`Requesting ${rebaseCmd} on PR #${target.number} (${targetPool})...`)
-        await client.request(`${repoPath}/issues/${target.number}/comments`, {
-          method: 'POST',
-          body: { body: rebaseCmd }
-        })
-        const rebaseDeadline = Date.now() + Math.min(Math.max(timeoutMs, 120_000), 180_000)
-        while (Date.now() < rebaseDeadline) {
-          await sleepMs(2500)
-          const pollPr = await poolClient.request<RawDepsPull>(`${repoPath}/pulls/${target.number}`)
-          if (!pollPr.ok || !pollPr.data) continue
-          if (String(pollPr.data.state || '').toLowerCase() !== 'open' || pollPr.data.merged === true) {
-            currentPr = pollPr.data
-            break
-          }
-          const nextSha = typeof pollPr.data.head?.sha === 'string' ? pollPr.data.head.sha : ''
-          if (nextSha && nextSha !== headSha) {
-            currentPr = pollPr.data
-            headSha = nextSha
-            break
-          }
+
+        const freshRes = await poolClient.request<RawDepsPull>(`${repoPath}/pulls/${target.number}`)
+        if (!freshRes.ok || !freshRes.data) {
+          throw new CliError(`Failed to reload Pull Request #${target.number} (${freshRes.errorMessage}).`)
         }
+        let currentPr = freshRes.data
         if (String(currentPr.state || '').toLowerCase() !== 'open' || currentPr.merged === true) {
-          log(`PR #${target.number} was closed automatically after rebase (already up-to-date/superseded).`)
           processedPool.push({
             number: target.number,
             title: target.title,
             action: 'skipped',
+            headSha: target.headSha,
+            htmlUrl: target.htmlUrl
+          })
+          continue
+        }
+
+        let headSha = typeof currentPr.head?.sha === 'string' ? currentPr.head.sha : target.headSha
+        const needsRebase =
+          syncOutcome.status !== 'up-to-date' ||
+          currentPr.mergeable === false ||
+          currentPr.mergeable_state === 'behind' ||
+          currentPr.mergeable_state === 'dirty' ||
+          processedPool.some((p) => p.action === 'merged') ||
+          i > 0
+
+        if (needsRebase) {
+          // Convert non-Draft bot PR to Draft before rebasing so gitops validate passes cleanly on synchronize
+          const nodeId = typeof currentPr.node_id === 'string' ? currentPr.node_id : target.nodeId
+          if (!currentPr.draft && nodeId && client.graphql) {
+            const toDraft = await client
+              .graphql(
+                `mutation($pullRequestId: ID!) {
+                  convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
+                    pullRequest { id isDraft }
+                  }
+                }`,
+                { pullRequestId: nodeId }
+              )
+              .catch(() => ({ ok: false }))
+            if (toDraft.ok) {
+              currentPr = { ...currentPr, draft: true }
+            }
+          }
+          log(`Requesting ${rebaseCmd} on PR #${target.number} (${targetPool})...`)
+          await client.request(`${repoPath}/issues/${target.number}/comments`, {
+            method: 'POST',
+            body: { body: rebaseCmd }
+          })
+          const rebaseDeadline = Date.now() + Math.min(Math.max(timeoutMs, 120_000), 180_000)
+          while (Date.now() < rebaseDeadline) {
+            await sleepMs(2500)
+            const pollPr = await poolClient.request<RawDepsPull>(`${repoPath}/pulls/${target.number}`)
+            if (!pollPr.ok || !pollPr.data) continue
+            if (String(pollPr.data.state || '').toLowerCase() !== 'open' || pollPr.data.merged === true) {
+              currentPr = pollPr.data
+              break
+            }
+            const nextSha = typeof pollPr.data.head?.sha === 'string' ? pollPr.data.head.sha : ''
+            if (nextSha && nextSha !== headSha) {
+              currentPr = pollPr.data
+              headSha = nextSha
+              break
+            }
+          }
+          if (String(currentPr.state || '').toLowerCase() !== 'open' || currentPr.merged === true) {
+            log(`PR #${target.number} was closed automatically after rebase (already up-to-date/superseded).`)
+            processedPool.push({
+              number: target.number,
+              title: target.title,
+              action: 'skipped',
+              headSha,
+              htmlUrl: target.htmlUrl
+            })
+            continue
+          }
+        }
+
+        if (currentPr.draft) {
+          const nodeId = typeof currentPr.node_id === 'string' ? currentPr.node_id : target.nodeId
+          log(`Marking PR #${target.number} Ready for Review on '${targetPool}'...`)
+          if (nodeId && client.graphql) {
+            await client.graphql(
+              `mutation($input: MarkPullRequestReadyForReviewInput!) {
+                markPullRequestReadyForReview(input: $input) {
+                  pullRequest { isDraft }
+                }
+              }`,
+              { input: { pullRequestId: nodeId } }
+            )
+          } else {
+            await poolClient.request(`${repoPath}/pulls/${target.number}`, {
+              method: 'PATCH',
+              body: { draft: false }
+            })
+          }
+        }
+
+        if (options.noWait) {
+          processedPool.push({
+            number: target.number,
+            title: target.title,
+            action: 'marked-ready',
             headSha,
             htmlUrl: target.htmlUrl
           })
           continue
         }
-      }
 
-      if (currentPr.draft) {
-        const nodeId = typeof currentPr.node_id === 'string' ? currentPr.node_id : target.nodeId
-        log(`Marking PR #${target.number} Ready for Review on '${targetPool}'...`)
-        if (nodeId && client.graphql) {
-          await client.graphql(
-            `mutation($input: MarkPullRequestReadyForReviewInput!) {
-              markPullRequestReadyForReview(input: $input) {
-                pullRequest { isDraft }
-              }
-            }`,
-            { input: { pullRequestId: nodeId } }
+        await assertChecksAndReviewsReadyForMerge({
+          client: poolClient,
+          repoPath,
+          owner,
+          repo,
+          prNumber: target.number,
+          headSha,
+          requiredChecks: cfg.expectedRequiredChecks,
+          expectReviewer: false,
+          timeoutMs: Math.max(timeoutMs, 900_000),
+          log
+        })
+
+        log(`Squash-merging PR #${target.number} (${headSha.slice(0, 7)}) into '${targetPool}'...`)
+        const mergeRes = await poolClient.request<{ sha?: unknown }>(
+          `${repoPath}/pulls/${target.number}/merge`,
+          {
+            method: 'PUT',
+            body: {
+              merge_method: 'squash',
+              sha: headSha,
+              commit_title: `${target.title} (#${target.number})`
+            }
+          }
+        )
+        let mergedSha: string | null =
+          mergeRes.ok && typeof mergeRes.data?.sha === 'string' ? mergeRes.data.sha : null
+        if (!mergeRes.ok) {
+          const reloaded = await poolClient.request<RawDepsPull & { merge_commit_sha?: unknown }>(
+            `${repoPath}/pulls/${target.number}`
           )
-        } else {
-          await poolClient.request(`${repoPath}/pulls/${target.number}`, {
-            method: 'PATCH',
-            body: { draft: false }
-          })
+          if (reloaded.ok && reloaded.data?.merged === true) {
+            mergedSha =
+              typeof reloaded.data.merge_commit_sha === 'string'
+                ? reloaded.data.merge_commit_sha
+                : null
+          } else {
+            throw new CliError(
+              `Failed to squash-merge PR #${target.number} into '${targetPool}' (${mergeRes.errorMessage}).`
+            )
+          }
         }
-      }
-
-      if (options.noWait) {
+        if (target.headRef) {
+          await poolClient
+            .request(`${repoPath}/git/refs/heads/${encodeRefPath(target.headRef)}`, {
+              method: 'DELETE'
+            })
+            .catch(() => undefined)
+        }
         processedPool.push({
           number: target.number,
           title: target.title,
-          action: 'marked-ready',
+          action: 'merged',
+          fromBase: target.baseRef,
+          toBase: targetPool,
+          mergedSha,
           headSha,
           htmlUrl: target.htmlUrl
         })
-        continue
       }
 
-      await assertChecksAndReviewsReadyForMerge({
+      if (!options.all || requestedNumbers.length > 0) break
+      const refreshedAll = await listTrustedBotPrs({
         client: poolClient,
         repoPath,
-        owner,
-        repo,
-        prNumber: target.number,
-        headSha,
-        requiredChecks: cfg.expectedRequiredChecks,
-        expectReviewer: false,
-        timeoutMs: Math.max(timeoutMs, 900_000),
-        log
+        repository,
+        mainBranch: cfg.mainBranch,
+        devBranch: cfg.devBranch,
+        poolBranch: targetPool,
+        devAllowedBots: cfg.devAllowedBots
       })
-
-      log(`Squash-merging PR #${target.number} (${headSha.slice(0, 7)}) into '${targetPool}'...`)
-      const mergeRes = await poolClient.request<{ sha?: unknown }>(
-        `${repoPath}/pulls/${target.number}/merge`,
-        {
-          method: 'PUT',
-          body: {
-            merge_method: 'squash',
-            sha: headSha,
-            commit_title: `${target.title} (#${target.number})`
-          }
-        }
-      )
-      let mergedSha: string | null =
-        mergeRes.ok && typeof mergeRes.data?.sha === 'string' ? mergeRes.data.sha : null
-      if (!mergeRes.ok) {
-        const reloaded = await poolClient.request<RawDepsPull & { merge_commit_sha?: unknown }>(
-          `${repoPath}/pulls/${target.number}`
-        )
-        if (reloaded.ok && reloaded.data?.merged === true) {
-          mergedSha =
-            typeof reloaded.data.merge_commit_sha === 'string'
-              ? reloaded.data.merge_commit_sha
-              : null
-        } else {
-          throw new CliError(
-            `Failed to squash-merge PR #${target.number} into '${targetPool}' (${mergeRes.errorMessage}).`
-          )
-        }
-      }
-      if (target.headRef) {
-        await poolClient
-          .request(`${repoPath}/git/refs/heads/${encodeRefPath(target.headRef)}`, {
-            method: 'DELETE'
-          })
-          .catch(() => undefined)
-      }
-      processedPool.push({
-        number: target.number,
-        title: target.title,
-        action: 'merged',
-        fromBase: target.baseRef,
-        toBase: targetPool,
-        mergedSha,
-        headSha,
-        htmlUrl: target.htmlUrl
-      })
+      pendingPoolPrs = refreshedAll
+        .filter((p) => p.baseRef === targetPool && !attemptedPoolPrs.has(p.number))
+        .sort((a, b) => a.number - b.number)
     }
 
     const updatedPoolStatus = await inspectPoolBranchStatus({
