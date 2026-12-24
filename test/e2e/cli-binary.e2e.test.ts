@@ -97,7 +97,7 @@ test('E2E: Compiled dist/cli.js binary executes --version, --help, man, and crea
   const helpJson = runCompiledCli(distCliPath, ['help', '--json'])
   assert.equal(helpJson.status, 0)
   const parsedCatalog = JSON.parse(helpJson.stdout) as { commands: unknown[] }
-  assert.equal(parsedCatalog.commands.length, 37)
+  assert.equal(parsedCatalog.commands.length, 38)
 
   // 3. man --plain & man --json
   const manPlain = runCompiledCli(distCliPath, ['man', '--plain'])

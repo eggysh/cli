@@ -202,6 +202,9 @@ import {
   runCoolifyWorkflow
 } from './commands/coolify.js'
 import {
+  runSlackWorkflow
+} from './commands/slack.js'
+import {
   runVercelWorkflow
 } from './commands/vercel.js'
 import {
@@ -301,6 +304,7 @@ import {
   resolveCanonicalHelpTopic,
   ROLLBACK_HELP,
   ROOT_HELP,
+  SLACK_HELP,
   STATUS_HELP,
   stripControlChars,
   suggestClosestCliCommand,
@@ -4451,6 +4455,160 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
               `    1. Ship your next release via 'eggy release' -> 'eggy production' to trigger zero-downtime deployment on '${stripControlChars(result.mainBranch)}'.`
             )
           }
+        }
+        return 0
+      } finally {
+        ;(ownedPrompter as Prompter | null)?.close()
+      }
+    }
+
+    if (argv[0] === 'slack' || argv[0] === 'chatops' || argv[0] === 'slack-ops') {
+      const rest = argv.slice(1)
+      if (rest.includes('-h') || rest.includes('--help')) {
+        stdout(SLACK_HELP.trimEnd())
+        return 0
+      }
+      for (const arg of rest) {
+        for (const forbiddenSecretFlag of [
+          '--token',
+          '--bot-token',
+          '--slack-token',
+          '--slack-bot-token',
+          '--webhook-secret',
+          '--vercel-token',
+          '--telegram-token'
+        ]) {
+          if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
+            throw new CliError(
+              `Flag '${forbiddenSecretFlag}' is strictly forbidden on the command line (exposes credentials in process tables and shell history). Pass secrets via environment variables (e.g. SLACK_BOT_TOKEN, VERCEL_TOKEN), 0600 .env, or interactive prompt.`
+            )
+          }
+        }
+      }
+
+      let parsed: ReturnType<typeof parseArgs>
+      try {
+        parsed = parseArgs({
+          args: rest,
+          allowPositionals: false,
+          strict: true,
+          options: {
+            prefix: { type: 'string' },
+            preset: { type: 'string' },
+            'app-name': { type: 'string' },
+            'app-domain': { type: 'string' },
+            domain: { type: 'string' },
+            'owner-email': { type: 'string' },
+            'owner-user-id': { type: 'string' },
+            repo: { type: 'string' },
+            'main-branch': { type: 'string' },
+            'all-stages': { type: 'boolean' },
+            private: { type: 'boolean' },
+            'setup-local': { type: 'boolean' },
+            'with-tern': { type: 'boolean' },
+            'test-ping': { type: 'boolean' },
+            'scaffold-only': { type: 'boolean' },
+            'no-scaffold': { type: 'boolean' },
+            'no-sync-secrets': { type: 'boolean' },
+            'no-sync-vercel': { type: 'boolean' },
+            'no-browser': { type: 'boolean' },
+            'dry-run': { type: 'boolean' },
+            yes: { type: 'boolean', short: 'y' },
+            json: { type: 'boolean' },
+            help: { type: 'boolean', short: 'h' }
+          }
+        })
+      } catch (err) {
+        throw new CliError(err instanceof Error ? err.message : String(err))
+      }
+
+      const { values } = parsed
+      if (values['scaffold-only'] && values['no-scaffold']) {
+        throw new CliError('Cannot specify both --scaffold-only and --no-scaffold.')
+      }
+
+      const isInteractive = io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
+      const ownedPrompter =
+        !io?.prompter && !values.yes && !values.json && isInteractive
+          ? createReadlinePrompter()
+          : null
+      const prompter = io?.prompter ?? ownedPrompter ?? createStaticPrompter()
+
+      try {
+        const result = await runSlackWorkflow({
+          cwd: io?.cwd,
+          homeDirectory: io?.homeDirectory,
+          env,
+          exec: io?.exec,
+          fetchImpl: io?.fetchImpl,
+          openBrowserImpl: io?.openBrowserImpl,
+          prompter,
+          isInteractiveTty: isInteractive,
+          yes: Boolean(values.yes),
+          dryRun: Boolean(values['dry-run']),
+          scaffoldOnly: Boolean(values['scaffold-only']),
+          noScaffold: Boolean(values['no-scaffold']),
+          noBrowser: Boolean(values['no-browser']),
+          noSyncSecrets: Boolean(values['no-sync-secrets']),
+          noSyncVercel: Boolean(values['no-sync-vercel']),
+          allStages: Boolean(values['all-stages']),
+          allPrivate: Boolean(values.private),
+          setupLocal: Boolean(values['setup-local']),
+          withTern: Boolean(values['with-tern']),
+          testPing: Boolean(values['test-ping']),
+          prefix: values.prefix as string | undefined,
+          preset: values.preset as string | undefined,
+          appName: values['app-name'] as string | undefined,
+          appDomain:
+            (values['app-domain'] as string | undefined) ??
+            (values.domain as string | undefined),
+          ownerEmail: values['owner-email'] as string | undefined,
+          ownerUserId: values['owner-user-id'] as string | undefined,
+          repo: values.repo as string | undefined,
+          mainBranch: values['main-branch'] as string | undefined,
+          log: values.json ? () => {} : (msg) => stderr(`→ ${msg}`)
+        })
+
+        if (values.json) {
+          stdout(JSON.stringify(result, null, 2))
+          return 0
+        }
+
+        for (const w of result.warnings) {
+          stderr(`Warning: ${stripControlChars(w)}`)
+        }
+
+        stdout('')
+        stdout(
+          result.mode === 'dry-run'
+            ? `🔎 Slack Operations Hub Plan (dry-run — no Slack API or file changes executed)`
+            : result.mode === 'scaffold-only'
+              ? `🚀 Slack Operations Hub scaffolding ready (${result.writtenFiles.length} file(s) written)!`
+              : `🚀 Slack Operations Hub '${stripControlChars(result.appName)}' provisioned in '${stripControlChars(result.workspaceName || 'Slack')}' (${result.channelCount} channel(s) ready)!`
+        )
+        stdout('')
+        stdout(`  Prefix / Preset : #${stripControlChars(result.prefix)}-* (${result.preset}, ${result.channelCount} channel(s))`)
+        stdout(`  Project License : ${stripControlChars(result.license)}`)
+        if (result.repository) {
+          stdout(`  Repository      : ${stripControlChars(result.repository)} (main: ${stripControlChars(result.mainBranch)})`)
+        }
+        if (result.writtenFiles.length > 0) {
+          stdout(`  Files Written   : ${stripControlChars(result.writtenFiles.join(', '))}`)
+        }
+        if (result.updatedEnvFiles.length > 0) {
+          stdout(`  Updated Env(s)  : ${stripControlChars(result.updatedEnvFiles.join(', '))} (mode 0600)`)
+        }
+        if (result.syncedGithubSecrets.length > 0) {
+          stdout(`  GitHub Secrets  : ${stripControlChars(result.syncedGithubSecrets.join(', '))}`)
+        }
+        if (result.syncedVercelProjects.length > 0) {
+          stdout(`  Vercel Synced   : ${stripControlChars(result.syncedVercelProjects.join(', '))}${result.vercelWebhookRegistered ? ' (+ account webhook registered)' : ''}`)
+        }
+        if (result.localBridgesInstalled.length > 0) {
+          stdout(`  Local Bridges   : ${stripControlChars(result.localBridgesInstalled.join(', '))}`)
+        }
+        if (result.testPingSentCount > 0) {
+          stdout(`  Test Pings      : ${result.testPingSentCount} channel(s) verified`)
         }
         return 0
       } finally {

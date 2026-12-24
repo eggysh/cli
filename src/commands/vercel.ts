@@ -1552,6 +1552,54 @@ export async function runVercelWorkflow(
     if (env.SLACK_DEFAULT_CHANNEL?.trim()) {
       runtimeEnv.set('SLACK_DEFAULT_CHANNEL', env.SLACK_DEFAULT_CHANNEL.trim())
     }
+    if (env.SLACK_OWNER_USER_ID?.trim()) {
+      runtimeEnv.set('SLACK_OWNER_USER_ID', env.SLACK_OWNER_USER_ID.trim())
+    }
+    if (env.SLACK_DEFAULT_CHANNEL_ID?.trim()) {
+      runtimeEnv.set('SLACK_DEFAULT_CHANNEL_ID', env.SLACK_DEFAULT_CHANNEL_ID.trim())
+    }
+    const rawChannelMap = (env.SLACK_CHANNEL_MAP_JSON || '').trim()
+    if (rawChannelMap) {
+      let normalizedMap = rawChannelMap
+      if (normalizedMap.startsWith("'") && normalizedMap.endsWith("'") && normalizedMap.length >= 2) {
+        normalizedMap = normalizedMap.slice(1, -1).trim()
+      }
+      try {
+        let parsed: unknown = JSON.parse(normalizedMap)
+        if (typeof parsed === 'string') parsed = JSON.parse(parsed)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          runtimeEnv.set('SLACK_CHANNEL_MAP_JSON', JSON.stringify(parsed))
+        }
+      } catch {
+        if (normalizedMap.includes('\\"')) {
+          let unwrapped = normalizedMap
+          if (unwrapped.startsWith('"') && unwrapped.endsWith('"') && unwrapped.length >= 2) {
+            unwrapped = unwrapped.slice(1, -1)
+          }
+          try {
+            const recovered: unknown = JSON.parse(
+              unwrapped.replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+            )
+            if (recovered && typeof recovered === 'object' && !Array.isArray(recovered)) {
+              runtimeEnv.set('SLACK_CHANNEL_MAP_JSON', JSON.stringify(recovered))
+            }
+          } catch {
+            // Skip malformed SLACK_CHANNEL_MAP_JSON
+          }
+        }
+      }
+    }
+    for (const secretKey of [
+      'VERCEL_WEBHOOK_SECRET',
+      'SENTRY_WEBHOOK_SECRET',
+      'BETTERSTACK_WEBHOOK_SECRET',
+      'EGGY_SLACK_BRIDGE_SECRET',
+    ] as const) {
+      const secretVal = (env[secretKey] || '').trim()
+      if (secretVal) {
+        runtimeEnv.set(secretKey, secretVal)
+      }
+    }
     readiness.messagingProvidersConfigured.push('slack')
   }
 

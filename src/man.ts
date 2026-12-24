@@ -73,6 +73,7 @@ SYNOPSIS
     eggy rollback [vX.Y.Z] [options]
     eggy vercel [options]
     eggy coolify [options]
+    eggy slack [options]
     eggy login | whoami | logout [options]
     eggy daemon <start|stop|status|list|register|unregister|run> [dir]
     eggy version [--short|--verbose|--doctor|--json]
@@ -113,6 +114,7 @@ COMMANDS
     hotfix <slug> [options]    Cut/sync hotfix/v<version> from main and check out fix/<slug> for signed squash delivery
     rollback [tag] [options]   Prepare a signed monotonic patch revert ('fix/rollback-to-<tag>') without force-pushing or deleting tags
     vercel [options]           Link Vercel Serverless project, sync Supabase/Neon + NestJS suite + 3rd-party APIs, & auto-open URL
+    slack [options]            Auto-setup, provision, & scaffold Zero-PII Slack Operations Hub (24/8 channels, manifest, CI/webhook bridges, & secrets)
     coolify [options]          Provision & harden a self-hosted Coolify v4 VPS over Ed25519 SSH (Tailscale, Resend, R2)
     spaces | org | team | repo Manage Multi-Org, Multi-Team, & Multi-Repository workspaces and active repository context
     graph [options]            Render multi-lane Git Branch Graph (--gui warns available on Eggy desktop app)

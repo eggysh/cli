@@ -785,4 +785,22 @@ export {
   type NpmTrustWorkflowOptions,
   type NpmTrustWorkflowResult
 } from './commands/npm.js'
+export {
+  buildSlackChannelCatalog,
+  normalizeSlackPrefix,
+  normalizeSlackPreset,
+  renderSlackAppManifest,
+  renderUserSlackOpsRuntimeModule,
+  renderUserSlackOpsSetupGuide,
+  renderUserSlackOpsWorkflowYaml,
+  runSlackWorkflow,
+  SLACK_CHANNEL_KEYS,
+  SLACK_PRESETS,
+  type SlackChannelCatalog,
+  type SlackChannelKey,
+  type SlackChannelSpec,
+  type SlackPreset,
+  type SlackWorkflowOptions,
+  type SlackWorkflowResult
+} from './commands/slack.js'
 export { readPackageVersion, runCli, type CliIo } from './cli.js'

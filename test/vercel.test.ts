@@ -524,3 +524,83 @@ test('TODO 14 hardening: validateSafeUpstashRestUrl blocks SSRF/HTTP/IPs, blocks
     rmSync(workDir, { recursive: true, force: true })
   }
 })
+
+test('runVercelWorkflow syncs full Slack Operations Hub channel map & webhook bridge secrets cleanly', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-slack-sync-'))
+  try {
+    writeFileSync(
+      join(workDir, 'package.json'),
+      JSON.stringify({ name: 'slack-sync-test', private: true, dependencies: { next: '16.0.0' } }),
+      'utf8'
+    )
+    const syncedEnvs: Array<{ key: string; value: string }> = []
+    const fakeToken = ['xoxb', 'unit', 'slack'].join('-')
+    const mockExec: ExecRunner = (cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote') {
+        return 'https://github.com/eggysh/slack-sync-test.git\n'
+      }
+      return ''
+    }
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const method = String(init?.method || 'GET').toUpperCase()
+      if (url.includes('slack.com/api/auth.test')) {
+        return new Response(JSON.stringify({ ok: true, team: 'Eggy' }), { status: 200 })
+      }
+      if (url.includes('/v2/user')) {
+        return new Response(JSON.stringify({ user: { id: 'u1', username: 'eggy' } }), {
+          status: 200,
+        })
+      }
+      if (url.includes('/v9/projects/') && !url.includes('/env') && !url.includes('/domains')) {
+        return new Response(JSON.stringify({ id: 'prj_slack_1', name: 'slack-sync-test' }), {
+          status: 200,
+        })
+      }
+      if (url.includes('/env') && method === 'POST') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as
+          | { key: string; value: string }
+          | Array<{ key: string; value: string }>
+        const list = Array.isArray(parsed) ? parsed : [parsed]
+        for (const item of list) {
+          if (item?.key) syncedEnvs.push({ key: item.key, value: String(item.value ?? '') })
+        }
+        return new Response(JSON.stringify({ created: list }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    }
+    const res = await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'eggysh/slack-sync-test',
+      yes: true,
+      exec: mockExec,
+      fetchFn: mockFetch,
+      env: {
+        VERCEL_TOKEN: 'vercel_test_token',
+        SLACK_BOT_TOKEN: fakeToken,
+        SLACK_OWNER_USER_ID: 'U01FOUNDER',
+        SLACK_DEFAULT_CHANNEL_ID: 'C01WATCH',
+        SLACK_CHANNEL_MAP_JSON: `{\\"vercel\\":\\"C01VERCEL\\",\\"executive\\":\\"C01EXEC\\"}`,
+        VERCEL_WEBHOOK_SECRET: 'vh_secret_1',
+        SENTRY_WEBHOOK_SECRET: 'sh_secret_2',
+        BETTERSTACK_WEBHOOK_SECRET: 'bh_secret_3',
+        EGGY_SLACK_BRIDGE_SECRET: 'eb_secret_4',
+      },
+    })
+
+    assert.equal(res.thirdPartyReadiness.messagingProvidersConfigured.includes('slack'), true)
+    const byKey = new Map(syncedEnvs.map((e) => [e.key, e.value]))
+    assert.equal(byKey.get('SLACK_OWNER_USER_ID'), 'U01FOUNDER')
+    assert.equal(byKey.get('SLACK_DEFAULT_CHANNEL_ID'), 'C01WATCH')
+    assert.equal(
+      byKey.get('SLACK_CHANNEL_MAP_JSON'),
+      JSON.stringify({ vercel: 'C01VERCEL', executive: 'C01EXEC' })
+    )
+    assert.equal(byKey.get('VERCEL_WEBHOOK_SECRET'), 'vh_secret_1')
+    assert.equal(byKey.get('SENTRY_WEBHOOK_SECRET'), 'sh_secret_2')
+    assert.equal(byKey.get('BETTERSTACK_WEBHOOK_SECRET'), 'bh_secret_3')
+    assert.equal(byKey.get('EGGY_SLACK_BRIDGE_SECRET'), 'eb_secret_4')
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})

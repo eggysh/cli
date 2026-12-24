@@ -38,6 +38,7 @@ import * as cmdNpm from '../../src/commands/npm.js'
 import * as cmdOps from '../../src/commands/ops.js'
 import * as cmdPush from '../../src/commands/push.js'
 import * as cmdRelease from '../../src/commands/release.js'
+import * as cmdSlack from '../../src/commands/slack.js'
 import * as cmdStash from '../../src/commands/stash.js'
 import * as cmdTask from '../../src/commands/task.js'
 import * as cmdVercel from '../../src/commands/vercel.js'
@@ -93,6 +94,7 @@ const DIRECTLY_TESTED_MODULES: Record<string, unknown> = {
   'commands/ops.ts': cmdOps,
   'commands/push.ts': cmdPush,
   'commands/release.ts': cmdRelease,
+  'commands/slack.ts': cmdSlack,
   'commands/stash.ts': cmdStash,
   'commands/task.ts': cmdTask,
   'commands/vercel.ts': cmdVercel,
@@ -267,7 +269,7 @@ test('Unit Tests: commands/hotfix.ts & commands/login.ts strict target normaliza
 
 test('Unit Tests: cli-help-catalog.ts, man.ts, prompts.ts, sync-linear.ts, git.ts, github.ts, & index.ts', async () => {
   // cli-help-catalog.ts
-  assert.equal(cliHelpCatalog.CLI_COMMAND_CATALOG.length, 37)
+  assert.equal(cliHelpCatalog.CLI_COMMAND_CATALOG.length, 38)
   assert.match(cliHelpCatalog.readPackageVersion(), /^\d+\.\d+\.\d+/)
   assert.equal(cliHelpCatalog.suggestClosestCliCommand('comit'), 'commit')
   assert.equal(cliHelpCatalog.resolveCanonicalHelpTopic('hf'), 'hotfix')

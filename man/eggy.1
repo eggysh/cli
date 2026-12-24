@@ -110,6 +110,9 @@ Link or create a non-self-hosted Vercel project, verify & wire Serverless Postgr
 .B coolify \fR[\fIoptions\fR]
 Provision and harden a self-hosted Linux server running Coolify v4 over Ed25519 SSH key authentication (blocking secret CLI flags, validating HTTPS/private \fB\-\-coolify\-url\fR, applying Fail2ban, 2 GB swap, Docker log rotation, Tailscale Zero-Trust Mesh VPN locking port \fB:8000\fR, optional Cloudflare Tunnel zero-inbound-port ingress, Resend SMTP + HTTP email, Cloudflare R2 daily encrypted S3 backups, Sentry+OTel, Better Stack \fB/api/health\fR, Turnstile, PostHog, and Polar.sh), and scaffold \fBDockerfile\fR, \fBcoolify.compose.yaml\fR, \fBeggy/COOLIFY_SELF_HOSTING.md\fR, and \fB.github/workflows/coolify-deploy.yml\fR to auto-deploy exclusively when a Release merges into \fBmain\fR.
 .TP
+.B slack \fR[\fIoptions\fR]
+Auto-setup, provision, and scaffold a Zero-PII, Zero-OTP Slack Operations Hub (\fB\-\-prefix\fR, \fB\-\-preset full|compact\fR, \fB\-\-all\-stages\fR, \fB\-\-setup\-local\fR, \fB\-\-test\-ping\fR, \fB\-\-scaffold\-only\fR, \fB\-\-dry\-run\fR), emitting \fBslack/<prefix>\-ops\-app\-manifest.json\fR, \fBeggy/scaffolding/slack\-ops\-runtime.ts\fR, \fB.github/workflows/slack\-ops\-notify.yml\fR, and \fBeggy/SLACK_OPS_SETUP.md\fR while syncing \fB0600\fR \fB.env\fR, GitHub Actions secrets via \fBstdin\fR, and encrypted Vercel env vars.
+.TP
 .B spaces\fR | \fBorg\fR | \fBteam\fR | \fBrepo\fR | \fBgraph\fR | \fBintegrations\fR | \fBconfig\fR | \fBmonitoring\fR | \fBaudit\fR | \fBnotifications\fR | \fBchat\fR | \fBprofile\fR | \fBbilling\fR | \fBdevice\fR
 Synchronize and operate every Eggy Studio Cloud capability directly from the terminal (with clear \fBavailable on Eggy desktop app\fR notices for interactive GUI/biometric ceremonies).
 .TP
