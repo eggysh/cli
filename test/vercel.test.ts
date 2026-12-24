@@ -524,3 +524,128 @@ test('TODO 14 hardening: validateSafeUpstashRestUrl blocks SSRF/HTTP/IPs, blocks
     rmSync(workDir, { recursive: true, force: true })
   }
 })
+
+test('eggy vercel automates Backoffice $0 Serverless Tailscale OAuth verification, sensitive secret sync, owner bootstrap email, and backoffice subdomain', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-bo-ts-'))
+  try {
+    mkdirSync(join(workDir, 'apps', 'backoffice'), { recursive: true })
+    const fakeTsSecret = ['tskey', 'client', 'kCliTs123', 'mockSecretValue999'].join('-')
+    const upsertedEnvs: Array<{ key: string; value: string; type: string; target: string[] }> = []
+    const attachedDomains: string[] = []
+    let resendOwnerSentTo = ''
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === 'https://api.vercel.com/v2/user') {
+        return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
+      }
+      if (url.startsWith('https://api.vercel.com/v9/projects/')) {
+        return new Response(JSON.stringify({ id: 'prj_bo_1', accountId: 'team_bo_1' }), { status: 200 })
+      }
+      if (url === 'https://api.tailscale.com/api/v2/oauth/token' && method === 'POST') {
+        return new Response(JSON.stringify({ access_token: 'tok_ts_1', expires_in: 3600 }), { status: 200 })
+      }
+      if (url.startsWith('https://api.tailscale.com/api/v2/tailnet/-/devices')) {
+        return new Response(
+          JSON.stringify({
+            devices: [
+              { authorized: true, connectedToControl: true, os: 'macOS' },
+              { authorized: true, connectedToControl: true, os: 'iOS' }
+            ]
+          }),
+          { status: 200 }
+        )
+      }
+      if (url === 'https://api.resend.com/domains') {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 })
+      }
+      if (url === 'https://api.resend.com/emails' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { to?: string[] }
+        resendOwnerSentTo = body.to?.[0] ?? ''
+        return new Response(JSON.stringify({ id: 'email_bo_1' }), { status: 200 })
+      }
+      if (url.includes('/env?upsert=true') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          key: string
+          value: string
+          type: string
+          target: string[]
+        }
+        upsertedEnvs.push(body)
+        return new Response(JSON.stringify({ created: body.key }), { status: 200 })
+      }
+      if (url.includes('/domains') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { name: string }
+        attachedDomains.push(body.name)
+        return new Response(JSON.stringify({ name: body.name }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+
+    const res = await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      userDomain: 'acme.dev',
+      yes: true,
+      openBrowser: false,
+      fetchFn: mockFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        TAILSCALE_OAUTH_CLIENT_SECRET: fakeTsSecret,
+        BACKOFFICE_OWNER_EMAIL: 'owner@acme.dev',
+        RESEND_API_KEY: 're_mock_key_123456',
+        RESEND_FROM_EMAIL: 'Acme <noreply@acme.dev>'
+      }
+    })
+
+    assert.equal(res.thirdPartyReadiness.backofficeDetected, true)
+    assert.equal(res.thirdPartyReadiness.backofficeTailscaleVerified, true)
+    assert.equal(res.thirdPartyReadiness.backofficeTailscaleConnectedDevices, 2)
+    assert.equal(res.thirdPartyReadiness.backofficeOwnerBootstrapped, true)
+    assert.equal(res.thirdPartyReadiness.backofficeOwnerEmailDelivered, true)
+    assert.equal(resendOwnerSentTo, 'owner@acme.dev')
+    assert.ok(attachedDomains.includes('backoffice.acme.dev'))
+
+    assert.ok(
+      upsertedEnvs.some(
+        (e) =>
+          e.key === 'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID' &&
+          e.type === 'plain' &&
+          e.value === 'kCliTs123'
+      )
+    )
+    assert.ok(
+      upsertedEnvs.some(
+        (e) =>
+          e.key === 'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET' &&
+          e.type === 'sensitive' &&
+          e.target.length === 1 &&
+          e.target[0] === 'production'
+      )
+    )
+    assert.ok(
+      upsertedEnvs.some(
+        (e) =>
+          e.key === 'BACKOFFICE_VPN_HEADER_SECRET' &&
+          e.type === 'sensitive' &&
+          e.target[0] === 'production'
+      )
+    )
+    assert.ok(
+      upsertedEnvs.some(
+        (e) =>
+          e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH' &&
+          e.type === 'sensitive' &&
+          e.value.startsWith('scrypt$')
+      )
+    )
+    assert.equal(existsSync(join(workDir, '.env.backoffice-owner.local')), true)
+    assert.equal(existsSync(join(workDir, '.eggy-backoffice-staff.json')), true)
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})

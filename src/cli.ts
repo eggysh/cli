@@ -4504,6 +4504,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'no-nestjs-mau': { type: 'boolean' },
             'dedupe-builds': { type: 'boolean' },
             'no-dedupe-builds': { type: 'boolean' },
+            backoffice: { type: 'boolean' },
+            'no-backoffice': { type: 'boolean' },
             repo: { type: 'string' },
             'main-branch': { type: 'string' },
             'scaffold-only': { type: 'boolean' },
@@ -4519,7 +4521,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         throw new CliError(err instanceof Error ? err.message : String(err))
       }
       const { values } = parsed
-      for (const flagBase of ['nestjs-devtools', 'nestjs-observe', 'nestjs-mau', 'dedupe-builds'] as const) {
+      for (const flagBase of ['nestjs-devtools', 'nestjs-observe', 'nestjs-mau', 'dedupe-builds', 'backoffice'] as const) {
         if (values[flagBase] && values[`no-${flagBase}`]) {
           throw new CliError(`Cannot specify both --${flagBase} and --no-${flagBase}.`)
         }
@@ -4566,6 +4568,11 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           dedupeBuilds: values['dedupe-builds']
             ? true
             : values['no-dedupe-builds']
+              ? false
+              : undefined,
+          backoffice: values.backoffice
+            ? true
+            : values['no-backoffice']
               ? false
               : undefined,
           scaffoldOnly: Boolean(values['scaffold-only']),
