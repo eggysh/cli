@@ -53,6 +53,7 @@ export const BACKOFFICE_PLAIN_ENV_KEYS: ReadonlySet<string> = new Set([
   'BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS',
   'BACKOFFICE_TAILSCALE_ALLOWED_USERS',
   'BACKOFFICE_TAILSCALE_ALLOWED_TAGS',
+  'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
   'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
   'WEBAUTHN_RP_ID',
 ])
@@ -377,6 +378,7 @@ export function buildBackofficeEnvLines(params?: {
     'BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS=1',
     'BACKOFFICE_TAILSCALE_ALLOWED_USERS=',
     'BACKOFFICE_TAILSCALE_ALLOWED_TAGS=',
+    'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN=0',
     'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP=0',
     'RESEND_RECEIVING_API_KEY=',
     'RESEND_INBOUND_FORWARD_TO=',
@@ -886,6 +888,7 @@ const PLAIN_KEYS = new Set([
   'BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS',
   'BACKOFFICE_TAILSCALE_ALLOWED_USERS',
   'BACKOFFICE_TAILSCALE_ALLOWED_TAGS',
+  'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
   'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
 ])
 
@@ -2189,7 +2192,9 @@ async function matchTailscaleSnapshotTier(
 
   const strictExact =
     readEnvFallback(env, 'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', 'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP') === '1'
-  if (strictExact || !reqOsFamily || !resolveTxtFn || !isBgpRoutablePublicIp(parsedClient)) {
+  const allowCgnatAsn =
+    readEnvFallback(env, 'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', 'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN') === '1'
+  if (strictExact || !allowCgnatAsn || !reqOsFamily || !resolveTxtFn || !isBgpRoutablePublicIp(parsedClient)) {
     return null
   }
   const osPrefixes = snapshot.publicPrefixesByOs.get(reqOsFamily)
@@ -2254,6 +2259,7 @@ export async function evaluateBackofficeVpnAccessAsync(
     creds.oauthClientId,
     creds.oauthClientSecret,
     creds.apiKey,
+    readEnvFallback(env, 'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', 'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN'),
     readEnvFallback(env, 'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', 'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP'),
     readEnvFallback(env, 'BACKOFFICE_TAILSCALE_ALLOWED_USERS', 'EGGY_BACKOFFICE_TAILSCALE_ALLOWED_USERS').toLowerCase(),
     readEnvFallback(env, 'BACKOFFICE_TAILSCALE_ALLOWED_TAGS', 'EGGY_BACKOFFICE_TAILSCALE_ALLOWED_TAGS').toLowerCase(),
@@ -3498,13 +3504,51 @@ function loadOrInitStaffAccounts(): StaffAccountRecord[] {
 
 const revokedStaffBeforeMs = new Map<string, number>()
 const revokedSessionIds = new Set<string>()
+const removedStaffIds = new Set<string>()
 let staffStoreWritable = false
 
-function applySerializedRevocations(parsed: unknown): void {
+function evictRevokedLocalSessions(): void {
+  for (const [sid, meta] of activeSessions.entries()) {
+    const revokedAt = revokedStaffBeforeMs.get(meta.staffId)
+    const createdAtMs = Date.parse(meta.createdAt)
+    if (
+      revokedSessionIds.has(sid) ||
+      removedStaffIds.has(meta.staffId) ||
+      (revokedAt !== undefined && Number.isFinite(createdAtMs) && createdAtMs <= revokedAt)
+    ) {
+      activeSessions.delete(sid)
+    }
+  }
+}
+
+function applySerializedStaffSnapshot(parsed: unknown): void {
   if (!parsed || typeof parsed !== 'object') return
   const obj = parsed as {
+    staff?: Partial<StaffAccountRecord>[]
+    removedStaffIds?: string[]
     revokedStaffBefore?: Record<string, number>
     revokedSessionIds?: string[]
+  }
+  if (Array.isArray(obj.removedStaffIds)) {
+    for (const id of obj.removedStaffIds) {
+      if (typeof id === 'string' && id) removedStaffIds.add(id)
+    }
+  }
+  if (Array.isArray(obj.staff)) {
+    for (const item of obj.staff) {
+      if (!item?.email || !item?.passwordHash) continue
+      const normalized = normalizeStaffRecord(item)
+      if (removedStaffIds.has(normalized.id)) continue
+      const idx = staffAccounts.findIndex((s) => s.id === normalized.id)
+      if (idx >= 0) staffAccounts[idx] = normalized
+      else staffAccounts.push(normalized)
+    }
+  }
+  if (removedStaffIds.size > 0 && staffAccounts.length > 1) {
+    const filtered = staffAccounts.filter((s) => !removedStaffIds.has(s.id))
+    if (filtered.length > 0) {
+      staffAccounts.splice(0, staffAccounts.length, ...filtered)
+    }
   }
   if (obj.revokedStaffBefore && typeof obj.revokedStaffBefore === 'object') {
     for (const [staffId, ts] of Object.entries(obj.revokedStaffBefore)) {
@@ -3519,6 +3563,7 @@ function applySerializedRevocations(parsed: unknown): void {
       if (typeof sid === 'string' && sid) revokedSessionIds.add(sid)
     }
   }
+  evictRevokedLocalSessions()
 }
 
 function hasUpstashStaffStore(): boolean {
@@ -3538,69 +3583,122 @@ function computeStaffCredTag(account: StaffAccountRecord): string {
     .slice(0, 16)
 }
 
-async function syncStaffStateFromDurableStore(): Promise<void> {
-  if (existsSync(STAFF_STORE_PATH)) {
-    try {
-      const parsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')) as unknown
-      applySerializedRevocations(parsed)
-    } catch {
-      // Ignore unreadable store snapshot
+function parseRedisHashPairs(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (Array.isArray(raw)) {
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      const k = String(raw[i] ?? '')
+      const v = String(raw[i + 1] ?? '')
+      if (k) out[k] = v
+    }
+  } else if (raw && typeof raw === 'object') {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (k && typeof v === 'string') out[k] = v
     }
   }
-  if (!hasUpstashStaffStore()) return
-  try {
-    const base = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\\/+$/, '')
-    const res = await fetch(\`\${base}/get/bo%3Astaff_state\`, {
-      headers: { Authorization: \`Bearer \${process.env.UPSTASH_REDIS_REST_TOKEN!.trim()}\` },
-      redirect: 'error',
-      signal: AbortSignal.timeout(4_000),
-    })
-    if (!res.ok) return
-    const body = (await res.json().catch(() => null)) as { result?: string | null } | null
-    if (!body?.result) return
-    const parsed = JSON.parse(body.result) as {
-      staff?: Partial<StaffAccountRecord>[]
-      revokedStaffBefore?: Record<string, number>
-      revokedSessionIds?: string[]
-    }
-    applySerializedRevocations(parsed)
-    if (Array.isArray(parsed.staff) && parsed.staff.length > 0) {
-      const loaded = parsed.staff
-        .filter((item) => Boolean(item?.email && item?.passwordHash))
-        .map((item, idx) => normalizeStaffRecord(item, \`bo_staff_\${idx + 1}\`))
-      if (loaded.length > 0) {
-        staffAccounts.splice(0, staffAccounts.length, ...loaded)
-      }
-    }
-  } catch {
-    // Preserve local state on transient Redis read failure
-  }
+  return out
 }
 
-async function persistStaffStateToUpstash(serialized: string): Promise<boolean> {
-  if (!hasUpstashStaffStore()) return false
+async function runUpstashPipeline(
+  commands: unknown[][]
+): Promise<{ ok: boolean; results: Array<{ result?: unknown; error?: string }> }> {
+  if (!hasUpstashStaffStore() || commands.length === 0) {
+    return { ok: false, results: [] }
+  }
   try {
     const base = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\\/+$/, '')
-    const res = await fetch(\`\${base}/set/bo%3Astaff_state\`, {
+    const res = await fetch(\`\${base}/pipeline\`, {
       method: 'POST',
       headers: {
         Authorization: \`Bearer \${process.env.UPSTASH_REDIS_REST_TOKEN!.trim()}\`,
         'Content-Type': 'application/json',
       },
-      body: serialized,
+      body: JSON.stringify(commands),
       redirect: 'error',
       signal: AbortSignal.timeout(4_000),
     })
-    return res.ok
+    if (!res.ok) return { ok: false, results: [] }
+    const results = (await res.json().catch(() => null)) as Array<{
+      result?: unknown
+      error?: string
+    }> | null
+    if (!Array.isArray(results) || results.length !== commands.length) {
+      return { ok: false, results: [] }
+    }
+    if (results.some((item) => Boolean(item?.error))) {
+      return { ok: false, results }
+    }
+    return { ok: true, results }
   } catch {
-    return false
+    return { ok: false, results: [] }
   }
+}
+
+export async function ensureStaffStateHydrated(): Promise<void> {
+  if (existsSync(STAFF_STORE_PATH)) {
+    try {
+      const parsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')) as unknown
+      applySerializedStaffSnapshot(parsed)
+    } catch {
+      // Ignore unreadable store snapshot
+    }
+  }
+  if (!hasUpstashStaffStore()) return
+  const pipe = await runUpstashPipeline([
+    ['HGETALL', 'bo:staff:accounts'],
+    ['SMEMBERS', 'bo:staff:removed_ids'],
+    ['HGETALL', 'bo:staff:revoked_before'],
+    ['SMEMBERS', 'bo:staff:revoked_sids'],
+  ])
+  if (!pipe.ok) return
+
+  const accountsMap = parseRedisHashPairs(pipe.results[0]?.result)
+  const removedList = Array.isArray(pipe.results[1]?.result)
+    ? (pipe.results[1]!.result as unknown[]).map((v) => String(v || '')).filter(Boolean)
+    : []
+  const revokedBeforeMap = parseRedisHashPairs(pipe.results[2]?.result)
+  const revokedSidList = Array.isArray(pipe.results[3]?.result)
+    ? (pipe.results[3]!.result as unknown[]).map((v) => String(v || '')).filter(Boolean)
+    : []
+
+  for (const id of removedList) removedStaffIds.add(id)
+  for (const [id, rawJson] of Object.entries(accountsMap)) {
+    if (removedStaffIds.has(id)) continue
+    try {
+      const parsed = JSON.parse(rawJson) as Partial<StaffAccountRecord>
+      if (!parsed?.email || !parsed?.passwordHash) continue
+      const normalized = normalizeStaffRecord({ ...parsed, id })
+      const idx = staffAccounts.findIndex((s) => s.id === normalized.id)
+      if (idx >= 0) staffAccounts[idx] = normalized
+      else staffAccounts.push(normalized)
+    } catch {
+      // Ignore malformed Redis staff entry
+    }
+  }
+  if (removedStaffIds.size > 0 && staffAccounts.length > 1) {
+    const filtered = staffAccounts.filter((s) => !removedStaffIds.has(s.id))
+    if (filtered.length > 0) {
+      staffAccounts.splice(0, staffAccounts.length, ...filtered)
+    }
+  }
+  for (const [staffId, rawTs] of Object.entries(revokedBeforeMap)) {
+    const ts = Number(rawTs)
+    if (Number.isFinite(ts) && ts > 0) {
+      const prev = revokedStaffBeforeMs.get(staffId) ?? 0
+      if (ts > prev) revokedStaffBeforeMs.set(staffId, ts)
+    }
+  }
+  for (const sid of revokedSidList) {
+    revokedSessionIds.add(sid)
+  }
+  evictRevokedLocalSessions()
 }
 
 function serializeStaffState(): string {
   return \`\${JSON.stringify(
     {
       staff: staffAccounts,
+      removedStaffIds: [...removedStaffIds],
       revokedStaffBefore: Object.fromEntries(revokedStaffBeforeMs.entries()),
       revokedSessionIds: [...revokedSessionIds],
     },
@@ -3609,37 +3707,43 @@ function serializeStaffState(): string {
   )}\\n\`
 }
 
-function persistStaffAccounts(options?: { strict?: boolean }): boolean {
-  const serialized = serializeStaffState()
+async function commitDurableStaffMutation(
+  redisCommands: unknown[][],
+  options?: { strict?: boolean }
+): Promise<boolean> {
+  const hasRedis = hasUpstashStaffStore()
+  if (hasRedis) {
+    const pipe = await runUpstashPipeline(redisCommands)
+    if (!pipe.ok) {
+      throw new Error('Failed to commit Backoffice staff mutation to Upstash Redis.')
+    }
+  }
   let fileOk = false
   try {
-    writeFileSync(STAFF_STORE_PATH, serialized, { mode: 0o600 })
+    writeFileSync(STAFF_STORE_PATH, serializeStaffState(), { mode: 0o600 })
     fileOk = true
     staffStoreWritable = true
   } catch {
     fileOk = false
   }
-  const hasRedis = hasUpstashStaffStore()
-  if (hasRedis) {
-    void persistStaffStateToUpstash(serialized)
-  }
   if (
-    options?.strict &&
-    !fileOk &&
     !hasRedis &&
-    (process.env.NODE_ENV === 'production' || Boolean(process.env.BACKOFFICE_OWNER_PASSWORD_HASH?.trim()))
+    !fileOk &&
+    (options?.strict ||
+      process.env.NODE_ENV === 'production' ||
+      Boolean(process.env.BACKOFFICE_OWNER_PASSWORD_HASH?.trim()))
   ) {
     throw new Error(
-      'Durable staff storage (UPSTASH_REDIS_REST_URL/TOKEN or writable BACKOFFICE_STAFF_STORE_PATH) is required to persist password or revocation changes across serverless instances; rotate BACKOFFICE_OWNER_PASSWORD_HASH via pnpm backoffice:provision --vercel.'
+      'Durable staff storage (UPSTASH_REDIS_REST_URL/TOKEN or writable BACKOFFICE_STAFF_STORE_PATH) is required to persist password, staff, or revocation changes across serverless instances; rotate BACKOFFICE_OWNER_PASSWORD_HASH via pnpm backoffice:provision --vercel.'
     )
   }
-  return fileOk || hasRedis
+  return hasRedis || fileOk
 }
 
 const staffAccounts: StaffAccountRecord[] = loadOrInitStaffAccounts()
 if (existsSync(STAFF_STORE_PATH)) {
   try {
-    applySerializedRevocations(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
+    applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
   } catch {
     // Ignore malformed revocation metadata
   }
@@ -4040,8 +4144,19 @@ export async function inviteStaffMember(
     verifiedPhoneChannels: [],
     createdAt: new Date().toISOString(),
   }
+  await ensureStaffStateHydrated()
   staffAccounts.push(record)
-  persistStaffAccounts()
+  removedStaffIds.delete(record.id)
+  try {
+    await commitDurableStaffMutation([
+      ['HSET', 'bo:staff:accounts', record.id, JSON.stringify(record)],
+      ['SREM', 'bo:staff:removed_ids', record.id],
+    ])
+  } catch (err) {
+    const rIdx = staffAccounts.findIndex((s) => s.id === record.id)
+    if (rIdx >= 0) staffAccounts.splice(rIdx, 1)
+    throw err
+  }
   appendBackofficeAudit(actorEmail, 'staff.invited', cleanEmail)
 
   const origin = resolveBackofficeOrigin().replace(/\\/+$/, '')
@@ -4081,43 +4196,101 @@ export async function inviteStaffMember(
   }
 }
 
-export function updateStaffMemberRole(
+export async function updateStaffMemberRole(
   staffId: string,
   role: StaffRole,
   actorEmail: string
-): BackofficeStaffRow {
+): Promise<BackofficeStaffRow> {
+  await ensureStaffStateHydrated()
   const target = staffAccounts.find((s) => s.id === staffId)
   if (!target) throw new Error('Staff account not found.')
+  const prevRole = target.role
   target.role = role
-  persistStaffAccounts()
+  try {
+    await commitDurableStaffMutation([
+      ['HSET', 'bo:staff:accounts', target.id, JSON.stringify(target)],
+    ])
+  } catch (err) {
+    target.role = prevRole
+    throw err
+  }
   appendBackofficeAudit(actorEmail, 'staff.role_updated', \`\${target.email} -> \${role}\`)
   return listStaffRoster().find((s) => s.id === staffId)!
 }
 
-export function revokeStaffMemberSessions(staffId: string, actorEmail: string): number {
-  let count = 0
-  revokedStaffBeforeMs.set(staffId, Date.now())
+export async function revokeStaffMemberSessions(staffId: string, actorEmail: string): Promise<number> {
+  await ensureStaffStateHydrated()
+  const prevCutoff = revokedStaffBeforeMs.get(staffId)
+  const cutoffMs = Date.now()
+  const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
+  revokedStaffBeforeMs.set(staffId, cutoffMs)
   for (const [sid, meta] of activeSessions.entries()) {
     if (meta.staffId === staffId) {
+      revokedLocal.push([sid, meta])
       activeSessions.delete(sid)
       revokedSessionIds.add(sid)
-      count += 1
     }
   }
-  persistStaffAccounts()
+  const commands: unknown[][] = [['HSET', 'bo:staff:revoked_before', staffId, String(cutoffMs)]]
+  if (revokedLocal.length > 0) {
+    commands.push(['SADD', 'bo:staff:revoked_sids', ...revokedLocal.map(([sid]) => sid)])
+  }
+  try {
+    await commitDurableStaffMutation(commands, { strict: true })
+  } catch (err) {
+    if (prevCutoff === undefined) revokedStaffBeforeMs.delete(staffId)
+    else revokedStaffBeforeMs.set(staffId, prevCutoff)
+    for (const [sid, meta] of revokedLocal) {
+      activeSessions.set(sid, meta)
+      revokedSessionIds.delete(sid)
+    }
+    throw err
+  }
   appendBackofficeAudit(actorEmail, 'staff.sessions_revoked', staffId)
-  return count
+  return revokedLocal.length
 }
 
-export function removeStaffMember(staffId: string, actorEmail: string): void {
+export async function removeStaffMember(staffId: string, actorEmail: string): Promise<void> {
+  await ensureStaffStateHydrated()
   const idx = staffAccounts.findIndex((s) => s.id === staffId)
   if (idx < 0) throw new Error('Staff account not found.')
   if (staffAccounts.length <= 1) {
     throw new Error('Cannot remove the last remaining Backoffice staff account.')
   }
   const [removed] = staffAccounts.splice(idx, 1)
-  revokeStaffMemberSessions(staffId, actorEmail)
-  persistStaffAccounts()
+  const cutoffMs = Date.now()
+  const prevCutoff = revokedStaffBeforeMs.get(staffId)
+  const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
+  removedStaffIds.add(staffId)
+  revokedStaffBeforeMs.set(staffId, cutoffMs)
+  for (const [sid, meta] of activeSessions.entries()) {
+    if (meta.staffId === staffId) {
+      revokedLocal.push([sid, meta])
+      activeSessions.delete(sid)
+      revokedSessionIds.add(sid)
+    }
+  }
+  const commands: unknown[][] = [
+    ['HDEL', 'bo:staff:accounts', staffId],
+    ['SADD', 'bo:staff:removed_ids', staffId],
+    ['HSET', 'bo:staff:revoked_before', staffId, String(cutoffMs)],
+  ]
+  if (revokedLocal.length > 0) {
+    commands.push(['SADD', 'bo:staff:revoked_sids', ...revokedLocal.map(([sid]) => sid)])
+  }
+  try {
+    await commitDurableStaffMutation(commands, { strict: true })
+  } catch (err) {
+    if (removed) staffAccounts.splice(idx, 0, removed)
+    removedStaffIds.delete(staffId)
+    if (prevCutoff === undefined) revokedStaffBeforeMs.delete(staffId)
+    else revokedStaffBeforeMs.set(staffId, prevCutoff)
+    for (const [sid, meta] of revokedLocal) {
+      activeSessions.set(sid, meta)
+      revokedSessionIds.delete(sid)
+    }
+    throw err
+  }
   appendBackofficeAudit(actorEmail, 'staff.removed', removed?.email || staffId)
 }
 
@@ -4322,42 +4495,85 @@ export async function getBackofficeSnapshotAsync(): Promise<BackofficeSnapshot> 
   }
 }
 
-export function getStaffAccountRecord(identifier?: string): StaffAccountRecord {
-  if (identifier) {
+export function getStaffAccountRecord(identifier?: string): StaffAccountRecord | null {
+  if (identifier && identifier.trim()) {
     const clean = identifier.trim().toLowerCase()
-    const match = staffAccounts.find(
-      (s) => s.email.toLowerCase() === clean || s.username.toLowerCase() === clean || s.id === identifier
+    return (
+      staffAccounts.find(
+        (s) => s.email.toLowerCase() === clean || s.username.toLowerCase() === clean || s.id === identifier
+      ) ?? null
     )
-    if (match) return match
   }
-  return staffAccounts[0]!
+  return staffAccounts[0] ?? null
 }
 
 export function verifyStaffPassword(password: string, account = staffAccounts[0]!): boolean {
   return verifyPasswordScrypt(password, account.passwordHash)
 }
 
-export function updateStaffPassword(nextPassword: string, account = staffAccounts[0]!): void {
+export async function updateStaffPassword(
+  nextPassword: string,
+  account = staffAccounts[0]!
+): Promise<void> {
+  await ensureStaffStateHydrated()
   const prevHash = account.passwordHash
   const prevMustChange = account.mustChangePassword
+  const prevCutoff = revokedStaffBeforeMs.get(account.id)
+  const cutoffMs = Date.now()
+  const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
   account.passwordHash = hashPasswordScrypt(nextPassword)
   account.mustChangePassword = false
+  revokedStaffBeforeMs.set(account.id, cutoffMs)
+  for (const [sid, meta] of activeSessions.entries()) {
+    if (meta.staffId === account.id) {
+      revokedLocal.push([sid, meta])
+      activeSessions.delete(sid)
+      revokedSessionIds.add(sid)
+    }
+  }
+  const commands: unknown[][] = [
+    ['HSET', 'bo:staff:accounts', account.id, JSON.stringify(account)],
+    ['HSET', 'bo:staff:revoked_before', account.id, String(cutoffMs)],
+  ]
+  if (revokedLocal.length > 0) {
+    commands.push(['SADD', 'bo:staff:revoked_sids', ...revokedLocal.map(([sid]) => sid)])
+  }
   try {
-    revokeStaffMemberSessions(account.id, account.email)
-    persistStaffAccounts({ strict: true })
+    await commitDurableStaffMutation(commands, { strict: true })
   } catch (err) {
     account.passwordHash = prevHash
     account.mustChangePassword = prevMustChange
+    if (prevCutoff === undefined) revokedStaffBeforeMs.delete(account.id)
+    else revokedStaffBeforeMs.set(account.id, prevCutoff)
+    for (const [sid, meta] of revokedLocal) {
+      activeSessions.set(sid, meta)
+      revokedSessionIds.delete(sid)
+    }
     throw err
   }
 }
 
-export function enableStaffTotp(code: string, account = staffAccounts[0]!): string[] | null {
+export async function enableStaffTotp(
+  code: string,
+  account = staffAccounts[0]!
+): Promise<string[] | null> {
+  await ensureStaffStateHydrated()
   if (!verifyTotpCode(account.totpSecretHex, code)) return null
+  const prevEnabled = account.totpEnabled
+  const prevHashes = account.recoveryCodeHashes
   account.totpEnabled = true
   const codes = generateRecoveryCodes(10)
   account.recoveryCodeHashes = codes.map((c) => hashRecoveryCode(c, resolveBackofficeSecret()))
-  persistStaffAccounts()
+  try {
+    await commitDurableStaffMutation(
+      [['HSET', 'bo:staff:accounts', account.id, JSON.stringify(account)]],
+      { strict: true }
+    )
+  } catch (err) {
+    account.totpEnabled = prevEnabled
+    account.recoveryCodeHashes = prevHashes
+    throw err
+  }
   return codes
 }
 
@@ -4376,10 +4592,17 @@ export function createStaffSessionId(staffId = staffAccounts[0]!.id): string {
   return sid
 }
 
-export function revokeStaffSessionId(sid: string): void {
+export async function revokeStaffSessionId(sid: string): Promise<void> {
+  const prevMeta = activeSessions.get(sid)
   activeSessions.delete(sid)
   revokedSessionIds.add(sid)
-  persistStaffAccounts()
+  try {
+    await commitDurableStaffMutation([['SADD', 'bo:staff:revoked_sids', sid]], { strict: true })
+  } catch (err) {
+    if (prevMeta) activeSessions.set(sid, prevMeta)
+    revokedSessionIds.delete(sid)
+    throw err
+  }
 }
 
 function parseStatelessStaffSessionId(
@@ -4421,7 +4644,7 @@ export function assertSameOriginMutation(request: Request): NextResponse | null 
 }
 
 export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewer> => {
-  await syncStaffStateFromDurableStore()
+  await ensureStaffStateHydrated()
   const jar = await cookies()
   const raw = jar.get(BACKOFFICE_SESSION_COOKIE)?.value
   if (!raw) {
@@ -4429,36 +4652,46 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
   }
   const sid = verifyHmacSessionToken(raw, resolveBackofficeSecret())
   if (!sid || revokedSessionIds.has(sid)) {
+    if (sid) activeSessions.delete(sid)
     return { authenticated: false, authorized: false, role: 'user', user: null }
   }
   const meta = activeSessions.get(sid)
+  const parsedSid = parseStatelessStaffSessionId(sid)
   let resolvedStaffId: string | null = null
-  let statelessCredTag: string | null = null
+  let issuedAtMs = 0
   if (meta) {
     if (Date.parse(meta.expiresAt) <= Date.now()) {
+      activeSessions.delete(sid)
       return { authenticated: false, authorized: false, role: 'user', user: null }
     }
     resolvedStaffId = meta.staffId
+    issuedAtMs = parsedSid?.issuedAtMs ?? Date.parse(meta.createdAt)
   } else {
     if (process.env.NODE_ENV === 'production' && !hasDurableStaffStore()) {
       return { authenticated: false, authorized: false, role: 'user', user: null }
     }
-    const stateless = parseStatelessStaffSessionId(sid)
-    if (!stateless) {
+    if (!parsedSid) {
       return { authenticated: false, authorized: false, role: 'user', user: null }
     }
-    const revokedAt = revokedStaffBeforeMs.get(stateless.staffId)
-    if (revokedAt && stateless.issuedAtMs <= revokedAt) {
-      return { authenticated: false, authorized: false, role: 'user', user: null }
-    }
-    resolvedStaffId = stateless.staffId
-    statelessCredTag = stateless.credTag
+    resolvedStaffId = parsedSid.staffId
+    issuedAtMs = parsedSid.issuedAtMs
+  }
+  if (!resolvedStaffId || removedStaffIds.has(resolvedStaffId)) {
+    activeSessions.delete(sid)
+    return { authenticated: false, authorized: false, role: 'user', user: null }
+  }
+  const revokedAt = revokedStaffBeforeMs.get(resolvedStaffId)
+  if (revokedAt !== undefined && issuedAtMs <= revokedAt) {
+    activeSessions.delete(sid)
+    return { authenticated: false, authorized: false, role: 'user', user: null }
   }
   const staffAccount = staffAccounts.find((s) => s.id === resolvedStaffId)
   if (!staffAccount) {
+    activeSessions.delete(sid)
     return { authenticated: false, authorized: false, role: 'user', user: null }
   }
-  if (!meta && statelessCredTag && statelessCredTag !== computeStaffCredTag(staffAccount)) {
+  if (!parsedSid?.credTag || parsedSid.credTag !== computeStaffCredTag(staffAccount)) {
+    activeSessions.delete(sid)
     return { authenticated: false, authorized: false, role: 'user', user: null }
   }
   const allowlist = String(process.env.BACKOFFICE_SUPERADMIN_EMAILS ?? '')
@@ -9090,14 +9323,17 @@ export function GET(request: Request) {
     ],
     [
       'apps/backoffice/app/api/auth/[action]/route.ts',
-      `import { NextResponse } from 'next/server'
-import { buildLiveOAuthPkceRedirect, generateNumericOtpCode } from '@workspace/core'
+      `import { cookies } from 'next/headers'
+import { NextResponse } from 'next/server'
+import { buildLiveOAuthPkceRedirect, generateNumericOtpCode, verifyHmacSessionToken } from '@workspace/core'
 import {
   assertSameOriginMutation,
   BACKOFFICE_SESSION_COOKIE,
   createStaffSessionId,
+  ensureStaffStateHydrated,
   getStaffAccountRecord,
   resolveBackofficeSecret,
+  revokeStaffSessionId,
   setBackofficeSessionCookie,
   updateStaffPassword,
   verifyStaffPassword,
@@ -9116,6 +9352,7 @@ export async function GET(
     return NextResponse.redirect(new URL('/vpn-required', reqUrl.origin), 302)
   }
   const { action } = await context.params
+  await ensureStaffStateHydrated()
   if (action !== 'google') {
     return NextResponse.json({ ok: false, error: 'Unsupported auth action.' }, { status: 404 })
   }
@@ -9150,11 +9387,15 @@ export async function POST(
     return NextResponse.json({ ok: false, error: 'vpn_required' }, { status: 403 })
   }
   const { action } = await context.params
+  await ensureStaffStateHydrated()
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
 
   if (action === 'passkey') {
     const identifier = typeof body.identifier === 'string' ? body.identifier.trim() : undefined
     const staff = getStaffAccountRecord(identifier)
+    if (!staff) {
+      return NextResponse.json({ ok: false, error: 'Invalid staff credentials.' }, { status: 401 })
+    }
     if (process.env.NODE_ENV === 'production' && staff.passkeys.length === 0) {
       return NextResponse.json(
         {
@@ -9176,8 +9417,9 @@ export async function POST(
     const password = String(body.password ?? '')
     const staff = getStaffAccountRecord(identifier)
     const matchesUser =
-      identifier === staff.email.toLowerCase() || identifier === staff.username.toLowerCase()
-    if (!matchesUser || !verifyStaffPassword(password, staff)) {
+      Boolean(staff) &&
+      (identifier === staff!.email.toLowerCase() || identifier === staff!.username.toLowerCase())
+    if (!staff || !matchesUser || !verifyStaffPassword(password, staff)) {
       return NextResponse.json({ ok: false, error: 'Invalid staff credentials.' }, { status: 401 })
     }
     if (staff.totpEnabled) {
@@ -9221,7 +9463,7 @@ export async function POST(
       )
     }
     try {
-      updateStaffPassword(password)
+      await updateStaffPassword(password)
     } catch (err) {
       return NextResponse.json(
         { ok: false, error: err instanceof Error ? err.message : 'Unable to persist password update.' },
@@ -9247,7 +9489,7 @@ export async function POST(
       )
     }
     try {
-      updateStaffPassword(newPassword)
+      await updateStaffPassword(newPassword)
     } catch (err) {
       return NextResponse.json(
         { ok: false, error: err instanceof Error ? err.message : 'Unable to persist password update.' },
@@ -9258,6 +9500,19 @@ export async function POST(
   }
 
   if (action === 'logout') {
+    const jar = await cookies()
+    const raw = jar.get(BACKOFFICE_SESSION_COOKIE)?.value
+    const sid = raw ? verifyHmacSessionToken(raw, resolveBackofficeSecret()) : null
+    if (sid) {
+      try {
+        await revokeStaffSessionId(sid)
+      } catch (err) {
+        return NextResponse.json(
+          { ok: false, error: err instanceof Error ? err.message : 'Unable to revoke session.' },
+          { status: 503 }
+        )
+      }
+    }
     const res = NextResponse.json({ ok: true })
     res.cookies.delete(BACKOFFICE_SESSION_COOKIE)
     return res
@@ -9270,7 +9525,11 @@ export async function POST(
     [
       'apps/backoffice/app/api/auth/callback/google/route.ts',
       `import { NextResponse } from 'next/server'
-import { createStaffSessionId, setBackofficeSessionCookie } from '@/lib/backoffice-session-server'
+import {
+  createStaffSessionId,
+  ensureStaffStateHydrated,
+  setBackofficeSessionCookie,
+} from '@/lib/backoffice-session-server'
 import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
 
 export const runtime = 'nodejs'
@@ -9281,6 +9540,7 @@ export async function GET(request: Request) {
   if (!vpn.allowed) {
     return NextResponse.redirect(new URL('/vpn-required', url.origin), 302)
   }
+  await ensureStaffStateHydrated()
   const code = url.searchParams.get('code')
   if (!code && process.env.NODE_ENV === 'production') {
     return NextResponse.redirect(new URL('/login?error=google_oauth_denied', url.origin), 302)
@@ -9395,15 +9655,15 @@ export async function POST(
       }
       const staffId = String(body.staffId ?? '')
       if (action === 'update-role') {
-        updateStaffMemberRole(staffId, String(body.role ?? 'support') as StaffRole, viewer.user.email)
+        await updateStaffMemberRole(staffId, String(body.role ?? 'support') as StaffRole, viewer.user.email)
         return NextResponse.json({ ok: true, staff: listStaffRoster() })
       }
       if (action === 'revoke-sessions') {
-        revokeStaffMemberSessions(staffId, viewer.user.email)
+        await revokeStaffMemberSessions(staffId, viewer.user.email)
         return NextResponse.json({ ok: true, staff: listStaffRoster() })
       }
       if (action === 'remove') {
-        removeStaffMember(staffId, viewer.user.email)
+        await removeStaffMember(staffId, viewer.user.email)
         return NextResponse.json({ ok: true, staff: listStaffRoster() })
       }
       return NextResponse.json({ ok: false, error: 'Unknown staff action.' }, { status: 400 })
@@ -9613,6 +9873,7 @@ test('Backoffice 2-Tier $0 Serverless Tailscale gate handles first-connect CGNAT
     BACKOFFICE_REQUIRE_VPN: '1',
     BACKOFFICE_SUPERADMIN_EMAILS: 'owner@acme.example',
     BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
+    BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: '1',
     BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: fakeSecret,
   }
 
@@ -9670,7 +9931,22 @@ test('Backoffice 2-Tier $0 Serverless Tailscale gate handles first-connect CGNAT
   assert.equal(exactOk.reason, 'tailscale_control_plane_endpoint')
   assert.equal(queriedHosts.length, 0)
 
-  // Tier 2 CGNAT / NAT64 same-OS BGP ASN + Country match (zero host-IP leakage)
+  // Tier 2 CGNAT / NAT64 requires explicit BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN=1 (default path is strict exact-IP only)
+  const defaultNoAsn = await evaluateBackofficeVpnAccessAsync(
+    {
+      url: 'https://backoffice.example.com/login',
+      headers: {
+        'x-vercel-forwarded-for': '112.215.45.173',
+        'x-vercel-ip-country': 'ID',
+        'sec-ch-ua-platform': '"macOS"',
+      },
+    },
+    { ...baseEnv, BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: '0' },
+    { fetchImpl: mockFetch, resolveTxtImpl: mockResolveTxt, nowMs: 1_000_250 }
+  )
+  assert.equal(defaultNoAsn.allowed, false)
+
+  // Tier 2 CGNAT / NAT64 same-OS BGP ASN + Country match (zero host-IP leakage) when explicitly opted in
   const nat64Ok = await evaluateBackofficeVpnAccessAsync(
     {
       url: 'https://backoffice.example.com/login',

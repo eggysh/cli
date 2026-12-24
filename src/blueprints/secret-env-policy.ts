@@ -138,6 +138,8 @@ export const PUBLIC_PLAIN_ENV_KEYS: ReadonlySet<string> = new Set([
   'EGGY_BACKOFFICE_VPN_HEADER_NAME',
   'EGGY_BACKOFFICE_TAILSCALE_TAILNET',
   'EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+  'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
+  'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
 ])
 
 const PUBLIC_CLIENT_PREFIX_RE = /^(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_/
@@ -708,13 +710,51 @@ const FORBIDDEN_CLIENT_SECRET_SUFFIX_RE =
   /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)$|(?:^|_)(?:SERVICE_ROLE|SECRET_KEY|PRIVATE_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET|BOT_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|API_SECRET)(?:_|$)/i
 const SECRET_KEY_NAME_RE =
   /(?:SECRET|SECRETS|TOKEN|TOKENS|API_KEY|PRIVATE_KEY|ACCESS_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|AUTH_KEY|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|SERVICE_ROLE|DATABASE_URL|DIRECT_URL|POSTGRES_URL|POSTGRES_PRISMA_URL|REDIS_URL|MONGO_URI|MONGODB_URI|CONNECTION_STRING|P8_BASE64|KEY_BASE64|VAPID_PRIVATE_KEY|POSTHOG_PROJECT_API_KEY|TURNSTILE_SECRET_KEY)/i
+const SECRET_VALUE_SHAPE_RE = new RegExp(
+  [
+    '-----BEGIN\\\\s+[A-Z0-9 ]*PRIVATE\\\\s+KEY-----',
+    '\\\\bxox[baprs]-[A-Za-z0-9-]{8,}',
+    '\\\\bgh[pousr]_[A-Za-z0-9]{20,}',
+    '\\\\bgithub_pat_[A-Za-z0-9_]{20,}',
+    '\\\\beggy_cli_[A-Za-z0-9_-]{16,}',
+    '\\\\btskey-(?:auth|client)-[A-Za-z0-9_-]{8,}',
+    '\\\\b(?:sk|rk)_live_[A-Za-z0-9]{16,}',
+    '\\\\bwhsec_[A-Za-z0-9]{16,}',
+    '\\\\bre_[A-Za-z0-9_]{16,}',
+    '\\\\bsbp_[a-f0-9]{32,}',
+    '\\\\bAKIA[0-9A-Z]{16}\\\\b',
+    '\\\\bAIza[0-9A-Za-z_-]{35}\\\\b',
+    '\\\\bnpm_[A-Za-z0-9]{24,}\\\\b',
+    'postgres(?:ql)?:\\\\/\\\\/[^:\\\\s/]+:[^@\\\\s]+@',
+    'rediss?:\\\\/\\\\/[^@\\\\s]*:[^@\\\\s]+@',
+  ].join('|'),
+  'i'
+)
 
 export function isPublicClientEnvKey(key: string): boolean {
   const clean = String(key ?? '').trim()
   return PUBLIC_CLIENT_PREFIX_RE.test(clean) && !FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(clean)
 }
 
-export function isSecretOrSensitiveEnvKey(key: string): boolean {
+export function assertNoClientExposedSecret(key: string, value?: string): void {
+  const cleanKey = String(key ?? '').trim()
+  if (!PUBLIC_CLIENT_PREFIX_RE.test(cleanKey)) return
+  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) {
+    throw new Error(
+      \`Refusing to configure '\${cleanKey}' with a client-exposed public prefix; move secrets to server-only env vars.\`
+    )
+  }
+  const cleanVal = String(value ?? '').trim()
+  if (cleanVal && SECRET_VALUE_SHAPE_RE.test(cleanVal)) {
+    throw new Error(
+      \`Refusing to store a secret-shaped value in client-exposed variable '\${cleanKey}'.\`
+    )
+  }
+}
+
+export function isSecretOrSensitiveEnvKey(key: string, value?: string): boolean {
+  const cleanVal = String(value ?? '').trim()
+  if (cleanVal && SECRET_VALUE_SHAPE_RE.test(cleanVal)) return true
   const cleanKey = String(key ?? '').trim()
   if (!cleanKey) return false
   if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) return true
@@ -725,10 +765,14 @@ export function isSecretOrSensitiveEnvKey(key: string): boolean {
 
 export function resolveVercelEnvType(
   key: string,
-  options?: { readonly explicitPlainKeys?: ReadonlySet<string>; readonly forcePlain?: boolean }
+  options?: {
+    readonly value?: string
+    readonly explicitPlainKeys?: ReadonlySet<string>
+    readonly forcePlain?: boolean
+  }
 ): VercelEnvVarType {
   const cleanKey = String(key ?? '').trim()
-  if (isSecretOrSensitiveEnvKey(cleanKey)) return 'sensitive'
+  if (isSecretOrSensitiveEnvKey(cleanKey, options?.value)) return 'sensitive'
   if (
     options?.forcePlain ||
     isPublicClientEnvKey(cleanKey) ||
@@ -753,7 +797,8 @@ export function resolveVercelEnvTargetGroups(
 }
 
 export function buildCoolifyEnvVarPayload(key: string, value: string, isPreview = false) {
-  const isSecret = resolveVercelEnvType(key) === 'sensitive'
+  assertNoClientExposedSecret(key, value)
+  const isSecret = resolveVercelEnvType(key, { value }) === 'sensitive'
   return {
     key,
     value,
@@ -765,7 +810,8 @@ export function buildCoolifyEnvVarPayload(key: string, value: string, isPreview 
 }
 
 export function buildCloudflareEnvVarBinding(key: string, value: string) {
-  const isSecret = resolveVercelEnvType(key) === 'sensitive'
+  assertNoClientExposedSecret(key, value)
+  const isSecret = resolveVercelEnvType(key, { value }) === 'sensitive'
   return {
     name: key,
     text: value,
