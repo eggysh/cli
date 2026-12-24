@@ -270,8 +270,16 @@ export function validateSafeUpstashRestUrl(raw: string): string {
       `Unsafe UPSTASH_REDIS_REST_URL host '${bareHost}': private, loopback, IP-literal, and metadata endpoints are forbidden.`
     )
   }
-  const cleanPath = parsed.pathname.replace(/\/+$/, '')
+  const cleanPath = stripTrailingSlashes(parsed.pathname)
   return `${parsed.origin}${cleanPath}`
+}
+
+function stripTrailingSlashes(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1
+  }
+  return value.slice(0, end)
 }
 
 export function buildZeroDomainVercelEnvHost(baseProjectSlug: string, suffix: string): string {
@@ -1848,7 +1856,7 @@ export async function runVercelWorkflow(
                 },
                 text: [
                   `${totpIssuer} — First-Time Owner Access`,
-                  `Login URL (VPN Required): ${backofficeUrl.replace(/\/+$/, '')}/login`,
+                  `Login URL (VPN Required): ${stripTrailingSlashes(backofficeUrl)}/login`,
                   `1-Click Auto-Fill Login : ${setupUrl}`,
                   `Owner Email             : ${ownerEmail}`,
                   `Temporary Password      : ${tempPassword}`,
