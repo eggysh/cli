@@ -3606,8 +3606,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
               : undefined)
 
       try {
+        const effectiveReleaseCwd =
+          typeof values.cwd === 'string' && values.cwd.trim()
+            ? resolve(io?.cwd ?? process.cwd(), values.cwd.trim())
+            : io?.cwd
         const result = await runReleaseWorkflow({
-          cwd: (values.cwd as string | undefined) || io?.cwd,
+          cwd: effectiveReleaseCwd,
           repo: values.repo as string | undefined,
           mainBranch: values['main-branch'] as string | undefined,
           devBranch: values['dev-branch'] as string | undefined,
@@ -3919,8 +3923,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
               : undefined)
 
       try {
+        const effectiveProductionCwd =
+          typeof values.cwd === 'string' && values.cwd.trim()
+            ? resolve(io?.cwd ?? process.cwd(), values.cwd.trim())
+            : io?.cwd
         const result = await runProductionWorkflow({
-          cwd: (values.cwd as string | undefined) || io?.cwd,
+          cwd: effectiveProductionCwd,
           repo: values.repo as string | undefined,
           mainBranch: values['main-branch'] as string | undefined,
           devBranch: values['dev-branch'] as string | undefined,
@@ -5026,6 +5034,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         subaction = 'promote'
       }
 
+      const effectiveDepsCwd =
+        typeof parsed.values.cwd === 'string' && parsed.values.cwd.trim()
+          ? resolve(io?.cwd ?? process.cwd(), parsed.values.cwd.trim())
+          : io?.cwd
       const result = await runDepsWorkflow({
         action: subaction,
         prNumbers,
@@ -5034,7 +5046,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         dryRun: Boolean(parsed.values['dry-run']),
         noWait: Boolean(parsed.values['no-wait']),
         noLocalVerify: Boolean(parsed.values['no-local-verify']),
-        cwd: (parsed.values.cwd as string | undefined) || io?.cwd,
+        cwd: effectiveDepsCwd,
         repo: parsed.values.repo as string | undefined,
         devBranch: parsed.values['dev-branch'] as string | undefined,
         timeoutMs: parsed.values['timeout-ms'] as string | undefined,

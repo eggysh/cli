@@ -16,7 +16,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
-import { CliError } from '../auth.js'
+import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   buildCloudProvisioningScript,
@@ -4050,11 +4050,25 @@ export async function runCoolifyWorkflow(
   }
 
   // Best-effort remote branch protection warning on live Coolify provisioning
-  const ghTokenForProtectionCheck = (env.GH_TOKEN || env.GITHUB_TOKEN || '').trim()
-  if (!options.scaffoldOnly && repository && ghTokenForProtectionCheck) {
+  if (!options.scaffoldOnly && repository) {
     const [repoOwner, repoName] = repository.split('/')
     if (repoOwner && repoName) {
       try {
+        const ghTokenForProtectionCheck = resolveGitHubToken({ env }).token
+        let configuredDevBranch = 'dev'
+        const eggyConfigPath = join(cwd, '.github', 'eggy.json')
+        if (existsSync(eggyConfigPath) && !lstatSync(eggyConfigPath).isSymbolicLink()) {
+          try {
+            const parsedEggy = JSON.parse(readFileSync(eggyConfigPath, 'utf8')) as {
+              devBranch?: unknown
+            }
+            if (typeof parsedEggy.devBranch === 'string' && parsedEggy.devBranch.trim()) {
+              configuredDevBranch = validateCoolifyBranchName(parsedEggy.devBranch)
+            }
+          } catch {
+            // Keep safe 'dev' fallback if optional metadata is malformed
+          }
+        }
         const ghClient = createGitHubClient({
           token: ghTokenForProtectionCheck,
           apiUrl: env.GITHUB_API_URL,
@@ -4065,7 +4079,7 @@ export async function runCoolifyWorkflow(
           owner: repoOwner,
           repo: repoName,
           mainBranch,
-          devBranch: 'dev'
+          devBranch: configuredDevBranch
         })
         if (prot.warning) {
           warnings.push(prot.warning)

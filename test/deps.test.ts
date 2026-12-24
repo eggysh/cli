@@ -819,11 +819,13 @@ test('eggy deps supports -C flag, pool subaction (dry-run), and check subaction 
   }
 })
 
-test('syncDependabotPoolWithDev resets stale pre-replay pool commits whose PR suffix changed on dev', async () => {
+test('syncDependabotPoolWithDev fast-forwards non-destructively when ahead=0, resets on identical tree SHA, and merges when tree differs', async () => {
   const { syncDependabotPoolWithDev } = await import('../src/commands/deps.js')
   const { createGitHubClient } = await import('../src/github.js')
 
+  let mode: 'ff' | 'same-tree' | 'diff-tree' = 'ff'
   let patchedRefBody: Record<string, unknown> | null = null
+  let mergedCalled = false
   const server = createServer((req, res) => {
     const url = req.url || '/'
     const method = req.method || 'GET'
@@ -840,29 +842,40 @@ test('syncDependabotPoolWithDev resets stale pre-replay pool commits whose PR su
         return
       }
       if (url.includes('/compare/dev...chore/dependabot')) {
-        res.end(
-          JSON.stringify({
-            ahead_by: 2,
-            behind_by: 15,
-            commits: [
-              { commit: { message: 'fix: tier 3 zero sync commit linear promotion (#69)' } },
-              { commit: { message: 'chore: bump eggysh/gitops from 0.1.2 to 0.4.0 (#104)' } }
-            ]
-          })
-        )
+        if (mode === 'ff') {
+          res.end(JSON.stringify({ ahead_by: 0, behind_by: 3, commits: [] }))
+        } else {
+          res.end(
+            JSON.stringify({
+              ahead_by: 1,
+              behind_by: 5,
+              commits: [{ sha: 'b'.repeat(40), commit: { message: 'chore: bump eggysh/gitops' } }]
+            })
+          )
+        }
         return
       }
-      if (url.includes('/commits?sha=dev') && method === 'GET') {
+      if (url.includes(`/git/commits/${'d'.repeat(40)}`) && method === 'GET') {
+        res.end(JSON.stringify({ tree: { sha: 't'.repeat(40) } }))
+        return
+      }
+      if (url.includes(`/git/commits/${'b'.repeat(40)}`) && method === 'GET') {
         res.end(
-          JSON.stringify([
-            { commit: { message: 'fix: tier 3 zero sync commit linear promotion (#71)' } }
-          ])
+          JSON.stringify({
+            tree: { sha: mode === 'same-tree' ? 't'.repeat(40) : 'e'.repeat(40) }
+          })
         )
         return
       }
       if (url.includes('/git/refs/heads/chore/dependabot') && method === 'PATCH') {
         patchedRefBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
         res.end(JSON.stringify({ ref: 'refs/heads/chore/dependabot', object: { sha: 'd'.repeat(40) } }))
+        return
+      }
+      if (url.endsWith('/merges') && method === 'POST') {
+        mergedCalled = true
+        res.statusCode = 201
+        res.end(JSON.stringify({ sha: 'm'.repeat(40) }))
         return
       }
       res.statusCode = 404
@@ -879,14 +892,40 @@ test('syncDependabotPoolWithDev resets stale pre-replay pool commits whose PR su
   })
 
   try {
-    const out = await syncDependabotPoolWithDev({
+    mode = 'ff'
+    patchedRefBody = null
+    const ffOut = await syncDependabotPoolWithDev({
       client,
       repoPath: '/repos/eggysh/demo',
       devBranch: 'dev',
       poolBranch: 'chore/dependabot'
     })
-    assert.equal(out.status, 'reset')
+    assert.equal(ffOut.status, 'reset')
+    assert.deepEqual(patchedRefBody, { sha: 'd'.repeat(40), force: false })
+
+    mode = 'same-tree'
+    patchedRefBody = null
+    const sameOut = await syncDependabotPoolWithDev({
+      client,
+      repoPath: '/repos/eggysh/demo',
+      devBranch: 'dev',
+      poolBranch: 'chore/dependabot'
+    })
+    assert.equal(sameOut.status, 'reset')
     assert.deepEqual(patchedRefBody, { sha: 'd'.repeat(40), force: true })
+
+    mode = 'diff-tree'
+    patchedRefBody = null
+    mergedCalled = false
+    const diffOut = await syncDependabotPoolWithDev({
+      client,
+      repoPath: '/repos/eggysh/demo',
+      devBranch: 'dev',
+      poolBranch: 'chore/dependabot'
+    })
+    assert.equal(diffOut.status, 'merged')
+    assert.equal(mergedCalled, true)
+    assert.equal(patchedRefBody, null)
   } finally {
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
   }

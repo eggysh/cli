@@ -546,11 +546,11 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   done
   case "$remote_ref" in
     refs/heads/release/*)
-      echo "eggy: direct push to ephemeral release branch '\${remote_ref#refs/heads/}' is blocked. Run 'eggy task fix \"<title>\" --release' or 'eggy release' instead." >&2
+      echo "eggy: direct push to ephemeral release branch '\${remote_ref#refs/heads/}' is blocked. Run 'eggy task fix \\"<title>\\" --release' or 'eggy release' instead." >&2
       exit 1
       ;;
     refs/heads/hotfix/*)
-      echo "eggy: direct push to ephemeral hotfix branch '\${remote_ref#refs/heads/}' is blocked. Run 'eggy hotfix \"<title>\"' or 'eggy task fix \"<title>\" --hotfix' instead." >&2
+      echo "eggy: direct push to ephemeral hotfix branch '\${remote_ref#refs/heads/}' is blocked. Run 'eggy hotfix \\"<title>\\"' or 'eggy task fix \\"<title>\\" --hotfix' instead." >&2
       exit 1
       ;;
   esac

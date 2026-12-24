@@ -2650,7 +2650,8 @@ export async function runPushWorkflow(
 
     // Software-Layer Guard (Unprotected Branch): enforce up-to-date base branch before merge (`strict_required_status_checks_policy` parity)
     if (targetBranchUnprotected && mergeAttempt === 0) {
-      let preMergeBehind = 0
+      let preMergeBehind: number | null = null
+      let driftCheckError = ''
       try {
         exec('git', [...credArgs, 'fetch', '--prune', 'origin'], {
           cwd: repoRoot,
@@ -2658,8 +2659,14 @@ export async function runPushWorkflow(
           timeoutMs: gitNetworkTimeoutMs
         })
         preMergeBehind = countCommitsBehindBase()
-      } catch {
-        preMergeBehind = 0
+      } catch (err) {
+        driftCheckError = formatGitExecError(err)
+        preMergeBehind = null
+      }
+      if (preMergeBehind === null) {
+        throw new CliError(
+          `Could not verify base-branch drift against 'origin/${targetBaseBranch}' before merging unprotected Pull Request #${prNumber} (${prHtmlUrl}): ${driftCheckError}. Re-run 'eggy push' once GitHub connectivity is restored.`
+        )
       }
       if (preMergeBehind > 0) {
         log(

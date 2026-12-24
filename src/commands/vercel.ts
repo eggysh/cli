@@ -15,7 +15,7 @@ import {
 } from 'node:fs'
 import { isIP } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
-import { CliError } from '../auth.js'
+import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   buildBackendMauDeployWorkflowYaml,
@@ -1877,11 +1877,11 @@ export async function runVercelWorkflow(
   }
 
   // Best-effort remote branch protection warning on live Vercel provisioning
-  const ghTokenForProtectionCheck = (env.GH_TOKEN || env.GITHUB_TOKEN || '').trim()
-  if (repository && ghTokenForProtectionCheck) {
+  if (repository) {
     const [repoOwner, repoName] = repository.split('/')
     if (repoOwner && repoName) {
       try {
+        const ghTokenForProtectionCheck = resolveGitHubToken({ env }).token
         const ghClient = createGitHubClient({
           token: ghTokenForProtectionCheck,
           apiUrl: env.GITHUB_API_URL,
