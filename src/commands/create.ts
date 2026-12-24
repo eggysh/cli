@@ -3548,7 +3548,11 @@ export async function runFullCreateWorkflow(
       const appDomain =
         resolvedDomains?.production ??
         (deploymentProvisioning.deploymentUrl
-          ? deploymentProvisioning.deploymentUrl.replace(/^https?:\/\//, '').replace(/\/+$/, '')
+          ? (() => {
+              let clean = deploymentProvisioning.deploymentUrl.replace(/^https?:\/\//, '')
+              while (clean.endsWith('/')) clean = clean.slice(0, -1)
+              return clean
+            })()
           : undefined)
       const slackRes = await runSlackWorkflow({
         cwd: localPath,

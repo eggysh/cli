@@ -324,8 +324,16 @@ export function buildVercelEnvUpsertPayloads(params: {
   return { envType, targetGroups, payloads }
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1
+  }
+  return value.slice(0, end)
+}
+
 function validateSafeVercelApiBase(rawBase?: string): string {
-  const base = (rawBase || 'https://api.vercel.com').trim().replace(/\/+$/, '')
+  const base = stripTrailingSlashes((rawBase || 'https://api.vercel.com').trim())
   const parsed = new URL(base)
   const host = parsed.hostname.toLowerCase()
   const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1'

@@ -2285,9 +2285,9 @@ export async function runVercelEnvSetWorkflow(
   const env = options.env ?? process.env
   const timeoutMs = options.timeoutMs ?? 15_000
   const fetchFn = options.fetchFn ?? NATIVE_FETCH
-  const apiBase = (options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com')
-    .trim()
-    .replace(/\/+$/, '')
+  const apiBase = stripTrailingSlashes(
+    (options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com').trim()
+  )
 
   let resolvedValue =
     options.value !== undefined
@@ -2433,9 +2433,9 @@ export async function runVercelHardenSecretsWorkflow(
   const env = options.env ?? process.env
   const timeoutMs = options.timeoutMs ?? 15_000
   const fetchFn = options.fetchFn ?? NATIVE_FETCH
-  const apiBase = (options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com')
-    .trim()
-    .replace(/\/+$/, '')
+  const apiBase = stripTrailingSlashes(
+    (options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com').trim()
+  )
   const vercelToken = (env.VERCEL_TOKEN || '').trim()
   if (!vercelToken) {
     throw new CliError(

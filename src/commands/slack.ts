@@ -445,16 +445,44 @@ function assertNotSymlinkTarget(filePath: string, rootDir?: string): void {
   }
 }
 
+function stripTrailingChar(value: string, charCode: number): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === charCode) {
+    end -= 1
+  }
+  return value.slice(0, end)
+}
+
+function stripTrailingSlashes(value: string): string {
+  return stripTrailingChar(value, 47)
+}
+
 export function normalizeSlackPrefix(rawPrefix?: string, fallbackRepoName?: string): string {
-  const candidate = (rawPrefix || fallbackRepoName || 'app')
-    .trim()
-    .toLowerCase()
-    .replace(/^@[^/]+\//, '')
-    .replace(/[^a-z0-9-]+/g, '-')
-    .replace(/-{2,}/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 20)
-    .replace(/-+$/g, '')
+  let raw = (rawPrefix || fallbackRepoName || 'app').trim().toLowerCase()
+  if (raw.startsWith('@')) {
+    const slashIdx = raw.indexOf('/')
+    if (slashIdx > 1) {
+      raw = raw.slice(slashIdx + 1)
+    }
+  }
+  let normalized = ''
+  let prevDash = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    const isAlphaNum =
+      (code >= 97 && code <= 122) || (code >= 48 && code <= 57)
+    if (isAlphaNum) {
+      normalized += raw[i]
+      prevDash = false
+    } else if (normalized.length > 0 && !prevDash) {
+      normalized += '-'
+      prevDash = true
+    }
+  }
+  const candidate = stripTrailingChar(
+    stripTrailingChar(normalized, 45).slice(0, 20),
+    45
+  )
   return candidate.length >= 2 ? candidate : 'app'
 }
 
@@ -1166,7 +1194,9 @@ export function renderUserSlackOpsSetupGuide(params: {
 }): string {
   const prefix = params.prefix && params.prefix.trim() ? normalizeSlackPrefix(params.prefix) : ''
   const slug = normalizeSlackPrefix(params.repoSlug)
-  const origin = params.appDomain ? `https://${params.appDomain.replace(/^https?:\/\//, '').replace(/\/+$/, '')}` : 'https://<your-app-domain>'
+  const origin = params.appDomain
+    ? `https://${stripTrailingSlashes(params.appDomain.replace(/^https?:\/\//, ''))}`
+    : 'https://<your-app-domain>'
   const chanPattern = prefix ? `\`#${prefix}-*\`` : '`#github`, `#ci`, `#releases`, `#vercel`, `#executive`, ... (clean unprefixed)'
   const obsChannel = prefix ? `#${prefix}-observability` : '#observability'
   const channelSummary =
@@ -1273,7 +1303,7 @@ function upsertEnvContent(existing: string, updates: Record<string, string>): st
     if (seen.has(key)) continue
     out.push(`${key}=${formatEnvValue(rawVal)}`)
   }
-  return `${out.join('\n').replace(/\n+$/, '')}\n`
+  return `${stripTrailingChar(out.join('\n'), 10)}\n`
 }
 
 function detectProjectLicense(cwd: string): string {
@@ -1309,7 +1339,7 @@ function detectMainBranch(cwd: string, override?: string): string {
 }
 
 function resolveSafeApiBase(rawEnv: string | undefined, defaultUrl: string): string {
-  const raw = (rawEnv || '').trim().replace(/\/+$/, '')
+  const raw = stripTrailingSlashes((rawEnv || '').trim())
   if (!raw) return defaultUrl
   if (/^http:\/\/127\.0\.0\.1:\d+(?:\/api)?$/.test(raw)) return raw
   let parsed: URL
@@ -1603,7 +1633,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     .join(' ')
   const appName = (options.appName || `${titlePrefix} Ops`).trim().slice(0, 35)
   const appDomain = options.appDomain?.trim()
-    ? options.appDomain.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '')
+    ? stripTrailingSlashes(options.appDomain.trim().replace(/^https?:\/\//, ''))
     : null
 
   let catalog = buildSlackChannelCatalog(effectivePrefix, preset)
