@@ -1,9 +1,19 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { basename, join, resolve } from 'node:path'
 import { CliError } from '../auth.js'
 import { defaultExecRunner, validateGitRemoteUrl, type ExecRunner } from '../git.js'
-import { isLoopbackHostname } from '../github.js'
+import {
+  hasPrivateWildcardDnsIp,
+  isLoopbackHostname,
+  isPrivateOrReservedIpAddress
+} from '../github.js'
 import { parseRepoTarget } from './create.js'
 import { parseGitHubRepoFromRemoteUrl } from './push.js'
 
@@ -171,8 +181,29 @@ export function normalizeNpmRegistryUrl(raw?: string): string {
   } catch {
     throw new CliError(`Invalid npm registry URL '${value}'. Expected https://registry.npmjs.org.`)
   }
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname))) {
+  if (parsed.username || parsed.password) {
+    throw new CliError('npm registry URL must not contain embedded credentials.')
+  }
+  const isLoopback = isLoopbackHostname(parsed.hostname)
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
     throw new CliError(`npm registry URL must use HTTPS (got '${value}').`)
+  }
+  if (!isLoopback) {
+    const bare = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    if (
+      !bare ||
+      bare === 'localhost' ||
+      bare.endsWith('.localhost') ||
+      bare.endsWith('.internal') ||
+      bare.endsWith('.local') ||
+      bare.endsWith('.localdomain') ||
+      (isIP(bare) !== 0 && isPrivateOrReservedIpAddress(bare)) ||
+      hasPrivateWildcardDnsIp(bare)
+    ) {
+      throw new CliError(
+        `Refusing npm registry URL targeting private, internal, or rebinding host '${parsed.hostname}'.`
+      )
+    }
   }
   return parsed.origin + stripTrailingSlashes(parsed.pathname)
 }
@@ -475,6 +506,9 @@ function resolvePackageAndRepoContext(options: {
       `No npm package name found in '${pkgJsonPath}'. Run inside a publishable npm package directory or pass '--package <name>'.`
     )
   }
+  if (pkgName.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(pkgName)) {
+    throw new CliError(`Invalid npm package name '${pkgName}'.`)
+  }
   if (!options.explicitPackageName && pkgPrivate) {
     throw new CliError(
       `Package '${pkgName}' is marked '"private": true' in package.json and cannot be published to npmjs.com.`
@@ -642,6 +676,21 @@ export async function runNpmTrustWorkflow(
   let bootstrappedInitialPublish = false
 
   if (!packageExistsOnRegistry && options.bootstrap !== false && !options.dryRun) {
+    // Refuse to pack/publish a dirty working tree during Day-0 initial bootstrap
+    try {
+      const dirtyStatus = exec('git', ['status', '--porcelain'], {
+        cwd: ctx.repoRoot,
+        env: npmEnv,
+        timeoutMs: 10_000
+      }).trim()
+      if (dirtyStatus) {
+        throw new CliError(
+          `Working tree has uncommitted changes; refusing initial npmjs.com bootstrap publish for '${ctx.packageName}'. Commit or stash your edits first, or pass '--no-bootstrap'.`
+        )
+      }
+    } catch (gitStatusErr) {
+      if (gitStatusErr instanceof CliError) throw gitStatusErr
+    }
     log(
       `Package '${ctx.packageName}' does not exist on ${registry} yet (404). Running 1-time initial publish bootstrap so OIDC Trusted Publishing can be attached...`
     )
@@ -657,11 +706,30 @@ export async function runNpmTrustWorkflow(
         )
       }
     }
-    const pubRes = interactiveExec(
-      'npm',
-      ['publish', '--access', 'public', '--registry', registry],
-      { cwd: ctx.repoRoot, env: npmEnv }
-    )
+    const pkgJsonPath = join(ctx.repoRoot, 'package.json')
+    const needsBootstrapVersionStamp =
+      Boolean(ctx.packageVersion && /^0\.0\.0(?:-|$)/.test(ctx.packageVersion)) &&
+      existsSync(pkgJsonPath)
+    const originalPkgJsonRaw = needsBootstrapVersionStamp ? readFileSync(pkgJsonPath, 'utf8') : null
+    let pubRes: ReturnType<typeof interactiveExec>
+    try {
+      if (needsBootstrapVersionStamp && originalPkgJsonRaw) {
+        const stamped = originalPkgJsonRaw.replace(
+          /("version"\s*:\s*")[^"]+(")/,
+          '$10.0.1$2'
+        )
+        writeFileSync(pkgJsonPath, stamped, 'utf8')
+      }
+      pubRes = interactiveExec(
+        'npm',
+        ['publish', '--access', 'public', '--registry', registry],
+        { cwd: ctx.repoRoot, env: npmEnv }
+      )
+    } finally {
+      if (originalPkgJsonRaw !== null) {
+        writeFileSync(pkgJsonPath, originalPkgJsonRaw, 'utf8')
+      }
+    }
     if (pubRes.error || pubRes.status !== 0) {
       throw new CliError(
         `Initial bootstrap 'npm publish --access public' failed (exit ${pubRes.status ?? 'error'}). Ensure your npm account has publish rights for '${ctx.packageName}' and retry 'eggy npm trust'.`
@@ -1004,6 +1072,9 @@ export async function runNpmApproveWorkflow(
 
   if (options.stageId && options.stageId.trim()) {
     const cleanId = options.stageId.trim()
+    if (cleanId.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(cleanId)) {
+      throw new CliError(`Invalid npm stage release ID '${cleanId}'.`)
+    }
     if (options.dryRun) {
       return {
         status: 'dry-run',

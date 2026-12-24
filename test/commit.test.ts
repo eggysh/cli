@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -67,7 +72,7 @@ function advanceBareBranch(options: {
         '-c',
         'user.name=Upstream Dev',
         '-c',
-        'user.email=upstream@eggy.sh',
+        'user.email=upstream@eggy.example',
         '-c',
         'commit.gpgsign=false',
         'commit',
@@ -211,7 +216,7 @@ test('eggy commit E2E: remote base sync, scope-aware messages, conflict conclusi
   delete gitEnv.GITHUB_TOKEN
   writeFileSync(
     join(sandbox, 'gitconfig'),
-    '[user]\n\tname = Rendra\n\temail = mnrendra@eggy.sh\n[commit]\n\tgpgsign = false\n',
+    '[user]\n\tname = Rendra\n\temail = maintainer@example.com\n[commit]\n\tgpgsign = false\n',
     'utf8'
   )
 
@@ -503,7 +508,7 @@ test('eggy commit E2E: remote base sync, scope-aware messages, conflict conclusi
         return sendJson(
           res,
           200,
-          { id: 1, login: 'mnrendra', name: 'Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+          { id: 1, login: 'mnrendra', name: 'Rendra', email: 'maintainer@example.com', type: 'User' },
           { 'x-oauth-scopes': 'repo, read:org, workflow' }
         )
       }
@@ -693,7 +698,7 @@ test('security, best-practices, & 4-persona zero-complaint guarantees: quoted-pa
   delete gitEnv.GITHUB_TOKEN
   writeFileSync(
     join(sandbox, 'gitconfig'),
-    '[user]\n\tname = Rendra\n\temail = mnrendra@eggy.sh\n[commit]\n\tgpgsign = false\n',
+    '[user]\n\tname = Rendra\n\temail = maintainer@example.com\n[commit]\n\tgpgsign = false\n',
     'utf8'
   )
 
@@ -1036,7 +1041,7 @@ test('security, best-practices, & 4-persona zero-complaint guarantees: quoted-pa
         return sendJson(
           res,
           200,
-          { id: 1, login: 'mnrendra', name: 'Rendra', email: 'mnrendra@eggy.sh', type: 'User' },
+          { id: 1, login: 'mnrendra', name: 'Rendra', email: 'maintainer@example.com', type: 'User' },
           { 'x-oauth-scopes': 'repo, read:org, workflow' }
         )
       }

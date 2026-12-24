@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { resolve } from 'node:path'
 import type { ExecRunner } from './git.js'
 import type { Prompter } from './prompts.js'
@@ -238,10 +243,11 @@ function deriveExpectedBranchesFromIssueTitle(
 ): string[] {
   const title = String(rawTitle ?? '').trim()
   const out: string[] = []
-  const m = title.match(/^([a-z][a-z0-9-]*)(?:\(([a-z0-9._-]{1,32})\))?(!)?:\s+(.+)$/i)
+  const m = title.match(/^([a-z][a-z0-9-]*)(?:\(([a-z0-9][a-z0-9._-]{0,31})\))?(!)?:\s+(.+)$/i)
   if (!m) return out
   const type = (m[1] ?? '').toLowerCase()
   const scope = (m[2] ?? '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
+  const canonicalScopeSlug = scope.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
   const breaking = Boolean(m[3])
   const description = (m[4] ?? '').trim()
   const slug = description
@@ -253,9 +259,10 @@ function deriveExpectedBranchesFromIssueTitle(
   if (!type || !slug) return out
 
   const prefix = breaking ? `${type}-breaking` : type
+  const scopeVariants = Array.from(new Set([scope, canonicalScopeSlug].filter(Boolean)))
   const candidates = [
     `${prefix}/${slug}`,
-    ...(scope ? [`${prefix}/${scope}/${slug}`] : []),
+    ...scopeVariants.map((s) => `${prefix}/${s}/${slug}`),
     `${type}/${slug}`
   ]
   for (const base of candidates) {

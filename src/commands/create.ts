@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
@@ -1430,7 +1435,7 @@ export async function runFullCreateWorkflow(
   }
   const resolvedAdditionalDatabases: EggyCreateAdditionalDatabase[] =
     rawOptions.additionalDatabases ?? decodedPreset?.additionalDatabases ?? []
-  const resolvedSurfaces: EggyCreateSurfaceSelection = {
+  let resolvedSurfaces: EggyCreateSurfaceSelection = {
     ...createDefaultSurfaceSelection(),
     ...(decodedPreset?.surfaces ?? {}),
     ...(rawOptions.surfaces ?? {})
@@ -1749,6 +1754,31 @@ export async function runFullCreateWorkflow(
       choices: ['yes', 'custom'] as const,
       defaultValue: 'yes'
     })) === 'yes'
+
+  const containsFullstack =
+    projectType === 'fullstack' ||
+    (effectiveArchitecture === 'custom' &&
+      Boolean(mergedCustomLayers.webFrontend && mergedCustomLayers.backendApi))
+
+  if (
+    rawOptions.surfaces?.backoffice === undefined &&
+    rawOptions.domainConfig?.enableBackoffice === undefined &&
+    decodedPreset === null
+  ) {
+    resolvedSurfaces = { ...resolvedSurfaces, backoffice: containsFullstack }
+    if (!options.yes && !useRecommendedDefaults && projectHasWebFrontend(projectType)) {
+      const includeBackofficeChoice = await prompter.askChoice({
+        label:
+          'Include Backoffice app (apps/backoffice — VPN-only admin console with Passkey-primary, Google & Password login)',
+        choices: containsFullstack ? (['yes', 'no'] as const) : (['no', 'yes'] as const),
+        defaultValue: containsFullstack ? 'yes' : 'no'
+      })
+      resolvedSurfaces = {
+        ...resolvedSurfaces,
+        backoffice: includeBackofficeChoice === 'yes'
+      }
+    }
+  }
 
   // Advanced repository & governance prompts run ONLY in `custom` mode (or use explicit CLI flags / recommended defaults)
   const defaultLocalDir = repoName === defaultRepoFromCwd ? '.' : repoName
@@ -2459,6 +2489,11 @@ export async function runFullCreateWorkflow(
     ...createDefaultDomainSubdomainConfig(),
     ...(decodedPreset?.domainConfig ?? {}),
     ...(rawOptions.domainConfig ?? {}),
+    ...(rawOptions.domainConfig?.enableBackoffice === undefined && decodedPreset === null
+      ? { enableBackoffice: Boolean(resolvedSurfaces.backoffice) }
+      : resolvedSurfaces.backoffice && rawOptions.domainConfig?.enableBackoffice !== false
+        ? { enableBackoffice: true }
+        : {}),
     rootDomain: rawDomainAnswer.trim() || rawOptions.domainConfig?.rootDomain || ''
   }
   const resolvedDomainSubdomains = mergedDomainConfig.rootDomain
@@ -3307,6 +3342,7 @@ export async function runFullCreateWorkflow(
             owner: canonicalOwner,
             repoName,
             description,
+            license,
             mainBranch,
             devBranch,
             hotfixBranch,
@@ -4277,18 +4313,35 @@ export async function runFullCreateWorkflow(
                   method: 'DELETE'
                 })
                 .catch(() => undefined)
-              for (const tagToCreate of syncFloatingTags
-                ? ['v0.0.1', 'v0.0', 'v0']
-                : ['v0.0.1']) {
-                await client
-                  .request(`${repoPath}/git/refs`, {
-                    method: 'POST',
-                    body: {
-                      ref: `refs/tags/${tagToCreate}`,
-                      sha: mainRelSha
-                    }
-                  })
-                  .catch(() => undefined)
+              const shouldWaitForCloudSignedTags =
+                gitopsMode === 'app' && isRealGitHubCom && !options.exec
+              let cloudTagReady = false
+              if (shouldWaitForCloudSignedTags) {
+                for (let attempt = 0; attempt < 6; attempt += 1) {
+                  const tagCheck = await client
+                    .request<{ object?: { type?: unknown } }>(`${repoPath}/git/ref/tags/v0.0.1`)
+                    .catch(() => null)
+                  if (tagCheck?.ok) {
+                    cloudTagReady = true
+                    break
+                  }
+                  await new Promise((r) => setTimeout(r, 1000))
+                }
+              }
+              if (!cloudTagReady) {
+                for (const tagToCreate of syncFloatingTags
+                  ? ['v0.0.1', 'v0.0', 'v0']
+                  : ['v0.0.1']) {
+                  await client
+                    .request(`${repoPath}/git/refs`, {
+                      method: 'POST',
+                      body: {
+                        ref: `refs/tags/${tagToCreate}`,
+                        sha: mainRelSha
+                      }
+                    })
+                    .catch(() => undefined)
+                }
               }
               await client
                 .request(`${repoPath}/releases`, {

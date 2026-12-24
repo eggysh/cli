@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -82,7 +87,7 @@ test('polyglot detection, eggy status, eggy login/whoami/logout, and v0.2.0 back
     writeFileSync(join(goRepo, 'go.mod'), 'module example.com/svc\n\ngo 1.24\n', 'utf8')
     execFileSync(
       'git',
-      ['-c', 'user.name=Dev', '-c', 'user.email=dev@eggy.sh', '-c', 'commit.gpgsign=false', 'add', '.'],
+      ['-c', 'user.name=Dev', '-c', 'user.email=dev@eggy.example', '-c', 'commit.gpgsign=false', 'add', '.'],
       { cwd: goRepo }
     )
     execFileSync(
@@ -91,7 +96,7 @@ test('polyglot detection, eggy status, eggy login/whoami/logout, and v0.2.0 back
         '-c',
         'user.name=Dev',
         '-c',
-        'user.email=dev@eggy.sh',
+        'user.email=dev@eggy.example',
         '-c',
         'commit.gpgsign=false',
         'commit',
@@ -170,8 +175,8 @@ test('polyglot detection, eggy status, eggy login/whoami/logout, and v0.2.0 back
             user: {
               id: 'usr_1',
               username: 'mnrendra',
-              email: 'mnrendra@eggy.sh',
-              name: 'Muhammad Nur Rendra',
+              email: 'maintainer@example.com',
+              name: 'Muhammad Rendra',
               githubLogin: 'mnrendra',
             },
           })
@@ -187,8 +192,8 @@ test('polyglot detection, eggy status, eggy login/whoami/logout, and v0.2.0 back
             user: {
               id: 'usr_1',
               username: 'mnrendra',
-              email: 'mnrendra@eggy.sh',
-              name: 'Muhammad Nur Rendra',
+              email: 'maintainer@example.com',
+              name: 'Muhammad Rendra',
               githubLogin: 'mnrendra',
             },
           })
@@ -497,7 +502,7 @@ test('TODO 9-19 security & DX hardening: SemVer status sorting (v0.10.0 > v0.9.0
     // 2. TODO 10: `eggy status` accurately orders v0.10.0 above v0.9.0 (SemVer 2.0 vs lexicographical bug)
     execFileSync(
       'git',
-      ['-c', 'user.name=Dev', '-c', 'user.email=dev@eggy.sh', '-c', 'commit.gpgsign=false', 'add', '.'],
+      ['-c', 'user.name=Dev', '-c', 'user.email=dev@eggy.example', '-c', 'commit.gpgsign=false', 'add', '.'],
       { cwd: repoDir }
     )
     execFileSync(
@@ -506,7 +511,7 @@ test('TODO 9-19 security & DX hardening: SemVer status sorting (v0.10.0 > v0.9.0
         '-c',
         'user.name=Dev',
         '-c',
-        'user.email=dev@eggy.sh',
+        'user.email=dev@eggy.example',
         '-c',
         'commit.gpgsign=false',
         'commit',
@@ -524,7 +529,7 @@ test('TODO 9-19 security & DX hardening: SemVer status sorting (v0.10.0 > v0.9.0
         '-c',
         'user.name=Dev',
         '-c',
-        'user.email=dev@eggy.sh',
+        'user.email=dev@eggy.example',
         '-c',
         'commit.gpgsign=false',
         'commit',
@@ -542,7 +547,7 @@ test('TODO 9-19 security & DX hardening: SemVer status sorting (v0.10.0 > v0.9.0
         '-c',
         'user.name=Dev',
         '-c',
-        'user.email=dev@eggy.sh',
+        'user.email=dev@eggy.example',
         '-c',
         'commit.gpgsign=false',
         'commit',
@@ -675,7 +680,7 @@ test('TODO 9-19 security & DX hardening: SemVer status sorting (v0.10.0 > v0.9.0
             user: {
               id: 'u_9',
               username: 'eggysec',
-              email: 'sec@eggy.sh',
+              email: 'sec@eggy.example',
               name: 'Eggy Sec',
               githubLogin: 'eggysec'
             }
@@ -730,7 +735,7 @@ test('TODO 9-19 security & DX hardening: SemVer status sorting (v0.10.0 > v0.9.0
           accessToken: 'eggy_cli_expiredToken1234567890',
           expiresAt: '2020-01-01T00:00:00.000Z',
           plan: 'pro',
-          user: { id: '1', username: 'old', email: 'old@eggy.sh', name: 'Old', githubLogin: null },
+          user: { id: '1', username: 'old', email: 'old@eggy.example', name: 'Old', githubLogin: null },
           savedAt: '2019-12-31T00:00:00.000Z'
         }),
         { mode: 0o600 }
@@ -877,7 +882,7 @@ test('eggy init scaffolds per-prompt eggy commit AI .md rules and non-destructiv
           id: 1,
           login: 'mnrendra',
           name: 'Rendra',
-          email: 'mnrendra@eggy.sh',
+          email: 'maintainer@example.com',
           type: 'User'
         })
       )
@@ -946,7 +951,7 @@ test('eggy init scaffolds per-prompt eggy commit AI .md rules and non-destructiv
     assert.match(mergedAgents, /Custom Rust Team Guidelines/, 'Must preserve existing brownfield AGENTS.md rules')
     assert.match(mergedAgents, /1 Prompt Completed = 1 New Local Commit/, 'Must inject per-prompt eggy commit rule')
     assert.match(mergedAgents, /eggy commit --check/)
-    assert.match(mergedAgents, /npx --yes @eggysh\/cli commit --check/)
+    assert.match(mergedAgents, /npx --yes @eggysh\/cli@latest commit --check/)
 
     assert.equal(existsSync(join(brownfieldDir, 'eggy/GITFLOW_STRICT.md')), true)
     assert.equal(existsSync(join(brownfieldDir, 'eggy/AI_AUTOPILOT.md')), true)
@@ -990,9 +995,9 @@ test('branch-hygiene prunes multi-commit squash-merged branches, unlocks clean s
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Eggy Test',
-    GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'test@eggy.example',
     GIT_COMMITTER_NAME: 'Eggy Test',
-    GIT_COMMITTER_EMAIL: 'test@eggy.sh',
+    GIT_COMMITTER_EMAIL: 'test@eggy.example',
     GIT_TERMINAL_PROMPT: '0'
   }
   try {
@@ -1277,7 +1282,7 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
                           commit: {
                             message: `chore: confirm sync replay completion\n\nEggy-Sync-Resolved-Zero-Diff: true\nEggy-Replayed-Commit: ${BASE_DEV_SHA}`,
                             tree: { sha: MAIN_TREE },
-                            author: { name: 'Rendra', email: 'rendra@eggy.sh' }
+                            author: { name: 'Rendra', email: 'dev@eggy.example' }
                           }
                         }
                       ]
@@ -1288,7 +1293,7 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
                           commit: {
                             message: `feat: docs ui (#95)\n\nCloses #90\n\nEggy-Replayed-Commit: ${BASE_DEV_SHA}`,
                             tree: { sha: HEAD_TREE },
-                            author: { name: 'Rendra', email: 'rendra@eggy.sh' }
+                            author: { name: 'Rendra', email: 'dev@eggy.example' }
                           }
                         }
                       ]
@@ -1602,14 +1607,14 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
     const gitEnv: NodeJS.ProcessEnv = {
       ...process.env,
       GIT_AUTHOR_NAME: 'Test User',
-      GIT_AUTHOR_EMAIL: 'test@eggy.sh',
+      GIT_AUTHOR_EMAIL: 'test@eggy.example',
       GIT_COMMITTER_NAME: 'Test User',
-      GIT_COMMITTER_EMAIL: 'test@eggy.sh'
+      GIT_COMMITTER_EMAIL: 'test@eggy.example'
     }
     defaultExecRunner('git', ['init', '--bare', bareRemote], { cwd: sandbox, env: gitEnv })
     defaultExecRunner('git', ['init', '-b', 'main', repoDir], { cwd: sandbox, env: gitEnv })
     defaultExecRunner('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, env: gitEnv })
-    defaultExecRunner('git', ['config', 'user.email', 'test@eggy.sh'], { cwd: repoDir, env: gitEnv })
+    defaultExecRunner('git', ['config', 'user.email', 'test@eggy.example'], { cwd: repoDir, env: gitEnv })
     defaultExecRunner('git', ['remote', 'add', 'origin', bareRemote], { cwd: repoDir, env: gitEnv })
     writeFileSync(join(repoDir, 'conflict.txt'), 'base\n', 'utf8')
     writeFileSync(join(repoDir, 'zero.txt'), 'base\n', 'utf8')

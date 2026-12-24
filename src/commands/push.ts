@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
@@ -40,6 +45,7 @@ import {
   type DevQueueLockMode,
   type PushRepoConfig
 } from './commit.js'
+import { ensureEggyTaskIssueBodyWithMandatoryChecklist } from '../eggy-blueprint.js'
 import { validateBranchNameInput } from './create.js'
 import {
   encodeTier3SyncMetaComment,
@@ -1143,17 +1149,25 @@ export async function runPushWorkflow(
 
   if (!matchedIssue && createIssue) {
     log(`Creating matching GitHub Issue '${firstCommitTitle}'...`)
-    matchedIssue = await client.createIssue!(
-      owner,
-      repo,
-      firstCommitTitle,
+    const autoIssueBody = ensureEggyTaskIssueBodyWithMandatoryChecklist(
       [
         '## Summary',
         '',
         `Track implementation and delivery for branch \`${currentBranch}\` (\`${firstCommitTitle}\`).`,
         '',
         `<!-- eggy-existing-branch: ${currentBranch} -->`
-      ].join('\n')
+      ].join('\n'),
+      {
+        taskType: parseConventionalCommitHeader(firstCommitTitle)?.type ?? currentBranch.split('/')[0] ?? 'feat',
+        branchName: currentBranch,
+        baseBranch: targetBaseBranch
+      }
+    )
+    matchedIssue = await client.createIssue!(
+      owner,
+      repo,
+      firstCommitTitle,
+      autoIssueBody
     )
     issueAutoCreated = true
     if (matchedIssue?.htmlUrl) {
@@ -3382,7 +3396,14 @@ export async function runPushWorkflow(
     const nextBase =
       nextSpec.baseType !== 'fix' || nextSpec.breaking ? repoCfg.devBranch : targetBaseBranch
     const nextIssueTitle = deriveCommitTitleFromBranch(validatedNextBranch)
-    const baseNextDesc = `Track implementation and delivery for branch \`${validatedNextBranch}\` (\`${nextIssueTitle}\`).`
+    const baseNextDesc = ensureEggyTaskIssueBodyWithMandatoryChecklist(
+      `Track implementation and delivery for branch \`${validatedNextBranch}\` (\`${nextIssueTitle}\`).`,
+      {
+        taskType: nextSpec.baseType,
+        branchName: validatedNextBranch,
+        baseBranch: nextBase
+      }
+    )
     const nextIssueBody =
       nextBase !== repoCfg.devBranch
         ? `<!-- eggy-task-base: ${nextBase} -->\n${baseNextDesc}`

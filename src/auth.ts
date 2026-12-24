@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { execFileSync } from 'node:child_process'
 
 const TOKEN_FORMAT_RE = /^[\x21-\x7e]{10,4096}$/

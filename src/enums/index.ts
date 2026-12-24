@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Single Source of Truth for All Public Eggy Product & Ecosystem Enums (`@eggysh/core/enums`).
  *
  * Implements Rules A + B combined:

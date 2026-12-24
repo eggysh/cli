@@ -5,8 +5,8 @@
   "type": "module",
   "license": "MIT",
   "author": {
-    "name": "Eggy",
-    "url": "https://github.com/eggysh"
+    "name": "Muhammad Rendra",
+    "url": "https://github.com/mnrendra"
   },
   "repository": {
     "type": "git",
@@ -61,13 +61,25 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
     "check:production": "node scripts/verify-production-readiness.mjs",
+    "check:security": "node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs",
+    "lint": "eslint --max-warnings=0 \"src/**/*.ts\" \"test/**/*.ts\" \"scripts/**/*.mjs\" eslint.config.mjs",
     "typecheck": "tsc --noEmit",
+    "test:unit": "rm -rf .test-build && tsc -p tsconfig.json --noEmit false --outDir .test-build && node --test \".test-build/test/*.test.js\" \".test-build/test/unit/*.test.js\" && rm -rf .test-build",
+    "test:integration": "rm -rf .test-build && tsc -p tsconfig.json --noEmit false --outDir .test-build && node --test \".test-build/test/integration/*.test.js\" && rm -rf .test-build",
+    "test:e2e": "rm -rf .test-build && tsc -p tsconfig.json --noEmit false --outDir .test-build && node --test \".test-build/test/e2e/*.test.js\" && rm -rf .test-build",
     "test": "rm -rf .test-build && tsc -p tsconfig.json --noEmit false --outDir .test-build && node --test \".test-build/test/**/*.test.js\" && rm -rf .test-build",
-    "verify": "pnpm check:production && pnpm typecheck && pnpm build && pnpm test"
+    "verify": "pnpm check:security && pnpm lint && pnpm typecheck && pnpm build && pnpm test"
   },
   "packageManager": "pnpm@12.30.1",
   "devDependencies": {
+    "@babel/core": "^8.1.9",
+    "@babel/eslint-parser": "^8.1.8",
+    "@babel/preset-typescript": "^8.1.8",
+    "@eslint/js": "^10",
     "@types/node": "^26.6.12",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "globals": "^17.14.0",
     "typescript": "^7.1.2"
   }
 }

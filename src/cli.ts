@@ -1,4 +1,9 @@
 #!/usr/bin/env node
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -147,6 +152,7 @@ import {
   sanitizeCustomLanguageLabel,
   sanitizeDistributionConfig,
   sanitizeGitHubWebhookEventsCsv,
+  architectureContainsFullstack,
   sanitizeSubdomainLabel,
   type EggyCreateAdditionalDatabase,
   type EggyCreateAiModelId,
@@ -887,6 +893,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'no-surface-cookie-dialog': { type: 'boolean' },
             'surface-backoffice': { type: 'boolean' },
             'no-surface-backoffice': { type: 'boolean' },
+            backoffice: { type: 'boolean' },
+            'no-backoffice': { type: 'boolean' },
             'social-auth': { type: 'string' },
             'auth-password-reset': { type: 'boolean' },
             'no-auth-password-reset': { type: 'boolean' },
@@ -1101,6 +1109,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         'surface-profile',
         'surface-cookie-dialog',
         'surface-backoffice',
+        'backoffice',
         'auth-password-reset',
         'notif-in-app',
         'notif-web-push',
@@ -1401,8 +1410,26 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       applySurfaceFlag('profile', 'surface-profile', 'no-surface-profile')
       applySurfaceFlag('cookieDialog', 'surface-cookie-dialog', 'no-surface-cookie-dialog')
       applySurfaceFlag('backoffice', 'surface-backoffice', 'no-surface-backoffice')
+      applySurfaceFlag('backoffice', 'backoffice', 'no-backoffice')
+      if (
+        (values['backoffice'] && values['no-surface-backoffice']) ||
+        (values['surface-backoffice'] && values['no-backoffice'])
+      ) {
+        throw new CliError('Conflicting Backoffice surface flags provided.')
+      }
       if (domainConfigPatch.enableBackoffice) {
         surfacesPatch = { ...(surfacesPatch ?? {}), backoffice: true }
+      } else if (
+        surfacesPatch?.backoffice === true &&
+        domainConfigPatch.enableBackoffice === undefined &&
+        !values['no-backoffice-subdomain']
+      ) {
+        domainConfigPatch.enableBackoffice = true
+      } else if (
+        surfacesPatch?.backoffice === false &&
+        domainConfigPatch.enableBackoffice === undefined
+      ) {
+        domainConfigPatch.enableBackoffice = false
       }
 
       let notificationsPatch: Partial<EggyCreateNotificationSelection> | undefined
@@ -2059,15 +2086,28 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
                 : base.socialProviders.includes(p)
             }).slice(0, MAX_SOCIAL_AUTH_PROVIDERS)
           : base.socialProviders
+        const effectiveArchForToken: EggyCreateArchitecturePresetId =
+          parsedArchitecture ??
+          (projType === 'web-frontend'
+            ? 'frontend'
+            : projType === 'general'
+              ? 'custom'
+              : (projType ?? base.architecture))
+        const containsFullstackForToken = architectureContainsFullstack(
+          effectiveArchForToken,
+          mergedCustomLayersForCli
+        )
+        const defaultBackofficeDomainForToken =
+          decodedEggyPreset !== null
+            ? Boolean(base.domainConfig.enableBackoffice)
+            : containsFullstackForToken
+        const defaultBackofficeSurfaceForToken =
+          decodedEggyPreset !== null
+            ? Boolean(base.surfaces.backoffice)
+            : containsFullstackForToken
         return encodeEggyCreatePresetToken({
           ...base,
-          architecture:
-            parsedArchitecture ??
-            (projType === 'web-frontend'
-              ? 'frontend'
-              : projType === 'general'
-                ? 'custom'
-                : (projType ?? base.architecture)),
+          architecture: effectiveArchForToken,
           customLayers: mergedCustomLayersForCli,
           shadcn: resolvedShadcnForToken,
           defaultTheme: parsedDefaultTheme ?? base.defaultTheme,
@@ -2109,6 +2149,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           domainConfig: {
             ...createDefaultDomainSubdomainConfig(),
             ...base.domainConfig,
+            enableBackoffice: defaultBackofficeDomainForToken,
             ...domainConfigPatch,
             rootDomain: ''
           },
@@ -2130,6 +2171,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           surfaces: {
             ...createDefaultSurfaceSelection(),
             ...base.surfaces,
+            backoffice: defaultBackofficeSurfaceForToken,
             ...(surfacesPatch ?? {})
           },
           notifications: {
@@ -5974,6 +6016,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         if (result.descriptionSourceFile) {
           stdout(`  Desc File    : ${stripControlChars(result.descriptionSourceFile)}`)
         }
+        stdout('  Strict Rules :')
+        for (const rule of result.mandatoryTaskRules) {
+          stdout(`    ${rule.number}. ${stripControlChars(rule.title)}`)
+        }
         return 0
       }
 
@@ -6011,8 +6057,13 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         }
       }
       stdout('')
+      stdout('  Mandatory Rules (Strict Eggy Task DoD):')
+      for (const rule of result.mandatoryTaskRules) {
+        stdout(`    ${rule.number}. ${stripControlChars(rule.title)} — ${stripControlChars(rule.requirement)}`)
+      }
+      stdout('')
       stdout(
-        `  Next step    : Implement your changes and run 'eggy push' to squash-merge into '${stripControlChars(result.baseBranch)}'.`
+        `  Next step    : Implement your changes, satisfy all 5 mandatory rules, run 'eggy commit --check', and run 'eggy push' to squash-merge into '${stripControlChars(result.baseBranch)}'.`
       )
       return 0
     }

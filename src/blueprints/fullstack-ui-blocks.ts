@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import type { EggyDirectoryBlueprintParams } from './autopilot-and-tests.js'
 
 export function buildFullstackUiBlocksTsx(params: EggyDirectoryBlueprintParams): string {
@@ -17,7 +22,9 @@ export function buildFullstackUiBlocksTsx(params: EggyDirectoryBlueprintParams):
  * and \`eggy/NEXTJS_BEST_PRACTICES.md\`:
  *  - Zero raw HTML controls (<Button>, <Input>, <Card>, <Badge>, <Separator> exclusively)
  *  - Semantic CSS tokens only (zero hardcoded Tailwind color palettes)
- *  - Sticky Header on every page + Universal Legal Footer + Smart HistoryBackButton
+ *  - Sticky Header on every page (zero env badge, zero breadcrumb double naming)
+ *  - Default-collapsed Right Activity Sidebar (Notifications + Chatbox even when Soon)
+ *  - Standardized SiteLegalFooter (variant="dashboard"|"standalone") + Smart HistoryBackButton
  *  - Dual-Surface Root UX (clicking full-circle BrandMark returns to Landing Page)
  *  - Default Google + Apple + Microsoft OAuth + Passkey + 6-Digit Auto-Verify MFA
  *  - Global synchronous DoubleSubmitGuard blocking 0ms pre-render double clicks
@@ -26,15 +33,40 @@ import * as React from "react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useTheme } from "next-themes"
+import { Alert, AlertDescription, AlertTitle } from "@workspace/ui/components/alert"
 import { Badge } from "@workspace/ui/components/badge"
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from "@workspace/ui/components/breadcrumb"
 import { Button } from "@workspace/ui/components/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@workspace/ui/components/card"
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@workspace/ui/components/card"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@workspace/ui/components/dialog"
 import { Field, FieldLabel } from "@workspace/ui/components/field"
 import { Input } from "@workspace/ui/components/input"
+import { Label } from "@workspace/ui/components/label"
+import { ScrollArea } from "@workspace/ui/components/scroll-area"
 import { Separator } from "@workspace/ui/components/separator"
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarTrigger,
+  useSidebar,
+} from "@workspace/ui/components/sidebar"
 import { Switch } from "@workspace/ui/components/switch"
-import { ArrowLeftIcon, CheckIcon, CookieIcon, CopyIcon, ExternalLinkIcon, FingerprintIcon, KeyRoundIcon, Loader2Icon, MoonIcon, PencilIcon, PlusIcon, RocketIcon, ShieldCheckIcon, SlidersHorizontalIcon, SmartphoneIcon, SunIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
+import { Textarea } from "@workspace/ui/components/textarea"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@workspace/ui/components/tooltip"
+import { cn } from "@workspace/ui/lib/utils"
+import { ArrowLeftIcon, BellIcon, BotIcon, CheckIcon, CookieIcon, CopyIcon, DownloadIcon, ExternalLinkIcon, FingerprintIcon, KeyRoundIcon, Loader2Icon, MessageSquareHeartIcon, MoonIcon, PanelRightCloseIcon, PencilIcon, PlusIcon, RocketIcon, SendIcon, ShieldCheckIcon, SlidersHorizontalIcon, SmartphoneIcon, SunIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
 
 export function DoubleSubmitGuard() {
   React.useEffect(() => {
@@ -57,32 +89,56 @@ export function DoubleSubmitGuard() {
       observers.delete(form)
     }
 
+    const releaseAllNavLocks = () => {
+      delete document.documentElement.dataset.eggyAuthNavLock
+      for (const el of document.querySelectorAll<HTMLElement>("[data-eggy-nav-lock]")) {
+        delete el.dataset.eggyNavLock
+      }
+    }
+
     const onClickCapture = (event: MouseEvent) => {
       if (event.defaultPrevented || event.button !== 0) return
       const target = event.target instanceof Element ? event.target : null
       if (!target) return
 
+      const disabledControl = target.closest<HTMLElement>('[aria-disabled="true"], [data-disabled]')
+      if (disabledControl) {
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
+
       const submitBtn = target.closest<HTMLButtonElement>('button[type="submit"], form button:not([type])')
       if (submitBtn) {
         const form = submitBtn.form ?? submitBtn.closest("form")
-        if (submitBtn.disabled || form?.dataset.eggySubmitLock === "true" || form?.dataset.eggySubmitting === "true") {
+        if (
+          submitBtn.disabled ||
+          document.documentElement.dataset.eggyAuthNavLock === "true" ||
+          form?.dataset.eggySubmitLock === "true" ||
+          form?.dataset.eggySubmitting === "true"
+        ) {
           event.preventDefault()
           event.stopPropagation()
           return
         }
       }
 
-      const authLink = target.closest<HTMLAnchorElement>('a[href^="/auth/"]')
+      const authLink = target.closest<HTMLAnchorElement>('a[href^="/auth/"], a[href^="/api/auth/"]')
       if (authLink && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-        if (authLink.dataset.eggyNavLock === "true") {
+        if (
+          authLink.dataset.eggyNavLock === "true" ||
+          document.documentElement.dataset.eggyAuthNavLock === "true"
+        ) {
           event.preventDefault()
           event.stopPropagation()
           return
         }
         authLink.dataset.eggyNavLock = "true"
+        document.documentElement.dataset.eggyAuthNavLock = "true"
         const id = window.setTimeout(() => {
           timers.delete(id)
           delete authLink.dataset.eggyNavLock
+          delete document.documentElement.dataset.eggyAuthNavLock
         }, 4000)
         timers.add(id)
       }
@@ -91,7 +147,11 @@ export function DoubleSubmitGuard() {
     const onSubmitCapture = (event: SubmitEvent) => {
       const form = event.target instanceof HTMLFormElement ? event.target : null
       if (!form) return
-      if (form.dataset.eggySubmitLock === "true" || form.dataset.eggySubmitting === "true") {
+      if (
+        document.documentElement.dataset.eggyAuthNavLock === "true" ||
+        form.dataset.eggySubmitLock === "true" ||
+        form.dataset.eggySubmitting === "true"
+      ) {
         event.preventDefault()
         event.stopPropagation()
         return
@@ -117,9 +177,11 @@ export function DoubleSubmitGuard() {
 
     document.addEventListener("click", onClickCapture, true)
     document.addEventListener("submit", onSubmitCapture, true)
+    window.addEventListener("pageshow", releaseAllNavLocks)
     return () => {
       document.removeEventListener("click", onClickCapture, true)
       document.removeEventListener("submit", onSubmitCapture, true)
+      window.removeEventListener("pageshow", releaseAllNavLocks)
       for (const obs of observers.values()) obs.disconnect()
       for (const id of timers) window.clearTimeout(id)
     }
@@ -154,10 +216,12 @@ export function FarRightThemeToggle() {
 
 export function StickyPageHeader({
   brandName = ${JSON.stringify(brandTitle)},
+  landingHref = "/surface?to=landing",
   rightSlot,
   onBrandToLanding,
 }: {
   brandName?: string
+  landingHref?: string
   rightSlot?: React.ReactNode
   onBrandToLanding?: () => void
 }) {
@@ -170,10 +234,10 @@ export function StickyPageHeader({
             <span className="font-heading text-base font-semibold tracking-tight">{brandName}</span>
           </Button>
         ) : (
-          <Link href="/" className="flex items-center gap-2.5">
+          <a href={landingHref} aria-label={\`Back to \${brandName} landing page\`} className="flex items-center gap-2.5">
             <BrandMark />
             <span className="font-heading text-base font-semibold tracking-tight">{brandName}</span>
-          </Link>
+          </a>
         )}
         <div className="ml-auto flex items-center gap-2">
           {rightSlot}
@@ -184,23 +248,800 @@ export function StickyPageHeader({
   )
 }
 
-export function SiteLegalFooter({ brandName = ${JSON.stringify(brandTitle)} }: { brandName?: string }) {
-  const year = new Date().getFullYear()
+export type RightActivityPanelKind = "notifications" | "ai-chat"
+
+interface RightActivitySidebarContextValue {
+  open: boolean
+  setOpen: (open: boolean) => void
+  openMobile: boolean
+  setOpenMobile: (open: boolean) => void
+  activePanel: RightActivityPanelKind
+  togglePanel: (panel: RightActivityPanelKind) => void
+  unreadCount: number
+}
+
+const RightActivitySidebarContext =
+  React.createContext<RightActivitySidebarContextValue | null>(null)
+
+export function MobileRightActivityTrigger({
+  unreadCountOverride,
+}: {
+  unreadCountOverride?: number
+} = {}) {
+  const ctx = React.useContext(RightActivitySidebarContext)
+  if (!ctx && unreadCountOverride === undefined) return null
+  const unreadCount = unreadCountOverride ?? ctx?.unreadCount ?? 0
+  const formattedUnread = unreadCount > 99 ? "99+" : String(unreadCount)
+  const label =
+    unreadCount > 0
+      ? \`Notifications & AI Chat (\${formattedUnread} unread)\`
+      : "Notifications & AI Chat"
+
   return (
-    <footer className="border-t bg-background/80 px-4 py-4 text-xs text-muted-foreground sm:px-6">
-      <div className="mx-auto flex w-full max-w-6xl flex-col items-center justify-between gap-2 sm:flex-row">
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            type="button"
+            variant="outline"
+            size="icon-sm"
+            className="relative md:hidden"
+            onClick={() => ctx?.togglePanel("notifications")}
+            aria-label={label}
+          >
+            <BotIcon className="text-primary" />
+            {unreadCount > 0 && (
+              <span
+                data-slot="mobile-notification-unread-badge"
+                className="pointer-events-none absolute -top-1.5 -right-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] leading-none font-semibold text-primary-foreground ring-2 ring-background"
+              >
+                {formattedUnread}
+              </span>
+            )}
+          </Button>
+        }
+      />
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+function RightActivityMobileSync({
+  openMobile,
+  setOpenMobile,
+}: {
+  openMobile: boolean
+  setOpenMobile: (next: boolean) => void
+}) {
+  const sidebar = useSidebar()
+  const prevOuterRef = React.useRef(openMobile)
+  const prevInnerRef = React.useRef(sidebar.openMobile)
+
+  React.useEffect(() => {
+    if (openMobile !== prevOuterRef.current) {
+      prevOuterRef.current = openMobile
+      if (sidebar.openMobile !== openMobile) sidebar.setOpenMobile(openMobile)
+    }
+  }, [openMobile, sidebar])
+
+  React.useEffect(() => {
+    if (sidebar.openMobile !== prevInnerRef.current) {
+      prevInnerRef.current = sidebar.openMobile
+      if (openMobile !== sidebar.openMobile) setOpenMobile(sidebar.openMobile)
+    }
+  }, [sidebar.openMobile, openMobile, setOpenMobile])
+
+  return null
+}
+
+function RightActivitySidebarInner({
+  brandName,
+  activePanel,
+  setActivePanel,
+  unreadCount,
+  notificationsSlot,
+  chatboxSlot,
+}: {
+  brandName: string
+  activePanel: RightActivityPanelKind
+  setActivePanel: React.Dispatch<React.SetStateAction<RightActivityPanelKind>>
+  unreadCount: number
+  notificationsSlot?: React.ReactNode
+  chatboxSlot?: React.ReactNode
+}) {
+  const { open, setOpen, isMobile, openMobile, setOpenMobile } = useSidebar()
+  const isExpanded = isMobile ? openMobile : open
+  const formattedUnread = unreadCount > 99 ? "99+" : String(unreadCount)
+
+  function handleToggle(target: RightActivityPanelKind) {
+    if (isMobile) {
+      if (openMobile && activePanel === target) setOpenMobile(false)
+      else {
+        setActivePanel(target)
+        setOpenMobile(true)
+      }
+      return
+    }
+    if (open && activePanel === target) setOpen(false)
+    else {
+      setActivePanel(target)
+      setOpen(true)
+    }
+  }
+
+  return (
+    <Sidebar side="right" variant="inset" collapsible="icon">
+      <SidebarHeader className="border-b border-sidebar-border/60 group-data-[collapsible=icon]:border-transparent">
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <div className="flex items-center justify-between gap-1">
+              <SidebarMenuButton
+                isActive={isExpanded && activePanel === "notifications"}
+                tooltip={{
+                  children: unreadCount > 0 ? \`Notifications (\${formattedUnread} unread)\` : "Notifications",
+                  side: "left",
+                }}
+                aria-label={unreadCount > 0 ? \`Notifications (\${formattedUnread} unread)\` : "Notifications"}
+                onClick={() => handleToggle("notifications")}
+                className="relative"
+              >
+                <div className="relative flex size-4 shrink-0 items-center justify-center">
+                  <BellIcon className="size-4" />
+                  {unreadCount > 0 && (
+                    <span
+                      data-slot="notification-unread-dot"
+                      className="pointer-events-none absolute -top-1 -right-1 size-2 rounded-full bg-primary ring-2 ring-sidebar"
+                    />
+                  )}
+                </div>
+                <span className="font-medium">Notifications</span>
+                {unreadCount > 0 && (
+                  <Badge variant="default" className="ml-auto group-data-[collapsible=icon]:hidden">
+                    {formattedUnread}
+                  </Badge>
+                )}
+              </SidebarMenuButton>
+
+              {isExpanded && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  onClick={() => (isMobile ? setOpenMobile(false) : setOpen(false))}
+                  aria-label="Collapse right sidebar"
+                  className="shrink-0 group-data-[collapsible=icon]:hidden"
+                >
+                  <PanelRightCloseIcon />
+                </Button>
+              )}
+            </div>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarHeader>
+
+      <SidebarContent>
+        {isExpanded && activePanel === "notifications" && (
+          <ScrollArea className="min-h-0 flex-1 p-3 group-data-[collapsible=icon]:hidden">
+            {notificationsSlot ?? (
+              <Card size="sm" className="bg-background">
+                <CardHeader>
+                  <CardTitle className="text-sm">Notifications</CardTitle>
+                  <CardDescription className="text-xs">
+                    You are all caught up. Realtime security, workflow, and activity notifications appear here.
+                  </CardDescription>
+                </CardHeader>
+              </Card>
+            )}
+          </ScrollArea>
+        )}
+
+        {isExpanded && activePanel === "ai-chat" && (
+          <ScrollArea className="min-h-0 flex-1 p-3 group-data-[collapsible=icon]:hidden">
+            {chatboxSlot ?? (
+              <Card size="sm" className="bg-background">
+                <CardHeader>
+                  <CardTitle className="flex items-center gap-2 text-sm">
+                    <BotIcon className="size-4 shrink-0 text-primary" />
+                    <span className="truncate">{brandName} AI Chat</span>
+                  </CardTitle>
+                  <CardDescription className="text-xs">
+                    Workspace AI Assistant chatbox is reserved here and ready to connect to your LLM provider.
+                  </CardDescription>
+                  <CardAction>
+                    <Badge variant="secondary">Soon</Badge>
+                  </CardAction>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-3">
+                  <Textarea
+                    rows={3}
+                    readOnly
+                    value="Ask the assistant to summarize recent activity or inspect workspace status..."
+                    aria-label="AI Chat Prompt Preview"
+                    className="text-xs"
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="self-start"
+                    onClick={() => setActivePanel("notifications")}
+                  >
+                    <ArrowLeftIcon data-icon="inline-start" />
+                    Back to Notifications
+                  </Button>
+                </CardContent>
+              </Card>
+            )}
+          </ScrollArea>
+        )}
+      </SidebarContent>
+
+      <SidebarFooter className="border-t border-sidebar-border/60 group-data-[collapsible=icon]:border-transparent">
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={isExpanded && activePanel === "ai-chat"}
+              tooltip={{ children: \`\${brandName} AI Chat (Coming Soon)\`, side: "left" }}
+              aria-label={\`\${brandName} AI Chat (Coming Soon)\`}
+              onClick={() => handleToggle("ai-chat")}
+            >
+              <BotIcon className="size-4 text-primary" />
+              <span className="font-medium">AI Chat</span>
+              <Badge variant="outline" className="ml-auto group-data-[collapsible=icon]:hidden">
+                Soon
+              </Badge>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarFooter>
+    </Sidebar>
+  )
+}
+
+export function RightActivitySidebarBoundary({
+  brandName = ${JSON.stringify(brandTitle)},
+  unreadCount = 0,
+  notificationsSlot,
+  chatboxSlot,
+  children,
+}: {
+  brandName?: string
+  unreadCount?: number
+  notificationsSlot?: React.ReactNode
+  chatboxSlot?: React.ReactNode
+  children: React.ReactNode
+}) {
+  const [rightOpen, setRightOpen] = React.useState(false)
+  const [rightOpenMobile, setRightOpenMobile] = React.useState(false)
+  const [activePanel, setActivePanel] = React.useState<RightActivityPanelKind>("notifications")
+
+  const togglePanel = React.useCallback(
+    (panel: RightActivityPanelKind) => {
+      const isNarrow =
+        typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches
+      if (isNarrow) {
+        if (rightOpenMobile && activePanel === panel) setRightOpenMobile(false)
+        else {
+          setActivePanel(panel)
+          setRightOpenMobile(true)
+        }
+        return
+      }
+      if (rightOpen && activePanel === panel) setRightOpen(false)
+      else {
+        setActivePanel(panel)
+        setRightOpen(true)
+      }
+    },
+    [rightOpen, rightOpenMobile, activePanel]
+  )
+
+  const ctxValue = React.useMemo<RightActivitySidebarContextValue>(
+    () => ({
+      open: rightOpen,
+      setOpen: setRightOpen,
+      openMobile: rightOpenMobile,
+      setOpenMobile: setRightOpenMobile,
+      activePanel,
+      togglePanel,
+      unreadCount,
+    }),
+    [rightOpen, rightOpenMobile, activePanel, togglePanel, unreadCount]
+  )
+
+  return (
+    <RightActivitySidebarContext.Provider value={ctxValue}>
+      {children}
+      <SidebarProvider
+        defaultOpen={false}
+        open={rightOpen}
+        onOpenChange={setRightOpen}
+        cookieName="right_sidebar_state"
+        keyboardShortcut={false}
+        className="contents"
+        style={{ "--sidebar-width": "22rem" } as React.CSSProperties}
+      >
+        <RightActivityMobileSync openMobile={rightOpenMobile} setOpenMobile={setRightOpenMobile} />
+        <RightActivitySidebarInner
+          brandName={brandName}
+          activePanel={activePanel}
+          setActivePanel={setActivePanel}
+          unreadCount={unreadCount}
+          notificationsSlot={notificationsSlot}
+          chatboxSlot={chatboxSlot}
+        />
+      </SidebarProvider>
+    </RightActivitySidebarContext.Provider>
+  )
+}
+
+export function DashboardPageHeader({
+  title,
+  subtitle,
+  actions,
+}: {
+  title: string
+  subtitle?: string
+  actions?: React.ReactNode
+}) {
+  return (
+    <header className="sticky top-0 z-20 flex h-14 min-h-14 shrink-0 flex-nowrap items-center justify-between gap-2 overflow-x-clip border-b bg-background/95 backdrop-blur-sm transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-12 group-has-data-[collapsible=icon]/sidebar-wrapper:min-h-12 supports-backdrop-filter:bg-background/80 md:rounded-t-xl">
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden px-3 @lg/main:px-4">
+        <SidebarTrigger className="-ml-1 shrink-0" />
+        <Separator
+          orientation="vertical"
+          className="mr-1 shrink-0 data-vertical:h-4 data-vertical:self-auto @lg/main:mr-2"
+        />
+        <Breadcrumb className="min-w-0 flex-1 overflow-hidden">
+          <BreadcrumbList className="min-w-0 flex-nowrap overflow-hidden">
+            <BreadcrumbItem className="min-w-0">
+              <BreadcrumbPage className="truncate">{title}</BreadcrumbPage>
+            </BreadcrumbItem>
+            {subtitle && (
+              <>
+                <BreadcrumbSeparator className="hidden @2xl/main:block portrait:hidden" />
+                <BreadcrumbItem className="hidden min-w-0 @2xl/main:block portrait:hidden">
+                  <BreadcrumbPage className="truncate">{subtitle}</BreadcrumbPage>
+                </BreadcrumbItem>
+              </>
+            )}
+          </BreadcrumbList>
+        </Breadcrumb>
+      </div>
+
+      <div className="ml-auto flex shrink-0 flex-nowrap items-center justify-end gap-1.5 px-3 @lg/main:gap-2 @lg/main:px-4">
+        {actions}
+        <MobileRightActivityTrigger />
+      </div>
+    </header>
+  )
+}
+
+export type ScaffoldRuntimeStageLabel = "LOCAL" | "DEV" | "STG" | "HOT" | "PROD"
+export type ScaffoldFooterSurface = "web" | "backoffice" | "docs" | "support" | "status"
+
+export function resolveScaffoldRuntimeStageLabel(hostname?: string): ScaffoldRuntimeStageLabel {
+  const host = (hostname || "").trim().toLowerCase()
+  if (host === "localhost" || host === "127.0.0.1" || host.endsWith(".localhost")) {
+    return "LOCAL"
+  }
+  if (host.startsWith("hot.") || host.includes("-hot.")) return "HOT"
+  if (host.startsWith("stg.") || host.includes("-stg.")) return "STG"
+  if (host.startsWith("dev.") || host.includes("-dev.")) return "DEV"
+  if (host) return "PROD"
+  if (process.env.NEXT_PUBLIC_VERCEL_ENV === "preview") return "STG"
+  return process.env.NODE_ENV === "production" ? "PROD" : "LOCAL"
+}
+
+const SCAFFOLD_LOCAL_SURFACE_PORTS: Record<"docs" | "support" | "status" | "backoffice", number> = {
+  docs: 3002,
+  support: 3003,
+  status: 3004,
+  backoffice: 3005,
+}
+
+export function resolveScaffoldSurfaceUrl(
+  target: "docs" | "support" | "status" | "backoffice",
+  pathAndHash = "/",
+  stageOrHost?: string,
+  explicitOrigin?: string | null
+): string {
+  const envOrigin =
+    target === "docs"
+      ? process.env.NEXT_PUBLIC_DOCS_URL
+      : target === "support"
+        ? process.env.NEXT_PUBLIC_SUPPORT_URL
+        : target === "status"
+          ? process.env.NEXT_PUBLIC_STATUS_URL
+          : process.env.NEXT_PUBLIC_BACKOFFICE_URL
+
+  const stage = resolveScaffoldRuntimeStageLabel(stageOrHost)
+  let base = (explicitOrigin ?? envOrigin ?? "").trim().replace(/\\/+$/, "")
+
+  if (!base) {
+    if (stage === "LOCAL") {
+      base = \`http://localhost:\${SCAFFOLD_LOCAL_SURFACE_PORTS[target]}\`
+    } else {
+      const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://example.com").trim()
+      let rootHost = "example.com"
+      let protocol = "https:"
+      try {
+        const parsed = new URL(appUrl)
+        protocol = parsed.protocol
+        rootHost = parsed.hostname.replace(/^(?:www|app|docs|support|status|backoffice)(?:-(?:dev|stg|hot))?\\./i, "")
+      } catch {
+        // Fall back to default host
+      }
+      const stageSuffix =
+        stage === "DEV" ? "-dev" : stage === "STG" ? "-stg" : stage === "HOT" ? "-hot" : ""
+      base = \`\${protocol}//\${target}\${stageSuffix}.\${rootHost}\`
+    }
+  }
+
+  const raw = pathAndHash.trim()
+  if (!raw || raw === "/") return base
+  if (raw.startsWith("#")) return \`\${base}/\${raw}\`
+  return \`\${base}\${raw.startsWith("/") ? raw : \`/\${raw}\`}\`
+}
+
+type FeedbackCategory = "idea" | "question" | "bug" | "praise"
+
+const FEEDBACK_CATEGORY_OPTIONS: readonly { id: FeedbackCategory; label: string }[] = [
+  { id: "idea", label: "Idea" },
+  { id: "question", label: "Question" },
+  { id: "bug", label: "Bug" },
+  { id: "praise", label: "Praise" },
+]
+
+export interface FeedbackActionLinkProps {
+  brandName?: string
+  className?: string
+  label?: string
+  defaultEmail?: string
+  surface?: string
+}
+
+export function FeedbackActionLink({
+  brandName = ${JSON.stringify(brandTitle)},
+  className,
+  label = "Feedback",
+  defaultEmail = "",
+  surface = "footer",
+}: FeedbackActionLinkProps) {
+  const [open, setOpen] = React.useState(false)
+  const [category, setCategory] = React.useState<FeedbackCategory>("idea")
+  const [message, setMessage] = React.useState("")
+  const [email, setEmail] = React.useState(defaultEmail)
+  const [emailEdited, setEmailEdited] = React.useState(false)
+  const [submitting, setSubmitting] = React.useState(false)
+  const [errorMsg, setErrorMsg] = React.useState<string | null>(null)
+  const [successMsg, setSuccessMsg] = React.useState<string | null>(null)
+
+  const resolvedEmail = emailEdited ? email : email || defaultEmail
+  const messageId = React.useId()
+  const emailId = React.useId()
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const trimmed = message.trim()
+    if (trimmed.length < 3) {
+      setErrorMsg("Please share at least a few words of feedback.")
+      return
+    }
+
+    setSubmitting(true)
+    setErrorMsg(null)
+    setSuccessMsg(null)
+    try {
+      const pagePath =
+        typeof window !== "undefined"
+          ? \`\${window.location.pathname}\${window.location.hash}\`
+          : "/"
+      const res = await fetch("/api/feedback", {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          category,
+          message: trimmed,
+          email: resolvedEmail.trim(),
+          pagePath,
+          surface,
+        }),
+      })
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+      }
+
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.error || "Could not send feedback right now. Please try again.")
+        return
+      }
+
+      setSuccessMsg(\`Thank you! Your feedback has been sent to the \${brandName} team.\`)
+      setMessage("")
+    } catch {
+      setErrorMsg("Network error while sending feedback. Please try again.")
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <>
+      <a
+        href="#feedback"
+        onClick={(event) => {
+          event.preventDefault()
+          setErrorMsg(null)
+          setSuccessMsg(null)
+          setOpen(true)
+        }}
+        className={cn(
+          "underline-offset-4 transition-colors hover:text-foreground hover:underline",
+          className
+        )}
+      >
+        {label}
+      </a>
+
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-h-[min(90svh,calc(100vh-2rem))] overflow-y-auto overflow-x-hidden sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 font-heading text-lg">
+              <MessageSquareHeartIcon className="size-4 text-primary" />
+              <span>Send Feedback</span>
+            </DialogTitle>
+            <DialogDescription>
+              Tell us what you love, what felt confusing, or what you wish {brandName} could do next.
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleSubmit} className="grid gap-4">
+            <div className="grid gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Topic</span>
+              <div className="flex flex-wrap gap-2">
+                {FEEDBACK_CATEGORY_OPTIONS.map((item) => (
+                  <Button
+                    key={item.id}
+                    type="button"
+                    size="sm"
+                    variant={category === item.id ? "default" : "outline"}
+                    onClick={() => setCategory(item.id)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor={messageId} className="min-h-5">
+                Your message
+              </Label>
+              <Textarea
+                id={messageId}
+                value={message}
+                onChange={(event) => setMessage(event.target.value)}
+                placeholder="Share your idea, question, or experience..."
+                rows={4}
+                maxLength={2000}
+                required
+              />
+            </div>
+
+            <div className="grid min-w-0 content-start gap-1.5">
+              <Label htmlFor={emailId} className="min-h-5">
+                Email
+              </Label>
+              <Input
+                id={emailId}
+                type="email"
+                value={resolvedEmail}
+                onChange={(event) => {
+                  setEmailEdited(true)
+                  setEmail(event.target.value)
+                }}
+                placeholder="Optional follow-up email, e.g. you@example.com"
+                maxLength={254}
+              />
+            </div>
+
+            {errorMsg && (
+              <Alert variant="destructive">
+                <AlertTitle>Could not send feedback</AlertTitle>
+                <AlertDescription>{errorMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            {successMsg && (
+              <Alert>
+                <AlertTitle>Feedback sent</AlertTitle>
+                <AlertDescription>{successMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+                Close
+              </Button>
+              <Button type="submit" disabled={submitting}>
+                {submitting ? (
+                  <Loader2Icon className="animate-spin" data-icon="inline-start" />
+                ) : (
+                  <SendIcon data-icon="inline-start" />
+                )}
+                <span>{submitting ? "Sending..." : "Send Feedback"}</span>
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </>
+  )
+}
+
+function subscribeFooterStageNoop(): () => void {
+  return () => {}
+}
+
+function useScaffoldFooterStage(explicitStage?: ScaffoldRuntimeStageLabel): ScaffoldRuntimeStageLabel {
+  const serverFallback = explicitStage ?? resolveScaffoldRuntimeStageLabel()
+  return React.useSyncExternalStore(
+    subscribeFooterStageNoop,
+    () => {
+      if (explicitStage) return explicitStage
+      return typeof window !== "undefined"
+        ? resolveScaffoldRuntimeStageLabel(window.location.hostname)
+        : serverFallback
+    },
+    () => serverFallback
+  )
+}
+
+export function SiteLegalFooter({
+  brandName = ${JSON.stringify(brandTitle)},
+  variant = "standalone",
+  version = process.env.NEXT_PUBLIC_APP_VERSION || "v0.0.1",
+  stage,
+  currentSurface = "web",
+  backofficeRole = null,
+  backofficeUrl,
+  docsUrl,
+  supportUrl,
+  statusUrl,
+  defaultEmail = "",
+  surface,
+  showFeedback = true,
+  showCookiePreferences = true,
+  extraLinks,
+  className,
+}: {
+  brandName?: string
+  variant?: "standalone" | "dashboard"
+  version?: string
+  stage?: ScaffoldRuntimeStageLabel
+  currentSurface?: ScaffoldFooterSurface
+  backofficeRole?: string | null
+  backofficeUrl?: string | null
+  docsUrl?: string | null
+  supportUrl?: string | null
+  statusUrl?: string | null
+  defaultEmail?: string
+  surface?: string
+  showFeedback?: boolean
+  showCookiePreferences?: boolean
+  extraLinks?: React.ReactNode
+  className?: string
+}) {
+  const year = new Date().getFullYear()
+  const isDashboard = variant === "dashboard"
+  const resolvedStage = useScaffoldFooterStage(stage)
+  const feedbackSurface = surface ?? (isDashboard ? "dashboard-footer" : "footer")
+  const resolvedBackofficeHref =
+    backofficeRole && currentSurface !== "backoffice" && backofficeUrl !== null
+      ? backofficeUrl || resolveScaffoldSurfaceUrl("backoffice", "/", resolvedStage)
+      : null
+  const resolvedDocsHref =
+    currentSurface !== "docs" && docsUrl !== null
+      ? docsUrl || resolveScaffoldSurfaceUrl("docs", "/", resolvedStage)
+      : null
+  const resolvedSupportHref =
+    currentSurface !== "support" && supportUrl !== null
+      ? supportUrl || resolveScaffoldSurfaceUrl("support", "/", resolvedStage)
+      : null
+  const resolvedStatusHref =
+    currentSurface !== "status" && statusUrl !== null
+      ? statusUrl || resolveScaffoldSurfaceUrl("status", "/", resolvedStage)
+      : null
+
+  return (
+    <footer
+      className={cn(
+        "mt-auto mb-(--eggy-cookie-clearance,0px) w-full shrink-0 border-t text-xs text-muted-foreground transition-[margin-bottom] duration-150",
+        isDashboard ? "bg-background/60 px-4 py-3 md:rounded-b-xl" : "py-4",
+        className
+      )}
+    >
+      <div
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-x-4 gap-y-2",
+          isDashboard ? "w-full" : "mx-auto w-full max-w-6xl px-4 sm:px-6"
+        )}
+      >
         <span>
           &copy; {year} {brandName}. All rights reserved.
+          {version ? (
+            <>
+              {" "}
+              <span className="whitespace-nowrap">&mdash; {version}</span>
+            </>
+          ) : null}
         </span>
         <nav aria-label="Legal and policy links" className="flex flex-wrap items-center gap-3">
+          {resolvedBackofficeHref && backofficeRole ? (
+            <a
+              href={resolvedBackofficeHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-backoffice-role={backofficeRole}
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              Backoffice ({backofficeRole})
+            </a>
+          ) : null}
+          {resolvedDocsHref ? (
+            <a
+              href={resolvedDocsHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              Docs
+            </a>
+          ) : null}
+          {resolvedSupportHref ? (
+            <a
+              href={resolvedSupportHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              Support
+            </a>
+          ) : null}
+          {resolvedStatusHref ? (
+            <a
+              href={resolvedStatusHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              Status
+            </a>
+          ) : null}
+          {extraLinks}
           <Link href="/terms" className="underline-offset-4 transition-colors hover:text-foreground hover:underline">
             Terms of Service
           </Link>
           <Link href="/privacy" className="underline-offset-4 transition-colors hover:text-foreground hover:underline">
             Privacy Policy
           </Link>
+          {showFeedback ? (
+            <FeedbackActionLink
+              brandName={brandName}
+              defaultEmail={defaultEmail}
+              surface={feedbackSurface}
+            />
+          ) : null}
+          {showCookiePreferences ? <CookiePreferencesActionLink /> : null}
         </nav>
       </div>
+      {showCookiePreferences ? <CookieConsentDialog fallbackOnly /> : null}
     </footer>
   )
 }
@@ -258,6 +1099,10 @@ export type SocialIdentityProviderId =
   | "figma"
   | "vercel"
 
+// TRADEMARK NOTICE: Third-party brand names and vector marks below remain the
+// exclusive trademarks of their respective owners and are excluded from the MIT
+// source license grant. Marks are rendered strictly for nominative OAuth sign-in
+// interoperability; Google renders its official 4-color "G" mark per brand rules.
 const SOCIAL_PROVIDER_BRAND_PATHS: Record<SocialIdentityProviderId, string> = {
   google: "M12.48 10.92v3.28h7.84c-.24 1.84-.853 3.187-1.787 4.133-1.147 1.147-2.933 2.4-6.053 2.4-4.827 0-8.6-3.893-8.6-8.72s3.773-8.72 8.6-8.72c2.6 0 4.507 1.027 5.907 2.347l2.307-2.307C18.747 1.44 16.133 0 12.48 0 5.867 0 .307 5.387.307 12s5.56 12 12.173 12c3.573 0 6.267-1.173 8.373-3.36 2.16-2.16 2.84-5.213 2.84-7.667 0-.76-.053-1.467-.173-2.053H12.48z",
   apple: "M17.05 20.28c-.98.95-2.05.8-3.08.35-1.09-.46-2.09-.48-3.24 0-1.44.62-2.2.44-3.06-.35C2.79 15.25 3.51 7.59 9.05 7.31c1.35.07 2.29.74 3.08.8 1.18-.24 2.31-.93 3.57-.84 1.51.12 2.65.72 3.4 1.8-3.12 1.87-2.38 5.98.48 7.13-.57 1.5-1.31 2.99-2.54 4.09zM12.03 7.25c-.15-2.23 1.66-4.07 3.74-4.25.29 2.58-2.34 4.5-3.74 4.25z",
@@ -279,6 +1124,16 @@ export function SocialProviderBrandIcon({
   provider,
   ...props
 }: React.SVGProps<SVGSVGElement> & { provider: SocialIdentityProviderId }) {
+  if (provider === "google") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true" {...props}>
+        <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z" />
+        <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24z" />
+        <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 0 0 0 10.76l3.98-3.09z" />
+        <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z" />
+      </svg>
+    )
+  }
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" {...props}>
       <path d={SOCIAL_PROVIDER_BRAND_PATHS[provider]} />
@@ -322,6 +1177,8 @@ export function DefaultOAuthAndPasskeyButtons({
   enableVercel = ${params.auth.vercelOAuth ? 'true' : 'false'},
   enablePasskey = ${params.auth.passkeys ? 'true' : 'false'},
   onPasskeySignIn,
+  disabled = false,
+  onActionBusyChange,
 }: {
   mode?: "login" | "signup"
   nextQuery?: string
@@ -342,13 +1199,24 @@ export function DefaultOAuthAndPasskeyButtons({
   enableVercel?: boolean
   enablePasskey?: boolean
   onPasskeySignIn?: () => Promise<void>
+  disabled?: boolean
+  onActionBusyChange?: (busy: boolean) => void
 }) {
   const [ua, setUa] = React.useState<string | null>(visitorUserAgent ?? null)
+  const [busyKey, setBusyKey] = React.useState<string | null>(null)
   React.useEffect(() => {
     if (typeof navigator !== "undefined" && navigator.userAgent) {
       setUa(navigator.userAgent)
     }
-  }, [])
+    const resetBusy = () => {
+      setBusyKey(null)
+      onActionBusyChange?.(false)
+    }
+    window.addEventListener("pageshow", resetBusy)
+    return () => window.removeEventListener("pageshow", resetBusy)
+  }, [onActionBusyChange])
+
+  const anyBusy = Boolean(disabled || busyKey)
 
   const agentPlatform = detectIdentityAgentPlatform(ua)
   const verb = mode === "signup" ? "Sign up" : "Sign in"
@@ -375,19 +1243,45 @@ export function DefaultOAuthAndPasskeyButtons({
         <Button
           key={prov.id}
           size="lg"
-          variant={index === 0 ? "default" : "outline"}
+          variant={prov.id === "google" ? "outline" : index === 0 ? "default" : "outline"}
           className="w-full"
+          disabled={anyBusy}
           nativeButton={false}
+          onClick={(e) => {
+            if (anyBusy) {
+              e.preventDefault()
+              return
+            }
+            setBusyKey(prov.id)
+            onActionBusyChange?.(true)
+          }}
           render={<a href={\`/auth/\${prov.id}\${nextQuery}\`} />}
         >
           <SocialProviderBrandIcon provider={prov.id} data-icon="inline-start" />
-          {verb} with {prov.label}
+          {busyKey === prov.id ? \`Connecting \${prov.label}...\` : \`\${verb} with \${prov.label}\`}
         </Button>
       ))}
       {mode === "login" && enablePasskey && onPasskeySignIn && (
-        <Button type="button" size="lg" variant="secondary" className="w-full" onClick={onPasskeySignIn}>
+        <Button
+          type="button"
+          size="lg"
+          variant="secondary"
+          className="w-full"
+          disabled={anyBusy}
+          onClick={async () => {
+            if (anyBusy) return
+            setBusyKey("passkey")
+            onActionBusyChange?.(true)
+            try {
+              await onPasskeySignIn()
+            } finally {
+              setBusyKey(null)
+              onActionBusyChange?.(false)
+            }
+          }}
+        >
           <FingerprintIcon data-icon="inline-start" />
-          Sign in with a Passkey
+          {busyKey === "passkey" ? "Waiting for Passkey..." : "Sign in with a Passkey"}
         </Button>
       )}
     </div>
@@ -456,24 +1350,22 @@ export function SocialIdentityProvidersProfileCard({
   return (
     <Card>
       <CardHeader>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle>Connected Social Accounts</CardTitle>
-            <CardDescription>
-              Zero-touch PKCE S256 &amp; auto-callback identity linking across all 14 providers.
-            </CardDescription>
-          </div>
+        <CardTitle>Connected Social Accounts</CardTitle>
+        <CardDescription>
+          Zero-touch PKCE S256 &amp; auto-callback identity linking across all 14 providers.
+        </CardDescription>
+        <CardAction>
           <Badge variant="secondary">Auto PKCE · Auto Callback · Auto Apple ES256</Badge>
-        </div>
+        </CardAction>
       </CardHeader>
-      <CardContent className="grid gap-3 sm:grid-cols-2">
+      <CardContent className="grid min-w-0 gap-3 @xl/main:grid-cols-2">
         {providers.map((item) => {
           const meta = OFFICIAL_SOCIAL_PROVIDER_CONSOLE_LINKS[item.id]
           const isUnlinkingThis = unlinkingId === item.id
           return (
             <div
               key={item.id}
-              className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border p-3"
+              className="flex min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-lg border p-3"
             >
               <div className="flex min-w-0 items-center gap-2.5">
                 <span className="flex size-8 shrink-0 items-center justify-center rounded-md border bg-muted/40">
@@ -646,7 +1538,7 @@ export function PostSocialSignupPasswordDialog({
         }
       }}
     >
-      <DialogContent>
+      <DialogContent className="max-h-[min(90svh,calc(100vh-2rem))] overflow-x-hidden overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Create a Password for Your Account</DialogTitle>
           <DialogDescription>
@@ -750,22 +1642,22 @@ export function AutoVerifyTotpCard({
   return (
     <Card>
       <CardHeader>
-        <div className="flex items-center justify-between gap-2">
-          <CardTitle className="font-heading text-lg">
-            {variant === "disable"
-              ? "Disable Two-Factor Authentication"
-              : variant === "enable"
-                ? "Enable Authenticator App (2FA)"
-                : "Two-Factor Authenticator"}
-          </CardTitle>
+        <CardTitle className="font-heading text-lg">
+          {variant === "disable"
+            ? "Disable Two-Factor Authentication"
+            : variant === "enable"
+              ? "Enable Authenticator App (2FA)"
+              : "Two-Factor Authenticator"}
+        </CardTitle>
+        <CardDescription>
+          Enter the 6-digit code from your Authenticator App. Verification starts automatically on the 6th digit.
+        </CardDescription>
+        <CardAction>
           <Badge variant="outline">
             <ShieldCheckIcon data-icon="inline-start" />
             6-Digit Code
           </Badge>
-        </div>
-        <CardDescription>
-          Enter the 6-digit code from your Authenticator App. Verification starts automatically on the 6th digit.
-        </CardDescription>
+        </CardAction>
       </CardHeader>
       <CardContent>
         <form
@@ -885,18 +1777,26 @@ export function PasskeysAndMfaSecurityCard({
   passkeys,
   totpEnabled,
   recoveryCodesRemaining = 0,
+  freshRecoveryCodes = null,
+  totpIssuer = "${brandTitle}",
+  accountEmail,
   showOptionalTurnstileLink = false,
   onAddPasskey,
   onRenamePasskey,
   onRemovePasskey,
+  onDismissRecoveryCodes,
 }: {
   passkeys: PasskeyItemSummary[]
   totpEnabled: boolean
   recoveryCodesRemaining?: number
+  freshRecoveryCodes?: string[] | null
+  totpIssuer?: string
+  accountEmail?: string
   showOptionalTurnstileLink?: boolean
   onAddPasskey: (label?: string) => Promise<void>
   onRenamePasskey: (id: string, nextName: string) => Promise<void>
   onRemovePasskey: (id: string) => Promise<void>
+  onDismissRecoveryCodes?: () => void
 }) {
   const [newLabel, setNewLabel] = React.useState("")
   const [adding, setAdding] = React.useState(false)
@@ -904,55 +1804,102 @@ export function PasskeysAndMfaSecurityCard({
   const [editingName, setEditingName] = React.useState("")
   const [renamingIds, setRenamingIds] = React.useState<Record<string, boolean>>({})
   const [removingIds, setRemovingIds] = React.useState<Record<string, boolean>>({})
+  const [hasSavedRecoveryCodes, setHasSavedRecoveryCodes] = React.useState(false)
+  const [dismissedCodesKey, setDismissedCodesKey] = React.useState<string | null>(null)
   const addingLockRef = React.useRef(false)
   const renamingLockSetRef = React.useRef<Set<string>>(new Set())
   const removingLockSetRef = React.useRef<Set<string>>(new Set())
 
+  const activeCodesKey =
+    Array.isArray(freshRecoveryCodes) && freshRecoveryCodes.length > 0
+      ? freshRecoveryCodes.join("|")
+      : null
+
+  React.useEffect(() => {
+    setHasSavedRecoveryCodes(false)
+  }, [activeCodesKey])
+
+  const visibleRecoveryCodes =
+    activeCodesKey && activeCodesKey !== dismissedCodesKey && Array.isArray(freshRecoveryCodes)
+      ? freshRecoveryCodes
+      : []
+
+  function handleDownloadRecoveryCodes() {
+    if (visibleRecoveryCodes.length === 0 || typeof window === "undefined") return
+    const lines = [
+      \`\${totpIssuer} — 2FA Backup Recovery Codes\`,
+      "===========================================",
+      ...(accountEmail ? [\`Account: \${accountEmail}\`] : []),
+      \`Generated: \${new Date().toISOString()}\`,
+      "",
+      "Store these single-use backup codes in a password manager.",
+      "Each code can be used once if you lose access to your Authenticator App.",
+      "",
+      ...visibleRecoveryCodes.map((code, idx) => \`\${String(idx + 1).padStart(2, " ")}. \${code}\`),
+      "",
+    ]
+    const blob = new Blob([lines.join("\\n")], { type: "text/plain;charset=utf-8" })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement("a")
+    link.href = url
+    link.download = "2fa-recovery-codes.txt"
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+    setHasSavedRecoveryCodes(true)
+  }
+
   return (
     <Card>
       <CardHeader className="border-b">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <CardTitle className="font-heading text-lg">
-            Passkeys &amp; Two-Factor Authentication
-          </CardTitle>
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge variant={totpEnabled || passkeys.length > 0 ? "default" : "outline"}>
-              <KeyRoundIcon data-icon="inline-start" />
-              {totpEnabled
-                ? \`2FA Active (\${recoveryCodesRemaining}/10 Backup Codes)\`
-                : passkeys.length > 0
-                  ? \`\${passkeys.length} Passkey\${passkeys.length === 1 ? "" : "s"}\`
-                  : "100% Auto-Provisioned"}
-            </Badge>
-            {showOptionalTurnstileLink && (
-              <Button
-                size="xs"
-                variant="outline"
-                nativeButton={false}
-                render={
-                  <a
-                    href="https://dash.cloudflare.com/?to=/:account/turnstile"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  />
-                }
-              >
-                Turnstile Keys
-                <ExternalLinkIcon data-icon="inline-end" />
-              </Button>
-            )}
-          </div>
-        </div>
+        <CardTitle className="font-heading text-lg">
+          Passkeys &amp; Two-Factor Authentication
+        </CardTitle>
         <CardDescription>
           Sign in with 1 tap using Touch ID, Face ID, Windows Hello, or a security key, and protect your account with a 6-digit Authenticator App.
         </CardDescription>
+        <CardAction className="flex flex-wrap items-center gap-2">
+          <Badge variant={totpEnabled || passkeys.length > 0 ? "secondary" : "outline"}>
+            <KeyRoundIcon data-icon="inline-start" />
+            {totpEnabled
+              ? \`2FA Active (\${recoveryCodesRemaining}/10 Backup Codes)\`
+              : passkeys.length > 0
+                ? \`\${passkeys.length} Passkey\${passkeys.length === 1 ? "" : "s"}\`
+                : "100% Auto-Provisioned"}
+          </Badge>
+          {showOptionalTurnstileLink && (
+            <Button
+              size="xs"
+              variant="outline"
+              nativeButton={false}
+              render={
+                <a
+                  href="https://dash.cloudflare.com/?to=/:account/turnstile"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                />
+              }
+            >
+              Turnstile Keys
+              <ExternalLinkIcon data-icon="inline-end" />
+            </Button>
+          )}
+        </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
+        {(() => {
+          const anyPasskeyBusy =
+            adding ||
+            Object.values(renamingIds).some(Boolean) ||
+            Object.values(removingIds).some(Boolean)
+          return (
+            <>
         <form
-          data-eggy-submitting={adding ? "true" : undefined}
+          data-eggy-submitting={anyPasskeyBusy ? "true" : undefined}
           onSubmit={async (e) => {
             e.preventDefault()
-            if (addingLockRef.current || adding) return
+            if (addingLockRef.current || anyPasskeyBusy) return
             addingLockRef.current = true
             setAdding(true)
             try {
@@ -971,10 +1918,10 @@ export function PasskeysAndMfaSecurityCard({
             value={newLabel}
             onChange={(e) => setNewLabel(e.target.value)}
             maxLength={64}
-            disabled={adding}
+            disabled={anyPasskeyBusy}
             className="flex-1"
           />
-          <Button type="submit" disabled={adding}>
+          <Button type="submit" disabled={anyPasskeyBusy}>
             {adding ? (
               <Loader2Icon data-icon="inline-start" className="animate-spin" />
             ) : (
@@ -983,6 +1930,75 @@ export function PasskeysAndMfaSecurityCard({
             {adding ? "Waiting for device..." : "Add Passkey"}
           </Button>
         </form>
+
+        {visibleRecoveryCodes.length > 0 && (
+          <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/30 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-sm font-medium text-foreground">
+                  Save Your 10 Single-Use 2FA Backup Recovery Codes
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  Store these codes safely. Each code works once and will not be shown again.
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={anyPasskeyBusy}
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(visibleRecoveryCodes.join("\\n"))
+                    setHasSavedRecoveryCodes(true)
+                  }}
+                >
+                  <CopyIcon data-icon="inline-start" />
+                  Copy All
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={anyPasskeyBusy}
+                  onClick={handleDownloadRecoveryCodes}
+                >
+                  <DownloadIcon data-icon="inline-start" />
+                  Download .txt
+                </Button>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 font-mono text-xs sm:grid-cols-5">
+              {visibleRecoveryCodes.map((code) => (
+                <code
+                  key={code}
+                  className="rounded-md border border-border bg-background px-2 py-1 text-center font-semibold tracking-wider text-foreground"
+                >
+                  {code}
+                </code>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
+              <span className="text-xs text-muted-foreground">
+                Copy or download your backup codes first to unlock confirmation.
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled={!hasSavedRecoveryCodes || anyPasskeyBusy}
+                onClick={() => {
+                  setDismissedCodesKey(activeCodesKey)
+                  setHasSavedRecoveryCodes(false)
+                  onDismissRecoveryCodes?.()
+                }}
+              >
+                <CheckIcon data-icon="inline-start" />
+                I&apos;ve Saved My Backup Codes
+              </Button>
+            </div>
+          </div>
+        )}
 
         {passkeys.length > 0 && (
           <div className="flex flex-col gap-2">
@@ -1003,7 +2019,7 @@ export function PasskeysAndMfaSecurityCard({
                           e.preventDefault()
                           if (
                             renamingLockSetRef.current.has(pk.id) ||
-                            isRenaming ||
+                            anyPasskeyBusy ||
                             !editingName.trim()
                           ) {
                             return
@@ -1030,17 +2046,17 @@ export function PasskeysAndMfaSecurityCard({
                           value={editingName}
                           onChange={(e) => setEditingName(e.target.value)}
                           maxLength={64}
-                          disabled={isRenaming}
+                          disabled={anyPasskeyBusy}
                           className="h-8 max-w-xs"
                         />
-                        <Button type="submit" size="sm" disabled={isRenaming || !editingName.trim()}>
+                        <Button type="submit" size="sm" disabled={anyPasskeyBusy || !editingName.trim()}>
                           {isRenaming ? "Saving..." : "Save"}
                         </Button>
                         <Button
                           type="button"
                           variant="ghost"
                           size="sm"
-                          disabled={isRenaming}
+                          disabled={anyPasskeyBusy}
                           onClick={() => {
                             setEditingId(null)
                             setEditingName("")
@@ -1064,7 +2080,7 @@ export function PasskeysAndMfaSecurityCard({
                         type="button"
                         variant="ghost"
                         size="sm"
-                        disabled={isRemoving || isRenaming}
+                        disabled={anyPasskeyBusy}
                         onClick={() => {
                           setEditingId(pk.id)
                           setEditingName(pk.name)
@@ -1078,9 +2094,9 @@ export function PasskeysAndMfaSecurityCard({
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={isRemoving || isRenaming}
+                      disabled={anyPasskeyBusy}
                       onClick={async () => {
-                        if (removingLockSetRef.current.has(pk.id) || isRemoving || isRenaming) {
+                        if (removingLockSetRef.current.has(pk.id) || anyPasskeyBusy) {
                           return
                         }
                         removingLockSetRef.current.add(pk.id)
@@ -1106,6 +2122,9 @@ export function PasskeysAndMfaSecurityCard({
             })}
           </div>
         )}
+            </>
+          )
+        })()}
       </CardContent>
     </Card>
   )
@@ -1311,17 +2330,81 @@ export function writeBrowserCookieConsent(input: {
   }
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(COOKIE_CONSENT_UPDATED_EVENT, { detail: saved }))
+    const origin = window.location?.origin
+    if (typeof origin === "string" && origin.startsWith("http") && typeof fetch === "function") {
+      void fetch("/api/cookie-consent", {
+        method: "POST",
+        credentials: "include",
+        keepalive: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          preferences: saved.preferences,
+          analytics: saved.analytics,
+          surface: "web",
+          updatedAt: saved.updatedAt,
+        }),
+      }).catch(() => undefined)
+    }
   }
   return saved
+}
+
+export function openCookieConsentPreferencesDialog(): void {
+  if (typeof window === "undefined") return
+  window.dispatchEvent(new CustomEvent(COOKIE_CONSENT_OPEN_EVENT))
+}
+
+export function CookiePreferencesActionLink() {
+  return (
+    <a
+      href="#cookie-preferences"
+      aria-label="Cookie preferences"
+      onClick={(event) => {
+        event.preventDefault()
+        openCookieConsentPreferencesDialog()
+      }}
+      className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+    >
+      Cookie
+    </a>
+  )
+}
+
+let activePrimaryScaffoldCookieDialogs = 0
+const primaryScaffoldCookieDialogListeners = new Set<() => void>()
+
+function subscribePrimaryScaffoldCookieDialogs(listener: () => void): () => void {
+  primaryScaffoldCookieDialogListeners.add(listener)
+  return () => {
+    primaryScaffoldCookieDialogListeners.delete(listener)
+  }
+}
+
+function getPrimaryScaffoldCookieDialogCount(): number {
+  return activePrimaryScaffoldCookieDialogs
+}
+
+function notifyPrimaryScaffoldCookieDialogListeners(): void {
+  for (const listener of primaryScaffoldCookieDialogListeners) {
+    listener()
+  }
 }
 
 export function CookieConsentDialog({
   initialConsent = null,
   surface = "landing",
+  fallbackOnly = false,
 }: {
   initialConsent?: ScaffoldCookieConsentPreferences | null
   surface?: "landing" | "dashboard"
+  fallbackOnly?: boolean
 }) {
+  const primaryDialogCount = React.useSyncExternalStore(
+    subscribePrimaryScaffoldCookieDialogs,
+    getPrimaryScaffoldCookieDialogCount,
+    () => 0
+  )
+  const isSuppressedFallback = fallbackOnly && primaryDialogCount > 0
   const [consent, setConsent] = React.useState<ScaffoldCookieConsentPreferences | null>(
     initialConsent
   )
@@ -1329,11 +2412,24 @@ export function CookieConsentDialog({
   const [reopened, setReopened] = React.useState(false)
   const [customizing, setCustomizing] = React.useState(false)
   const [preferencesEnabled, setPreferencesEnabled] = React.useState(
-    initialConsent?.preferences ?? true
+    initialConsent?.preferences ?? false
   )
   const [analyticsEnabled, setAnalyticsEnabled] = React.useState(
-    initialConsent?.analytics ?? true
+    initialConsent?.analytics ?? false
   )
+
+  React.useEffect(() => {
+    if (fallbackOnly) return
+    activePrimaryScaffoldCookieDialogs += 1
+    notifyPrimaryScaffoldCookieDialogListeners()
+    return () => {
+      activePrimaryScaffoldCookieDialogs = Math.max(
+        0,
+        activePrimaryScaffoldCookieDialogs - 1
+      )
+      notifyPrimaryScaffoldCookieDialogListeners()
+    }
+  }, [fallbackOnly])
 
   React.useEffect(() => {
     const live = readBrowserCookieConsent()
@@ -1355,6 +2451,12 @@ export function CookieConsentDialog({
       }
     }
     const onOpen = () => {
+      const current = readBrowserCookieConsent()
+      if (current) {
+        setConsent(current)
+        setPreferencesEnabled(current.preferences)
+        setAnalyticsEnabled(current.analytics)
+      }
       setCustomizing(true)
       setReopened(true)
     }
@@ -1367,7 +2469,24 @@ export function CookieConsentDialog({
   }, [])
 
   const needsInitialConfirmation = consent === null
-  const isOpen = hydrated && (needsInitialConfirmation || reopened)
+  const isOpen =
+    !isSuppressedFallback &&
+    hydrated &&
+    (fallbackOnly ? reopened : needsInitialConfirmation || reopened)
+
+  React.useEffect(() => {
+    if (typeof document === "undefined" || isSuppressedFallback) return
+    const root = document.documentElement
+    if (isOpen) {
+      root.style.setProperty("--eggy-cookie-clearance", customizing ? "26rem" : "16rem")
+    } else {
+      root.style.removeProperty("--eggy-cookie-clearance")
+    }
+    return () => {
+      root.style.removeProperty("--eggy-cookie-clearance")
+    }
+  }, [customizing, isOpen, isSuppressedFallback])
+
   if (!isOpen) return null
 
   function save(preferences: boolean, analytics: boolean) {
@@ -1383,9 +2502,9 @@ export function CookieConsentDialog({
     <Dialog
       open={isOpen}
       modal={false}
-      disablePointerDismissal={needsInitialConfirmation}
+      disablePointerDismissal
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && !needsInitialConfirmation) {
+        if (!nextOpen) {
           setReopened(false)
           setCustomizing(false)
         }
@@ -1393,12 +2512,12 @@ export function CookieConsentDialog({
     >
       <DialogContent
         showOverlay={false}
-        showCloseButton={!needsInitialConfirmation}
+        showCloseButton
         data-surface={surface}
         data-position="bottom-right"
         data-blocking="false"
         data-slot="cookie-consent-dialog"
-        className="top-auto right-4 bottom-4 left-auto max-h-[85svh] w-[calc(100%-2rem)] max-w-md translate-x-0 translate-y-0 gap-4 overflow-y-auto p-5 shadow-2xl ring-1 ring-border sm:right-6 sm:bottom-6"
+        className="top-auto right-4 bottom-4 left-auto max-h-[85svh] w-[calc(100%-2rem)] max-w-md translate-x-0 translate-y-0 gap-4 overflow-x-hidden overflow-y-auto p-5 shadow-2xl ring-1 ring-border sm:right-6 sm:bottom-6"
       >
         <DialogHeader className="gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1479,7 +2598,7 @@ export function CookieConsentDialog({
                 variant="ghost"
                 size="sm"
                 onClick={() => {
-                  if (reopened && !needsInitialConfirmation) {
+                  if (fallbackOnly || (reopened && !needsInitialConfirmation)) {
                     setReopened(false)
                     setCustomizing(false)
                   } else {
@@ -1487,7 +2606,9 @@ export function CookieConsentDialog({
                   }
                 }}
               >
-                {reopened && !needsInitialConfirmation ? "Cancel" : "Back"}
+                {fallbackOnly || (reopened && !needsInitialConfirmation)
+                  ? "Cancel"
+                  : "Back"}
               </Button>
               <Button
                 type="button"

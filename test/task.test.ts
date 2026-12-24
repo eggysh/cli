@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -86,7 +91,7 @@ function advanceBareBranch(options: {
         '-c',
         'user.name=Upstream Dev',
         '-c',
-        'user.email=upstream@eggy.sh',
+        'user.email=upstream@eggy.example',
         '-c',
         'commit.gpgsign=false',
         'commit',
@@ -479,9 +484,9 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh',
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com',
     GIT_CONFIG_NOSYSTEM: '1'
   }
 
@@ -837,7 +842,7 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
     // Clone into `localRepo` and install `.githooks` (including local `dev` merge-lock hooks!)
     execFileSync('git', ['clone', bareRemote, localRepo], { env: gitEnv, stdio: 'ignore' })
     execFileSync('git', ['config', 'user.name', 'Rendra'], { cwd: localRepo, env: gitEnv })
-    execFileSync('git', ['config', 'user.email', 'mnrendra@eggy.sh'], { cwd: localRepo, env: gitEnv })
+    execFileSync('git', ['config', 'user.email', 'maintainer@example.com'], { cwd: localRepo, env: gitEnv })
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: localRepo, env: gitEnv })
     mkdirSync(join(localRepo, '.githooks'), { recursive: true })
     writeFileSync(
@@ -998,6 +1003,7 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
       assignedTo: string
       deletedLocalBranches: string[]
       preservedLocalBranches: Array<{ branch: string }>
+      mandatoryTaskRules: Array<{ id: string; number: number }>
       issue: { number: number; title: string }
     }
 
@@ -1013,10 +1019,26 @@ test('eggy task [commit-convention] executes all 10 steps end-to-end (feat, fix,
     rmSync(join(localRepo, 'scratch-notes.txt'), { force: true })
     execFileSync('git', ['checkout', '--', 'README.md'], { cwd: localRepo, env: gitEnv })
 
-    // Step #4 & #5: Issue created with `feat(auth): init aut` + external file description + assigned to `mnrendra`
+    // Step #4 & #5: Issue created with `feat(auth): init aut` + external file description + 5-rule Mandatory Eggy Task Checklist + assigned to `mnrendra`
     assert.equal(createdIssues.length, 1)
     assert.equal(createdIssues[0]!.title, 'feat(auth): init aut')
-    assert.equal(createdIssues[0]!.body, fullExternalDesc)
+    assert.ok(
+      createdIssues[0]!.body.startsWith(`${fullExternalDesc.trimEnd()}\n\n<!-- eggy-task-dod: v1 -->`),
+      'Task Issue body must preserve user description and append Mandatory Eggy Task Checklist'
+    )
+    assert.match(createdIssues[0]!.body, /unit tests/i)
+    assert.match(createdIssues[0]!.body, /README\.md/)
+    assert.match(createdIssues[0]!.body, /eslint/i)
+    assert.match(createdIssues[0]!.body, /security checks/i)
+    assert.equal(taskResult.mandatoryTaskRules.length, 5)
+    assert.equal(
+      execFileSync('git', ['config', '--get', 'branch.feat/auth/init-aut.eggyTaskStrictRules'], {
+        cwd: localRepo,
+        env: gitEnv,
+        encoding: 'utf8'
+      }).trim(),
+      'v1'
+    )
     assert.deepEqual(createdIssues[0]!.assignees, ['mnrendra'])
     assert.equal(taskResult.assignedTo, 'mnrendra')
 
@@ -1607,9 +1629,9 @@ test('Strict SOP Enforcement: single-string headers, --dev-branch staging ban, r
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Rendra',
-    GIT_AUTHOR_EMAIL: 'mnrendra@eggy.sh',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
     GIT_COMMITTER_NAME: 'Rendra',
-    GIT_COMMITTER_EMAIL: 'mnrendra@eggy.sh',
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com',
     GIT_CONFIG_NOSYSTEM: '1'
   }
 
@@ -1887,7 +1909,7 @@ test('Strict SOP Enforcement: single-string headers, --dev-branch staging ban, r
 
     execFileSync('git', ['clone', bareRemote, localRepo], { env: gitEnv, stdio: 'ignore' })
     execFileSync('git', ['config', 'user.name', 'Rendra'], { cwd: localRepo, env: gitEnv })
-    execFileSync('git', ['config', 'user.email', 'mnrendra@eggy.sh'], { cwd: localRepo, env: gitEnv })
+    execFileSync('git', ['config', 'user.email', 'maintainer@example.com'], { cwd: localRepo, env: gitEnv })
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: localRepo, env: gitEnv })
     execFileSync('git', ['checkout', '-b', 'dev', '--track', 'origin/dev'], {
       cwd: localRepo,
@@ -2086,9 +2108,11 @@ test('Strict SOP Enforcement: single-string headers, --dev-branch staging ban, r
     }
     assert.equal(relFixRes.baseBranch, 'release/v0.2.0')
     const relFixIssue = createdIssues.find((it) => it.number === relFixRes.issue.number)!
-    assert.equal(
-      relFixIssue.body,
-      '<!-- eggy-task-base: release/v0.2.0 -->\nGuard Safari NullPointer'
+    assert.ok(
+      relFixIssue.body.startsWith(
+        '<!-- eggy-task-base: release/v0.2.0 -->\nGuard Safari NullPointer\n\n<!-- eggy-task-dod: v1 -->'
+      ),
+      `Expected release task base marker + user description + 5-rule mandatory checklist, got:\n${relFixIssue.body}`
     )
     const checkedOutHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], {
       cwd: localRepo,

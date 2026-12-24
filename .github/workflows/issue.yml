@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Eggy
+# Author: Muhammad Rendra (https://github.com/mnrendra)
 name: Issue
 
 on:
@@ -17,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
+      - uses: eggysh/gitops@17fbd4f6d99a472ccc5f26bf06fbfeabb42abe0d # v0.4.0
         with:
           use-oidc: "false"
           github-token: ${{ github.token }}

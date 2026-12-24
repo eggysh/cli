@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 export { coerceEnumValue, isEnumValue } from './enums/index.js'
 export {
   CliError,
@@ -336,10 +341,17 @@ export {
 export {
   buildEggyAiAutopilotMarkdown,
   buildEggyDirectoryReadme,
+  buildEggyGitflowStrictMarkdown,
+  buildEggyTaskMandatoryChecklistMarkdown,
   buildIntegrationsBlueprintTs,
   buildPlaywrightBlueprintTs,
   buildThirdPartyStackMarkdown,
-  type EggyDirectoryBlueprintParams
+  buildVerifySecurityScriptMjs,
+  EGGY_MANDATORY_TASK_RULES,
+  EGGY_TASK_DOD_MARKER,
+  ensureEggyTaskIssueBodyWithMandatoryChecklist,
+  type EggyDirectoryBlueprintParams,
+  type EggyMandatoryTaskRule
 } from './eggy-blueprint.js'
 export {
   buildStandardEggyPrDescription,

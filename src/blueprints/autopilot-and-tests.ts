@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import type {
   AnalyticsProvider,
   BillingStackProvider,
@@ -15,6 +20,264 @@ import type {
   MonitoringFeatureConfiguration,
   WorldClassStackConfiguration,
 } from '../features-preset.js'
+
+export const EGGY_TASK_DOD_MARKER = '<!-- eggy-task-dod: v1 -->'
+
+export interface EggyMandatoryTaskRule {
+  readonly id:
+    | 'unit-and-layered-tests-authored'
+    | 'readme-synchronized'
+    | 'all-test-suites-executed'
+    | 'code-lint-executed'
+    | 'security-check-executed'
+  readonly number: 1 | 2 | 3 | 4 | 5
+  readonly title: string
+  readonly requirement: string
+}
+
+export const EGGY_MANDATORY_TASK_RULES: readonly EggyMandatoryTaskRule[] = [
+  {
+    id: 'unit-and-layered-tests-authored',
+    number: 1,
+    title: 'Zero-Untested-Code Automated Tests Added/Updated',
+    requirement:
+      'Always add or update unit tests so 100% of code modules have unit tests (zero untested code), plus integration tests, E2E tests, and component tests for every UI component on every new task started via `eggy task` or Eggy Studio.',
+  },
+  {
+    id: 'readme-synchronized',
+    number: 2,
+    title: 'README.md Synchronized',
+    requirement:
+      'Always update `README.md` whenever this task relates to anything documented in `README.md` or affects repository users or readers (commands, flags, APIs, features, configuration, setup, or behavior).',
+  },
+  {
+    id: 'all-test-suites-executed',
+    number: 3,
+    title: 'All Test Suites Executed (100% Pass)',
+    requirement:
+      'Always run unit tests, integration tests, component tests, and E2E tests at the end of task execution and verify 100% pass before finishing.',
+  },
+  {
+    id: 'code-lint-executed',
+    number: 4,
+    title: 'Code Lint Check Executed (ESLint Default, Zero Warnings)',
+    requirement:
+      'Always run code lint verification (`eslint --max-warnings=0` by default, zero errors and zero warnings) across all modified and repository code before finishing.',
+  },
+  {
+    id: 'security-check-executed',
+    number: 5,
+    title: 'Zero-Risk Security Check Executed',
+    requirement:
+      'Always run security checks (`pnpm check:security` / `node scripts/verify-security.mjs` + `node scripts/verify-production-readiness.mjs`, secret/credential & Trojan-Source CVE-2021-42574 scan, zero unsafe code execution) and verify zero security risks before finishing.',
+  },
+] as const
+
+export function buildVerifySecurityScriptMjs(repoName = 'repository'): string {
+  const safeName = String(repoName || 'repository').replace(/[`$\\]/g, '')
+  return `import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const errors = [];
+
+function fail(msg) {
+  errors.push(msg);
+}
+
+const SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".next",
+  "dist",
+  "coverage",
+  ".turbo",
+  ".test-build",
+  "out",
+  "build",
+  "target",
+]);
+
+const TEXT_EXTS = new Set([
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".json",
+  ".yml",
+  ".yaml",
+  ".md",
+  ".sh",
+  ".css",
+  ".prisma",
+]);
+
+const CODE_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
+
+const FORBIDDEN_SECRET_PATH_RE =
+  /(?:^|\\/)(\\.env(?:\\.[^/]+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|(?:credentials|auth)\\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;
+const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\\/)(\\.env|[^/]+\\.env)\\.(?:example|sample|template|test)$/i;
+
+const HARDCODED_SECRET_RE =
+  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\\r?\\n|\\s)+[A-Za-z0-9+/=]{24,}|"private_key"\\s*:\\s*"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\\\n|\\r?\\n)[A-Za-z0-9+/=]{24,}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA(?!IOSFODNN7EXAMPLE)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https:\\/\\/hooks\\.slack\\.com\\/services\\/T[A-Z0-9]{8,}\\/B[A-Z0-9]{8,}\\/[A-Za-z0-9]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|\\bre_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}\\b|\\bsbp_[a-f0-9]{40}\\b)/;
+const TROJAN_BIDI_RE = /[\\u202A-\\u202E\\u2066-\\u2069]/;
+const UNSAFE_EVAL_RE = /\\b(?:eval\\s*\\(|new\\s+Function\\s*\\()/;
+const UNSAFE_SHELL_TRUE_RE = /\\bshell\\s*:\\s*true\\b/;
+
+function isTestOrVerifierPath(rel) {
+  return (
+    rel.startsWith("test/") ||
+    rel.includes("/test/") ||
+    rel.startsWith("e2e/") ||
+    rel.includes("/e2e/") ||
+    rel.startsWith("scripts/verify-") ||
+    /\\.(?:test|spec)\\.[a-z0-9]+$/i.test(rel)
+  );
+}
+
+// 1. Check tracked files via git ls-files for committed sensitive files
+try {
+  const trackedRaw = execFileSync("git", ["ls-files", "-z"], {
+    cwd: ROOT_DIR,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  for (const rel of trackedRaw.split("\\0")) {
+    if (!rel) continue;
+    const norm = rel.replace(/\\\\/g, "/");
+    if (FORBIDDEN_SECRET_PATH_RE.test(norm) && !ALLOWED_ENV_TEMPLATE_RE.test(norm)) {
+      fail(\`\${norm}: sensitive credential/private-key file must never be tracked in Git.\`);
+    }
+  }
+} catch {
+  // Non-git sandbox fallback: filesystem scan below still inspects every file.
+}
+
+// 2. Walk repository files for hardcoded secrets, Trojan Source BiDi, and unsafe runtime patterns
+function walk(dir, prefix = "") {
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    if (SKIP_DIRS.has(ent.name)) continue;
+    const rel = prefix ? \`\${prefix}/\${ent.name}\` : ent.name;
+    const full = join(dir, ent.name);
+    if (ent.isDirectory()) {
+      if (rel === "apps/api/src/generated" || rel.startsWith("apps/api/src/generated/")) continue;
+      walk(full, rel);
+      continue;
+    }
+    if (!ent.isFile()) continue;
+    if (ent.name === "pnpm-lock.yaml" || ent.name.endsWith(".d.ts")) continue;
+    if (FORBIDDEN_SECRET_PATH_RE.test(rel) && !ALLOWED_ENV_TEMPLATE_RE.test(rel)) {
+      if (!ent.name.startsWith(".env")) {
+        fail(\`\${rel}: forbidden secret/key file present in repository.\`);
+      }
+      continue;
+    }
+    const ext = extname(ent.name).toLowerCase();
+    if (!TEXT_EXTS.has(ext) && !ent.name.startsWith(".env")) continue;
+    let buf;
+    try {
+      buf = readFileSync(full);
+    } catch {
+      continue;
+    }
+    if (buf.length > 5 * 1024 * 1024 || buf.includes(0)) continue;
+    const text = buf.toString("utf8");
+
+    if (TROJAN_BIDI_RE.test(text) && !isTestOrVerifierPath(rel)) {
+      fail(\`\${rel}: bidirectional Unicode control character (Trojan Source CVE-2021-42574) detected.\`);
+    }
+    if (!isTestOrVerifierPath(rel) && HARDCODED_SECRET_RE.test(text)) {
+      fail(\`\${rel}: potential hardcoded secret, private key, or API token detected.\`);
+    }
+    if (
+      CODE_EXTS.has(ext) &&
+      !isTestOrVerifierPath(rel) &&
+      !rel.startsWith("eggy/scaffolding/") &&
+      !rel.includes("/blueprints/")
+    ) {
+      if (UNSAFE_EVAL_RE.test(text)) {
+        fail(\`\${rel}: forbidden dynamic code execution ('eval' or 'new Function') detected.\`);
+      }
+      if (UNSAFE_SHELL_TRUE_RE.test(text) && /child_process/.test(text)) {
+        fail(\`\${rel}: forbidden 'shell: true' subprocess execution detected; use execFile/spawn with fixed argument arrays.\`);
+      }
+      if (
+        text.includes("dangerouslySetInnerHTML") &&
+        !text.includes("application/ld+json") &&
+        !text.includes("\\\\u003c")
+      ) {
+        fail(\`\${rel}: unescaped 'dangerouslySetInnerHTML' detected.\`);
+      }
+    }
+  }
+}
+
+walk(ROOT_DIR);
+
+if (existsSync(join(ROOT_DIR, "package-lock.json")) || existsSync(join(ROOT_DIR, "yarn.lock"))) {
+  fail("Forbidden lockfile detected; use pnpm exclusively.");
+}
+
+if (errors.length > 0) {
+  console.error("Security verification failed for ${safeName}:");
+  for (const err of errors) {
+    console.error(\`  - \${err}\`);
+  }
+  process.exit(1);
+}
+
+console.log("Security check verified cleanly (zero security risks detected) for ${safeName}.");
+`
+}
+
+export function buildEggyTaskMandatoryChecklistMarkdown(options?: {
+  taskType?: string
+  branchName?: string
+  baseBranch?: string
+}): string {
+  const safeTaskType = options?.taskType?.trim()
+  const safeBranch = options?.branchName?.trim()
+  const safeBase = options?.baseBranch?.trim()
+  const contextLine =
+    safeBranch && safeBase
+      ? `> Enforced for ${safeTaskType ? `\`${safeTaskType}\`` : 'governed'} task branch \`${safeBranch}\` (base: \`${safeBase}\`).\n\n`
+      : ''
+  const checklistLines = EGGY_MANDATORY_TASK_RULES.map(
+    (rule) => `- [ ] **${rule.number}. ${rule.title}:** ${rule.requirement}`
+  ).join('\n')
+  return `${EGGY_TASK_DOD_MARKER}\n### Mandatory Eggy Task Rules (Strict Definition of Done)\n\n${contextLine}${checklistLines}`
+}
+
+export function ensureEggyTaskIssueBodyWithMandatoryChecklist(
+  rawDescription: string,
+  options?: {
+    taskType?: string
+    branchName?: string
+    baseBranch?: string
+    maxLength?: number
+  }
+): string {
+  const raw = String(rawDescription ?? '')
+  if (/<!--\s*eggy-task-dod:/i.test(raw)) {
+    return raw
+  }
+  const checklist = buildEggyTaskMandatoryChecklistMarkdown(options)
+  const maxLength = options?.maxLength ?? 65_536
+  if (!raw.trim()) {
+    return checklist.length <= maxLength ? checklist : raw
+  }
+  const combined = `${raw.trimEnd()}\n\n${checklist}`
+  if (combined.length > maxLength) {
+    return raw
+  }
+  return combined
+}
 
 export interface EggyDirectoryBlueprintParams {
   repoName: string
@@ -121,7 +384,7 @@ export function buildEggyDirectoryReadme(params: EggyDirectoryBlueprintParams): 
     ...(params.hasShadcn
       ? [
           `| \`eggy/DESIGN_SYSTEM.md\` | Immutable \`shadcn/ui\` Design System specification locked to preset \`${params.shadcnPresetCode ?? 'b44FiwNyC'}\` |`,
-          '| `eggy/FULLSTACK_APP_BLUEPRINT.md` | Complete Full-Stack Surface specification: Landing Page, Brand->Landing UX, Sticky Headers, Universal Legal Footer, Auth (Google + Apple + Microsoft + Passkeys), & Profile MFA + Avatar Crop |',
+          '| `eggy/FULLSTACK_APP_BLUEPRINT.md` | Complete Full-Stack Surface specification: Landing Page, Brand->Landing UX, Sticky Headers (zero env badges & zero double naming), Default-Collapsed Right Activity Sidebar (Notifications + Chatbox), Standardized Legal Footer, Auth (Google + Apple + Microsoft + Passkeys), & Profile MFA + Avatar Crop |',
         ]
       : []),
     ...(params.hasNextJs
@@ -136,7 +399,7 @@ export function buildEggyDirectoryReadme(params: EggyDirectoryBlueprintParams): 
       : []),
     ...(params.hasShadcn
       ? [
-          '| `eggy/scaffolding/fullstack-ui-blocks.tsx` | Copy-pasteable `shadcn/ui` blocks: `DoubleSubmitGuard`, `StickyPublicHeader`, `DashboardPageHeader`, `SiteLegalFooter`, `CookieConsentDialog` (optional non-blocking bottom-right Landing + Dashboard cookie confirmation), `HistoryBackButton`, `SurfaceSwitchButton`, 14 Social Auth Providers + Passkeys (`SocialIdentityProvidersProfileCard` + `PostSocialSignupPasswordDialog` `"Do It Later"`), 6-Digit Auto-Verify MFA, `OptimisticSwitch`, & 3-Channel Phone Security (`WhatsApp + Telegram + SMS`) + Official Token Links |',
+          '| `eggy/scaffolding/fullstack-ui-blocks.tsx` | Copy-pasteable `shadcn/ui` blocks: `DoubleSubmitGuard`, `StickyPageHeader`, `DashboardPageHeader` (zero env badge & zero double naming), `RightActivitySidebarBoundary` + `MobileRightActivityTrigger` (default-collapsed right icon rail for Notifications + Chatbox), `SiteLegalFooter` (`variant="dashboard"\\|"standalone"`, including `Docs`, `Support`, `Status`, `Terms of Service`, `Privacy Policy`, `Feedback`, `Cookie` — no `Studio`), `FeedbackActionLink`, `CookieConsentDialog`, `HistoryBackButton`, 14 Social Auth Providers + Passkeys (`SocialIdentityProvidersProfileCard` + `PostSocialSignupPasswordDialog` `"Do It Later"`), 6-Digit Auto-Verify MFA, `OptimisticSwitch`, & 3-Channel Phone Security (`WhatsApp + Telegram + SMS`) + Official Token Links |',
         ]
       : []),
     '| `eggy/scaffolding/integrations-blueprint.ts` | Ready-to-use, zero-dependency Node 24 TypeScript implementations for 14-Provider Hardened OAuth 2.0/OIDC PKCE + Apple Zero-Rotation `ES256` JWT + `nOAuth` Email-Verification Guard (`autoProvisionSocialOAuthProviderLive`), Zero-Touch 2FA (`RFC 6238 TOTP` + `AES-256-GCM` Envelope Rotation + `10 Keyed HMAC-SHA256 Recovery Codes`) & WebAuthn/FIDO2 Passkeys (`autoProvisionAuthMfaAndPasskeys`), 3-Channel Phone Security + Automated Live Provisioner (`autoProvisionPhoneChannelsLive`), Sentry+OTel, Turnstile, Resend+Svix, PostHog, Polar/Stripe, Cloudflare R2 SigV4, Upstash, & `/api/health` |',
@@ -159,15 +422,15 @@ This \`eggy/\` directory centralizes **100% of the AI instructions, architecture
 1. **100% Deterministic Non-AI CLI Mode (Zero AI Required):**
    - The \`eggy\` CLI itself contains **zero AI/LLM runtime dependencies** and requires **zero AI API keys**.
    - Developers coding manually without AI run deterministic commands directly:
-     - \`eggy task feat "<task-title>" --scope <scope> --desc "<description>"\` — creates linked GitHub Issue + branch from \`${params.devBranch}\` and checks it out locally (or run \`eggy task\` interactively).
-     - \`eggy commit\` — syncs latest \`origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`; or local \`<baseBranch>\` when offline), runs fast uncommitted checks (\`--check\`), guards staged secrets/BiDi/symlinks, and commits locally with Eggy's commit convention + diff description without pushing.
+     - \`eggy task feat "<task-title>" --scope <scope> --desc "<description>"\` — creates linked GitHub Issue (embedded with Eggy's **5 Strict Mandatory Task Rules** Definition of Done checklist) + branch from \`${params.devBranch}\` and checks it out locally (or run \`eggy task\` interactively or from Eggy Studio).
+     - \`eggy commit\` — syncs latest \`origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`; or local \`<baseBranch>\` when offline), runs fast uncommitted & workspace checks (\`--check\`: unit/integration/component/E2E tests, code lint with \`eslint\` by default, and security checks), guards staged secrets/BiDi/symlinks, and commits locally with Eggy's commit convention + diff description without pushing.
      - \`eggy push\` — runs \`eggy commit\`, pushes, opens Draft PR, gates CI/Codecov & CodeRabbit, squash-merges into \`${params.devBranch}\`, and prunes merged branches.
      - \`eggy hotfix <slug>\` — cuts a GitHub-signed production hotfix via \`fix/<slug> -> ${params.hotfixBranch ?? 'hotfix'} -> ${params.mainBranch}\`.
      - \`eggy release\` — computes monotonic SemVer, cuts ephemeral \`release/v*\` from \`${params.devBranch}\` to deploy Staging (\`stg\`), and gates CI/Codecov & CodeRabbit.
      - \`eggy production\` — promotes staged \`release/v*\` (or \`${params.hotfixBranch ?? 'hotfix'}\`) into \`${params.mainBranch}\` via GitHub-Verified Merge Commit, publishes cloud SSH-signed annotated tags (\`api.eggy.sh\` Ed25519 \`SSHSIG\`, zero local user GPG required) & GitHub Release notes, deletes the ephemeral branch, prunes merged local branches, and syncs \`${params.mainBranch} -> ${params.devBranch}\`.${params.projectType === 'cli' || params.projectType === 'npm-library' ? '\n     - `eggy npm trust` — 1-time CLI setup linking tokenless `npmjs.com` OIDC Trusted Publishing (`--allow-publish --allow-stage-publish`) so every `eggy production` release publishes 100% automatically forever with the green Sigstore Provenance badge (zero manual browser `/access` clicks, zero `NPM_TOKEN`).' : ''}
 2. **Prompt-Only AI Feature Mode (Zero Git/Setup Overhead — \`1 Prompt Completed = 1 Local Commit\`):**
    - Root pointer files (\`AGENTS.md\`, \`CLAUDE.md\`, \`GEMINI.md\`, \`.github/copilot-instructions.md\`) automatically load the specifications in \`eggy/\`.
-   - You simply type your feature idea or follow-up prompt — the AI agent reads \`eggy/*\` and handles branch creation, architecture compliance, 3rd-party wiring from \`eggy/scaffolding/*\`, 100% unit/security/lint checks, remote-first base-branch sync & conflict resolution, fast uncommitted re-checking, and **automatic local task-branch commits at the end of every completed prompt that modifies any file (\`1 completed prompt = 1 new local commit\` via \`eggy commit --check\`, or \`npx --yes @eggysh/cli commit --check\` when \`eggy\` is not globally installed)** — only running \`eggy push\` / \`eggy release\` / \`eggy production\` when you explicitly ask to push or release.
+   - You simply type your feature idea or follow-up prompt — the AI agent reads \`eggy/*\` and handles branch creation (\`eggy task\`), architecture compliance, 3rd-party wiring from \`eggy/scaffolding/*\`, and enforces **Eggy's 5 Strict Mandatory Task Rules**: (1) adding unit tests (+ integration, component, & E2E tests as needed), (2) updating \`README.md\` whenever documented or user-facing behavior is affected, (3) executing unit, integration, component, & E2E test suites at the end of every task, (4) running code lint checks (\`eslint\` by default), and (5) running security checks — followed by remote-first base-branch sync, conflict resolution, and **automatic local task-branch commits at the end of every completed prompt that modifies any file (\`1 completed prompt = 1 new local commit\` via \`eggy commit --check\`, or \`npx --yes @eggysh/cli@latest commit --check\` when \`eggy\` is not globally installed)** — only running \`eggy push\` / \`eggy release\` / \`eggy production\` when you explicitly ask to push or release.
 
 ---
 
@@ -283,11 +546,16 @@ This specification defines the **immutable, zero-exception Eggy GitFlow, Branch 
      - If **zero** files changed (pure read-only Q&A, audit, or explanation), no commit is created.
      - **Whenever 1 or more files were added, modified, renamed, or deleted (\`1 completed prompt = 1 new local commit if files changed\`)**:
        0. **Ensure an Active Governed Work Branch (\`${releaseProtected}\`${hotfixPattern ? ` & \`${hotfixPattern}\`` : ''} Are Strictly \`fix/*\`-ONLY; Auto-\`eggy task <non-fix>\` From \`${params.devBranch}\`):** Confirm work is on a governed task branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`, branched from ${taskBaseBranches}). Manual \`git checkout -b\` / \`git switch -c\` is strictly forbidden. **Every \`${releaseProtected}\` (\`${releasePattern}\`)${hotfixPattern ? ` and \`${hotfixPattern}\`` : ''} branch strictly accepts ONLY non-breaking \`fix/*\` (\`fix: <summary>\`) changes.** Whenever the user requests ANY non-\`fix\` task (\`feat\`, \`docs\`, \`refactor\`, \`perf\`, \`test\`, \`chore\`, \`ci\`, \`build\`, \`style\`, \`revert\`, or any breaking \`!\` change) — even while checked out on \`${releaseProtected}\`${hotfixPattern ? `, \`${hotfixPattern}\`` : ''}, \`${params.mainBranch}\`, \`${params.devBranch}\`, or an active \`fix/*\` staging${hotfixPattern ? '/hotfix' : ''} branch — immediately run \`eggy task <non-fix-type> "<short-task-title>"\` (add \`--carry\` only if dirty edits already exist) to create the 1:1 GitHub Issue and automatically create-or-checkout \`<type>/<slug>\` from \`origin/${params.devBranch}\`. Never commit directly on protected branches (\`${params.mainBranch}\`, \`${params.devBranch}\`, \`${releaseProtected}\`${hotfixProtected ? `, \`${hotfixProtected}\`` : ''}).
-       1. **Pass 100% Verification Gates:** Ensure **100% of unit tests, security checks, lint, typechecks, and governance verifiers have passed**.
+       1. **Enforce Eggy's 5 Strict Mandatory Task Rules & Pass 100% Verification Gates:** Every task started via \`eggy task\` or Eggy Studio **MUST** satisfy all 5 non-negotiable rules before committing/finishing (zero exceptions):
+          - **Rule 1 — Zero-Untested-Code Automated Tests:** Add or update **unit tests** so **100% of code modules have unit tests** (zero untested code), plus **integration tests**, **E2E tests**, and **component tests for every UI component** on every task.
+          - **Rule 2 — Always Update \`README.md\` When Relevant:** Update \`README.md\` whenever the task relates to anything already written in \`README.md\` or affects repository users/readers (commands, flags, APIs, features, configuration, setup, or behavior).
+          - **Rule 3 — Always Run Full Test Suites at Task Completion:** Execute **unit tests** (\`test:unit\`), **integration tests** (\`test:integration\`), **component tests** (\`test:component\`), and **E2E tests** (\`test:e2e\`) at the end of every task with **100% pass**.
+          - **Rule 4 — Always Run Code Lint Check (\`eslint\` Default, Zero Warnings):** Execute code lint verification (**ESLint** \`--max-warnings=0\` by default, zero errors and zero warnings) across all code.
+          - **Rule 5 — Always Run Zero-Risk Security Check:** Execute security checks (\`pnpm check:security\` / \`node scripts/verify-security.mjs\` + \`node scripts/verify-production-readiness.mjs\`, staged secret/credential & Trojan-Source \`CVE-2021-42574\` scan) with **zero security risks**.
        2. **Always Sync from Base Branch First (Remote-First Priority):** Fetch and sync/pull from the remote base branch first (\`origin/<baseBranch>\`, e.g. \`origin/${params.devBranch}\`), falling back to local \`<baseBranch>\` only when offline (handled automatically inside \`eggy commit\`).
        3. **Immediate Semantic Conflict Resolution:** If syncing from \`<baseBranch>\` encounters any conflict markers (\`<<<<<<< / ======= / >>>>>>>\`), immediately resolve every conflict semantically (preserving **both** upstream \`<baseBranch>\` changes and the task branch's intent — never blindly drop changes with \`--ours\`/\`--theirs\`).
        4. **Fast Incremental Re-Check of Uncommitted Changes (100% Pass Required):** After base-branch sync (and after any conflict resolution), re-run **non-committing** checks scoped strictly to **only the uncommitted / newly affected changes** (targeted unit tests, security checks, lint, typecheck, and governance verifiers) so verification stays fast while guaranteeing **100% pass** across all checks. Do **not** use \`eggy commit --check\` as a check-only step: it stages and commits the changes once its checks pass.
-       5. **Automatic Local Task-Branch Commit (\`eggy commit\`):** Immediately auto-commit locally on the active task branch by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message (it re-runs the checks before committing; if \`eggy\` is not installed globally in \`PATH\`, run \`npx --yes @eggysh/cli commit --check ...\`). Follow the task's scope (\`<type>(<scope>): <summary>\`) when the task was created with a scope and the modified code pertains to that scope; omit the scope (\`<type>: <summary>\`) when the task has no scope or when the committed changes are unrelated to the task's scope. Producing **1 clean local commit per completed prompt** keeps full undo/checkpoint safety locally and squashes cleanly into a single verified commit upon PR merge into \`${params.devBranch}\`.
+       5. **Automatic Local Task-Branch Commit (\`eggy commit\`):** Immediately auto-commit locally on the active task branch by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message (it re-runs the checks before committing; if \`eggy\` is not installed globally in \`PATH\`, run \`npx --yes @eggysh/cli@latest commit --check ...\`). Follow the task's scope (\`<type>(<scope>): <summary>\`) when the task was created with a scope and the modified code pertains to that scope; omit the scope (\`<type>: <summary>\`) when the task has no scope or when the committed changes are unrelated to the task's scope. Producing **1 clean local commit per completed prompt** keeps full undo/checkpoint safety locally and squashes cleanly into a single verified commit upon PR merge into \`${params.devBranch}\`.
 2. **Never Push, Tag, Merge Into Protected Branches, Release, or Deploy Without Explicit User Instruction:**
    - Local auto-commit applies **only** to \`eggy commit\` on active task branches (\`<type>/<slug>\`).
    - Unless the user **explicitly** requests that exact action in the current prompt, you **MUST NEVER** execute:
@@ -330,11 +598,13 @@ ${hotfixStagingRow}     - **Default Release Freeze & Pre-Flight \`${params.mainB
 export function buildEggyAiAutopilotMarkdown(params: EggyDirectoryBlueprintParams): string {
   const hotfixBr = params.hotfixBranch && params.hotfixBranch !== 'none' ? params.hotfixBranch : 'hotfix'
   const verifyCommands = [
+    'node scripts/verify-security.mjs',
     'node scripts/verify-production-readiness.mjs',
     ...(params.hasShadcn ? ['node scripts/verify-design-system.mjs'] : []),
     ...(params.hasNextJs ? ['node scripts/verify-nextjs-best-practices.mjs'] : []),
     ...(params.hasBackend ? ['node scripts/verify-backend-architecture.mjs'] : []),
-    'pnpm test',
+    'pnpm lint   # Code lint check (ESLint --max-warnings=0 by default)',
+    'pnpm test   # 100% unit, integration, component, and E2E test suites',
   ].join('\n')
 
   return `# AI Prompt-to-Production Autopilot Playbook (\`eggy/AI_AUTOPILOT.md\`)
@@ -363,7 +633,13 @@ export function buildEggyAiAutopilotMarkdown(params: EggyDirectoryBlueprintParam
    - Strict Eggy GitFlow, 1:1 Issue<->branch naming, clean standing-only local branches (\`${params.mainBranch}\` & \`${params.devBranch}\`), cloud-signed tags (never ask users for local GPG keys), & zero out-of-band deployments: \`eggy/GITFLOW_STRICT.md\`
    - Security, supply chain, headers, & zero-PII scrubbing: \`eggy/PRODUCTION_READINESS.md\`
    - 3rd-party Free-Tier & tokenless OIDC package/Marketplace setup (\`eggy npm trust\` for npm packages — never ask users to open \`npmjs.com/.../access\` manually): \`eggy/THIRD_PARTY_STACK.md\` & \`eggy/FEATURES_SETUP.md\`${params.hasShadcn ? '\n   - UI Design System (`shadcn/ui` locked preset): `eggy/DESIGN_SYSTEM.md`' : ''}${params.hasNextJs ? '\n   - Next.js App Router, Server Components, URL state, & SEO: `eggy/NEXTJS_BEST_PRACTICES.md`' : ''}${params.hasBackend ? '\n   - NestJS 11, `pnpm`, Prisma/Supabase transactions, & Serverless safety: `eggy/BACKEND_ARCHITECTURE.md`' : ''}
-4. **Run Mandatory 100% Verification Gates (Unit Tests, Security, Lint, Typecheck, & Verifiers):**
+4. **Enforce Eggy's 5 Strict Mandatory Task Rules (Zero-Exception Task Definition of Done — Must Run Before Completing Every Task):**
+   Whenever Eggy starts a new task (\`eggy task\`, \`eggy hotfix\`, or Eggy Studio), you **MUST** complete all 5 rules before ending the task:
+   1. **Zero-Untested-Code Automated Tests:** Ensure **100% of code modules have unit tests** (zero untested code files), plus **integration tests**, **E2E tests**, and **component tests for every UI component**.
+   2. **Always Update \`README.md\` When Relevant:** Update \`README.md\` whenever the task relates to documented behavior or affects repository users/readers.
+   3. **Always Run Unit, Integration, Component, & E2E Tests at Task Completion:** Execute every configured **unit**, **integration**, **component**, and **E2E** test suite with **100% pass**.
+   4. **Always Run Code Lint Check (\`eslint\` Default, Zero Warnings):** Execute code lint verification (**ESLint** \`--max-warnings=0\` by default, zero errors and zero warnings).
+   5. **Always Run Zero-Risk Security Check:** Execute security checks (\`node scripts/verify-security.mjs\`, \`node scripts/verify-production-readiness.mjs\`, secret/Trojan-Source scan) with **zero security risks**.
    \`\`\`sh
 ${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
    \`\`\`
@@ -374,7 +650,7 @@ ${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
        1. **Sync from Base Branch (Prioritize Remote \`origin/<baseBranch>\` First):** Fetch and merge/sync latest \`origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`), falling back to local \`<baseBranch>\` only when offline.
        2. **Immediate Semantic Conflict Resolution:** \`eggy commit\` and \`eggy push\` intentionally fail closed (exit code \`1\`) if \`git merge origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`) encounters conflicts. Whenever conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) appear, immediately resolve every conflict semantically preserving **both** upstream \`origin/<baseBranch>\` changes and the active branch's feature intent (never blindly drop code with \`--ours\`/\`--theirs\`).
        3. **Fast Re-Check of Uncommitted Changes Only (100% Pass):** Re-run **non-committing** checks scoped to **only the uncommitted / newly affected files** (incremental lint, security, typecheck, and targeted unit tests) so re-verification runs fast and passes **100%**. Do **not** run \`eggy commit --check\` here: it stages and commits the changes once its checks pass.
-       4. **Auto-Commit Locally via \`eggy commit\` (Never Auto-Push):** Commit locally on the task branch by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message, which re-runs the checks before committing (or \`npx --yes @eggysh/cli commit --check ...\` when \`eggy\` is not globally in \`PATH\`; inheriting the task's \`(<scope>)\` when the edited code belongs to that scope, or omitting scope when unscoped or unrelated — all per-prompt commits squash cleanly when the PR merges into \`${params.devBranch}\`). Do **not** run \`eggy push\` unless the user explicitly asks to push.
+       4. **Auto-Commit Locally via \`eggy commit\` (Never Auto-Push):** Commit locally on the task branch by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message, which re-runs the checks before committing (or \`npx --yes @eggysh/cli@latest commit --check ...\` when \`eggy\` is not globally in \`PATH\`; inheriting the task's \`(<scope>)\` when the edited code belongs to that scope, or omitting scope when unscoped or unrelated — all per-prompt commits squash cleanly when the PR merges into \`${params.devBranch}\`). Do **not** run \`eggy push\` unless the user explicitly asks to push.
 6. **Zero-Garbage-Branch & Worktree Hygiene & Zero-Orphan-Stash Hygiene (After Explicit Push/Merge or Sync):**
    - Whenever the user explicitly asks to push/merge (\`eggy push\`), release (\`eggy production\`), or sync (\`eggy sync --clean\`), ensure all merged/squash-merged local work branches, remote merged/orphan garbage branches (strictly requiring a zero-ahead check before deleting any orphan branch with 0 open PRs and 0 open linked Issues, preserving branches with unpublished commits), abandoned linked \`git worktree\` directories (verify no work remains to preserve, remove with \`git worktree remove\`, then \`git worktree prune\`), and 100% mathematically redundant stashes (\`eggy stash clean\`) are cleaned up so an idle local workspace stays on \`${params.devBranch}\` with **only \`${params.mainBranch}\` and \`${params.devBranch}\`** locally (except unrelated local branches with unmerged commits) and zero orphan auto-stashes.
 `
@@ -834,7 +1110,7 @@ Copy or adapt the ready-to-use components in \`eggy/scaffolding/fullstack-ui-blo
 | Route | Surface Role | Mandatory Layout & UX Blocks |
 | --- | --- | --- |
 | \`/\` (Anonymous or \`root_surface=landing\`) | **Public Landing Page** | \`StickyPublicHeader\` (\`sticky top-0\`, full-circle \`BrandMark\`, nav links, CTA, far-right target-action Theme Toggle), Hero + Features + Pricing/FAQ, clean \`SiteLegalFooter\` (\`© {year}\`, \`/terms\`, \`/privacy\` — zero version/tagline clutter). |
-| \`/\` (Authenticated + \`root_surface=dashboard\`) | **Default Workspace Dashboard** | \`DashboardShell\` + \`DashboardPageHeader\` (\`sticky top-0\`, single-row \`flex-nowrap\`, portrait icon-only right-aligned controls via \`max-sm:hidden portrait:hidden\`, far-right Theme Toggle) + primary Workspace view + \`SiteLegalFooter\`. Clicking the top-left full-circle \`BrandMark\` in the sidebar switches \`root_surface=landing\` and navigates back to the Landing Page! |
+| \`/\` (Authenticated + \`root_surface=dashboard\`) | **Default Workspace Dashboard** | \`DashboardShell\` (Left \`<Sidebar variant="inset" collapsible="icon">\` with Brand Mark top-left + bottom-left account dropdown holding Theme Toggle + \`v<version>\` & lowercase stage footer hidden on \`prod\`) + \`DashboardPageHeader\` (\`sticky top-0\`, single-row \`flex-nowrap\`, **zero** stage/env badge, **zero** app-name double naming in \`<Breadcrumb>\`, contextual actions + \`MobileRightActivityTrigger\`) + \`RightActivitySidebarBoundary\` (**collapsed by default \`defaultOpen={false}\`** icon rail with top \`BellIcon\` Notifications & bottom \`BotIcon\` AI Chatbox even when \`Soon\`/not ready yet) + primary Workspace view + \`SiteLegalFooter variant="dashboard"\`. Clicking the top-left full-circle \`BrandMark\` in the sidebar switches \`root_surface=landing\` and navigates back to the Landing Page! |
 | \`/login\` & \`/signup\` | **User-Agent Aware Auth & 2FA Step-Up** | \`StickyPublicHeader\` + Official Monochrome Brand Icon OAuth (${enabledOAuthProviders.length > 0 ? enabledOAuthProviders.join(', ') : 'Configurable 14-Provider OAuth'}; **Linux/Android/ChromeOS default renders Google + Passkey only**)${auth.passkeys ? ' + 1-Tap **Passkey (WebAuthn/FIDO2)** sign-in' : ''}${auth.credentials ? ' + Email/Username `scrypt` password form' : ''}${auth.mfaTotp ? ' + **6-Digit Auto-Verify MFA** challenge (verifies immediately on 6th digit with `Cancel` centered directly below `Verify`)' : ''} + \`SiteLegalFooter\`. |
 | \`/forgot\` & \`/reset\` | **Password Recovery** | \`StickyPublicHeader\` + SHA-256 single-use 30-minute reset flow + Cloudflare Turnstile + high-importance (\`Importance: high\`) branded PNG-logo email + \`SiteLegalFooter\`. |
 | \`/profile\` | **Account, Identity Providers, Avatar Crop, Passkeys & MFA** | \`DashboardPageHeader\` (\`sticky top-0\`) + 2-column responsive grid (\`lg:grid-cols-5\`): **Left (\`lg:col-span-3\`)** = clickable full-circle Avatar (opens interactive **Crop, Pan & Zoom Dialog** saving \`256x256\` upright WebP/PNG) + \`Profile Details\` card + **dedicated \`Social Login & Identity Providers\` card stacked directly below \`Profile Details\`** (connect/disconnect Google, Apple, Microsoft, GitHub, GitLab, Bitbucket, Vercel, Amazon, Slack, Discord, Meta, LinkedIn, X, Figma); **Right (\`lg:col-span-2\`)** = \`Passkeys & Multi-Factor Authentication (MFA)\` card (clean brand-only TOTP issuer, centered \`Cancel\` below \`Verify\`, 10 backup codes) with \`Change Password\` card stacked directly underneath + \`SiteLegalFooter\`. |
@@ -848,7 +1124,15 @@ Copy or adapt the ready-to-use components in \`eggy/scaffolding/fullstack-ui-blo
    - Supported providers: \`google\`, \`apple\`, \`microsoft\`, \`meta\`, \`github\`, \`gitlab\`, \`bitbucket\`, \`linkedin\`, \`slack\`, \`discord\`, \`x\`, \`amazon\`, \`figma\`, \`vercel\`.
    - Default sign-in screen filters \`apple\` strictly to Apple User-Agents (macOS/iOS/iPadOS) and \`microsoft\` strictly to Microsoft/Windows User-Agents—so Linux displays **Google + Passkey** cleanly by default.
    - All 14 brand icons use \`fill="currentColor"\` vector paths inheriting semantic \`shadcn/ui\` color tokens across Light and Dark mode.
-2. **Portrait Dashboard Sticky Header, Standardized \`"GitHub App"\` Actions, Portrait Sidebar Auto-Close & Horizontal Tabs:**
+2. **Standardized Shell Hygiene (Top-Left Brand -> Landing Page, Zero Redundant Sidebar \`Surfaces\` Menus, Zero Header Env Badges, Zero Header Double Naming, Universal Width/Height Scrollability, Standardized Footer & Default-Collapsed Right Activity Sidebar), Portrait Auto-Close & Horizontal Tabs:**
+   - **Top-Left Brand Click -> Landing Page (\`100% Mandatory\`):** Clicking the top-left Brand Mark in ANY left \`<SidebarHeader>\` OR standalone/auth/legal/error \`<header>\` MUST navigate to the Landing Page (\`/surface?to=landing\` or \`resolveStudioLandingNavigationUrl\`).
+   - **Zero Redundant Left-Sidebar \`Surfaces\` / \`Ecosystem\` Menus:** Keep Left \`<SidebarContent>\` strictly for in-app navigation of the current surface — NEVER duplicate sibling surface links (\`Docs\`, \`Support\`, \`Status\`) in the left sidebar because \`<SiteLegalFooter />\` already provides them on every page.
+   - **Universal Width & Height Scrollability:** Declare \`min-w-0 grid-cols-1\` on single-column grids and \`w-full min-w-0 max-w-full overflow-hidden rounded-xl border\` around \`<Table>\` (plus \`overflow-x-auto\` on \`<pre>\` and horizontal \`<TabsList>\` without \`flex-wrap\`), use direct \`<CardAction>\` inside \`<CardHeader>\`, and enforce bounded vertical scroll on \`<DialogContent>\`, \`<SheetContent>\`, \`<PopoverContent>\`, and sidebar panels.
+   - **Zero Env Badges in Headers:** Never render stage/environment badges (\`local\`, \`dev\`, \`stg\`, \`hot\`, \`prod\`, \`LOCAL\`, \`DEV\`, \`STG\`, \`HOT\`) or environment switchers inside any top \`<header>\` or auth brand header; display lowercase runtime stage exclusively in the bottom row of Left \`<SidebarFooter>\` beside \`v<version>\` (hidden on \`prod\`).
+   - **Zero Double Naming in Dashboard Header Left:** Because Left \`<SidebarHeader>\` already displays the app/surface name, \`DashboardPageHeader\` \`<Breadcrumb>\` **MUST NEVER** repeat the app/surface name (e.g., never \`Backoffice / Overview\`) — show only the active view title (and optional contextual subtitle on \`@2xl/main\`).
+   - **Standardized \`SiteLegalFooter\` on Every Route:** Every route including \`not-found.tsx\`, \`error.tsx\`, and \`global-error.tsx\` **MUST** render \`SiteLegalFooter\` (\`variant="dashboard"\` inside \`<SidebarInset>\`; \`variant="standalone"\` on standalone pages; \`mb-(--eggy-cookie-clearance,0px)\`) with \`© {year} {BrandName}. All rights reserved. — {version}\` (never \`<Badge />\` or custom internal taglines) and clean text-only links (\`Backoffice ({role})\` when staff on web, \`Docs\`, \`Support\`, \`Status\` excluding current surface and **never** \`Studio\`, \`Terms of Service\`, \`Privacy Policy\`, interactive \`Feedback\`, and \`Cookie\`).
+   - **Mandatory Collapsed-by-Default Right Activity Sidebar:** Every authenticated workspace/dashboard/backoffice shell **MUST** wrap \`<SidebarInset>\` in \`RightActivitySidebarBoundary\` (\`<Sidebar side="right" variant="inset" collapsible="icon">\`, \`defaultOpen={false}\`) featuring top \`BellIcon\` **Notifications** and bottom \`BotIcon\` **AI Chatbox** (with \`Soon\` preview state even before chatbox is ready) plus \`<MobileRightActivityTrigger />\` at the far right of \`DashboardPageHeader\`.
+   - **Private Backoffice Zero-Trust VPN-Only Access, Passkey-Primary Default Login & Full Auth Parity (\`apps/backoffice\` & \`eggy/BACKOFFICE_BLUEPRINT.md\`):** Any internal Backoffice surface MUST enforce fail-closed VPN-only network access (Tailscale / WireGuard / corporate VPN egress CIDR allowlist or constant-time tunnel header secret), **ALWAYS** provide **Passkey** (\`variant="default"\`, primary #1), **Google** (\`variant="outline"\`, non-primary #2), and **Email + Password** (\`variant="secondary"\`, non-primary #3 submit button) as its 3 default login methods, AND provide full staff authentication parity (2FA TOTP + 10 Recovery Codes + Passkey step-up, 3-Channel Phone OTP \`WhatsApp + Telegram + SMS\`, Forgot/Reset Password, and Staff Account Security tab).
    - Every dashboard page header uses \`flex-nowrap\` + \`ml-auto justify-end\`, standardizes GitHub App buttons to \`<SocialProviderBrandIcon provider="github" data-icon="inline-start" />\` + \`"GitHub App"\`, and collapses button text labels in portrait/mobile (\`max-sm:hidden portrait:hidden\` + \`max-sm:size-8 max-sm:px-0 portrait:size-8 portrait:px-0\`) so the navbar never wraps onto a second row.
    - Clicking any sidebar menu item in portrait mode automatically closes (\`setOpenMobile(false)\`) or collapses (\`setOpen(false)\`) the sidebar once the target view finishes loading; horizontal \`<TabsList>\` bars scroll horizontally (\`max-w-full flex-nowrap overflow-x-auto\`) without wrapping downward; and dashboard routes switch views instantaneously on the client via a shared SWR cache wiped on logout/401.
 3. **System-Wide Synchronous Double-Submit Prevention, Granular Per-Action Disabled Scoping, Optimistic Toggle Rollback, Hidden-by-Default Cloudflare Turnstile (\`appearance: "interaction-only"\`) & Centered Disable 2FA:**

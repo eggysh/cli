@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -296,7 +301,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       repoName: 'demo-app',
       description: 'Created by Eggy.',
       license: 'MIT',
-      copyrightHolder: 'Muhammad Nur Rendra',
+      copyrightHolder: 'Muhammad Rendra',
       year: 2026,
       includeReadme: false
     })
@@ -304,7 +309,16 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     assert.equal(existsSync(join(rootActions, 'README.md')), false)
     assert.match(
       readFileSync(join(rootActions, 'LICENSE'), 'utf8'),
-      /Copyright \(c\) 2026 Muhammad Nur Rendra/
+      /Copyright \(c\) 2026 Muhammad Rendra/
+    )
+    assert.equal(
+      readFileSync(join(rootActions, 'LICENSE'), 'utf8').includes('Eggy (https://eggy.sh)'),
+      false,
+      'Customer LICENSE file must remain pure SPDX without appended Eggy copyright ownership'
+    )
+    assert.match(
+      readFileSync(join(rootActions, '.gitignore'), 'utf8'),
+      /Blueprint engine Copyright \(c\) 2026 Eggy \(https:\/\/eggy\.sh\) \(MIT License\)\./
     )
 
     const scaffoldedActions = writeCommonScaffoldingFiles({
@@ -317,7 +331,19 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       botReviewer: 'coderabbit',
       mode: 'actions'
     })
-    assert.equal(scaffoldedActions.length, 42)
+    assert.equal(scaffoldedActions.length, 43)
+    assert.match(
+      readFileSync(join(rootActions, '.github/workflows/ci.yml'), 'utf8'),
+      /Copyright \(c\) \d{4} Eggy \(https:\/\/eggy\.sh\)/
+    )
+    assert.match(
+      readFileSync(join(rootActions, '.githooks/pre-commit'), 'utf8'),
+      /Copyright \(c\) \d{4} Eggy \(https:\/\/eggy\.sh\)/
+    )
+    assert.match(
+      readFileSync(join(rootActions, 'eggy/GITFLOW_STRICT.md'), 'utf8'),
+      /Copyright \(c\) \d{4} Eggy \(https:\/\/eggy\.sh\)/
+    )
     assert.deepEqual(scaffoldedActions, getScaffoldingPaths('actions'))
     assert.equal(existsSync(join(rootActions, 'eggy/GITFLOW_STRICT.md')), true)
     assert.equal(existsSync(join(rootActions, '.github/release.yml')), true)
@@ -413,7 +439,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       mode: 'app',
       preserveExisting: true
     })
-    assert.equal(scaffoldedApp.length, 37)
+    assert.equal(scaffoldedApp.length, 38)
     assert.equal(existsSync(join(rootApp, '.github/release.yml')), true)
     assert.equal(existsSync(join(rootApp, '.github/workflows/package.yml')), true)
     assert.equal(readFileSync(join(rootApp, 'AGENTS.md'), 'utf8'), '# Custom User Agents\n')
@@ -428,7 +454,23 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     )
     assert.match(
       readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
-      /cooldown:\n\s+default-days: 7/
+      /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "eggysh\/\*"/
+    )
+    assert.match(
+      readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
+      /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "@eggysh\/\*"/
+    )
+    assert.match(
+      readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
+      /groups:\n\s+eggysh:\n\s+patterns:\n\s+- "eggysh\/\*"/
+    )
+    assert.match(
+      readFileSync(join(rootApp, '.github/dependabot.yml'), 'utf8'),
+      /groups:\n\s+eggysh:\n\s+patterns:\n\s+- "@eggysh\/\*"/
+    )
+    assert.match(
+      readFileSync(join(rootApp, '.github/copilot-instructions.md'), 'utf8'),
+      /npx --yes @eggysh\/cli@latest commit --check/
     )
     assert.match(
       readFileSync(join(rootApp, 'eggy/PRODUCTION_READINESS.md'), 'utf8'),
@@ -901,7 +943,7 @@ test('Official shadcn preset codec & web-frontend scaffolding generate executabl
       devBranch: 'dev',
       projectType: 'web-frontend'
     })
-    assert.equal(written.length, 55)
+    assert.equal(written.length, 56)
     assert.deepEqual(
       written,
       getScaffoldingPaths('actions', { projectType: 'web-frontend', monorepo: true })
@@ -1426,6 +1468,28 @@ test('All 7 Primary Project Types generate 100% runnable apps passing all verifi
         )
         assert.ok(cookieComp.includes('eggy_cookie_consent'))
         assert.ok(cookieComp.includes('modal={false}'))
+        assert.ok(cookieComp.includes('eggy:cookie-consent-open'))
+        assert.ok(cookieComp.includes('fallbackOnly'))
+
+        const siteLegalFooterComp = readFileSync(
+          join(projDir, 'apps/web/components/site-legal-footer.tsx'),
+          'utf8'
+        )
+        assert.ok(siteLegalFooterComp.includes('openCookieConsentPreferencesDialog'))
+        assert.ok(siteLegalFooterComp.includes('aria-label="Cookie preferences"'))
+        assert.match(siteLegalFooterComp, />\s*Cookie\s*<\/a>/)
+        assert.match(siteLegalFooterComp, />\s*Docs\s*<\/a>/)
+        assert.match(siteLegalFooterComp, />\s*Support\s*<\/a>/)
+        assert.match(siteLegalFooterComp, />\s*Status\s*<\/a>/)
+        assert.ok(siteLegalFooterComp.includes('FeedbackActionLink'))
+        assert.equal(siteLegalFooterComp.includes('Cookie Preferences'), false)
+        assert.equal(siteLegalFooterComp.includes('>Studio<'), false)
+
+        const legalFooterComp = readFileSync(
+          join(projDir, 'apps/web/components/legal-footer.tsx'),
+          'utf8'
+        )
+        assert.ok(legalFooterComp.includes('SiteLegalFooter'))
 
         const profileView = readFileSync(
           join(projDir, 'apps/web/components/profile-view.tsx'),
@@ -1510,7 +1574,7 @@ test('Audit Regression: Starter App HMAC session/2FA/CSRF/rate-limit hardening, 
   try {
     const outsidePub = join(sshTmp, 'outside.pub')
     const outsidePriv = join(sshTmp, 'outside')
-    writeFileSync(outsidePub, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.sh\n', 'utf8')
+    writeFileSync(outsidePub, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.example\n', 'utf8')
     writeFileSync(outsidePriv, 'PRIVATE\n', 'utf8')
     const sshSub = join(sshTmp, 'dot-ssh')
     mkdirSync(sshSub, { recursive: true })
@@ -1518,7 +1582,7 @@ test('Audit Regression: Starter App HMAC session/2FA/CSRF/rate-limit hardening, 
     // Orphaned .pub without companion private key -> rejected
     writeFileSync(
       join(sshSub, 'id_ed25519.pub'),
-      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.sh\n',
+      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.example\n',
       'utf8'
     )
     assert.equal(findLocalSshPublicKeyCandidate(sshSub), null)
@@ -1538,7 +1602,7 @@ test('Audit Regression: Starter App HMAC session/2FA/CSRF/rate-limit hardening, 
     // Regular keypair -> accepted
     writeFileSync(
       join(sshSub, 'id_ed25519.pub'),
-      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.sh\n',
+      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@eggy.example\n',
       'utf8'
     )
     assert.equal(
@@ -1653,6 +1717,8 @@ test('Audit Regression: Starter App HMAC session/2FA/CSRF/rate-limit hardening, 
     const fsGlobalsCss = readFileSync(join(fsDir, 'packages/ui/src/styles/globals.css'), 'utf8')
     assert.ok(fsGlobalsCss.includes('@source "../../../../apps/*/app/**/*.{ts,tsx}";'))
     assert.ok(fsGlobalsCss.includes('@source "../../../../apps/*/components/**/*.{ts,tsx}";'))
+    assert.ok(fsGlobalsCss.includes('[data-slot="table-container"]'))
+    assert.ok(fsGlobalsCss.includes('[data-slot="card-content"]:where(.grid)'))
     assert.equal(fsGlobalsCss.includes('apps/web/**/*.{ts,tsx}'), false)
     assert.equal(fsGlobalsCss.includes('apps/**/*.{ts,tsx}'), false)
     const fsNextCfg = readFileSync(join(fsDir, 'apps/web/next.config.ts'), 'utf8')
@@ -1998,7 +2064,7 @@ test('CLI 4-Stage Multi-Target Distribution Parity: Docker Image projectType, cu
       desktopConfig: dist.desktop,
     }),
   ]) {
-    assert.match(yaml, /^permissions:\n  contents: read/m)
+    assert.match(yaml, /^permissions:\n {2}contents: read/m)
     const uses = [...yaml.matchAll(/uses:\s+([^\s#]+)/g)]
     assert.ok(uses.length > 0)
     for (const u of uses) {
@@ -2094,7 +2160,7 @@ test('CLI parity & audit hardening: --hotfix-subdomain, --no-hotfix-subdomain, a
     autoUpdater: true
   })
   assert.equal(/^\s*desc\s+"/m.test(cask), false)
-  assert.match(cask, /^  desc 'Desc #\{system\("id"\)\}'/m)
+  assert.match(cask, /^ {2}desc 'Desc #\{system\("id"\)\}'/m)
 
   const dlRoute = buildDesktopDownloadRouteTsContent({
     desktopAppId: 'com.mnrendra.clidesk.desktop',

@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import {
   CREATE_GITHUB_ACTION_BRANDING_COLORS,
   CREATE_GITHUB_ACTION_BRANDING_ICONS,
@@ -967,7 +972,7 @@ export function buildDefaultMarketplaceIconSvg(params: {
       params.brandingColor
     )
       ? params.brandingColor
-      : 'purple'
+      : 'red'
   const palette = GITHUB_ACTION_BRANDING_COLOR_META[colorKey]
   const cleanTitle = toHumanTitleFromSlug(params.repoName)
   const words = cleanTitle.split(/\s+/).filter(Boolean)
@@ -1010,14 +1015,14 @@ export function buildGitHubActionYaml(params: {
       params.brandingIcon
     )
       ? params.brandingIcon
-      : 'shield'
+      : 'send'
   const color: EggyCreateGitHubActionBrandingColor =
     params.brandingColor &&
     (CREATE_GITHUB_ACTION_BRANDING_COLORS as readonly string[]).includes(
       params.brandingColor
     )
       ? params.brandingColor
-      : 'purple'
+      : 'red'
 
   return `name: ${JSON.stringify(uniqueMarketplaceName)}
 author: ${JSON.stringify(safeOwner)}
