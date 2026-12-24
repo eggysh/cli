@@ -538,3 +538,40 @@ test('Integration: init -> hotfix -> stash -> commit --check -> status across re
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('Integration: Fullstack runnable scaffold wires backoffice:provision script & 2-tier Tailscale VPN module', async () => {
+  const { writeRunnableProjectFiles } = await import('../../src/scaffolds/runnable-project.js')
+  const { createDefaultShadcnConfiguration } = await import('../../src/shadcn-preset.js')
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-cli-bo-int-'))
+  try {
+    writeRunnableProjectFiles({
+      localPath: sandbox,
+      repoName: 'acme-suite',
+      description: 'Acme Suite',
+      owner: 'acme',
+      projectType: 'fullstack',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      hotfixBranch: 'hotfix',
+      shadcn: createDefaultShadcnConfiguration(),
+      surfaces: {
+        landingPage: true,
+        authPages: true,
+        dashboard: true,
+        profile: true,
+        cookieDialog: true,
+        backoffice: true
+      }
+    })
+    const rootPkg = JSON.parse(readFileSync(join(sandbox, 'package.json'), 'utf8')) as {
+      scripts?: Record<string, string>
+    }
+    assert.equal(rootPkg.scripts?.['backoffice:provision'], 'node scripts/provision-backoffice.mjs')
+    assert.equal(existsSync(join(sandbox, 'scripts/provision-backoffice.mjs')), true)
+    const vpnSrc = readFileSync(join(sandbox, 'apps/backoffice/lib/vpn-access.ts'), 'utf8')
+    assert.match(vpnSrc, /evaluateBackofficeVpnAccessAsync/)
+    assert.match(vpnSrc, /tailscale_control_plane_cgnat_asn/)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})

@@ -988,11 +988,12 @@ Description:
        OR Neon Serverless Postgres API v2 + -pooler SSL endpoints), Official NestJS
        Devtools, NestJS Observe, NestJS Mau, Upstash Redis/QStash, Inngest/Trigger.dev,
        Resend+Svix, Sentry+OTel, Better Stack Uptime, Turnstile, Cloudflare R2 & DNS,
-       PostHog/Plausible/Vercel Analytics, and Polar.sh/Stripe/Lemon Squeezy.
+       PostHog/Plausible/Vercel Analytics, Polar.sh/Stripe/Lemon Squeezy, and turnkey
+       $0 Serverless Backoffice Tailscale OAuth (devices:core:read) + First-Time Owner bootstrap.
     4. Stores all secret/sensitive & unknown server env vars as Always-Private
        type 'sensitive' with isolated 'production' target groups (eggy/SECRET_ENV_POLICY.md),
-       syncs CI secrets via 'gh secret set', and audits/upgrades legacy readable secrets
-       via 'eggy vercel harden-secrets --all'.
+       syncs CI secrets via 'gh secret set', audits/upgrades legacy readable secrets
+       via 'eggy vercel harden-secrets --all', and auto-opens your live HTTPS URL in the browser.
 
 Options:
   --project <name>             Vercel project name (default: <repo-name>)
@@ -1004,6 +1005,7 @@ Options:
   --[no-]nestjs-observe        Enable/disable Official NestJS Observe diagnostics (default: true)
   --[no-]nestjs-mau            Enable/disable Official NestJS Mau hybrid/cloud API deployment (default: false)
   --[no-]dedupe-builds         Disable duplicate native Vercel Git builds so vercel-deploy.yml orchestrates single builds (default: false)
+  --[no-]backoffice            Enable/disable automatic Backoffice $0 Tailscale OAuth verification, sensitive secret sync, & Owner bootstrap (default: auto-detected)
   --repo <owner/repo>          GitHub repository slug (auto-detected from origin)
   --main-branch <name>         Production release branch (default: main)
   --scaffold-only              Emit Vercel + NestJS files locally without calling external APIs

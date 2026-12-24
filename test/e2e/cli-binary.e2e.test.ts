@@ -294,3 +294,12 @@ test('E2E: Compiled dist/cli.js binary executes task --dry-run and commit --dry-
     rmSync(sandbox, { recursive: true, force: true })
   }
 })
+
+test('E2E: Compiled dist/cli.js vercel --help exposes turnkey --[no-]backoffice Tailscale provisioning option', () => {
+  const repoRoot = resolveCliRepoRoot()
+  const distCliPath = join(repoRoot, 'dist/cli.js')
+  const helpOut = runCompiledCli(distCliPath, ['vercel', '--help'])
+  assert.equal(helpOut.status, 0)
+  assert.match(helpOut.stdout, /--\[no-\]backoffice/)
+  assert.match(helpOut.stdout, /devices:core:read/)
+})

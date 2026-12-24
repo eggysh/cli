@@ -5818,7 +5818,8 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
             ...(hasBackoffice
               ? {
                   'build:backoffice': 'pnpm --filter backoffice build',
-                  'backoffice:bootstrap-owner': 'node scripts/bootstrap-backoffice-owner.mjs'
+                  'backoffice:bootstrap-owner': 'node scripts/bootstrap-backoffice-owner.mjs',
+                  'backoffice:provision': 'node scripts/provision-backoffice.mjs'
                 }
               : {}),
             start: 'pnpm --filter web start',

@@ -4,8 +4,9 @@
  * @license MIT
  */
 import { spawnSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -17,6 +18,13 @@ import {
 import { isIP } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
+import {
+  BACKOFFICE_PLAIN_ENV_KEYS,
+  buildBackofficeOwnerSetupLoginUrl,
+  generateBackofficeBootstrapPassword,
+  resolveTailscaleOAuthCredentialsFromEnv,
+  verifyTailscaleControlPlaneAccess
+} from '../blueprints/backoffice-scaffold.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   assertNoClientExposedSecret,
@@ -103,6 +111,11 @@ export interface VercelThirdPartyReadiness {
   billingConfigured: boolean
   oauthConfigured: boolean
   authSecretGenerated: boolean
+  backofficeDetected: boolean
+  backofficeTailscaleVerified: boolean
+  backofficeTailscaleConnectedDevices: number
+  backofficeOwnerBootstrapped: boolean
+  backofficeOwnerEmailDelivered: boolean
   syncedVercelEnvKeys: string[]
   syncedGitHubSecrets: string[]
 }
@@ -120,6 +133,7 @@ export interface VercelWorkflowOptions {
   nestjsObserve?: boolean
   nestjsMau?: boolean
   dedupeBuilds?: boolean
+  backoffice?: boolean
   scaffoldOnly?: boolean
   fallbackToScaffoldWhenNoToken?: boolean
   dryRun?: boolean
@@ -228,8 +242,16 @@ export function validateSafeUpstashRestUrl(raw: string): string {
       `Unsafe UPSTASH_REDIS_REST_URL host '${bareHost}': private, loopback, IP-literal, and metadata endpoints are forbidden.`
     )
   }
-  const cleanPath = parsed.pathname.replace(/\/+$/, '')
+  const cleanPath = stripTrailingSlashes(parsed.pathname)
   return `${parsed.origin}${cleanPath}`
+}
+
+function stripTrailingSlashes(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1
+  }
+  return value.slice(0, end)
 }
 
 export function buildZeroDomainVercelEnvHost(baseProjectSlug: string, suffix: string): string {
@@ -756,6 +778,11 @@ export async function runVercelWorkflow(
     billingConfigured: false,
     oauthConfigured: false,
     authSecretGenerated: false,
+    backofficeDetected: false,
+    backofficeTailscaleVerified: false,
+    backofficeTailscaleConnectedDevices: 0,
+    backofficeOwnerBootstrapped: false,
+    backofficeOwnerEmailDelivered: false,
     syncedVercelEnvKeys: [],
     syncedGitHubSecrets: []
   }
@@ -1645,6 +1672,235 @@ export async function runVercelWorkflow(
     readiness.dockerVerified = dockerLogin.ok
   }
 
+  // Backoffice Zero-Trust VPN + $0 Serverless Tailscale Control-Plane + First-Time Owner Bootstrap
+  const hasBackofficeWorkspace = existsSync(join(cwd, 'apps', 'backoffice'))
+  const resolvedTailscale = (() => {
+    try {
+      return resolveTailscaleOAuthCredentialsFromEnv(env)
+    } catch (err) {
+      throw new CliError(err instanceof Error ? err.message : String(err))
+    }
+  })()
+  const backofficeActive =
+    options.backoffice !== false &&
+    (options.backoffice === true ||
+      hasBackofficeWorkspace ||
+      resolvedTailscale.authMode !== 'none')
+
+  const backofficeCustomDomain =
+    backofficeActive && userDomain ? `backoffice.${userDomain}` : null
+  const backofficeUrl = backofficeCustomDomain
+    ? `https://${backofficeCustomDomain}`
+    : (env.NEXT_PUBLIC_BACKOFFICE_URL || '').trim() || deploymentUrl
+
+  if (backofficeActive) {
+    readiness.backofficeDetected = true
+    if (resolvedTailscale.authMode !== 'none') {
+      const tsCheck = await verifyTailscaleControlPlaneAccess({
+        fetchFn,
+        tailnet: resolvedTailscale.tailnet,
+        oauthClientId: resolvedTailscale.oauthClientId,
+        oauthClientSecret: resolvedTailscale.oauthClientSecret,
+        apiKey: resolvedTailscale.apiKey,
+        timeoutMs
+      })
+      if (!tsCheck.ok) {
+        throw new CliError(
+          tsCheck.error ||
+            `Tailscale Control-Plane verification failed (HTTP ${tsCheck.status}).`
+        )
+      }
+      readiness.backofficeTailscaleVerified = true
+      readiness.backofficeTailscaleConnectedDevices = tsCheck.connectedDevices
+      if (tsCheck.connectedDevices === 0) {
+        const msg =
+          'Tailscale OAuth/API verified, but 0 connected devices are currently online. Open the Tailscale app and click Connect before signing in to Backoffice.'
+        warnings.push(msg)
+        log(`⚠️  ${msg}`)
+      }
+      runtimeEnv.set('BACKOFFICE_TAILSCALE_TAILNET', resolvedTailscale.tailnet)
+      runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS', '1')
+      if (resolvedTailscale.oauthClientId) {
+        runtimeEnv.set('BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID', resolvedTailscale.oauthClientId)
+      }
+      if (resolvedTailscale.oauthClientSecret) {
+        runtimeEnv.set(
+          'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+          resolvedTailscale.oauthClientSecret
+        )
+      }
+      if (resolvedTailscale.apiKey) {
+        runtimeEnv.set('BACKOFFICE_TAILSCALE_API_KEY', resolvedTailscale.apiKey)
+      }
+      if (env.BACKOFFICE_TAILSCALE_ALLOWED_USERS?.trim()) {
+        runtimeEnv.set(
+          'BACKOFFICE_TAILSCALE_ALLOWED_USERS',
+          env.BACKOFFICE_TAILSCALE_ALLOWED_USERS.trim()
+        )
+      }
+      if (env.BACKOFFICE_TAILSCALE_ALLOWED_TAGS?.trim()) {
+        runtimeEnv.set(
+          'BACKOFFICE_TAILSCALE_ALLOWED_TAGS',
+          env.BACKOFFICE_TAILSCALE_ALLOWED_TAGS.trim()
+        )
+      }
+      if (env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP?.trim()) {
+        runtimeEnv.set(
+          'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+          env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP.trim()
+        )
+      }
+    }
+
+    const existingVpnSecret = (env.BACKOFFICE_VPN_HEADER_SECRET || '').trim()
+    const vpnHeaderSecret =
+      existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
+    const vpnHeaderName =
+      (env.BACKOFFICE_VPN_HEADER_NAME || '').trim().toLowerCase() || 'x-backoffice-vpn-token'
+    runtimeEnv.set('NEXT_PUBLIC_BACKOFFICE_URL', backofficeUrl)
+    runtimeEnv.set('BACKOFFICE_REQUIRE_VPN', (env.BACKOFFICE_REQUIRE_VPN || '1').trim() || '1')
+    runtimeEnv.set('BACKOFFICE_VPN_HEADER_NAME', vpnHeaderName)
+    runtimeEnv.set('BACKOFFICE_VPN_HEADER_SECRET', vpnHeaderSecret)
+
+    const ownerEmail = (
+      env.BACKOFFICE_OWNER_EMAIL ||
+      (env.BACKOFFICE_SUPERADMIN_EMAILS || '').split(',')[0] ||
+      env.RESEND_INBOUND_FORWARD_TO ||
+      ''
+    )
+      .trim()
+      .toLowerCase()
+
+    if (ownerEmail && ownerEmail.includes('@')) {
+      runtimeEnv.set('BACKOFFICE_OWNER_EMAIL', ownerEmail)
+      runtimeEnv.set(
+        'BACKOFFICE_SUPERADMIN_EMAILS',
+        (env.BACKOFFICE_SUPERADMIN_EMAILS || ownerEmail).trim()
+      )
+      const ownerEnvPath = join(cwd, '.env.backoffice-owner.local')
+      let existingHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
+      let existingTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
+      if (!existingHash && existsSync(ownerEnvPath)) {
+        try {
+          const prev = readFileSync(ownerEnvPath, 'utf8')
+          const hm = /^BACKOFFICE_OWNER_PASSWORD_HASH=(.+)$/m.exec(prev)
+          const tm = /^BACKOFFICE_OWNER_TOTP_SECRET_HEX=(.+)$/m.exec(prev)
+          if (hm?.[1]?.trim().startsWith('scrypt$')) existingHash = hm[1].trim()
+          if (tm?.[1]?.trim()) existingTotpHex = tm[1].trim()
+        } catch {
+          // Best-effort read of existing bootstrap file
+        }
+      }
+
+      if (!existingHash) {
+        const tempPassword = generateBackofficeBootstrapPassword(24)
+        const saltBuf = randomBytes(16)
+        const derived = scryptSync(tempPassword, saltBuf, 64, {
+          N: 16384,
+          r: 8,
+          p: 1,
+          maxmem: 32 * 1024 * 1024
+        }).toString('hex')
+        existingHash = `scrypt$16384$8$1$${saltBuf.toString('hex')}$${derived}`
+        existingTotpHex = existingTotpHex || randomBytes(20).toString('hex')
+        const totpIssuer = `${projectName} Backoffice`
+        const ownerPayload = [
+          '# Generated by Eggy CLI Backoffice Provisioner (chmod 0600, gitignored)',
+          '# Delete this file after completing your 4-step Backoffice security onboarding.',
+          `BACKOFFICE_URL=${backofficeUrl}`,
+          `BACKOFFICE_OWNER_EMAIL=${ownerEmail}`,
+          `BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`,
+          `BACKOFFICE_OWNER_PASSWORD_HASH=${existingHash}`,
+          `BACKOFFICE_OWNER_TOTP_SECRET_HEX=${existingTotpHex}`,
+          `BACKOFFICE_TOTP_ISSUER=${totpIssuer}`,
+          `BACKOFFICE_VPN_HEADER_SECRET=${vpnHeaderSecret}`,
+          ''
+        ].join('\n')
+        writeFileSync(ownerEnvPath, ownerPayload, { mode: 0o600 })
+        chmodSync(ownerEnvPath, 0o600)
+
+        const staffStorePath = join(cwd, '.eggy-backoffice-staff.json')
+        const staffRecord = {
+          id: 'bo_owner_01',
+          name: 'Project Owner',
+          username: 'owner',
+          email: ownerEmail,
+          role: 'superadmin',
+          passwordHash: existingHash,
+          mustChangePassword: true,
+          totpEnabled: false,
+          totpIssuer,
+          totpSecretHex: existingTotpHex,
+          recoveryCodeHashes: [],
+          passkeys: [],
+          phoneE164: '',
+          verifiedPhoneChannels: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }
+        writeFileSync(staffStorePath, `${JSON.stringify(staffRecord, null, 2)}\n`, { mode: 0o600 })
+        chmodSync(staffStorePath, 0o600)
+        readiness.backofficeOwnerBootstrapped = true
+
+        const resendApiKeyForOwner = (env.RESEND_API_KEY || '').trim()
+        const resendFromForOwner =
+          (env.RESEND_FROM_EMAIL || env.AUTH_EMAIL_FROM || '').trim() ||
+          runtimeEnv.get('RESEND_FROM_EMAIL') ||
+          ''
+        if (resendApiKeyForOwner && resendFromForOwner && !ownerEmail.endsWith('.example')) {
+          const setupUrl = buildBackofficeOwnerSetupLoginUrl(
+            backofficeUrl,
+            ownerEmail,
+            tempPassword
+          )
+          const emailRes = await fetchJsonSafe(
+            fetchFn,
+            'https://api.resend.com/emails',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${resendApiKeyForOwner}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
+              },
+              body: JSON.stringify({
+                from: resendFromForOwner,
+                to: [ownerEmail],
+                subject: `[Action Required] ${totpIssuer} — First-Time Owner Access & 4-Step Security Setup`,
+                headers: {
+                  Importance: 'high',
+                  Priority: 'urgent',
+                  'X-Priority': '1 (Highest)',
+                  'X-MSMail-Priority': 'High',
+                  'X-Entity-Ref-ID': randomUUID()
+                },
+                text: [
+                  `${totpIssuer} — First-Time Owner Access`,
+                  `Login URL (VPN Required): ${stripTrailingSlashes(backofficeUrl)}/login`,
+                  `1-Click Auto-Fill Login : ${setupUrl}`,
+                  `Owner Email             : ${ownerEmail}`,
+                  `Temporary Password      : ${tempPassword}`,
+                  'Connect Tailscale before signing in, then complete the 4-step security setup (Change Password -> 3-Channel Phone OTP -> 2FA TOTP -> Passkey).'
+                ].join('\n')
+              })
+            },
+            timeoutMs
+          ).catch(() => null)
+          readiness.backofficeOwnerEmailDelivered = Boolean(emailRes?.ok)
+        }
+      } else {
+        readiness.backofficeOwnerBootstrapped = true
+      }
+
+      if (existingHash.startsWith('scrypt$')) {
+        runtimeEnv.set('BACKOFFICE_OWNER_PASSWORD_HASH', existingHash)
+      }
+      if (existingTotpHex) {
+        runtimeEnv.set('BACKOFFICE_OWNER_TOTP_SECRET_HEX', existingTotpHex)
+      }
+    }
+  }
+
   // 4. Push all runtime env vars to Vercel REST API v10 (never hardcode static baseline 0.0.1 APP_VERSION; version auto-resolves from Git/Vercel metadata)
   const explicitAppVer = (env.APP_VERSION || '').trim()
   if (explicitAppVer && explicitAppVer !== '0.0.1' && explicitAppVer !== 'v0.0.1' && !runtimeEnv.has('APP_VERSION')) {
@@ -1660,6 +1916,10 @@ export async function runVercelWorkflow(
     runtimeEnv.set('NEXT_PUBLIC_APP_VERSION', explicitPublicAppVer)
   }
   const targetProjectRef = readiness.vercelProjectId || projectName
+  const mergedExplicitPlainKeys = new Set<string>([
+    ...PUBLIC_PLAIN_ENV_KEYS,
+    ...BACKOFFICE_PLAIN_ENV_KEYS
+  ])
   for (const [key, value] of runtimeEnv.entries()) {
     const upsertRes = await upsertVercelEnvVarPrivate({
       fetchFn,
@@ -1669,7 +1929,7 @@ export async function runVercelWorkflow(
       key,
       value,
       targets: ['production', 'preview'],
-      explicitPlainKeys: PUBLIC_PLAIN_ENV_KEYS,
+      explicitPlainKeys: mergedExplicitPlainKeys,
       timeoutMs
     })
     if (!upsertRes.ok) {
@@ -1737,8 +1997,31 @@ export async function runVercelWorkflow(
     customDomainConfigured = domAttach.ok || domAttach.status === 409
 
     const cfToken = (env.CLOUDFLARE_API_TOKEN || '').trim()
+    if (backofficeCustomDomain) {
+      await fetchJsonSafe(
+        fetchFn,
+        `https://api.vercel.com/v10/projects/${encodeURIComponent(targetProjectRef)}/domains${teamOnlyQs}`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${vercelToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify({ name: backofficeCustomDomain })
+        },
+        timeoutMs
+      ).catch(() => undefined)
+    }
     if (cfToken) {
-      for (const fqdn of [customAppDomain, resolvedStgDomain, resolvedHotDomain, resolvedDevDomain]) {
+      const dnsTargets = [
+        customAppDomain,
+        resolvedStgDomain,
+        resolvedHotDomain,
+        resolvedDevDomain,
+        ...(backofficeCustomDomain ? [backofficeCustomDomain] : [])
+      ]
+      for (const fqdn of dnsTargets) {
         const synced = await syncCloudflareVercelCname({
           fetchFn,
           cfToken,

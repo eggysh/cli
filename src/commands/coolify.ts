@@ -1668,7 +1668,7 @@ Self-hosting compute on Coolify works best when paired with external Free-Tier s
 | \`COOLIFY_API_TOKEN\` | Coolify API token (\`Keys & Tokens -> API Tokens\`, \`deploy\` scope) |
 | \`COOLIFY_APP_UUID\` | Coolify Application UUID pinned to branch \`${mainBranch}\` |
 | \`COOLIFY_HEALTHCHECK_URL\` | \`https://${appDomain}/api/health\` |
-| \`TAILSCALE_OAUTH_CLIENT_ID\` / \`TAILSCALE_OAUTH_SECRET\` | *(Optional)* Connect GitHub runner directly to private Tailscale tailnet when \`COOLIFY_URL\` is private-only |
+| \`TAILSCALE_OAUTH_CLIENT_ID\` / \`TAILSCALE_OAUTH_SECRET\` | *(Optional)* Connect GitHub runner directly to private Tailscale tailnet when \`COOLIFY_URL\` is private-only; also powers \`$0\` Backoffice Tailscale Control-Plane (\`pnpm backoffice:provision\`) alongside private \`tailscale serve --bg 3005\` on VPS |
 `
 
   const activeCloudProvider = params.cloudProvider ?? 'google-cloud'
