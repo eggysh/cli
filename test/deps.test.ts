@@ -766,8 +766,9 @@ test('eggy deps supports -C flag, pool subaction (dry-run), and check subaction 
       res.end(
         JSON.stringify({
           check_runs: [
-            { name: 'validate', status: 'completed', conclusion: 'success' },
-            { name: 'test', status: 'completed', conclusion: 'success' }
+            { id: 10, name: 'validate', status: 'completed', conclusion: 'cancelled', app: { slug: 'github-actions' } },
+            { id: 20, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+            { id: 21, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }
           ]
         })
       )
