@@ -38,6 +38,320 @@ export interface BackofficeScaffoldParams {
   iconImportSource?: string
 }
 
+export const BACKOFFICE_PLAIN_ENV_KEYS: ReadonlySet<string> = new Set([
+  'NEXT_PUBLIC_BACKOFFICE_URL',
+  'NEXT_PUBLIC_DOCS_URL',
+  'NEXT_PUBLIC_SUPPORT_URL',
+  'NEXT_PUBLIC_STATUS_URL',
+  'BACKOFFICE_SUPERADMIN_EMAILS',
+  'BACKOFFICE_OWNER_EMAIL',
+  'BACKOFFICE_REQUIRE_VPN',
+  'BACKOFFICE_VPN_ALLOWED_CIDRS',
+  'BACKOFFICE_VPN_HEADER_NAME',
+  'BACKOFFICE_TAILSCALE_TAILNET',
+  'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+  'BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS',
+  'BACKOFFICE_TAILSCALE_ALLOWED_USERS',
+  'BACKOFFICE_TAILSCALE_ALLOWED_TAGS',
+  'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+  'WEBAUTHN_RP_ID',
+])
+
+const BACKOFFICE_SENSITIVE_KEY_RE =
+  /(?:SECRET|TOKEN|API_KEY|PASSWORD|PASSWORD_HASH|TOTP_SECRET|PRIVATE_KEY|CREDENTIAL)/i
+
+export function isBackofficeSensitiveEnvKey(key: string): boolean {
+  const clean = String(key ?? '').trim()
+  if (!clean) return false
+  if (clean.startsWith('NEXT_PUBLIC_')) return false
+  if (BACKOFFICE_PLAIN_ENV_KEYS.has(clean)) return false
+  return BACKOFFICE_SENSITIVE_KEY_RE.test(clean)
+}
+
+const TAILSCALE_CLIENT_ID_FROM_SECRET_RE = /^tskey-client-([A-Za-z0-9]+)-/
+const TAILSCALE_TAILNET_RE = /^(?:-|[A-Za-z0-9._@-]{1,128})$/
+
+export interface ResolvedTailscaleCredentials {
+  tailnet: string
+  authMode: 'oauth' | 'api-key' | 'none'
+  oauthClientId: string
+  oauthClientSecret: string
+  apiKey: string
+}
+
+export function resolveTailscaleOAuthCredentialsFromEnv(
+  env: Record<string, string | undefined>
+): ResolvedTailscaleCredentials {
+  const pickFirst = (...values: Array<string | undefined>): string => {
+    for (const raw of values) {
+      const clean = String(raw ?? '').trim()
+      if (clean) return clean
+    }
+    return ''
+  }
+
+  const tailnet =
+    pickFirst(
+      env.BACKOFFICE_TAILSCALE_TAILNET,
+      env.EGGY_BACKOFFICE_TAILSCALE_TAILNET,
+      env.TAILSCALE_TAILNET
+    ) || '-'
+
+  const oauthClientSecret = pickFirst(
+    env.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET,
+    env.EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET,
+    env.TAILSCALE_OAUTH_CLIENT_SECRET,
+    env.TAILSCALE_OAUTH_SECRET
+  )
+  const explicitClientId = pickFirst(
+    env.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID,
+    env.EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID,
+    env.TAILSCALE_OAUTH_CLIENT_ID
+  )
+  const derivedClientId = oauthClientSecret
+    ? TAILSCALE_CLIENT_ID_FROM_SECRET_RE.exec(oauthClientSecret)?.[1] ?? ''
+    : ''
+  if (explicitClientId && derivedClientId && explicitClientId !== derivedClientId) {
+    throw new Error(
+      'Mismatched Tailscale OAuth client ID and client secret (explicit client ID does not match tskey-client-<id>-... prefix).'
+    )
+  }
+  const oauthClientId = explicitClientId || derivedClientId
+
+  const apiKey = pickFirst(
+    env.BACKOFFICE_TAILSCALE_API_KEY,
+    env.EGGY_BACKOFFICE_TAILSCALE_API_KEY,
+    env.TAILSCALE_API_KEY
+  )
+
+  if (oauthClientSecret && oauthClientId) {
+    return {
+      tailnet,
+      authMode: 'oauth',
+      oauthClientId,
+      oauthClientSecret,
+      apiKey,
+    }
+  }
+  if (apiKey) {
+    return {
+      tailnet,
+      authMode: 'api-key',
+      oauthClientId,
+      oauthClientSecret,
+      apiKey,
+    }
+  }
+  return {
+    tailnet,
+    authMode: 'none',
+    oauthClientId,
+    oauthClientSecret,
+    apiKey,
+  }
+}
+
+export interface TailscaleControlPlaneVerificationResult {
+  ok: boolean
+  status: number
+  authMode: 'oauth' | 'api-key'
+  tailnet: string
+  totalDevices: number
+  connectedDevices: number
+  connectedOsFamilies: string[]
+  error?: string
+}
+
+export async function verifyTailscaleControlPlaneAccess(params: {
+  fetchFn?: typeof fetch
+  tailnet?: string
+  oauthClientId?: string
+  oauthClientSecret?: string
+  apiKey?: string
+  timeoutMs?: number
+}): Promise<TailscaleControlPlaneVerificationResult> {
+  const fetchFn = params.fetchFn ?? globalThis.fetch
+  const timeoutMs = Math.max(1_000, Math.min(30_000, params.timeoutMs ?? 8_000))
+  const tailnet = (params.tailnet ?? '-').trim() || '-'
+  if (!TAILSCALE_TAILNET_RE.test(tailnet)) {
+    return {
+      ok: false,
+      status: 400,
+      authMode: params.oauthClientSecret ? 'oauth' : 'api-key',
+      tailnet,
+      totalDevices: 0,
+      connectedDevices: 0,
+      connectedOsFamilies: [],
+      error: 'Invalid Tailscale tailnet identifier.',
+    }
+  }
+
+  const oauthSecret = String(params.oauthClientSecret ?? '').trim()
+  const explicitId = String(params.oauthClientId ?? '').trim()
+  const derivedId = oauthSecret
+    ? TAILSCALE_CLIENT_ID_FROM_SECRET_RE.exec(oauthSecret)?.[1] ?? ''
+    : ''
+  if (explicitId && derivedId && explicitId !== derivedId) {
+    return {
+      ok: false,
+      status: 400,
+      authMode: 'oauth',
+      tailnet,
+      totalDevices: 0,
+      connectedDevices: 0,
+      connectedOsFamilies: [],
+      error: 'Mismatched Tailscale OAuth client ID and client secret.',
+    }
+  }
+  const oauthClientId = explicitId || derivedId
+  const apiKey = String(params.apiKey ?? '').trim()
+
+  const authMode: 'oauth' | 'api-key' =
+    oauthSecret && oauthClientId ? 'oauth' : 'api-key'
+
+  if (authMode === 'api-key' && !apiKey) {
+    return {
+      ok: false,
+      status: 400,
+      authMode,
+      tailnet,
+      totalDevices: 0,
+      connectedDevices: 0,
+      connectedOsFamilies: [],
+      error:
+        'Missing Tailscale credentials (set BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET or BACKOFFICE_TAILSCALE_API_KEY).',
+    }
+  }
+
+  let bearerToken = apiKey
+  if (authMode === 'oauth') {
+    try {
+      const tokenRes = await fetchFn('https://api.tailscale.com/api/v2/oauth/token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: new URLSearchParams({
+          client_id: oauthClientId,
+          client_secret: oauthSecret,
+          grant_type: 'client_credentials',
+          scope: 'devices:core:read',
+        }).toString(),
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (!tokenRes.ok) {
+        return {
+          ok: false,
+          status: tokenRes.status,
+          authMode,
+          tailnet,
+          totalDevices: 0,
+          connectedDevices: 0,
+          connectedOsFamilies: [],
+          error: `Tailscale OAuth token exchange failed (HTTP ${tokenRes.status}). Verify your devices:core:read OAuth client.`,
+        }
+      }
+      const tokenPayload = (await tokenRes.json().catch(() => null)) as {
+        access_token?: unknown
+      } | null
+      const accessToken =
+        typeof tokenPayload?.access_token === 'string'
+          ? tokenPayload.access_token.trim()
+          : ''
+      if (!accessToken) {
+        return {
+          ok: false,
+          status: 502,
+          authMode,
+          tailnet,
+          totalDevices: 0,
+          connectedDevices: 0,
+          connectedOsFamilies: [],
+          error: 'Tailscale OAuth token response did not include an access_token.',
+        }
+      }
+      bearerToken = accessToken
+    } catch {
+      return {
+        ok: false,
+        status: 0,
+        authMode,
+        tailnet,
+        totalDevices: 0,
+        connectedDevices: 0,
+        connectedOsFamilies: [],
+        error: 'Network error contacting Tailscale OAuth token endpoint.',
+      }
+    }
+  }
+
+  try {
+    const devRes = await fetchFn(
+      `https://api.tailscale.com/api/v2/tailnet/${encodeURIComponent(tailnet)}/devices?fields=all`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          Accept: 'application/json',
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      }
+    )
+    if (!devRes.ok) {
+      return {
+        ok: false,
+        status: devRes.status,
+        authMode,
+        tailnet,
+        totalDevices: 0,
+        connectedDevices: 0,
+        connectedOsFamilies: [],
+        error: `Tailscale devices API returned HTTP ${devRes.status}. Ensure the credential grants devices:core:read.`,
+      }
+    }
+    const payload = (await devRes.json().catch(() => null)) as {
+      devices?: Array<{
+        connectedToControl?: unknown
+        authorized?: unknown
+        os?: unknown
+      }>
+    } | null
+    const devices = Array.isArray(payload?.devices) ? payload.devices : []
+    const osSet = new Set<string>()
+    let connectedDevices = 0
+    for (const dev of devices) {
+      if (dev?.connectedToControl === true && dev?.authorized !== false) {
+        connectedDevices += 1
+        const osName = typeof dev.os === 'string' ? dev.os.trim().toLowerCase() : ''
+        if (osName) osSet.add(osName)
+      }
+    }
+    return {
+      ok: true,
+      status: devRes.status,
+      authMode,
+      tailnet,
+      totalDevices: devices.length,
+      connectedDevices,
+      connectedOsFamilies: [...osSet].sort(),
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      authMode,
+      tailnet,
+      totalDevices: 0,
+      connectedDevices: 0,
+      connectedOsFamilies: [],
+      error: 'Network error contacting Tailscale Control-Plane devices API.',
+    }
+  }
+}
+
 export function buildBackofficeEnvLines(params?: {
   backofficeOrigin?: string
 }): string[] {
@@ -49,11 +363,21 @@ export function buildBackofficeEnvLines(params?: {
     'NEXT_PUBLIC_SUPPORT_URL=',
     'NEXT_PUBLIC_STATUS_URL=',
     'BACKOFFICE_SUPERADMIN_EMAILS=',
+    'BACKOFFICE_OWNER_EMAIL=',
+    'BACKOFFICE_OWNER_PASSWORD_HASH=',
     'BACKOFFICE_REQUIRE_VPN=1',
     'BACKOFFICE_VPN_ALLOWED_CIDRS=100.64.0.0/10,fd7a:115c:a1e0::/48',
     'BACKOFFICE_VPN_ALLOWED_IPS=',
     'BACKOFFICE_VPN_HEADER_NAME=x-backoffice-vpn-token',
     'BACKOFFICE_VPN_HEADER_SECRET=',
+    'BACKOFFICE_TAILSCALE_TAILNET=-',
+    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID=',
+    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET=',
+    'BACKOFFICE_TAILSCALE_API_KEY=',
+    'BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS=1',
+    'BACKOFFICE_TAILSCALE_ALLOWED_USERS=',
+    'BACKOFFICE_TAILSCALE_ALLOWED_TAGS=',
+    'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP=0',
     'RESEND_RECEIVING_API_KEY=',
     'RESEND_INBOUND_FORWARD_TO=',
     'GOOGLE_CLIENT_ID=',
@@ -239,43 +563,88 @@ function readDotEnv() {
 
 async function main() {
   const args = process.argv.slice(2)
-  const emailIdx = args.indexOf('--email')
+  const readFlag = (flag) => {
+    const idx = args.indexOf(flag)
+    return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith('--')
+      ? args[idx + 1].trim()
+      : ''
+  }
+  const isProduction = args.includes('--production') || args.includes('--prod')
+  const shouldReset = args.includes('--reset')
   const dotEnv = readDotEnv()
   const configuredEmails = String(
-    process.env.BACKOFFICE_SUPERADMIN_EMAILS || dotEnv.BACKOFFICE_SUPERADMIN_EMAILS || ''
+    process.env.BACKOFFICE_OWNER_EMAIL ||
+      dotEnv.BACKOFFICE_OWNER_EMAIL ||
+      process.env.BACKOFFICE_SUPERADMIN_EMAILS ||
+      dotEnv.BACKOFFICE_SUPERADMIN_EMAILS ||
+      ''
   )
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean)
   const ownerEmail =
-    (emailIdx >= 0 && args[emailIdx + 1] ? args[emailIdx + 1].trim().toLowerCase() : '') ||
+    readFlag('--email').toLowerCase() ||
     configuredEmails[0] ||
     'owner@acme.example'
 
+  let existingOwner = null
+  if (!shouldReset && existsSync(STAFF_STORE_PATH)) {
+    try {
+      const parsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8'))
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && Array.isArray(parsed.staff)
+          ? parsed.staff
+          : parsed && typeof parsed === 'object'
+            ? [parsed]
+            : []
+      existingOwner =
+        list.find((item) => String(item?.email || '').toLowerCase() === ownerEmail) ||
+        list[0] ||
+        null
+    } catch {
+      existingOwner = null
+    }
+  }
+
   const tempPassword = generateSecurePassword(24)
+  const passwordHash = hashPasswordScrypt(tempPassword)
+  const totpSecretHex =
+    (!shouldReset && typeof existingOwner?.totpSecretHex === 'string' && existingOwner.totpSecretHex) ||
+    randomBytes(20).toString('hex')
   const vpnSecret =
     String(process.env.BACKOFFICE_VPN_HEADER_SECRET || dotEnv.BACKOFFICE_VPN_HEADER_SECRET || '').trim() ||
     randomBytes(32).toString('hex')
   const backofficeUrl =
+    readFlag('--backoffice-url') ||
     String(process.env.NEXT_PUBLIC_BACKOFFICE_URL || dotEnv.NEXT_PUBLIC_BACKOFFICE_URL || '').trim() ||
     DEFAULT_ORIGIN
 
   const record = {
-    id: 'bo_owner_01',
-    name: 'Project Owner',
-    username: 'owner',
+    id: (!shouldReset && existingOwner?.id) || 'bo_owner_01',
+    name: (!shouldReset && existingOwner?.name) || 'Project Owner',
+    username: (!shouldReset && existingOwner?.username) || 'owner',
     email: ownerEmail,
     role: 'superadmin',
-    passwordHash: hashPasswordScrypt(tempPassword),
+    passwordHash,
     mustChangePassword: true,
-    totpEnabled: false,
+    totpEnabled: !shouldReset && Boolean(existingOwner?.totpEnabled),
     totpIssuer: TOTP_ISSUER,
-    totpSecretHex: randomBytes(20).toString('hex'),
-    recoveryCodeHashes: [],
-    passkeys: [],
-    phoneE164: '',
-    verifiedPhoneChannels: [],
-    createdAt: new Date().toISOString(),
+    totpSecretHex,
+    recoveryCodeHashes:
+      !shouldReset && Array.isArray(existingOwner?.recoveryCodeHashes)
+        ? existingOwner.recoveryCodeHashes
+        : [],
+    passkeys:
+      !shouldReset && Array.isArray(existingOwner?.passkeys)
+        ? existingOwner.passkeys
+        : [],
+    phoneE164: (!shouldReset && existingOwner?.phoneE164) || '',
+    verifiedPhoneChannels:
+      !shouldReset && Array.isArray(existingOwner?.verifiedPhoneChannels)
+        ? existingOwner.verifiedPhoneChannels
+        : [],
+    createdAt: (!shouldReset && existingOwner?.createdAt) || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   }
 
@@ -288,6 +657,8 @@ async function main() {
     \`BACKOFFICE_URL=\${backofficeUrl}\`,
     \`BACKOFFICE_OWNER_EMAIL=\${ownerEmail}\`,
     \`BACKOFFICE_OWNER_TEMP_PASSWORD=\${tempPassword}\`,
+    \`BACKOFFICE_OWNER_PASSWORD_HASH=\${passwordHash}\`,
+    \`BACKOFFICE_OWNER_TOTP_SECRET_HEX=\${totpSecretHex}\`,
     \`BACKOFFICE_TOTP_ISSUER=\${TOTP_ISSUER}\`,
     \`BACKOFFICE_VPN_HEADER_SECRET=\${vpnSecret}\`,
     '',
@@ -296,7 +667,13 @@ async function main() {
   chmodSync(OWNER_ENV_PATH, 0o600)
 
   const resendKey = String(process.env.RESEND_API_KEY || dotEnv.RESEND_API_KEY || '').trim()
-  const resendFrom = String(process.env.RESEND_FROM_EMAIL || dotEnv.RESEND_FROM_EMAIL || '').trim()
+  const resendFrom = String(
+    process.env.RESEND_FROM_EMAIL ||
+      dotEnv.RESEND_FROM_EMAIL ||
+      process.env.AUTH_EMAIL_FROM ||
+      dotEnv.AUTH_EMAIL_FROM ||
+      ''
+  ).trim()
   let emailSent = false
   const escapeHtml = (raw) =>
     String(raw ?? '')
@@ -454,6 +831,7 @@ async function main() {
   console.log(
     JSON.stringify({
       ok: true,
+      mode: isProduction ? 'production' : 'local',
       totpIssuer: TOTP_ISSUER,
       isolatedStore: '.eggy-backoffice-staff.json (chmod 0600)',
       credentialsFile: '.env.backoffice-owner.local (chmod 0600, gitignored)',
@@ -461,6 +839,353 @@ async function main() {
       emailDelivered: emailSent,
     })
   )
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err))
+  process.exit(1)
+})
+`
+}
+
+export function buildBackofficeProvisionScriptMjs(params: {
+  brandName: string
+  repoName: string
+  backofficeOrigin?: string
+}): string {
+  const brandName = params.brandName.trim() || 'Starter App'
+  const repoName = params.repoName.trim() || 'starter-app'
+  const defaultOrigin = params.backofficeOrigin?.trim() || 'http://localhost:3005'
+  return `#!/usr/bin/env node
+import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const ROOT = process.cwd()
+const ENV_PATH = join(ROOT, '.env')
+const OWNER_ENV_PATH = join(ROOT, '.env.backoffice-owner.local')
+const BOOTSTRAP_SCRIPT = join(ROOT, 'scripts', 'bootstrap-backoffice-owner.mjs')
+const DEFAULT_ORIGIN = ${JSON.stringify(defaultOrigin)}
+const DEFAULT_PROJECT = ${JSON.stringify(`${repoName}-backoffice`)}
+const BRAND_NAME = ${JSON.stringify(brandName)}
+const TAILSCALE_CLIENT_ID_RE = /^tskey-client-([A-Za-z0-9]+)-/
+const TAILSCALE_TAILNET_RE = /^(?:-|[A-Za-z0-9._@-]{1,128})$/
+
+const PLAIN_KEYS = new Set([
+  'NEXT_PUBLIC_BACKOFFICE_URL',
+  'BACKOFFICE_SUPERADMIN_EMAILS',
+  'BACKOFFICE_OWNER_EMAIL',
+  'BACKOFFICE_REQUIRE_VPN',
+  'BACKOFFICE_VPN_ALLOWED_CIDRS',
+  'BACKOFFICE_VPN_HEADER_NAME',
+  'BACKOFFICE_TAILSCALE_TAILNET',
+  'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+  'BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS',
+  'BACKOFFICE_TAILSCALE_ALLOWED_USERS',
+  'BACKOFFICE_TAILSCALE_ALLOWED_TAGS',
+  'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+])
+
+function readEnvFile(path) {
+  const map = new Map()
+  if (!existsSync(path)) return map
+  for (const line of readFileSync(path, 'utf8').split(/\\r?\\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    map.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim().replace(/^['"]|['"]$/g, ''))
+  }
+  return map
+}
+
+function upsertEnvFile(path, updates) {
+  const lines = existsSync(path) ? readFileSync(path, 'utf8').split(/\\r?\\n/) : []
+  const remaining = new Map(Object.entries(updates).filter(([, v]) => Boolean(v)))
+  const next = lines.map((line) => {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) return line
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) return line
+    const key = trimmed.slice(0, eq).trim()
+    if (!remaining.has(key)) return line
+    const val = remaining.get(key)
+    remaining.delete(key)
+    return \`\${key}=\${val}\`
+  })
+  for (const [key, val] of remaining.entries()) {
+    next.push(\`\${key}=\${val}\`)
+  }
+  const normalized = next.join('\\n').replace(/\\n+$/, '') + '\\n'
+  writeFileSync(path, normalized, { mode: 0o600 })
+  chmodSync(path, 0o600)
+}
+
+function discoverGitEmail() {
+  try {
+    return execFileSync('git', ['config', 'user.email'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim().toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+async function verifyTailscale({ tailnet, clientId, clientSecret, apiKey }) {
+  if (!TAILSCALE_TAILNET_RE.test(tailnet)) {
+    throw new Error('Invalid Tailscale tailnet identifier.')
+  }
+  let bearer = apiKey
+  let authMode = 'api-key'
+  if (clientSecret && clientId) {
+    authMode = 'oauth'
+    const tokenRes = await fetch('https://api.tailscale.com/api/v2/oauth/token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        grant_type: 'client_credentials',
+        scope: 'devices:core:read',
+      }).toString(),
+      redirect: 'error',
+      signal: AbortSignal.timeout(8_000),
+    })
+    if (!tokenRes.ok) {
+      throw new Error(\`Tailscale OAuth verification failed (HTTP \${tokenRes.status}). Check devices:core:read scope.\`)
+    }
+    const tokenData = await tokenRes.json().catch(() => null)
+    bearer = typeof tokenData?.access_token === 'string' ? tokenData.access_token.trim() : ''
+    if (!bearer) throw new Error('Tailscale OAuth endpoint did not return an access_token.')
+  }
+  if (!bearer) return null
+
+  const devRes = await fetch(
+    \`https://api.tailscale.com/api/v2/tailnet/\${encodeURIComponent(tailnet)}/devices?fields=all\`,
+    {
+      method: 'GET',
+      headers: { Authorization: \`Bearer \${bearer}\`, Accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(8_000),
+    }
+  )
+  if (!devRes.ok) {
+    throw new Error(\`Tailscale devices API returned HTTP \${devRes.status}. Verify devices:core:read permission.\`)
+  }
+  const payload = await devRes.json().catch(() => null)
+  const devices = Array.isArray(payload?.devices) ? payload.devices : []
+  const connectedOs = new Set()
+  let connected = 0
+  for (const dev of devices) {
+    if (dev?.connectedToControl === true && dev?.authorized !== false) {
+      connected += 1
+      if (typeof dev.os === 'string' && dev.os.trim()) connectedOs.add(dev.os.trim().toLowerCase())
+    }
+  }
+  return {
+    authMode,
+    tailnet,
+    totalDevices: devices.length,
+    connectedDevices: connected,
+    connectedOsFamilies: [...connectedOs].sort(),
+  }
+}
+
+async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value }) {
+  const isPlain = PLAIN_KEYS.has(key) || key.startsWith('NEXT_PUBLIC_')
+  const envType = isPlain ? 'plain' : 'sensitive'
+  const teamQs = teamId ? \`&teamId=\${encodeURIComponent(teamId)}\` : ''
+  const targetGroups = envType === 'sensitive'
+    ? [['production'], ['preview', 'development']]
+    : [['production', 'preview', 'development']]
+
+  for (const target of targetGroups) {
+    const res = await fetch(
+      \`https://api.vercel.com/v10/projects/\${encodeURIComponent(projectRef)}/env?upsert=true\${teamQs}\`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: \`Bearer \${token}\`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ key, value, type: envType, target }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      }
+    )
+    if (!res.ok) {
+      throw new Error(\`Failed to sync '\${key}' to Vercel project '\${projectRef}' (HTTP \${res.status}).\`)
+    }
+  }
+  return envType
+}
+
+async function main() {
+  const args = process.argv.slice(2)
+  const readFlag = (flag) => {
+    const idx = args.indexOf(flag)
+    return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith('--')
+      ? args[idx + 1].trim()
+      : ''
+  }
+  const dryRun = args.includes('--dry-run')
+  const jsonMode = args.includes('--json')
+  const syncVercel = args.includes('--vercel') || (Boolean(process.env.VERCEL_TOKEN) && !args.includes('--no-vercel'))
+  const verifyLive = args.includes('--verify-live')
+  const bootstrapOwner = !args.includes('--no-bootstrap-owner')
+  const resetOwner = args.includes('--reset-owner')
+
+  const dotEnv = readEnvFile(ENV_PATH)
+  const localEnv = readEnvFile(join(ROOT, '.env.local'))
+  const pick = (...keys) => {
+    for (const k of keys) {
+      const val = String(process.env[k] || localEnv.get(k) || dotEnv.get(k) || '').trim()
+      if (val) return val
+    }
+    return ''
+  }
+
+  const backofficeUrl =
+    readFlag('--backoffice-url') ||
+    pick('NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL') ||
+    DEFAULT_ORIGIN
+  const ownerEmail =
+    readFlag('--email').toLowerCase() ||
+    pick('BACKOFFICE_OWNER_EMAIL', 'BACKOFFICE_SUPERADMIN_EMAILS', 'RESEND_INBOUND_FORWARD_TO')
+      .split(',')[0]
+      ?.trim()
+      .toLowerCase() ||
+    discoverGitEmail() ||
+    'owner@acme.example'
+
+  const tailnet = pick('BACKOFFICE_TAILSCALE_TAILNET', 'TAILSCALE_TAILNET') || '-'
+  const oauthSecret = pick(
+    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+    'TAILSCALE_OAUTH_CLIENT_SECRET',
+    'TAILSCALE_OAUTH_SECRET'
+  )
+  const explicitClientId = pick('BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID', 'TAILSCALE_OAUTH_CLIENT_ID')
+  const derivedClientId = oauthSecret ? TAILSCALE_CLIENT_ID_RE.exec(oauthSecret)?.[1] || '' : ''
+  if (explicitClientId && derivedClientId && explicitClientId !== derivedClientId) {
+    throw new Error('Mismatched Tailscale OAuth client ID and client secret.')
+  }
+  const oauthClientId = explicitClientId || derivedClientId
+  const apiKey = pick('BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY')
+  const vpnHeaderName = (pick('BACKOFFICE_VPN_HEADER_NAME') || 'x-backoffice-vpn-token').toLowerCase()
+  const existingVpnSecret = pick('BACKOFFICE_VPN_HEADER_SECRET')
+  const vpnHeaderSecret =
+    existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
+
+  let tailscaleStatus = null
+  if (!dryRun && (oauthSecret || apiKey)) {
+    tailscaleStatus = await verifyTailscale({
+      tailnet,
+      clientId: oauthClientId,
+      clientSecret: oauthSecret,
+      apiKey,
+    })
+  }
+
+  let ownerBootstrapped = false
+  let ownerEmailDelivered = false
+  if (!dryRun && bootstrapOwner && existsSync(BOOTSTRAP_SCRIPT)) {
+    const bootArgs = [BOOTSTRAP_SCRIPT, '--email', ownerEmail, '--backoffice-url', backofficeUrl]
+    if (syncVercel) bootArgs.push('--production')
+    if (resetOwner) bootArgs.push('--reset')
+    const out = execFileSync(process.execPath, bootArgs, {
+      cwd: ROOT,
+      env: { ...process.env, BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret },
+      encoding: 'utf8',
+    })
+    ownerBootstrapped = true
+    try {
+      const parsed = JSON.parse(out.trim().split(/\\r?\\n/).pop() || '{}')
+      ownerEmailDelivered = Boolean(parsed?.emailDelivered)
+    } catch {
+      ownerEmailDelivered = false
+    }
+  }
+
+  const ownerEnv = readEnvFile(OWNER_ENV_PATH)
+  const envToSync = {
+    NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl,
+    BACKOFFICE_OWNER_EMAIL: ownerEmail,
+    BACKOFFICE_SUPERADMIN_EMAILS: ownerEmail,
+    BACKOFFICE_REQUIRE_VPN: '1',
+    BACKOFFICE_VPN_HEADER_NAME: vpnHeaderName,
+    BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret,
+    BACKOFFICE_TAILSCALE_TAILNET: tailnet,
+    BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
+    ...(oauthClientId ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: oauthClientId } : {}),
+    ...(oauthSecret ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: oauthSecret } : {}),
+    ...(apiKey ? { BACKOFFICE_TAILSCALE_API_KEY: apiKey } : {}),
+    ...(ownerEnv.get('BACKOFFICE_OWNER_PASSWORD_HASH')
+      ? { BACKOFFICE_OWNER_PASSWORD_HASH: ownerEnv.get('BACKOFFICE_OWNER_PASSWORD_HASH') }
+      : {}),
+    ...(ownerEnv.get('BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+      ? { BACKOFFICE_OWNER_TOTP_SECRET_HEX: ownerEnv.get('BACKOFFICE_OWNER_TOTP_SECRET_HEX') }
+      : {}),
+  }
+
+  if (!dryRun) {
+    upsertEnvFile(ENV_PATH, envToSync)
+  }
+
+  const syncedVercelKeys = []
+  const vercelToken = String(process.env.VERCEL_TOKEN || '').trim()
+  const projectRef = readFlag('--project') || pick('VERCEL_BACKOFFICE_PROJECT_ID', 'VERCEL_PROJECT_ID') || DEFAULT_PROJECT
+  const teamId = readFlag('--team') || pick('VERCEL_ORG_ID', 'VERCEL_TEAM_ID')
+  if (!dryRun && syncVercel && vercelToken) {
+    for (const [key, value] of Object.entries(envToSync)) {
+      if (!value) continue
+      await upsertVercelSensitiveEnv({ token: vercelToken, projectRef, teamId, key, value })
+      syncedVercelKeys.push(key)
+    }
+  }
+
+  let liveProbe = null
+  if (!dryRun && verifyLive && /^https?:\\/\\//i.test(backofficeUrl)) {
+    const cleanBase = backofficeUrl.replace(/\\/+$/, '')
+    const healthRes = await fetch(\`\${cleanBase}/api/health\`, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(8_000),
+    }).catch(() => null)
+    const loginRes = await fetch(\`\${cleanBase}/login\`, {
+      redirect: 'manual',
+      headers: { 'User-Agent': 'eggy-backoffice-probe/1.0' },
+      signal: AbortSignal.timeout(8_000),
+    }).catch(() => null)
+    liveProbe = {
+      healthStatus: healthRes?.status ?? 0,
+      unauthenticatedLoginStatus: loginRes?.status ?? 0,
+      failClosedVerified: loginRes?.status === 403,
+    }
+  }
+
+  const summary = {
+    ok: true,
+    brand: BRAND_NAME,
+    dryRun,
+    backofficeUrl,
+    ownerEmail,
+    tailscale: tailscaleStatus,
+    ownerBootstrapped,
+    ownerEmailDelivered,
+    syncedVercelKeys,
+    liveProbe,
+  }
+  if (jsonMode) {
+    console.log(JSON.stringify(summary, null, 2))
+  } else {
+    console.log(JSON.stringify(summary))
+  }
 }
 
 main().catch((err) => {
@@ -486,11 +1211,19 @@ export interface BackofficeVpnEvaluation {
     | 'allowed_cidr'
     | 'tailscale_cgnat'
     | 'tailscale_ula'
+    | 'tailscale_control_plane_endpoint'
+    | 'tailscale_control_plane_cgnat_asn'
     | 'private_vpn_cidr'
     | 'public_ip_denied'
     | 'missing_client_ip'
   clientIp: string | null
   maskedClientIp: string | null
+}
+
+export interface BackofficeVpnAsyncOptions {
+  fetchImpl?: typeof fetch
+  resolveTxtImpl?: (hostname: string) => Promise<string[][]>
+  nowMs?: number
 }
 
 const DEFAULT_TAILSCALE_IPV4_CIDR = '100.64.0.0/10'
@@ -501,9 +1234,101 @@ const DEFAULT_PRIVATE_VPN_CIDRS = [
   '192.168.0.0/16',
   'fc00::/7',
 ] as const
+const NON_BGP_SPECIAL_CIDRS = [
+  '0.0.0.0/8',
+  '100.64.0.0/10',
+  '127.0.0.0/8',
+  '169.254.0.0/16',
+  '192.0.0.0/24',
+  '192.0.2.0/24',
+  '198.18.0.0/15',
+  '198.51.100.0/24',
+  '203.0.113.0/24',
+  '224.0.0.0/4',
+  '240.0.0.0/4',
+  '::/128',
+  '::1/128',
+  '64:ff9b::/96',
+  '100::/64',
+  '2001:db8::/32',
+  'fe80::/10',
+  'ff00::/8',
+] as const
 const VPN_TUNNEL_IFACE_RE = /^(utun|tun|tap|wg|ppp|ipsec|tailscale)/i
 const LINK_LOCAL_V4_CIDR = '169.254.0.0/16'
 const LINK_LOCAL_V6_CIDR = 'fe80::/10'
+
+const TAILSCALE_API_BASE = 'https://api.tailscale.com/api/v2'
+const TAILSCALE_CLIENT_ID_FROM_SECRET_RE = /^tskey-client-([A-Za-z0-9]+)-/
+const TAILSCALE_TAILNET_RE = /^(?:-|[A-Za-z0-9._@-]{1,128})$/
+const TAILSCALE_DEVICES_CACHE_TTL_MS = 4_000
+const TAILSCALE_MIN_REFRESH_INTERVAL_MS = 2_000
+const TAILSCALE_REQUEST_TIMEOUT_MS = 5_000
+const TAILSCALE_LAST_SEEN_FALLBACK_MS = 180_000
+const TAILSCALE_BGP_DNS_TIMEOUT_MS = 2_500
+const TAILSCALE_BGP_CACHE_TTL_MS = 6 * 60 * 60 * 1_000
+const TAILSCALE_BGP_NEGATIVE_CACHE_TTL_MS = 60_000
+const TAILSCALE_BGP_CACHE_MAX_ENTRIES = 2_048
+
+type TailscaleOsFamily = 'macos' | 'ios' | 'windows' | 'linux' | 'android' | 'other' | 'unspecified'
+type ConcreteTailscaleOsFamily = Exclude<TailscaleOsFamily, 'other' | 'unspecified'>
+
+interface ParsedIpAddress {
+  version: 4 | 6
+  value: bigint
+  normalized: string
+}
+
+interface TailscaleDeviceRecord {
+  authorized?: boolean
+  connectedToControl?: boolean
+  isExternal?: boolean
+  keyExpiryDisabled?: boolean
+  expires?: string
+  lastSeen?: string
+  user?: string
+  tags?: string[]
+  os?: string
+  clientConnectivity?: {
+    endpoints?: string[]
+  }
+}
+
+interface ActiveTailscaleSnapshot {
+  exactEndpointsByIp: Map<string, Set<TailscaleOsFamily>>
+  publicPrefixesByOs: Map<ConcreteTailscaleOsFamily, Map<string, ParsedIpAddress>>
+}
+
+interface TailscalePrefixBgpRecord {
+  asns: Set<string>
+  country: string
+}
+
+const tailscaleOAuthTokenCache = new Map<string, { accessToken: string; expiresAtMs: number }>()
+const tailscaleDevicesCache = new Map<string, { fetchedAtMs: number; snapshot: ActiveTailscaleSnapshot }>()
+const tailscaleDevicesInflight = new Map<string, Promise<ActiveTailscaleSnapshot>>()
+const tailscalePrefixBgpCache = new Map<string, { value: TailscalePrefixBgpRecord | null; expiresAtMs: number }>()
+const tailscalePrefixBgpInflight = new Map<string, Promise<TailscalePrefixBgpRecord | null>>()
+
+export function clearTailscaleControlPlaneCacheForTests(): void {
+  tailscaleOAuthTokenCache.clear()
+  tailscaleDevicesCache.clear()
+  tailscaleDevicesInflight.clear()
+  tailscalePrefixBgpCache.clear()
+  tailscalePrefixBgpInflight.clear()
+}
+
+function readEnvFallback(
+  env: Record<string, string | undefined>,
+  primary: string,
+  ...fallbacks: string[]
+): string {
+  for (const key of [primary, ...fallbacks]) {
+    const val = String(env[key] ?? '').trim()
+    if (val) return val
+  }
+  return ''
+}
 
 function parseIpv4ToBigInt(raw: string): bigint | null {
   const parts = raw.trim().split('.')
@@ -571,6 +1396,16 @@ export function normalizeClientIp(raw: string | null | undefined): string | null
   if (parseIpv4ToBigInt(clean) !== null || parseIpv6ToBigInt(clean) !== null) {
     return clean.toLowerCase()
   }
+  return null
+}
+
+function parseIpAddress(raw: string | null | undefined): ParsedIpAddress | null {
+  const normalized = normalizeClientIp(raw)
+  if (!normalized) return null
+  const v4 = parseIpv4ToBigInt(normalized)
+  if (v4 !== null) return { version: 4, value: v4, normalized }
+  const v6 = parseIpv6ToBigInt(normalized)
+  if (v6 !== null) return { version: 6, value: v6, normalized }
   return null
 }
 
@@ -653,6 +1488,10 @@ export function extractTrustedBackofficeClientIp(
   headers: Headers | Record<string, string | string[] | undefined>,
   env: Record<string, string | undefined> = process.env
 ): string | null {
+  if (env.VERCEL === '1') {
+    const vercelIp = readHeaderValue(headers, 'x-vercel-forwarded-for')?.split(',')[0]?.trim()
+    return normalizeClientIp(vercelIp)
+  }
   const directCandidates = [
     readHeaderValue(headers, 'x-vercel-forwarded-for'),
     readHeaderValue(headers, 'cf-connecting-ip'),
@@ -713,7 +1552,7 @@ export function evaluateBackofficeVpnAccess(
   const clientIp = extractTrustedBackofficeClientIp(request.headers, env)
   const maskedClientIp = maskBackofficeClientIp(clientIp)
 
-  const rawRequire = String(env.BACKOFFICE_REQUIRE_VPN ?? '').trim().toLowerCase()
+  const rawRequire = readEnvFallback(env, 'BACKOFFICE_REQUIRE_VPN', 'EGGY_BACKOFFICE_REQUIRE_VPN').toLowerCase()
   const explicitDisable = rawRequire === '0' || rawRequire === 'false' || rawRequire === 'off'
   const explicitEnable = rawRequire === '1' || rawRequire === 'true' || rawRequire === 'on'
   const isTestRuntime =
@@ -724,7 +1563,7 @@ export function evaluateBackofficeVpnAccess(
     return { allowed: true, enforced: false, reason: 'vpn_disabled', clientIp, maskedClientIp }
   }
 
-  const customCidrs = String(env.BACKOFFICE_VPN_ALLOWED_CIDRS ?? '')
+  const customCidrs = readEnvFallback(env, 'BACKOFFICE_VPN_ALLOWED_CIDRS', 'EGGY_BACKOFFICE_VPN_ALLOWED_CIDRS')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
@@ -750,7 +1589,9 @@ export function evaluateBackofficeVpnAccess(
   }
 
   const checkLocalInterfaces =
-    !env.NODE_TEST_CONTEXT || env.BACKOFFICE_CHECK_LOCAL_VPN_INTERFACES === '1'
+    !env.NODE_TEST_CONTEXT ||
+    env.BACKOFFICE_CHECK_LOCAL_VPN_INTERFACES === '1' ||
+    env.EGGY_BACKOFFICE_CHECK_LOCAL_VPN_INTERFACES === '1'
   if (
     hostIsLocal &&
     (!clientIp || isLoopbackIp(clientIp)) &&
@@ -766,10 +1607,10 @@ export function evaluateBackofficeVpnAccess(
     }
   }
 
-  const secret = String(env.BACKOFFICE_VPN_HEADER_SECRET ?? '').trim()
+  const secret = readEnvFallback(env, 'BACKOFFICE_VPN_HEADER_SECRET', 'EGGY_BACKOFFICE_VPN_HEADER_SECRET')
   if (secret.length >= 16) {
     const headerName =
-      String(env.BACKOFFICE_VPN_HEADER_NAME ?? '').trim().toLowerCase() ||
+      readEnvFallback(env, 'BACKOFFICE_VPN_HEADER_NAME', 'EGGY_BACKOFFICE_VPN_HEADER_NAME').toLowerCase() ||
       'x-backoffice-vpn-token'
     const provided = readHeaderValue(request.headers, headerName)?.trim() ?? ''
     if (provided && safeHeaderEqual(provided, secret)) {
@@ -793,7 +1634,7 @@ export function evaluateBackofficeVpnAccess(
     }
   }
 
-  const exactAllowed = String(env.BACKOFFICE_VPN_ALLOWED_IPS ?? '')
+  const exactAllowed = readEnvFallback(env, 'BACKOFFICE_VPN_ALLOWED_IPS', 'EGGY_BACKOFFICE_VPN_ALLOWED_IPS')
     .split(',')
     .map((s) => normalizeClientIp(s))
     .filter((s): s is string => Boolean(s))
@@ -820,6 +1661,617 @@ export function evaluateBackofficeVpnAccess(
   }
 
   return { allowed: false, enforced: true, reason: 'public_ip_denied', clientIp, maskedClientIp }
+}
+
+function resolveTailscaleCreds(env: Record<string, string | undefined>): {
+  apiKey: string
+  oauthClientId: string
+  oauthClientSecret: string
+  tailnet: string
+} {
+  const apiKey = readEnvFallback(env, 'BACKOFFICE_TAILSCALE_API_KEY', 'EGGY_BACKOFFICE_TAILSCALE_API_KEY')
+  const oauthClientSecret = readEnvFallback(
+    env,
+    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+    'EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET'
+  )
+  const explicitId = readEnvFallback(
+    env,
+    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+    'EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID'
+  )
+  const derivedId = oauthClientSecret
+    ? TAILSCALE_CLIENT_ID_FROM_SECRET_RE.exec(oauthClientSecret)?.[1] ?? ''
+    : ''
+  const oauthClientId = explicitId || derivedId
+  const tailnet =
+    readEnvFallback(env, 'BACKOFFICE_TAILSCALE_TAILNET', 'EGGY_BACKOFFICE_TAILSCALE_TAILNET') || '-'
+  return { apiKey, oauthClientId, oauthClientSecret, tailnet }
+}
+
+export function hasTailscaleControlPlaneConfig(
+  env: Record<string, string | undefined> = process.env,
+  options?: { ignoreTestGuard?: boolean }
+): boolean {
+  const allowPublicRaw = readEnvFallback(
+    env,
+    'BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS',
+    'EGGY_BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS'
+  ).toLowerCase()
+  if (allowPublicRaw === '0' || allowPublicRaw === 'false' || allowPublicRaw === 'off') {
+    return false
+  }
+  if (
+    typeof process !== 'undefined' &&
+    Boolean(process.env.NODE_TEST_CONTEXT) &&
+    !options?.ignoreTestGuard &&
+    env.BACKOFFICE_TAILSCALE_CHECK_IN_TESTS !== '1' &&
+    env.EGGY_BACKOFFICE_TAILSCALE_CHECK_IN_TESTS !== '1'
+  ) {
+    return false
+  }
+  const creds = resolveTailscaleCreds(env)
+  return Boolean(creds.apiKey || (creds.oauthClientSecret && creds.oauthClientId))
+}
+
+function isPublicRoutableIp(normalizedIp: string): boolean {
+  if (isLoopbackIp(normalizedIp)) return false
+  if (ipMatchesCidr(normalizedIp, LINK_LOCAL_V4_CIDR) || ipMatchesCidr(normalizedIp, LINK_LOCAL_V6_CIDR)) {
+    return false
+  }
+  if (DEFAULT_PRIVATE_VPN_CIDRS.some((cidr) => ipMatchesCidr(normalizedIp, cidr))) {
+    return false
+  }
+  return true
+}
+
+function isBgpRoutablePublicIp(parsed: ParsedIpAddress): boolean {
+  if (!isPublicRoutableIp(parsed.normalized)) return false
+  if (NON_BGP_SPECIAL_CIDRS.some((cidr) => ipMatchesCidr(parsed.normalized, cidr))) {
+    return false
+  }
+  return true
+}
+
+function toAnonymizedBgpPrefixQuery(
+  parsed: ParsedIpAddress
+): { cacheKey: string; hostname: string } | null {
+  if (!isBgpRoutablePublicIp(parsed)) return null
+  if (parsed.version === 4) {
+    const o1 = Number((parsed.value >> 24n) & 0xffn)
+    const o2 = Number((parsed.value >> 16n) & 0xffn)
+    const o3 = Number((parsed.value >> 8n) & 0xffn)
+    return {
+      cacheKey: \`4:\${o1}.\${o2}.\${o3}\`,
+      hostname: \`\${o3}.\${o2}.\${o1}.origin.asn.cymru.com\`,
+    }
+  }
+  const hex32 = parsed.value.toString(16).padStart(32, '0')
+  const prefix12 = hex32.slice(0, 12)
+  const reversed = prefix12.split('').reverse().join('.')
+  return {
+    cacheKey: \`6:\${prefix12}\`,
+    hostname: \`\${reversed}.origin6.asn.cymru.com\`,
+  }
+}
+
+function parseCymruOriginTxtRecords(records: unknown): TailscalePrefixBgpRecord | null {
+  if (!Array.isArray(records)) return null
+  for (const entry of records) {
+    const line = Array.isArray(entry)
+      ? entry.map((chunk) => String(chunk || '')).join('')
+      : typeof entry === 'string'
+        ? entry
+        : ''
+    const cols = line.split('|').map((col) => col.trim())
+    if (cols.length < 3) continue
+    const asnMatches = cols[0]?.match(/\\b\\d+\\b/g) || []
+    const country = (cols[2] || '').toUpperCase()
+    if (asnMatches.length === 0 || !/^[A-Z]{2}$/.test(country)) continue
+    return { asns: new Set(asnMatches), country }
+  }
+  return null
+}
+
+function resolveDefaultTxtLookup(
+  options?: BackofficeVpnAsyncOptions
+): ((hostname: string) => Promise<string[][]>) | null {
+  if (typeof options?.resolveTxtImpl === 'function') {
+    return options.resolveTxtImpl
+  }
+  if (typeof process === 'undefined' || Boolean(process.env.NODE_TEST_CONTEXT)) {
+    return null
+  }
+  const getBuiltin = (
+    process as unknown as {
+      getBuiltinModule?: (id: string) => { resolveTxt?: (hostname: string) => Promise<string[][]> }
+    }
+  ).getBuiltinModule
+  if (typeof getBuiltin !== 'function') return null
+  try {
+    const dnsMod = getBuiltin('node:dns/promises')
+    if (typeof dnsMod?.resolveTxt === 'function') {
+      return (hostname: string) => dnsMod.resolveTxt!(hostname)
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+function setBoundedPrefixBgpCache(
+  key: string,
+  entry: { value: TailscalePrefixBgpRecord | null; expiresAtMs: number }
+): void {
+  if (!tailscalePrefixBgpCache.has(key) && tailscalePrefixBgpCache.size >= TAILSCALE_BGP_CACHE_MAX_ENTRIES) {
+    const oldestKey = tailscalePrefixBgpCache.keys().next().value
+    if (oldestKey !== undefined) tailscalePrefixBgpCache.delete(oldestKey)
+  }
+  tailscalePrefixBgpCache.set(key, entry)
+}
+
+async function lookupPrefixBgpRecord(
+  parsed: ParsedIpAddress,
+  resolveTxtFn: (hostname: string) => Promise<string[][]>,
+  nowMs: number
+): Promise<TailscalePrefixBgpRecord | null> {
+  const query = toAnonymizedBgpPrefixQuery(parsed)
+  if (!query) return null
+
+  const cached = tailscalePrefixBgpCache.get(query.cacheKey)
+  if (cached && cached.expiresAtMs > nowMs) return cached.value
+
+  const existingInflight = tailscalePrefixBgpInflight.get(query.cacheKey)
+  if (existingInflight) return existingInflight
+
+  const run = (async (): Promise<TailscalePrefixBgpRecord | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const timeoutPromise = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), TAILSCALE_BGP_DNS_TIMEOUT_MS)
+      })
+      const txtResult = await Promise.race([
+        resolveTxtFn(query.hostname).catch(() => null),
+        timeoutPromise,
+      ])
+      const parsedRecord = parseCymruOriginTxtRecords(txtResult)
+      setBoundedPrefixBgpCache(query.cacheKey, {
+        value: parsedRecord,
+        expiresAtMs:
+          nowMs + (parsedRecord ? TAILSCALE_BGP_CACHE_TTL_MS : TAILSCALE_BGP_NEGATIVE_CACHE_TTL_MS),
+      })
+      return parsedRecord
+    } catch {
+      setBoundedPrefixBgpCache(query.cacheKey, {
+        value: null,
+        expiresAtMs: nowMs + TAILSCALE_BGP_NEGATIVE_CACHE_TTL_MS,
+      })
+      return null
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  })()
+
+  tailscalePrefixBgpInflight.set(query.cacheKey, run)
+  try {
+    return await run
+  } finally {
+    if (tailscalePrefixBgpInflight.get(query.cacheKey) === run) {
+      tailscalePrefixBgpInflight.delete(query.cacheKey)
+    }
+  }
+}
+
+function normalizeTailscaleDeviceOs(rawOs: unknown): TailscaleOsFamily {
+  if (typeof rawOs !== 'string' || !rawOs.trim()) return 'unspecified'
+  const normalized = rawOs.trim().toLowerCase()
+  if (normalized === 'macos' || normalized === 'darwin') return 'macos'
+  if (normalized === 'ios' || normalized === 'tvos' || normalized === 'ipados') return 'ios'
+  if (normalized === 'windows') return 'windows'
+  if (normalized === 'android') return 'android'
+  if (
+    normalized === 'linux' ||
+    normalized === 'freebsd' ||
+    normalized === 'openbsd' ||
+    normalized === 'netbsd'
+  ) {
+    return 'linux'
+  }
+  return 'other'
+}
+
+function inferRequestClientOsFamily(
+  headers: Headers | Record<string, string | string[] | undefined>
+): ConcreteTailscaleOsFamily | null {
+  const chPlatform = readHeaderValue(headers, 'sec-ch-ua-platform')
+  if (chPlatform) {
+    const cleaned = chPlatform.trim().replace(/^["']|["']$/g, '').trim().toLowerCase()
+    if (cleaned === 'macos' || cleaned === 'mac os' || cleaned === 'mac os x') return 'macos'
+    if (cleaned === 'ios') return 'ios'
+    if (cleaned === 'windows') return 'windows'
+    if (cleaned === 'android') return 'android'
+    if (cleaned === 'linux' || cleaned === 'chrome os' || cleaned === 'chromium os') return 'linux'
+  }
+  const ua = readHeaderValue(headers, 'user-agent')
+  if (ua) {
+    if (/\\b(?:iphone|ipad|ipod)\\b/i.test(ua)) return 'ios'
+    if (/\\b(?:macintosh|mac os x)\\b/i.test(ua)) return 'macos'
+    if (/\\bwindows(?:\\s+nt|\\s+phone)?\\b/i.test(ua)) return 'windows'
+    if (/\\bandroid\\b/i.test(ua)) return 'android'
+    if (/\\b(?:linux|cros|x11|freebsd|openbsd)\\b/i.test(ua)) return 'linux'
+  }
+  return null
+}
+
+function parseCsvLowerSet(raw: string): Set<string> {
+  const out = new Set<string>()
+  for (const part of raw.split(/[\\s,;]+/)) {
+    const clean = part.trim().toLowerCase()
+    if (clean) out.add(clean)
+  }
+  return out
+}
+
+function extractActiveTailscaleSnapshot(
+  devices: unknown,
+  env: Record<string, string | undefined>,
+  nowMs: number
+): ActiveTailscaleSnapshot {
+  const snapshot: ActiveTailscaleSnapshot = {
+    exactEndpointsByIp: new Map(),
+    publicPrefixesByOs: new Map(),
+  }
+  if (!Array.isArray(devices)) return snapshot
+
+  const allowExternal =
+    readEnvFallback(env, 'BACKOFFICE_TAILSCALE_ALLOW_EXTERNAL', 'EGGY_BACKOFFICE_TAILSCALE_ALLOW_EXTERNAL') === '1'
+  const explicitUsers = parseCsvLowerSet(
+    readEnvFallback(env, 'BACKOFFICE_TAILSCALE_ALLOWED_USERS', 'EGGY_BACKOFFICE_TAILSCALE_ALLOWED_USERS')
+  )
+  const allowedTags = parseCsvLowerSet(
+    readEnvFallback(env, 'BACKOFFICE_TAILSCALE_ALLOWED_TAGS', 'EGGY_BACKOFFICE_TAILSCALE_ALLOWED_TAGS')
+  )
+  const staffFallback = parseCsvLowerSet(
+    [
+      readEnvFallback(env, 'BACKOFFICE_SUPERADMIN_EMAILS', 'EGGY_BACKOFFICE_SUPERADMIN_EMAILS'),
+      readEnvFallback(env, 'BACKOFFICE_OWNER_EMAIL'),
+      readEnvFallback(env, 'BACKOFFICE_ADMIN_EMAILS', 'EGGY_BACKOFFICE_ADMIN_EMAILS'),
+      readEnvFallback(env, 'BACKOFFICE_SUPPORT_EMAILS', 'EGGY_BACKOFFICE_SUPPORT_EMAILS'),
+    ]
+      .filter(Boolean)
+      .join(',')
+  )
+  const allowedUsers =
+    explicitUsers.size > 0
+      ? explicitUsers
+      : allowedTags.size === 0
+        ? staffFallback
+        : new Set<string>()
+
+  for (const rawDevice of devices) {
+    if (!rawDevice || typeof rawDevice !== 'object') continue
+    const dev = rawDevice as TailscaleDeviceRecord
+    if (dev.authorized === false) continue
+    if (!allowExternal && dev.isExternal === true) continue
+
+    const isConnected =
+      dev.connectedToControl === true ||
+      (dev.connectedToControl === undefined &&
+        typeof dev.lastSeen === 'string' &&
+        !Number.isNaN(Date.parse(dev.lastSeen)) &&
+        nowMs - Date.parse(dev.lastSeen) <= TAILSCALE_LAST_SEEN_FALLBACK_MS)
+    if (!isConnected) continue
+
+    if (
+      !dev.keyExpiryDisabled &&
+      typeof dev.expires === 'string' &&
+      dev.expires.trim() &&
+      !dev.expires.trim().startsWith('0001-01-01')
+    ) {
+      const expiresAtMs = Date.parse(dev.expires)
+      if (!Number.isNaN(expiresAtMs) && expiresAtMs <= nowMs) continue
+    }
+
+    if (allowedUsers.size > 0) {
+      const user = String(dev.user || '').trim().toLowerCase()
+      if (!user || !allowedUsers.has(user)) continue
+    }
+    if (allowedTags.size > 0) {
+      const tags = Array.isArray(dev.tags) ? dev.tags.map((t) => String(t || '').trim().toLowerCase()) : []
+      if (!tags.some((t) => allowedTags.has(t))) continue
+    }
+
+    const endpoints = dev.clientConnectivity?.endpoints
+    if (!Array.isArray(endpoints)) continue
+    const deviceOs = normalizeTailscaleDeviceOs(dev.os)
+    const concreteOs: ConcreteTailscaleOsFamily | null =
+      deviceOs !== 'other' && deviceOs !== 'unspecified' ? deviceOs : null
+
+    for (const rawEp of endpoints) {
+      if (typeof rawEp !== 'string') continue
+      const parsed = parseIpAddress(rawEp)
+      if (!parsed || !isPublicRoutableIp(parsed.normalized)) continue
+      const ipKey = \`\${parsed.version}:\${parsed.value.toString(16)}\`
+      let osSet = snapshot.exactEndpointsByIp.get(ipKey)
+      if (!osSet) {
+        osSet = new Set<TailscaleOsFamily>()
+        snapshot.exactEndpointsByIp.set(ipKey, osSet)
+      }
+      osSet.add(deviceOs)
+
+      if (concreteOs) {
+        const bgpQuery = toAnonymizedBgpPrefixQuery(parsed)
+        if (bgpQuery) {
+          let osPrefixes = snapshot.publicPrefixesByOs.get(concreteOs)
+          if (!osPrefixes) {
+            osPrefixes = new Map<string, ParsedIpAddress>()
+            snapshot.publicPrefixesByOs.set(concreteOs, osPrefixes)
+          }
+          if (!osPrefixes.has(bgpQuery.cacheKey)) {
+            osPrefixes.set(bgpQuery.cacheKey, parsed)
+          }
+        }
+      }
+    }
+  }
+  return snapshot
+}
+
+async function resolveTailscaleBearerToken(
+  creds: { apiKey: string; oauthClientId: string; oauthClientSecret: string },
+  fetchFn: typeof fetch,
+  nowMs: number
+): Promise<{ token: string; oauthCacheKey: string | null } | null> {
+  if (creds.oauthClientSecret && creds.oauthClientId) {
+    const oauthCacheKey = \`\${creds.oauthClientId}\\0\${creds.oauthClientSecret}\`
+    const cached = tailscaleOAuthTokenCache.get(oauthCacheKey)
+    if (cached && cached.expiresAtMs > nowMs) {
+      return { token: cached.accessToken, oauthCacheKey }
+    }
+    try {
+      const res = await fetchFn(\`\${TAILSCALE_API_BASE}/oauth/token\`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: new URLSearchParams({
+          client_id: creds.oauthClientId,
+          client_secret: creds.oauthClientSecret,
+          grant_type: 'client_credentials',
+          scope: 'devices:core:read',
+        }).toString(),
+        redirect: 'error',
+        signal: AbortSignal.timeout(TAILSCALE_REQUEST_TIMEOUT_MS),
+      })
+      if (res.ok) {
+        const payload = (await res.json().catch(() => null)) as {
+          access_token?: unknown
+          expires_in?: unknown
+        } | null
+        const accessToken =
+          typeof payload?.access_token === 'string' ? payload.access_token.trim() : ''
+        if (accessToken) {
+          const rawExp = Number(payload?.expires_in)
+          const ttlSec = Math.max(
+            30,
+            Math.min(3_300, (Number.isFinite(rawExp) && rawExp > 0 ? rawExp : 3_600) - 60)
+          )
+          tailscaleOAuthTokenCache.set(oauthCacheKey, {
+            accessToken,
+            expiresAtMs: nowMs + ttlSec * 1_000,
+          })
+          return { token: accessToken, oauthCacheKey }
+        }
+      }
+    } catch {
+      // Fall through to optional API key or fail closed
+    }
+  }
+  if (creds.apiKey) return { token: creds.apiKey, oauthCacheKey: null }
+  return null
+}
+
+async function fetchActiveTailscaleSnapshot(
+  creds: { apiKey: string; oauthClientId: string; oauthClientSecret: string; tailnet: string },
+  env: Record<string, string | undefined>,
+  cacheKey: string,
+  fetchFn: typeof fetch,
+  nowMs: number
+): Promise<ActiveTailscaleSnapshot> {
+  const inflight = tailscaleDevicesInflight.get(cacheKey)
+  if (inflight) return inflight
+
+  const run = (async (): Promise<ActiveTailscaleSnapshot> => {
+    const auth = await resolveTailscaleBearerToken(creds, fetchFn, nowMs)
+    if (!auth) {
+      const empty: ActiveTailscaleSnapshot = {
+        exactEndpointsByIp: new Map(),
+        publicPrefixesByOs: new Map(),
+      }
+      tailscaleDevicesCache.set(cacheKey, { fetchedAtMs: nowMs, snapshot: empty })
+      return empty
+    }
+    try {
+      const res = await fetchFn(
+        \`\${TAILSCALE_API_BASE}/tailnet/\${encodeURIComponent(creds.tailnet)}/devices?fields=all\`,
+        {
+          method: 'GET',
+          headers: { Authorization: \`Bearer \${auth.token}\`, Accept: 'application/json' },
+          redirect: 'error',
+          signal: AbortSignal.timeout(TAILSCALE_REQUEST_TIMEOUT_MS),
+        }
+      )
+      if (!res.ok) {
+        if ((res.status === 401 || res.status === 403) && auth.oauthCacheKey) {
+          tailscaleOAuthTokenCache.delete(auth.oauthCacheKey)
+        }
+        const empty: ActiveTailscaleSnapshot = {
+          exactEndpointsByIp: new Map(),
+          publicPrefixesByOs: new Map(),
+        }
+        tailscaleDevicesCache.set(cacheKey, { fetchedAtMs: nowMs, snapshot: empty })
+        return empty
+      }
+      const payload = (await res.json().catch(() => null)) as { devices?: unknown } | null
+      const snapshot = extractActiveTailscaleSnapshot(payload?.devices, env, nowMs)
+      tailscaleDevicesCache.set(cacheKey, { fetchedAtMs: nowMs, snapshot })
+      return snapshot
+    } catch {
+      const empty: ActiveTailscaleSnapshot = {
+        exactEndpointsByIp: new Map(),
+        publicPrefixesByOs: new Map(),
+      }
+      tailscaleDevicesCache.set(cacheKey, { fetchedAtMs: nowMs, snapshot: empty })
+      return empty
+    }
+  })()
+
+  tailscaleDevicesInflight.set(cacheKey, run)
+  try {
+    return await run
+  } finally {
+    if (tailscaleDevicesInflight.get(cacheKey) === run) {
+      tailscaleDevicesInflight.delete(cacheKey)
+    }
+  }
+}
+
+async function matchTailscaleSnapshotTier(
+  snapshot: ActiveTailscaleSnapshot,
+  parsedClient: ParsedIpAddress,
+  reqOsFamily: ConcreteTailscaleOsFamily | null,
+  headers: Headers | Record<string, string | string[] | undefined>,
+  env: Record<string, string | undefined>,
+  resolveTxtFn: ((hostname: string) => Promise<string[][]>) | null,
+  nowMs: number
+): Promise<'tailscale_control_plane_endpoint' | 'tailscale_control_plane_cgnat_asn' | null> {
+  const ipKey = \`\${parsedClient.version}:\${parsedClient.value.toString(16)}\`
+  const osSet = snapshot.exactEndpointsByIp.get(ipKey)
+  if (osSet && osSet.size > 0 && (osSet.has('unspecified') || (reqOsFamily !== null && osSet.has(reqOsFamily)))) {
+    return 'tailscale_control_plane_endpoint'
+  }
+
+  const strictExact =
+    readEnvFallback(env, 'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', 'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP') === '1'
+  if (strictExact || !reqOsFamily || !resolveTxtFn || !isBgpRoutablePublicIp(parsedClient)) {
+    return null
+  }
+  const osPrefixes = snapshot.publicPrefixesByOs.get(reqOsFamily)
+  if (!osPrefixes || osPrefixes.size === 0) return null
+
+  const vercelCountry =
+    env.VERCEL === '1'
+      ? (readHeaderValue(headers, 'x-vercel-ip-country') || '').trim().toUpperCase()
+      : ''
+
+  const [clientBgp, ...endpointBgps] = await Promise.all([
+    lookupPrefixBgpRecord(parsedClient, resolveTxtFn, nowMs),
+    ...Array.from(osPrefixes.values()).map((ep) => lookupPrefixBgpRecord(ep, resolveTxtFn, nowMs)),
+  ])
+  if (!clientBgp) return null
+  if (vercelCountry && /^[A-Z]{2}$/.test(vercelCountry) && vercelCountry !== clientBgp.country) {
+    return null
+  }
+
+  for (const epBgp of endpointBgps) {
+    if (!epBgp || epBgp.country !== clientBgp.country) continue
+    for (const asn of clientBgp.asns) {
+      if (epBgp.asns.has(asn)) return 'tailscale_control_plane_cgnat_asn'
+    }
+  }
+  return null
+}
+
+export async function evaluateBackofficeVpnAccessAsync(
+  request: {
+    url?: string
+    headers: Headers | Record<string, string | string[] | undefined>
+  },
+  env: Record<string, string | undefined> = process.env,
+  options?: BackofficeVpnAsyncOptions
+): Promise<BackofficeVpnEvaluation> {
+  const syncVerdict = evaluateBackofficeVpnAccess(request, env)
+  if (
+    syncVerdict.allowed ||
+    !syncVerdict.enforced ||
+    !hasTailscaleControlPlaneConfig(env, { ignoreTestGuard: Boolean(options?.fetchImpl) })
+  ) {
+    return syncVerdict
+  }
+
+  const parsedClient = parseIpAddress(syncVerdict.clientIp)
+  if (!parsedClient) return syncVerdict
+
+  const creds = resolveTailscaleCreds(env)
+  if (!TAILSCALE_TAILNET_RE.test(creds.tailnet)) return syncVerdict
+
+  const fetchFn = options?.fetchImpl ?? globalThis.fetch
+  if (typeof fetchFn !== 'function') return syncVerdict
+
+  const nowMs = options?.nowMs ?? Date.now()
+  const resolveTxtFn = resolveDefaultTxtLookup(options)
+  const reqOsFamily = inferRequestClientOsFamily(request.headers)
+  const cacheKey = [
+    creds.tailnet,
+    creds.oauthClientId,
+    creds.oauthClientSecret,
+    creds.apiKey,
+    readEnvFallback(env, 'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', 'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP'),
+    readEnvFallback(env, 'BACKOFFICE_TAILSCALE_ALLOWED_USERS', 'EGGY_BACKOFFICE_TAILSCALE_ALLOWED_USERS').toLowerCase(),
+    readEnvFallback(env, 'BACKOFFICE_TAILSCALE_ALLOWED_TAGS', 'EGGY_BACKOFFICE_TAILSCALE_ALLOWED_TAGS').toLowerCase(),
+    readEnvFallback(env, 'BACKOFFICE_SUPERADMIN_EMAILS', 'EGGY_BACKOFFICE_SUPERADMIN_EMAILS').toLowerCase(),
+    readEnvFallback(env, 'BACKOFFICE_OWNER_EMAIL').toLowerCase(),
+  ].join('\\0')
+
+  const cached = tailscaleDevicesCache.get(cacheKey)
+  if (cached) {
+    const ageMs = nowMs - cached.fetchedAtMs
+    if (ageMs >= 0 && ageMs < TAILSCALE_DEVICES_CACHE_TTL_MS) {
+      const matchedReason = await matchTailscaleSnapshotTier(
+        cached.snapshot,
+        parsedClient,
+        reqOsFamily,
+        request.headers,
+        env,
+        resolveTxtFn,
+        nowMs
+      )
+      if (matchedReason) {
+        return {
+          allowed: true,
+          enforced: true,
+          reason: matchedReason,
+          clientIp: parsedClient.normalized,
+          maskedClientIp: maskBackofficeClientIp(parsedClient.normalized),
+        }
+      }
+      if (ageMs < TAILSCALE_MIN_REFRESH_INTERVAL_MS) {
+        return syncVerdict
+      }
+    }
+  }
+
+  const snapshot = await fetchActiveTailscaleSnapshot(creds, env, cacheKey, fetchFn, nowMs)
+  const matchedReason = await matchTailscaleSnapshotTier(
+    snapshot,
+    parsedClient,
+    reqOsFamily,
+    request.headers,
+    env,
+    resolveTxtFn,
+    nowMs
+  )
+  if (matchedReason) {
+    return {
+      allowed: true,
+      enforced: true,
+      reason: matchedReason,
+      clientIp: parsedClient.normalized,
+      maskedClientIp: maskBackofficeClientIp(parsedClient.normalized),
+    }
+  }
+  return syncVerdict
 }
 `
 }
@@ -870,9 +2322,13 @@ Every Backoffice \`/login\` page **MUST ALWAYS** ship with all 3 default login m
 
 ## 3. Full Staff Auth Security Parity & Zero-Trust VPN-Only Access Gate
 
-- **Fail-Closed VPN-Only Gate (\`apps/backoffice/proxy.ts\` & \`evaluateBackofficeVpnAccess\`):**
+- **Fail-Closed 2-Tier VPN-Only Gate (\`apps/backoffice/proxy.ts\` & \`evaluateBackofficeVpnAccessAsync\`):**
   - Blocks public non-VPN internet traffic with HTTP \`403\` (\`/vpn-required\` for browsers, JSON \`{ ok: false, error: "vpn_required" }\` for \`/api/*\`).
-  - Allows Tailscale (\`100.64.0.0/10\`, \`fd7a:115c:a1e0::/48\`), active local VPN tunnel interfaces (\`utun\`/\`wg\`/\`tailscale\` for local \`localhost:3005\` WebAuthn compatibility), WireGuard private RFC1918/ULA ranges, explicit \`BACKOFFICE_VPN_ALLOWED_CIDRS\` / \`BACKOFFICE_VPN_ALLOWED_IPS\`, or a constant-time \`x-backoffice-vpn-token\` (\`BACKOFFICE_VPN_HEADER_SECRET\`) tunnel header.
+  - Supports **\`$0\` Serverless Tailscale Control-Plane Mode (Zero VPS / Zero Exit Node on Vercel)**:
+    - Validates read-only Tailscale OAuth (\`devices:core:read\`, \`BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET\`) or API key against the Tailscale Control Plane with a **4-second snapshot cache TTL** (\`2s\` refresh debounce).
+    - **Tier 1 (0ms, zero DNS):** Exact public STUN IPv4/IPv6 endpoint + strict **Per-OS Family Isolation** (\`macOS\`, \`iOS\`, \`Windows\`, \`Linux\`, \`Android\`) — disconnecting Tailscale on a laptop revokes access within 4 seconds even when a phone stays connected on the same Wi-Fi.
+    - **Tier 2 (CGNAT, Dual-SIM & IPv6 DNS64/NAT64 Continuity):** Privacy-preserving anonymized \`/24\` IPv4 and \`/48\` IPv6 BGP ASN + country prefix continuity so first-time Tailscale connect works cleanly across mobile/fiber CGNAT and IPv6 NAT64 gateways (never transmitting host IP octets or \`/64\`/\`/128\` interface IDs over DNS; opt out via \`BACKOFFICE_TAILSCALE_STRICT_EXACT_IP=1\`).
+  - Also allows Tailscale overlay ranges (\`100.64.0.0/10\`, \`fd7a:115c:a1e0::/48\`), active local VPN tunnel interfaces (\`utun\`/\`wg\`/\`tailscale\` for local \`localhost:3005\` WebAuthn compatibility), WireGuard private RFC1918/ULA ranges, explicit \`BACKOFFICE_VPN_ALLOWED_CIDRS\` / \`BACKOFFICE_VPN_ALLOWED_IPS\`, or a constant-time \`x-backoffice-vpn-token\` (\`BACKOFFICE_VPN_HEADER_SECRET\`) tunnel header.
   - Keeps \`/api/health\`, \`/health\`, \`/terms\`, \`/privacy\`, \`/vpn-required\`, and static metadata routes reachable for uptime probes.
 - **Complete 4-Method 2FA / MFA & Account Security:**
   - Supports **Passkey step-up**, **6-digit Authenticator App (TOTP)** with auto-verify, **3-Channel Phone OTP (\`WhatsApp + Telegram + SMS\`)**, **10 Backup Recovery Codes**, **Forgot/Reset Password (\`/forgot\`, \`/reset\`)**, and an in-console **Account Security** (\`security\`) staff tab.
@@ -881,17 +2337,20 @@ Every Backoffice \`/login\` page **MUST ALWAYS** ship with all 3 default login m
 
 ---
 
-## 4. Beginner-Friendly VPN Setup & Daily Usage Guide (Tailscale, WireGuard & Tunnel Token)
+## 4. Turnkey Automated Backoffice + Tailscale Provisioning & Daily Usage Guide
 
-Even if you have never used a VPN before, connecting to Backoffice takes less than 2 minutes:
+Even if you have never used a VPN before, connecting and automating Backoffice takes less than 2 minutes with zero extra VPS cost:
 
-### Option A (Recommended — Free, 2 Minutes, Zero Router Config): Tailscale
+### Option A (Recommended — \`$0\` Serverless Automated Setup): Tailscale Control-Plane OAuth
 1. Create a free account at \`https://tailscale.com\` (sign in with Google or GitHub) and install the official **Tailscale** app on macOS, Windows, Linux, iOS, or Android.
-2. Open the Tailscale app and click **Connect** (or run \`tailscale up\` in your terminal).
-3. **Local Development:** Keep opening \`http://localhost:3005/login\` (required so browser WebAuthn Passkeys work natively). Backoffice detects your active Tailscale tunnel interface automatically and switches from HTTP \`403\` to HTTP \`200\`. Turning Tailscale OFF immediately re-locks Backoffice with HTTP \`403\`.
-4. **Production Hosting:**
-   - **Self-hosted VPS / Coolify:** Install Tailscale on the server (\`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up\`) and serve Backoffice privately via \`tailscale serve --bg 3005\` (zero public ports open).
-   - **Vercel / Serverless Cloud:** Enable a Tailscale **Exit Node** on a small VPS (or corporate VPN gateway) and add its static egress IP to \`BACKOFFICE_VPN_ALLOWED_IPS\`.
+2. In the Tailscale Admin Console (\`Settings -> OAuth clients\`), create a read-only OAuth client with **\`devices:core:read\`** scope and export \`TAILSCALE_OAUTH_CLIENT_SECRET\` (Eggy automatically derives \`client_id\` from the secret prefix).
+3. Run **1 turnkey command**:
+   - \`pnpm backoffice:provision --vercel --verify-live\` (or \`npx @eggysh/cli@latest vercel\` during cloud provisioning).
+   - Eggy automatically verifies your Tailscale tailnet & connected devices, generates \`BACKOFFICE_VPN_HEADER_SECRET\`, bootstraps your Superadmin Owner (\`BACKOFFICE_OWNER_PASSWORD_HASH\`), delivers the First-Time Owner Access email via Resend, and syncs all secrets to Vercel as **Sensitive** environment variables.
+4. **Daily Usage (Local & Production):**
+   - **Connect Tailscale:** Open the Tailscale app and click **Connect** (or \`tailscale up\`). Both \`http://localhost:3005/login\` and your production Vercel \`https://backoffice.<domain>/login\` immediately unlock with **HTTP 200** — even on mobile CGNAT, Dual-SIM, or IPv6 DNS64/NAT64 networks, with **zero Exit Node VPS required**.
+   - **Disconnect Tailscale:** Turning Tailscale OFF on your laptop re-locks Backoffice with **HTTP 403** within **4 seconds** (strict per-OS isolation prevents a still-connected phone on the same Wi-Fi from keeping your laptop unlocked).
+   - **Self-hosted VPS / Coolify:** You can alternatively install Tailscale on the VPS (\`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up\`) and serve Backoffice privately via \`tailscale serve --bg 3005\` (zero public ports open).
 
 ### Option B (Self-Hosted Open-Source): WireGuard
 1. Install the official **WireGuard** client app (macOS App Store, Windows, iOS, Android, or Linux \`wireguard-tools\`).
@@ -1144,6 +2603,14 @@ export function buildRunnableBackofficeAppFiles(
     [
       'scripts/bootstrap-backoffice-owner.mjs',
       buildBackofficeOwnerBootstrapScriptMjs({ brandName, backofficeOrigin }),
+    ],
+    [
+      'scripts/provision-backoffice.mjs',
+      buildBackofficeProvisionScriptMjs({
+        brandName,
+        repoName: params.repoName,
+        backofficeOrigin,
+      }),
     ],
     [
       'apps/backoffice/package.json',
@@ -1969,10 +3436,30 @@ function loadOrInitStaffAccounts(): StaffAccountRecord[] {
       // Fallback to isolated in-memory bootstrap account when file is unreadable
     }
   }
+  const envOwnerEmail = (
+    process.env.BACKOFFICE_OWNER_EMAIL ||
+    String(process.env.BACKOFFICE_SUPERADMIN_EMAILS ?? '').split(',')[0] ||
+    ''
+  )
+    .trim()
+    .toLowerCase()
+  const envPasswordHash = String(process.env.BACKOFFICE_OWNER_PASSWORD_HASH ?? '').trim()
+  const envTotpSecret = String(process.env.BACKOFFICE_OWNER_TOTP_SECRET_HEX ?? '').trim()
+  if (envOwnerEmail || envPasswordHash.startsWith('scrypt$')) {
+    return [
+      normalizeStaffRecord({
+        email: envOwnerEmail || 'ops@acme.example',
+        ...(envPasswordHash.startsWith('scrypt$') ? { passwordHash: envPasswordHash } : {}),
+        ...(envTotpSecret ? { totpSecretHex: envTotpSecret } : {}),
+      }),
+    ]
+  }
   return [normalizeStaffRecord({})]
 }
 
 const staffAccounts: StaffAccountRecord[] = loadOrInitStaffAccounts()
+const revokedStaffBeforeMs = new Map<string, number>()
+const revokedSessionIds = new Set<string>()
 
 function persistStaffAccounts(): void {
   try {
@@ -2109,6 +3596,26 @@ function buildLiveWatchdogServices(): BackofficeThirdPartyWatchdogRow[] {
       consoleUrl: 'https://dashboard.stripe.com',
       linkedTab: 'workspaces',
       linkedTabLabel: 'Workspaces & Billing',
+    },
+    {
+      id: 'tailscale-vpn',
+      name: 'Tailscale Zero-Trust VPN Control Plane',
+      category: 'Zero-Trust Access',
+      configured: Boolean(
+        env.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET?.trim() ||
+          env.BACKOFFICE_TAILSCALE_API_KEY?.trim() ||
+          env.BACKOFFICE_VPN_HEADER_SECRET?.trim()
+      ),
+      detail:
+        env.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET?.trim() ||
+        env.BACKOFFICE_TAILSCALE_API_KEY?.trim()
+          ? '$0 Serverless Tailscale Control-Plane (2-Tier CGNAT/NAT64 + Per-OS 4s gate) active'
+          : env.BACKOFFICE_VPN_HEADER_SECRET?.trim()
+            ? 'Cryptographic VPN tunnel header gate active (add Tailscale OAuth for $0 serverless mode)'
+            : 'Run pnpm backoffice:provision or eggy vercel with TAILSCALE_OAUTH_CLIENT_SECRET',
+      consoleUrl: 'https://login.tailscale.com/admin/settings/oauth',
+      linkedTab: 'audit',
+      linkedTabLabel: 'Audit Logs',
     },
     {
       id: 'phone-otp',
@@ -2414,9 +3921,11 @@ export function updateStaffMemberRole(
 
 export function revokeStaffMemberSessions(staffId: string, actorEmail: string): number {
   let count = 0
+  revokedStaffBeforeMs.set(staffId, Date.now())
   for (const [sid, meta] of activeSessions.entries()) {
     if (meta.staffId === staffId) {
       activeSessions.delete(sid)
+      revokedSessionIds.add(sid)
       count += 1
     }
   }
@@ -2667,19 +4176,39 @@ export function enableStaffTotp(code: string, account = staffAccounts[0]!): stri
 }
 
 export function createStaffSessionId(staffId = staffAccounts[0]!.id): string {
-  const sid = \`bo_\${randomUUID().replace(/-/g, '')}\`
-  const now = new Date()
+  const issuedAtMs = Date.now()
+  const sid = \`bo_\${encodeURIComponent(staffId)}__\${issuedAtMs.toString(36)}_\${randomUUID().replace(/-/g, '')}\`
+  const now = new Date(issuedAtMs)
   activeSessions.set(sid, {
     sid,
     staffId,
     createdAt: now.toISOString(),
-    expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString(),
+    expiresAt: new Date(issuedAtMs + 7 * 86_400_000).toISOString(),
   })
   return sid
 }
 
 export function revokeStaffSessionId(sid: string): void {
   activeSessions.delete(sid)
+  revokedSessionIds.add(sid)
+}
+
+function parseStatelessStaffSessionId(sid: string): { staffId: string; issuedAtMs: number } | null {
+  if (!sid.startsWith('bo_')) return null
+  const sepIdx = sid.indexOf('__')
+  if (sepIdx <= 3) return null
+  const rawStaffId = sid.slice(3, sepIdx)
+  const rest = sid.slice(sepIdx + 2)
+  const underIdx = rest.indexOf('_')
+  if (underIdx <= 0) return null
+  const issuedAtMs = Number.parseInt(rest.slice(0, underIdx), 36)
+  if (!Number.isFinite(issuedAtMs) || issuedAtMs <= 0) return null
+  try {
+    const staffId = decodeURIComponent(rawStaffId)
+    return staffId ? { staffId, issuedAtMs } : null
+  } catch {
+    return null
+  }
 }
 
 export function setBackofficeSessionCookie(res: NextResponse, sid: string): void {
@@ -2707,12 +4236,29 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
     return { authenticated: false, authorized: false, role: 'user', user: null }
   }
   const sid = verifyHmacSessionToken(raw, resolveBackofficeSecret())
-  const meta = sid ? activeSessions.get(sid) : undefined
-  if (!sid || !meta || Date.parse(meta.expiresAt) <= Date.now()) {
+  if (!sid || revokedSessionIds.has(sid)) {
     return { authenticated: false, authorized: false, role: 'user', user: null }
   }
+  const meta = activeSessions.get(sid)
+  let resolvedStaffId: string | null = null
+  if (meta) {
+    if (Date.parse(meta.expiresAt) <= Date.now()) {
+      return { authenticated: false, authorized: false, role: 'user', user: null }
+    }
+    resolvedStaffId = meta.staffId
+  } else {
+    const stateless = parseStatelessStaffSessionId(sid)
+    if (!stateless) {
+      return { authenticated: false, authorized: false, role: 'user', user: null }
+    }
+    const revokedAt = revokedStaffBeforeMs.get(stateless.staffId)
+    if (revokedAt && stateless.issuedAtMs <= revokedAt) {
+      return { authenticated: false, authorized: false, role: 'user', user: null }
+    }
+    resolvedStaffId = stateless.staffId
+  }
   const staffAccount =
-    staffAccounts.find((s) => s.id === meta.staffId) ?? staffAccounts[0]!
+    staffAccounts.find((s) => s.id === resolvedStaffId) ?? staffAccounts[0]!
   const allowlist = String(process.env.BACKOFFICE_SUPERADMIN_EMAILS ?? '')
     .split(',')
     .map((s) => s.trim().toLowerCase())
@@ -2754,7 +4300,7 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
     [
       'apps/backoffice/proxy.ts',
       `import { NextResponse, type NextRequest } from 'next/server'
-import { evaluateBackofficeVpnAccess } from '@/lib/vpn-access'
+import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
 
 const VPN_EXEMPT_PREFIXES = [
   '/_next/',
@@ -2777,13 +4323,13 @@ export function isVpnExemptPath(pathname: string): boolean {
   )
 }
 
-export function proxy(request: NextRequest): NextResponse {
+export async function proxy(request: NextRequest): Promise<NextResponse> {
   const { pathname } = request.nextUrl
   if (isVpnExemptPath(pathname)) {
     return NextResponse.next()
   }
 
-  const verdict = evaluateBackofficeVpnAccess({
+  const verdict = await evaluateBackofficeVpnAccessAsync({
     url: request.url,
     headers: request.headers,
   })
@@ -3542,9 +5088,9 @@ export function BackofficeVpnRequiredCard({
               </p>
             ) : null}
             <div className="grid min-w-0 grid-cols-1 gap-1.5 rounded-xl border border-border bg-muted/30 p-3">
-              <p className="font-medium text-foreground">Option 1 · Tailscale (Recommended, 2-minute setup)</p>
-              <p>1. Open the Tailscale app and click Connect (or run tailscale up in terminal).</p>
-              <p>2. Keep opening this exact Backoffice URL, then click Retry Connection below.</p>
+              <p className="font-medium text-foreground">Option 1 · Tailscale ($0 Serverless — Zero Exit Node Required)</p>
+              <p>1. Open the Tailscale app on this device and click Connect (or run tailscale up in terminal).</p>
+              <p>2. Each device OS (macOS, iOS, Windows, Linux, Android) is verified independently with CGNAT/NAT64 support; click Retry Connection once connected.</p>
             </div>
             <div className="grid min-w-0 grid-cols-1 gap-1.5 rounded-xl border border-border bg-muted/30 p-3">
               <p className="font-medium text-foreground">Option 2 · WireGuard / Corporate VPN</p>
@@ -7180,6 +8726,9 @@ export default function BackofficePrivacyPage() {
         <p className="text-sm text-muted-foreground">
           All administrative actions are logged for security compliance and protected under zero-trust VPN access controls.
         </p>
+        <p className="text-sm text-muted-foreground">
+          When optional Tailscale Control-Plane verification (read-only devices:core:read) is enabled, Backoffice verifies active connected device OS families and public endpoints; for CGNAT and IPv6 DNS64/NAT64 carrier networks, only anonymized /24 IPv4 and /48 IPv6 routing prefixes are queried for BGP ASN and ISO country continuity without transmitting full client host IPs or /64//128 IPv6 interface identifiers over DNS.
+        </p>
         <Link href="/login">
           <Button variant="outline" size="sm">
             Back to Sign In
@@ -7351,6 +8900,7 @@ import {
   updateStaffPassword,
   verifyStaffPassword,
 } from '@/lib/backoffice-session-server'
+import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
 
 export const runtime = 'nodejs'
 
@@ -7358,11 +8908,15 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ action: string }> }
 ) {
+  const reqUrl = new URL(request.url)
+  const vpn = await evaluateBackofficeVpnAccessAsync({ url: request.url, headers: request.headers })
+  if (!vpn.allowed) {
+    return NextResponse.redirect(new URL('/vpn-required', reqUrl.origin), 302)
+  }
   const { action } = await context.params
   if (action !== 'google') {
     return NextResponse.json({ ok: false, error: 'Unsupported auth action.' }, { status: 404 })
   }
-  const reqUrl = new URL(request.url)
   const livePkce = buildLiveOAuthPkceRedirect({
     provider: 'google',
     origin: reqUrl.origin,
@@ -7389,11 +8943,27 @@ export async function POST(
 ) {
   const csrfErr = assertSameOriginMutation(request)
   if (csrfErr) return csrfErr
+  const vpn = await evaluateBackofficeVpnAccessAsync({ url: request.url, headers: request.headers })
+  if (!vpn.allowed) {
+    return NextResponse.json({ ok: false, error: 'vpn_required' }, { status: 403 })
+  }
   const { action } = await context.params
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
 
   if (action === 'passkey') {
-    const sid = createStaffSessionId()
+    const identifier = typeof body.identifier === 'string' ? body.identifier.trim() : undefined
+    const staff = getStaffAccountRecord(identifier)
+    if (process.env.NODE_ENV === 'production' && staff.passkeys.length === 0) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            'No Backoffice Passkey is registered yet (Backoffice auth is 100% isolated from end-user Dashboard Passkeys). Sign in once with your First-Time Owner temporary password or Google account, then register your Backoffice Passkey in Account Security.',
+        },
+        { status: 400 }
+      )
+    }
+    const sid = createStaffSessionId(staff.id)
     const res = NextResponse.json({ ok: true })
     setBackofficeSessionCookie(res, sid)
     return res
@@ -7485,11 +9055,16 @@ export async function POST(
       'apps/backoffice/app/api/auth/callback/google/route.ts',
       `import { NextResponse } from 'next/server'
 import { createStaffSessionId, setBackofficeSessionCookie } from '@/lib/backoffice-session-server'
+import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
 
 export const runtime = 'nodejs'
 
 export async function GET(request: Request) {
   const url = new URL(request.url)
+  const vpn = await evaluateBackofficeVpnAccessAsync({ url: request.url, headers: request.headers })
+  if (!vpn.allowed) {
+    return NextResponse.redirect(new URL('/vpn-required', url.origin), 302)
+  }
   const code = url.searchParams.get('code')
   if (!code && process.env.NODE_ENV === 'production') {
     return NextResponse.redirect(new URL('/login?error=google_oauth_denied', url.origin), 302)
@@ -7516,7 +9091,7 @@ import {
   updateStaffMemberRole,
 } from '@/lib/backoffice-session-server'
 import type { StaffRole } from '@/lib/backoffice-types'
-import { evaluateBackofficeVpnAccess } from '@/lib/vpn-access'
+import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
 
 export const runtime = 'nodejs'
 
@@ -7524,7 +9099,7 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ slice: string }> }
 ) {
-  const vpn = evaluateBackofficeVpnAccess({ url: request.url, headers: request.headers })
+  const vpn = await evaluateBackofficeVpnAccessAsync({ url: request.url, headers: request.headers })
   if (!vpn.allowed) {
     return NextResponse.json({ ok: false, error: 'vpn_required' }, { status: 403 })
   }
@@ -7565,7 +9140,7 @@ export async function POST(
 ) {
   const csrfErr = assertSameOriginMutation(request)
   if (csrfErr) return csrfErr
-  const vpn = evaluateBackofficeVpnAccess({ url: request.url, headers: request.headers })
+  const vpn = await evaluateBackofficeVpnAccessAsync({ url: request.url, headers: request.headers })
   if (!vpn.allowed) {
     return NextResponse.json({ ok: false, error: 'vpn_required' }, { status: 403 })
   }
@@ -7799,7 +9374,115 @@ test('Backoffice Zero-Trust VPN Gate blocks public IPs in production and allows 
   assert.equal(tunnelHeader.reason, 'trusted_vpn_header')
 })
 
+test('Backoffice 2-Tier $0 Serverless Tailscale gate handles first-connect CGNAT/NAT64 and per-OS 4s disconnect revocation', async () => {
+  const {
+    clearTailscaleControlPlaneCacheForTests,
+    evaluateBackofficeVpnAccessAsync,
+  } = await import('../lib/vpn-access.ts')
+  clearTailscaleControlPlaneCacheForTests()
+
+  const fakeSecret = ['tskey', 'client', 'kDemo123', 'secretValue999'].join('-')
+  const baseEnv = {
+    NODE_ENV: 'production',
+    VERCEL: '1',
+    BACKOFFICE_REQUIRE_VPN: '1',
+    BACKOFFICE_SUPERADMIN_EMAILS: 'owner@acme.example',
+    BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: fakeSecret,
+  }
+
+  let macConnected = true
+  const mockFetch = async (url) => {
+    const u = String(url)
+    if (u.includes('/oauth/token')) {
+      return new Response(JSON.stringify({ access_token: 'tok_demo', expires_in: 3600 }), { status: 200 })
+    }
+    return new Response(
+      JSON.stringify({
+        devices: [
+          {
+            authorized: true,
+            connectedToControl: macConnected,
+            user: 'owner@acme.example',
+            os: 'macOS',
+            clientConnectivity: { endpoints: ['140.213.15.35:41641'] },
+          },
+          {
+            authorized: true,
+            connectedToControl: true,
+            user: 'owner@acme.example',
+            os: 'iOS',
+            clientConnectivity: { endpoints: ['[2400:9800:a419:e266::1]:41641'] },
+          },
+        ],
+      }),
+      { status: 200 }
+    )
+  }
+
+  const queriedHosts = []
+  const mockResolveTxt = async (host) => {
+    queriedHosts.push(host)
+    if (host === '45.215.112.origin.asn.cymru.com' || host === '15.213.140.origin.asn.cymru.com') {
+      return [['24203 | 112.215.0.0/16 | ID | apnic | 2008-01-01']]
+    }
+    return []
+  }
+
+  // Tier 1 exact IP + OS match
+  const exactOk = await evaluateBackofficeVpnAccessAsync(
+    {
+      url: 'https://backoffice.example.com/login',
+      headers: {
+        'x-vercel-forwarded-for': '140.213.15.35',
+        'sec-ch-ua-platform': '"macOS"',
+      },
+    },
+    baseEnv,
+    { fetchImpl: mockFetch, resolveTxtImpl: mockResolveTxt, nowMs: 1_000_000 }
+  )
+  assert.equal(exactOk.allowed, true)
+  assert.equal(exactOk.reason, 'tailscale_control_plane_endpoint')
+  assert.equal(queriedHosts.length, 0)
+
+  // Tier 2 CGNAT / NAT64 same-OS BGP ASN + Country match (zero host-IP leakage)
+  const nat64Ok = await evaluateBackofficeVpnAccessAsync(
+    {
+      url: 'https://backoffice.example.com/login',
+      headers: {
+        'x-vercel-forwarded-for': '112.215.45.173',
+        'x-vercel-ip-country': 'ID',
+        'sec-ch-ua-platform': '"macOS"',
+      },
+    },
+    baseEnv,
+    { fetchImpl: mockFetch, resolveTxtImpl: mockResolveTxt, nowMs: 1_000_500 }
+  )
+  assert.equal(nat64Ok.allowed, true)
+  assert.equal(nat64Ok.reason, 'tailscale_control_plane_cgnat_asn')
+  assert.equal(queriedHosts.some((h) => h.includes('173')), false)
+
+  // First disconnect on macOS revokes within 4s even while iOS stays connected on same ISP/Wi-Fi
+  macConnected = false
+  const macDisconnected = await evaluateBackofficeVpnAccessAsync(
+    {
+      url: 'https://backoffice.example.com/login',
+      headers: {
+        'x-vercel-forwarded-for': '112.215.45.173',
+        'x-vercel-ip-country': 'ID',
+        'sec-ch-ua-platform': '"macOS"',
+      },
+    },
+    baseEnv,
+    { fetchImpl: mockFetch, resolveTxtImpl: mockResolveTxt, nowMs: 1_005_000 }
+  )
+  assert.equal(macDisconnected.allowed, false)
+  assert.equal(macDisconnected.reason, 'public_ip_denied')
+})
+
 test('Backoffice enforces Passkey-primary + Google + Email/Password default login, inset shell, right sidebar, & Users table scrollability', () => {
+  assert.equal(existsSync(join(BO_DIR, '../../scripts/provision-backoffice.mjs')), true)
+  const privacySrc = readFileSync(join(BO_DIR, 'app/privacy/page.tsx'), 'utf8')
+  assert.ok(privacySrc.includes('anonymized /24 IPv4 and /48 IPv6'))
   for (const rel of [
     'proxy.ts',
     'app/layout.tsx',

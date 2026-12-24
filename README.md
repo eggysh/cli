@@ -73,7 +73,7 @@ Full flag-by-flag documentation for every command lives on [`docs.eggy.sh/guides
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
-| **`eggy vercel`** | `serverless` | Link Vercel Serverless project, wire Supabase/Neon/MongoDB + NestJS Devtools/Observe/Mau + 3rd-party APIs, sync encrypted env vars & `gh` secrets, and auto-open deployment URL |
+| **`eggy vercel`** | `serverless` | Link Vercel Serverless project, wire Supabase/Neon/MongoDB + NestJS Devtools/Observe/Mau + 3rd-party APIs + turnkey `$0` Backoffice Tailscale OAuth (`devices:core:read`) & First-Time Owner bootstrap, sync encrypted/`sensitive` env vars & `gh` secrets, and auto-open deployment URL |
 | **`eggy coolify`** | `self-host`, `selfhost`, `vps` | Provision & harden a self-hosted Coolify v4 VPS over Ed25519 SSH (GCP/AWS/DigitalOcean/Azure/Hetzner/Custom) with Zero-Trust Tailscale, Resend, Cloudflare R2, and automated `main` release deploys |
 | **`eggy npm [trust\|status\|approve]`** | `npmjs`, `trust-npm` | 1-time CLI setup for hands-free forever tokenless `npmjs.com` OIDC Trusted Publishing with Sigstore Provenance (`npm >= 11.15.0`, zero manual `/access` browser toggles and zero static `NPM_TOKEN` secrets; supports `--staged-only` + `eggy npm approve`) |
 
