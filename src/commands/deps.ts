@@ -443,7 +443,9 @@ async function assertChecksAndReviewsReadyForMerge(options: {
   timeoutMs: number
   log: (line: string) => void
 }): Promise<void> {
-  const deadline = Date.now() + Math.min(options.timeoutMs, 300_000)
+  const effectiveTimeoutMs = Math.min(Math.max(options.timeoutMs, 1_000), 900_000)
+  const pollIntervalMs = Math.min(5_000, Math.max(50, Math.floor(effectiveTimeoutMs / 20)))
+  const deadline = Date.now() + effectiveTimeoutMs
   const effectiveRequired = [...new Set(['validate', ...options.requiredChecks])]
 
   while (true) {
@@ -476,7 +478,7 @@ async function assertChecksAndReviewsReadyForMerge(options: {
       )
     }
     options.log(`Waiting for checks/review on #${options.prNumber} (${options.headSha.slice(0, 7)})...`)
-    await sleepMs(1500)
+    await sleepMs(pollIntervalMs)
   }
 
   if (options.client.graphql) {
@@ -776,6 +778,24 @@ export async function resolveEggyAppPoolClient(options: {
   }
 }
 
+function normalizeCommitSubjectWithoutPrSuffix(rawMessage: unknown): string {
+  let line =
+    String(rawMessage ?? '')
+      .split(/\r?\n/)[0]
+      ?.trim()
+      .toLowerCase() ?? ''
+  if (line.endsWith(')')) {
+    const openIdx = line.lastIndexOf('(#')
+    if (openIdx > 0) {
+      const numPart = line.slice(openIdx + 2, -1)
+      if (numPart.length > 0 && /^\d+$/.test(numPart)) {
+        line = line.slice(0, openIdx).trimEnd()
+      }
+    }
+  }
+  return line
+}
+
 /**
  * Synchronizes `chore/dependabot` onto `dev` cleanly:
  * - If `chore/dependabot` has 0 genuine unmerged dependency commits ahead of `dev`
@@ -832,38 +852,30 @@ export async function syncDependabotPoolWithDev(options: {
 
   let onlyOrphanedPreReplayCommits = aheadOfDev === 0
   if (!onlyOrphanedPreReplayCommits && Array.isArray(cmpRes.data.commits)) {
-    const devCommitsRes = await client.request<
-      Array<{ commit?: { message?: unknown } | null }>
-    >(`${repoPath}/commits?sha=${encodeURIComponent(devBranch)}&per_page=100`)
-    if (devCommitsRes.ok && Array.isArray(devCommitsRes.data)) {
-      const devSubjects = new Set(
-        devCommitsRes.data
-          .map((c) =>
-            String(c?.commit?.message ?? '')
-              .split(/\r?\n/)[0]
-              ?.trim()
-              .toLowerCase()
-          )
-          .filter(Boolean)
-      )
-      const poolSubjects = cmpRes.data.commits
-        .map((c) =>
-          String(c?.commit?.message ?? '')
-            .split(/\r?\n/)[0]
-            ?.trim()
-            .toLowerCase()
-        )
-        .filter(Boolean)
-      if (
-        poolSubjects.length > 0 &&
-        poolSubjects.every(
-          (subj) =>
-            devSubjects.has(subj) ||
-            /^chore:\s+bump\s+eggysh\/gitops\b/i.test(subj)
-        )
-      ) {
-        onlyOrphanedPreReplayCommits = true
+    const devSubjects = new Set<string>()
+    for (let page = 1; page <= 2; page += 1) {
+      const devCommitsRes = await client.request<
+        Array<{ commit?: { message?: unknown } | null }>
+      >(`${repoPath}/commits?sha=${encodeURIComponent(devBranch)}&per_page=100&page=${page}`)
+      if (!devCommitsRes.ok || !Array.isArray(devCommitsRes.data)) break
+      for (const c of devCommitsRes.data) {
+        const normalized = normalizeCommitSubjectWithoutPrSuffix(c?.commit?.message)
+        if (normalized) devSubjects.add(normalized)
       }
+      if (devCommitsRes.data.length < 100) break
+    }
+    const poolSubjects = cmpRes.data.commits
+      .map((c) => normalizeCommitSubjectWithoutPrSuffix(c?.commit?.message))
+      .filter(Boolean)
+    if (
+      devSubjects.size > 0 &&
+      poolSubjects.length > 0 &&
+      poolSubjects.every(
+        (subj) =>
+          devSubjects.has(subj) || subj.startsWith('chore: bump eggysh/gitops')
+      )
+    ) {
+      onlyOrphanedPreReplayCommits = true
     }
   }
 
@@ -973,6 +985,7 @@ async function assertPoolMutationAuthorized(options: {
 
 async function resetOrRecreatePoolBranchRemote(options: {
   client: ReturnType<typeof createGitHubClient>
+  commentClient?: ReturnType<typeof createGitHubClient>
   repoPath: string
   owner: string
   repo: string
@@ -981,6 +994,7 @@ async function resetOrRecreatePoolBranchRemote(options: {
   newDevSha: string
 }): Promise<void> {
   const { client, repoPath, owner, repo, devBranch, poolBranch, newDevSha } = options
+  const commentClient = options.commentClient ?? client
   const openRes = await client.request<
     Array<{ number?: unknown; user?: { login?: unknown; type?: unknown } | null }>
   >(`${repoPath}/pulls?state=open&base=${encodeURIComponent(poolBranch)}&per_page=100`)
@@ -1061,7 +1075,7 @@ async function resetOrRecreatePoolBranchRemote(options: {
       item.user?.type === 'Bot' &&
       String(item.user.login || '').toLowerCase() === 'dependabot[bot]'
     ) {
-      await client
+      await commentClient
         .request(`${repoPath}/issues/${item.number}/comments`, {
           method: 'POST',
           body: { body: '@dependabot rebase' }
@@ -1570,7 +1584,7 @@ export async function runDepsWorkflow(
           }
         }
         log(`Requesting ${rebaseCmd} on PR #${target.number} (${targetPool})...`)
-        await poolClient.request(`${repoPath}/issues/${target.number}/comments`, {
+        await client.request(`${repoPath}/issues/${target.number}/comments`, {
           method: 'POST',
           body: { body: rebaseCmd }
         })
@@ -1643,7 +1657,7 @@ export async function runDepsWorkflow(
         headSha,
         requiredChecks: cfg.expectedRequiredChecks,
         expectReviewer: false,
-        timeoutMs: Math.max(timeoutMs, 300_000),
+        timeoutMs: Math.max(timeoutMs, 900_000),
         log
       })
 
@@ -1659,10 +1673,22 @@ export async function runDepsWorkflow(
           }
         }
       )
+      let mergedSha: string | null =
+        mergeRes.ok && typeof mergeRes.data?.sha === 'string' ? mergeRes.data.sha : null
       if (!mergeRes.ok) {
-        throw new CliError(
-          `Failed to squash-merge PR #${target.number} into '${targetPool}' (${mergeRes.errorMessage}).`
+        const reloaded = await poolClient.request<RawDepsPull & { merge_commit_sha?: unknown }>(
+          `${repoPath}/pulls/${target.number}`
         )
+        if (reloaded.ok && reloaded.data?.merged === true) {
+          mergedSha =
+            typeof reloaded.data.merge_commit_sha === 'string'
+              ? reloaded.data.merge_commit_sha
+              : null
+        } else {
+          throw new CliError(
+            `Failed to squash-merge PR #${target.number} into '${targetPool}' (${mergeRes.errorMessage}).`
+          )
+        }
       }
       if (target.headRef) {
         await poolClient
@@ -1677,7 +1703,7 @@ export async function runDepsWorkflow(
         action: 'merged',
         fromBase: target.baseRef,
         toBase: targetPool,
-        mergedSha: typeof mergeRes.data?.sha === 'string' ? mergeRes.data.sha : null,
+        mergedSha,
         headSha,
         htmlUrl: target.htmlUrl
       })
@@ -1954,7 +1980,7 @@ export async function runDepsWorkflow(
       headSha: poolHeadSha,
       requiredChecks: cfg.expectedRequiredChecks,
       expectReviewer: cfg.reviewer.provider === 'coderabbit',
-      timeoutMs,
+      timeoutMs: Math.max(timeoutMs, 900_000),
       log
     })
 
@@ -1970,13 +1996,23 @@ export async function runDepsWorkflow(
         }
       }
     )
+    let mergedSha: string | null =
+      mergeRes.ok && typeof mergeRes.data?.sha === 'string' ? mergeRes.data.sha : null
     if (!mergeRes.ok) {
-      throw new CliError(
-        `Failed to squash-merge '${poolBranch}' PR #${poolPrNumber} (${mergeRes.errorMessage}).`
+      const reloaded = await client.request<RawDepsPull & { merge_commit_sha?: unknown }>(
+        `${repoPath}/pulls/${poolPrNumber}`
       )
+      if (reloaded.ok && reloaded.data?.merged === true) {
+        mergedSha =
+          typeof reloaded.data.merge_commit_sha === 'string'
+            ? reloaded.data.merge_commit_sha
+            : null
+      } else {
+        throw new CliError(
+          `Failed to squash-merge '${poolBranch}' PR #${poolPrNumber} (${mergeRes.errorMessage}).`
+        )
+      }
     }
-
-    const mergedSha = typeof mergeRes.data?.sha === 'string' ? mergeRes.data.sha : null
     if (issueNumber) {
       await client
         .request(`${repoPath}/issues/${issueNumber}`, {
@@ -1996,6 +2032,7 @@ export async function runDepsWorkflow(
     if (nextDevSha) {
       await resetOrRecreatePoolBranchRemote({
         client: poolClient,
+        commentClient: client,
         repoPath,
         owner,
         repo,
