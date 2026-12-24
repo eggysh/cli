@@ -165,6 +165,7 @@ const SECRET_VALUE_SHAPE_RE = new RegExp(
     '\\bAKIA[0-9A-Z]{16}\\b',
     '\\bAIza[0-9A-Za-z_-]{35}\\b',
     '\\bnpm_[A-Za-z0-9]{24,}\\b',
+    '\\bsk-(?:ant|proj|svcacct)-[A-Za-z0-9_-]{20,}',
     'postgres(?:ql)?:\\/\\/[^:\\s/]+:[^@\\s]+@',
     'rediss?:\\/\\/[^@\\s]*:[^@\\s]+@',
   ].join('|'),
@@ -725,6 +726,7 @@ const SECRET_VALUE_SHAPE_RE = new RegExp(
     '\\\\bAKIA[0-9A-Z]{16}\\\\b',
     '\\\\bAIza[0-9A-Za-z_-]{35}\\\\b',
     '\\\\bnpm_[A-Za-z0-9]{24,}\\\\b',
+    '\\\\bsk-(?:ant|proj|svcacct)-[A-Za-z0-9_-]{20,}',
     'postgres(?:ql)?:\\\\/\\\\/[^:\\\\s/]+:[^@\\\\s]+@',
     'rediss?:\\\\/\\\\/[^@\\\\s]*:[^@\\\\s]+@',
   ].join('|'),
@@ -824,7 +826,8 @@ export function buildNetlifyEnvVarPayload(
   value: string,
   context: 'production' | 'deploy-preview' | 'branch-deploy' | 'dev' = 'production'
 ) {
-  const isSecret = resolveVercelEnvType(key) === 'sensitive'
+  assertNoClientExposedSecret(key, value)
+  const isSecret = resolveVercelEnvType(key, { value }) === 'sensitive'
   return {
     key,
     is_secret: isSecret,

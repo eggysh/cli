@@ -3658,22 +3658,45 @@ local emailCheck = ARGV[5]
 
 if op == 'invite' then
   if emailCheck and emailCheck ~= '' then
+    local targetEmail = string.lower(emailCheck)
     local existing = redis.call('HVALS', accountsKey)
     for _, raw in ipairs(existing) do
-      if string.find(string.lower(raw), '"email":"' .. string.lower(emailCheck) .. '"', 1, true) then
-        return redis.error_reply('ERR_DUPLICATE_STAFF_EMAIL')
+      local ok, decoded = pcall(cjson.decode, raw)
+      if ok and type(decoded) == 'table' and type(decoded['email']) == 'string' then
+        if string.lower(decoded['email']) == targetEmail then
+          return redis.error_reply('ERR_DUPLICATE_STAFF_EMAIL')
+        end
       end
     end
   end
   redis.call('HSET', accountsKey, staffId, payload)
   redis.call('SREM', removedKey, staffId)
 elseif op == 'upsert_account' then
+  if redis.call('SISMEMBER', removedKey, staffId) == 1 then
+    return redis.error_reply('ERR_STAFF_NOT_FOUND')
+  end
   redis.call('HSET', accountsKey, staffId, payload)
-  redis.call('SREM', removedKey, staffId)
   if cutoffMs and cutoffMs ~= '' then
     redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
   end
 elseif op == 'remove_account' then
+  local bootstrapId = ARGV[5]
+  local activeCount = tonumber(redis.call('HLEN', accountsKey)) or 0
+  local targetInHash = redis.call('HEXISTS', accountsKey, staffId) == 1
+  local bootstrapActiveOutsideHash = false
+  if bootstrapId and bootstrapId ~= '' then
+    if redis.call('HEXISTS', accountsKey, bootstrapId) == 0 and redis.call('SISMEMBER', removedKey, bootstrapId) == 0 then
+      bootstrapActiveOutsideHash = true
+      activeCount = activeCount + 1
+    end
+  end
+  local targetActive = targetInHash or (bootstrapActiveOutsideHash and staffId == bootstrapId)
+  if not targetActive then
+    return redis.error_reply('ERR_STAFF_NOT_FOUND')
+  end
+  if activeCount <= 1 then
+    return redis.error_reply('ERR_CANNOT_REMOVE_LAST_STAFF')
+  end
   redis.call('HDEL', accountsKey, staffId)
   redis.call('SADD', removedKey, staffId)
   if cutoffMs and cutoffMs ~= '' then
@@ -3695,6 +3718,57 @@ end
 return 'OK'
 \`
 
+const STAFF_MIGRATE_LEGACY_LUA = \`
+local accountsKey = KEYS[1]
+local removedKey = KEYS[2]
+local revokedBeforeKey = KEYS[3]
+local revokedSidsKey = KEYS[4]
+local legacyKey = KEYS[5]
+
+if redis.call('EXISTS', legacyKey) == 0 then
+  return 'ALREADY_MIGRATED'
+end
+
+local ok, data = pcall(cjson.decode, ARGV[1])
+if not ok or type(data) ~= 'table' then
+  return redis.error_reply('ERR_INVALID_LEGACY_MIGRATION_PAYLOAD')
+end
+
+if type(data['staff']) == 'table' then
+  for _, rec in ipairs(data['staff']) do
+    if type(rec) == 'table' and type(rec['id']) == 'string' and rec['id'] ~= '' then
+      local id = rec['id']
+      if redis.call('SISMEMBER', removedKey, id) == 0 and redis.call('HEXISTS', accountsKey, id) == 0 then
+        redis.call('HSET', accountsKey, id, cjson.encode(rec))
+      end
+    end
+  end
+end
+
+if type(data['revokedStaffBefore']) == 'table' then
+  for staffId, ts in pairs(data['revokedStaffBefore']) do
+    local nextTs = tonumber(ts)
+    if nextTs and nextTs > 0 then
+      local prevTs = tonumber(redis.call('HGET', revokedBeforeKey, staffId)) or 0
+      if nextTs > prevTs then
+        redis.call('HSET', revokedBeforeKey, staffId, tostring(nextTs))
+      end
+    end
+  end
+end
+
+if type(data['revokedSessionIds']) == 'table' then
+  for _, sid in ipairs(data['revokedSessionIds']) do
+    if type(sid) == 'string' and sid ~= '' then
+      redis.call('SADD', revokedSidsKey, sid)
+    end
+  end
+end
+
+redis.call('DEL', legacyKey)
+return 'MIGRATED'
+\`
+
 let staffMutationChain: Promise<void> = Promise.resolve()
 
 async function runSerializedStaffMutation<T>(fn: () => Promise<T>): Promise<T> {
@@ -3712,9 +3786,17 @@ async function runSerializedStaffMutation<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 async function runUpstashEval(
-  argv: string[]
-): Promise<{ ok: boolean; error?: string; uncertain?: boolean }> {
+  argv: string[],
+  options?: { script?: string; keys?: string[] }
+): Promise<{ ok: boolean; result?: unknown; error?: string; uncertain?: boolean }> {
   if (!hasUpstashStaffStore()) return { ok: false, error: 'redis_not_configured' }
+  const script = options?.script ?? STAFF_MUTATION_LUA
+  const keys = options?.keys ?? [
+    'bo:staff:accounts',
+    'bo:staff:removed_ids',
+    'bo:staff:revoked_before',
+    'bo:staff:revoked_sids',
+  ]
   try {
     const base = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\\/+$/, '')
     const res = await fetch(base, {
@@ -3723,16 +3805,7 @@ async function runUpstashEval(
         Authorization: \`Bearer \${process.env.UPSTASH_REDIS_REST_TOKEN!.trim()}\`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify([
-        'EVAL',
-        STAFF_MUTATION_LUA,
-        '4',
-        'bo:staff:accounts',
-        'bo:staff:removed_ids',
-        'bo:staff:revoked_before',
-        'bo:staff:revoked_sids',
-        ...argv,
-      ]),
+      body: JSON.stringify(['EVAL', script, String(keys.length), ...keys, ...argv]),
       redirect: 'error',
       signal: AbortSignal.timeout(4_000),
     })
@@ -3740,7 +3813,7 @@ async function runUpstashEval(
     if (!res.ok || parsed?.error) {
       return { ok: false, error: parsed?.error || \`http_\${res.status}\`, uncertain: res.status >= 500 }
     }
-    return { ok: true }
+    return { ok: true, result: parsed?.result }
   } catch (err) {
     return {
       ok: false,
@@ -3774,19 +3847,17 @@ export async function ensureStaffStateHydrated(): Promise<void> {
     throw new Error('Unable to read Backoffice staff state from Upstash Redis.')
   }
 
-  const accountsMap = parseRedisHashPairs(pipe.results[0]?.result)
-  const removedList = Array.isArray(pipe.results[1]?.result)
+  let accountsMap = parseRedisHashPairs(pipe.results[0]?.result)
+  let removedList = Array.isArray(pipe.results[1]?.result)
     ? (pipe.results[1]!.result as unknown[]).map((v) => String(v || '')).filter(Boolean)
     : []
-  const revokedBeforeMap = parseRedisHashPairs(pipe.results[2]?.result)
-  const revokedSidList = Array.isArray(pipe.results[3]?.result)
+  let revokedBeforeMap = parseRedisHashPairs(pipe.results[2]?.result)
+  let revokedSidList = Array.isArray(pipe.results[3]?.result)
     ? (pipe.results[3]!.result as unknown[]).map((v) => String(v || '')).filter(Boolean)
     : []
   const legacyRaw = typeof pipe.results[4]?.result === 'string' ? pipe.results[4]!.result : null
 
-  for (const id of removedList) removedStaffIds.add(id)
-
-  // Idempotent migration of legacy whole-state 'bo:staff_state' snapshot into per-key Redis structures
+  // Atomic Redis-side migration of legacy whole-state 'bo:staff_state' snapshot into per-key structures
   if (legacyRaw) {
     try {
       const legacy = JSON.parse(legacyRaw) as {
@@ -3794,43 +3865,68 @@ export async function ensureStaffStateHydrated(): Promise<void> {
         revokedStaffBefore?: Record<string, number>
         revokedSessionIds?: string[]
       }
-      const migrateCmds: unknown[][] = []
+      const legacyStaff: StaffAccountRecord[] = []
       if (Array.isArray(legacy.staff)) {
         for (let idx = 0; idx < legacy.staff.length; idx += 1) {
           const item = legacy.staff[idx]
           if (!item?.email || !item?.passwordHash) continue
-          const norm = normalizeStaffRecord(item, \`bo_staff_\${idx + 1}\`)
-          if (removedStaffIds.has(norm.id) || Object.prototype.hasOwnProperty.call(accountsMap, norm.id)) {
-            continue
-          }
-          accountsMap[norm.id] = JSON.stringify(norm)
-          migrateCmds.push(['HSET', 'bo:staff:accounts', norm.id, accountsMap[norm.id]])
+          legacyStaff.push(normalizeStaffRecord(item, \`bo_staff_\${idx + 1}\`))
         }
       }
+      const legacyRevokedBefore: Record<string, number> = {}
       if (legacy.revokedStaffBefore && typeof legacy.revokedStaffBefore === 'object') {
         for (const [staffId, ts] of Object.entries(legacy.revokedStaffBefore)) {
           if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
-            const existingTs = Number(revokedBeforeMap[staffId] || 0)
-            if (ts > existingTs) {
-              revokedBeforeMap[staffId] = String(ts)
-              migrateCmds.push(['HSET', 'bo:staff:revoked_before', staffId, String(ts)])
-            }
+            legacyRevokedBefore[staffId] = ts
           }
         }
       }
-      if (Array.isArray(legacy.revokedSessionIds) && legacy.revokedSessionIds.length > 0) {
-        const cleanSids = legacy.revokedSessionIds.filter((s) => typeof s === 'string' && s)
-        if (cleanSids.length > 0) {
-          revokedSidList.push(...cleanSids)
-          migrateCmds.push(['SADD', 'bo:staff:revoked_sids', ...cleanSids])
+      const legacyRevokedSids = Array.isArray(legacy.revokedSessionIds)
+        ? legacy.revokedSessionIds.filter((s): s is string => typeof s === 'string' && s.length > 0)
+        : []
+      const migRes = await runUpstashEval(
+        [
+          JSON.stringify({
+            staff: legacyStaff,
+            revokedStaffBefore: legacyRevokedBefore,
+            revokedSessionIds: legacyRevokedSids,
+          }),
+        ],
+        {
+          script: STAFF_MIGRATE_LEGACY_LUA,
+          keys: [
+            'bo:staff:accounts',
+            'bo:staff:removed_ids',
+            'bo:staff:revoked_before',
+            'bo:staff:revoked_sids',
+            'bo:staff_state',
+          ],
+        }
+      )
+      if (migRes.ok) {
+        const refreshed = await runUpstashPipeline([
+          ['HGETALL', 'bo:staff:accounts'],
+          ['SMEMBERS', 'bo:staff:removed_ids'],
+          ['HGETALL', 'bo:staff:revoked_before'],
+          ['SMEMBERS', 'bo:staff:revoked_sids'],
+        ])
+        if (refreshed.ok) {
+          accountsMap = parseRedisHashPairs(refreshed.results[0]?.result)
+          removedList = Array.isArray(refreshed.results[1]?.result)
+            ? (refreshed.results[1]!.result as unknown[]).map((v) => String(v || '')).filter(Boolean)
+            : []
+          revokedBeforeMap = parseRedisHashPairs(refreshed.results[2]?.result)
+          revokedSidList = Array.isArray(refreshed.results[3]?.result)
+            ? (refreshed.results[3]!.result as unknown[]).map((v) => String(v || '')).filter(Boolean)
+            : []
         }
       }
-      migrateCmds.push(['DEL', 'bo:staff_state'])
-      await runUpstashPipeline(migrateCmds)
     } catch {
       // Ignore malformed legacy snapshot
     }
   }
+
+  for (const id of removedList) removedStaffIds.add(id)
 
   for (const [id, rawJson] of Object.entries(accountsMap)) {
     if (removedStaffIds.has(id)) continue
@@ -3892,6 +3988,12 @@ async function commitDurableStaffMutation(
       if (res.error?.includes('ERR_DUPLICATE_STAFF_EMAIL')) {
         throw new Error('A Backoffice staff account with this email already exists.')
       }
+      if (res.error?.includes('ERR_CANNOT_REMOVE_LAST_STAFF')) {
+        throw new Error('Cannot remove the last remaining Backoffice staff account.')
+      }
+      if (res.error?.includes('ERR_STAFF_NOT_FOUND')) {
+        throw new Error('Staff account not found.')
+      }
       throw new Error(\`Failed to commit Backoffice staff mutation to Upstash Redis (\${res.error || 'unknown'}).\`)
     }
     applyLocalMutation()
@@ -3920,6 +4022,7 @@ async function commitDurableStaffMutation(
 }
 
 const staffAccounts: StaffAccountRecord[] = loadOrInitStaffAccounts()
+const initialBootstrapOwnerId = staffAccounts[0]?.id || 'bo_owner_01'
 if (existsSync(STAFF_STORE_PATH)) {
   try {
     applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
@@ -4474,7 +4577,14 @@ export async function removeStaffMember(staffId: string, actorEmail: string): Pr
     }
     try {
       await commitDurableStaffMutation(
-        ['remove_account', staffId, '', String(cutoffMs), '', ...revokedLocal.map(([sid]) => sid)],
+        [
+          'remove_account',
+          staffId,
+          '',
+          String(cutoffMs),
+          initialBootstrapOwnerId,
+          ...revokedLocal.map(([sid]) => sid),
+        ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === staffId)
           if (liveIdx >= 0) staffAccounts.splice(liveIdx, 1)
@@ -4728,13 +4838,14 @@ export async function updateStaffPassword(
   nextPassword: string,
   account?: StaffAccountRecord
 ): Promise<void> {
-  const requestedId = account?.id
+  const requestedId = (account ?? staffAccounts[0])?.id
+  if (!requestedId) throw new Error('Staff account not found.')
   await runSerializedStaffMutation(async () => {
     await ensureStaffStateHydrated()
-    const liveAccount = requestedId
-      ? staffAccounts.find((s) => s.id === requestedId)
-      : staffAccounts[0]
-    if (!liveAccount) throw new Error('Staff account not found.')
+    const liveAccount = staffAccounts.find((s) => s.id === requestedId)
+    if (!liveAccount || removedStaffIds.has(liveAccount.id)) {
+      throw new Error('Staff account not found.')
+    }
     const prevHash = liveAccount.passwordHash
     const prevMustChange = liveAccount.mustChangePassword
     const prevCutoff = revokedStaffBeforeMs.get(liveAccount.id)
@@ -4801,13 +4912,12 @@ export async function enableStaffTotp(
   code: string,
   account?: StaffAccountRecord
 ): Promise<string[] | null> {
-  const requestedId = account?.id
+  const requestedId = (account ?? staffAccounts[0])?.id
+  if (!requestedId) return null
   return runSerializedStaffMutation(async () => {
     await ensureStaffStateHydrated()
-    const liveAccount = requestedId
-      ? staffAccounts.find((s) => s.id === requestedId)
-      : staffAccounts[0]
-    if (!liveAccount) return null
+    const liveAccount = staffAccounts.find((s) => s.id === requestedId)
+    if (!liveAccount || removedStaffIds.has(liveAccount.id)) return null
     if (!verifyTotpCode(liveAccount.totpSecretHex, code)) return null
     const prevEnabled = liveAccount.totpEnabled
     const prevHashes = liveAccount.recoveryCodeHashes
@@ -9633,6 +9743,7 @@ import {
   BACKOFFICE_SESSION_COOKIE,
   createStaffSessionId,
   ensureStaffStateHydrated,
+  getServerBackofficeViewer,
   getStaffAccountRecord,
   resolveBackofficeSecret,
   revokeStaffSessionId,
@@ -9764,12 +9875,18 @@ export async function POST(
         { status: 400 }
       )
     }
+    const identifier = typeof body.identifier === 'string' ? body.identifier.trim() : undefined
+    const targetStaff = getStaffAccountRecord(identifier)
+    if (!targetStaff) {
+      return NextResponse.json({ ok: false, error: 'Staff account not found.' }, { status: 404 })
+    }
     try {
-      await updateStaffPassword(password)
+      await updateStaffPassword(password, targetStaff)
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to persist password update.'
       return NextResponse.json(
-        { ok: false, error: err instanceof Error ? err.message : 'Unable to persist password update.' },
-        { status: 503 }
+        { ok: false, error: msg },
+        { status: msg.includes('not found') ? 404 : 503 }
       )
     }
     return NextResponse.json({ ok: true })
@@ -9778,7 +9895,9 @@ export async function POST(
   if (action === 'change-password') {
     const currentPassword = String(body.currentPassword ?? '')
     const newPassword = String(body.newPassword ?? '')
-    if (!verifyStaffPassword(currentPassword)) {
+    const viewer = await getServerBackofficeViewer()
+    const targetStaff = viewer.user ? getStaffAccountRecord(viewer.user.id) : getStaffAccountRecord()
+    if (!targetStaff || !verifyStaffPassword(currentPassword, targetStaff)) {
       return NextResponse.json(
         { ok: false, error: 'Current password is incorrect.' },
         { status: 400 }
@@ -9791,11 +9910,12 @@ export async function POST(
       )
     }
     try {
-      await updateStaffPassword(newPassword)
+      await updateStaffPassword(newPassword, targetStaff)
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to persist password update.'
       return NextResponse.json(
-        { ok: false, error: err instanceof Error ? err.message : 'Unable to persist password update.' },
-        { status: 503 }
+        { ok: false, error: msg },
+        { status: msg.includes('not found') ? 404 : 503 }
       )
     }
     return NextResponse.json({ ok: true, mustChangePassword: false })
