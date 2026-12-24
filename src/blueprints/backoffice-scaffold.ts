@@ -3634,23 +3634,145 @@ async function runUpstashPipeline(
   }
 }
 
-export async function ensureStaffStateHydrated(): Promise<void> {
-  if (existsSync(STAFF_STORE_PATH)) {
-    try {
-      const parsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')) as unknown
-      applySerializedStaffSnapshot(parsed)
-    } catch {
-      // Ignore unreadable store snapshot
+const STAFF_MUTATION_LUA = \`
+local accountsKey = KEYS[1]
+local removedKey = KEYS[2]
+local revokedBeforeKey = KEYS[3]
+local revokedSidsKey = KEYS[4]
+
+local function checkType(k, expected)
+  local t = redis.call('TYPE', k)
+  local name = type(t) == 'table' and t['ok'] or t
+  return name == 'none' or name == expected
+end
+
+if not checkType(accountsKey, 'hash') or not checkType(removedKey, 'set') or not checkType(revokedBeforeKey, 'hash') or not checkType(revokedSidsKey, 'set') then
+  return redis.error_reply('ERR_STAFF_STORE_KEY_TYPE_MISMATCH')
+end
+
+local op = ARGV[1]
+local staffId = ARGV[2]
+local payload = ARGV[3]
+local cutoffMs = ARGV[4]
+local emailCheck = ARGV[5]
+
+if op == 'invite' then
+  if emailCheck and emailCheck ~= '' then
+    local existing = redis.call('HVALS', accountsKey)
+    for _, raw in ipairs(existing) do
+      if string.find(string.lower(raw), '"email":"' .. string.lower(emailCheck) .. '"', 1, true) then
+        return redis.error_reply('ERR_DUPLICATE_STAFF_EMAIL')
+      end
+    end
+  end
+  redis.call('HSET', accountsKey, staffId, payload)
+  redis.call('SREM', removedKey, staffId)
+elseif op == 'upsert_account' then
+  redis.call('HSET', accountsKey, staffId, payload)
+  redis.call('SREM', removedKey, staffId)
+  if cutoffMs and cutoffMs ~= '' then
+    redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
+  end
+elseif op == 'remove_account' then
+  redis.call('HDEL', accountsKey, staffId)
+  redis.call('SADD', removedKey, staffId)
+  if cutoffMs and cutoffMs ~= '' then
+    redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
+  end
+elseif op == 'revoke_staff' then
+  if cutoffMs and cutoffMs ~= '' then
+    redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
+  end
+elseif op == 'revoke_sid' then
+  -- handled below via ARGV[6..]
+end
+
+for i = 6, #ARGV do
+  if ARGV[i] and ARGV[i] ~= '' then
+    redis.call('SADD', revokedSidsKey, ARGV[i])
+  end
+end
+return 'OK'
+\`
+
+let staffMutationChain: Promise<void> = Promise.resolve()
+
+async function runSerializedStaffMutation<T>(fn: () => Promise<T>): Promise<T> {
+  let release!: () => void
+  const prev = staffMutationChain
+  staffMutationChain = new Promise<void>((r) => {
+    release = r
+  })
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+  }
+}
+
+async function runUpstashEval(
+  argv: string[]
+): Promise<{ ok: boolean; error?: string; uncertain?: boolean }> {
+  if (!hasUpstashStaffStore()) return { ok: false, error: 'redis_not_configured' }
+  try {
+    const base = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\\/+$/, '')
+    const res = await fetch(base, {
+      method: 'POST',
+      headers: {
+        Authorization: \`Bearer \${process.env.UPSTASH_REDIS_REST_TOKEN!.trim()}\`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify([
+        'EVAL',
+        STAFF_MUTATION_LUA,
+        '4',
+        'bo:staff:accounts',
+        'bo:staff:removed_ids',
+        'bo:staff:revoked_before',
+        'bo:staff:revoked_sids',
+        ...argv,
+      ]),
+      redirect: 'error',
+      signal: AbortSignal.timeout(4_000),
+    })
+    const parsed = (await res.json().catch(() => null)) as { result?: unknown; error?: string } | null
+    if (!res.ok || parsed?.error) {
+      return { ok: false, error: parsed?.error || \`http_\${res.status}\`, uncertain: res.status >= 500 }
+    }
+    return { ok: true }
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'redis_network_error',
+      uncertain: true,
     }
   }
-  if (!hasUpstashStaffStore()) return
+}
+
+export async function ensureStaffStateHydrated(): Promise<void> {
+  if (!hasUpstashStaffStore()) {
+    if (existsSync(STAFF_STORE_PATH)) {
+      try {
+        const parsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')) as unknown
+        applySerializedStaffSnapshot(parsed)
+      } catch {
+        // Ignore unreadable local store snapshot
+      }
+    }
+    return
+  }
+
   const pipe = await runUpstashPipeline([
     ['HGETALL', 'bo:staff:accounts'],
     ['SMEMBERS', 'bo:staff:removed_ids'],
     ['HGETALL', 'bo:staff:revoked_before'],
     ['SMEMBERS', 'bo:staff:revoked_sids'],
+    ['GET', 'bo:staff_state'],
   ])
-  if (!pipe.ok) return
+  if (!pipe.ok) {
+    throw new Error('Unable to read Backoffice staff state from Upstash Redis.')
+  }
 
   const accountsMap = parseRedisHashPairs(pipe.results[0]?.result)
   const removedList = Array.isArray(pipe.results[1]?.result)
@@ -3660,8 +3782,56 @@ export async function ensureStaffStateHydrated(): Promise<void> {
   const revokedSidList = Array.isArray(pipe.results[3]?.result)
     ? (pipe.results[3]!.result as unknown[]).map((v) => String(v || '')).filter(Boolean)
     : []
+  const legacyRaw = typeof pipe.results[4]?.result === 'string' ? pipe.results[4]!.result : null
 
   for (const id of removedList) removedStaffIds.add(id)
+
+  // Idempotent migration of legacy whole-state 'bo:staff_state' snapshot into per-key Redis structures
+  if (legacyRaw) {
+    try {
+      const legacy = JSON.parse(legacyRaw) as {
+        staff?: Partial<StaffAccountRecord>[]
+        revokedStaffBefore?: Record<string, number>
+        revokedSessionIds?: string[]
+      }
+      const migrateCmds: unknown[][] = []
+      if (Array.isArray(legacy.staff)) {
+        for (let idx = 0; idx < legacy.staff.length; idx += 1) {
+          const item = legacy.staff[idx]
+          if (!item?.email || !item?.passwordHash) continue
+          const norm = normalizeStaffRecord(item, \`bo_staff_\${idx + 1}\`)
+          if (removedStaffIds.has(norm.id) || Object.prototype.hasOwnProperty.call(accountsMap, norm.id)) {
+            continue
+          }
+          accountsMap[norm.id] = JSON.stringify(norm)
+          migrateCmds.push(['HSET', 'bo:staff:accounts', norm.id, accountsMap[norm.id]])
+        }
+      }
+      if (legacy.revokedStaffBefore && typeof legacy.revokedStaffBefore === 'object') {
+        for (const [staffId, ts] of Object.entries(legacy.revokedStaffBefore)) {
+          if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+            const existingTs = Number(revokedBeforeMap[staffId] || 0)
+            if (ts > existingTs) {
+              revokedBeforeMap[staffId] = String(ts)
+              migrateCmds.push(['HSET', 'bo:staff:revoked_before', staffId, String(ts)])
+            }
+          }
+        }
+      }
+      if (Array.isArray(legacy.revokedSessionIds) && legacy.revokedSessionIds.length > 0) {
+        const cleanSids = legacy.revokedSessionIds.filter((s) => typeof s === 'string' && s)
+        if (cleanSids.length > 0) {
+          revokedSidList.push(...cleanSids)
+          migrateCmds.push(['SADD', 'bo:staff:revoked_sids', ...cleanSids])
+        }
+      }
+      migrateCmds.push(['DEL', 'bo:staff_state'])
+      await runUpstashPipeline(migrateCmds)
+    } catch {
+      // Ignore malformed legacy snapshot
+    }
+  }
+
   for (const [id, rawJson] of Object.entries(accountsMap)) {
     if (removedStaffIds.has(id)) continue
     try {
@@ -3708,16 +3878,26 @@ function serializeStaffState(): string {
 }
 
 async function commitDurableStaffMutation(
-  redisCommands: unknown[][],
+  evalArgv: string[],
+  applyLocalMutation: () => void,
   options?: { strict?: boolean }
 ): Promise<boolean> {
   const hasRedis = hasUpstashStaffStore()
   if (hasRedis) {
-    const pipe = await runUpstashPipeline(redisCommands)
-    if (!pipe.ok) {
-      throw new Error('Failed to commit Backoffice staff mutation to Upstash Redis.')
+    const res = await runUpstashEval(evalArgv)
+    if (!res.ok) {
+      if (res.uncertain) {
+        await ensureStaffStateHydrated().catch(() => undefined)
+      }
+      if (res.error?.includes('ERR_DUPLICATE_STAFF_EMAIL')) {
+        throw new Error('A Backoffice staff account with this email already exists.')
+      }
+      throw new Error(\`Failed to commit Backoffice staff mutation to Upstash Redis (\${res.error || 'unknown'}).\`)
     }
+    applyLocalMutation()
+    return true
   }
+  applyLocalMutation()
   let fileOk = false
   try {
     writeFileSync(STAFF_STORE_PATH, serializeStaffState(), { mode: 0o600 })
@@ -3727,7 +3907,6 @@ async function commitDurableStaffMutation(
     fileOk = false
   }
   if (
-    !hasRedis &&
     !fileOk &&
     (options?.strict ||
       process.env.NODE_ENV === 'production' ||
@@ -3737,7 +3916,7 @@ async function commitDurableStaffMutation(
       'Durable staff storage (UPSTASH_REDIS_REST_URL/TOKEN or writable BACKOFFICE_STAFF_STORE_PATH) is required to persist password, staff, or revocation changes across serverless instances; rotate BACKOFFICE_OWNER_PASSWORD_HASH via pnpm backoffice:provision --vercel.'
     )
   }
-  return hasRedis || fileOk
+  return fileOk
 }
 
 const staffAccounts: StaffAccountRecord[] = loadOrInitStaffAccounts()
@@ -4122,41 +4301,49 @@ export async function inviteStaffMember(
   if (!cleanName || !cleanEmail.includes('@')) {
     throw new Error('Valid staff name and email are required.')
   }
-  if (staffAccounts.some((s) => s.email.toLowerCase() === cleanEmail)) {
-    throw new Error('A Backoffice staff account with this email already exists.')
-  }
-  const tempPassword = generateTempStaffPassword(24)
-  const record: StaffAccountRecord = {
-    id: \`bo_\${randomUUID().slice(0, 10)}\`,
-    name: cleanName,
-    username: cleanEmail.split('@')[0]?.replace(/[^a-z0-9._-]/gi, '') || 'staff',
-    email: cleanEmail,
-    avatarUrl: null,
-    role: input.role,
-    passwordHash: hashPasswordScrypt(tempPassword),
-    mustChangePassword: true,
-    totpIssuer: BACKOFFICE_TOTP_ISSUER,
-    passkeys: [],
-    totpEnabled: false,
-    totpSecretHex: generateTotpSecretHex(),
-    recoveryCodeHashes: [],
-    phoneE164: '',
-    verifiedPhoneChannels: [],
-    createdAt: new Date().toISOString(),
-  }
-  await ensureStaffStateHydrated()
-  staffAccounts.push(record)
-  removedStaffIds.delete(record.id)
-  try {
-    await commitDurableStaffMutation([
-      ['HSET', 'bo:staff:accounts', record.id, JSON.stringify(record)],
-      ['SREM', 'bo:staff:removed_ids', record.id],
-    ])
-  } catch (err) {
-    const rIdx = staffAccounts.findIndex((s) => s.id === record.id)
-    if (rIdx >= 0) staffAccounts.splice(rIdx, 1)
-    throw err
-  }
+  const { record, tempPassword } = await runSerializedStaffMutation(async () => {
+    await ensureStaffStateHydrated()
+    if (staffAccounts.some((s) => s.email.toLowerCase() === cleanEmail)) {
+      throw new Error('A Backoffice staff account with this email already exists.')
+    }
+    const generatedPassword = generateTempStaffPassword(24)
+    const nextRecord: StaffAccountRecord = {
+      id: \`bo_\${randomUUID().slice(0, 10)}\`,
+      name: cleanName,
+      username: cleanEmail.split('@')[0]?.replace(/[^a-z0-9._-]/gi, '') || 'staff',
+      email: cleanEmail,
+      avatarUrl: null,
+      role: input.role,
+      passwordHash: hashPasswordScrypt(generatedPassword),
+      mustChangePassword: true,
+      totpIssuer: BACKOFFICE_TOTP_ISSUER,
+      passkeys: [],
+      totpEnabled: false,
+      totpSecretHex: generateTotpSecretHex(),
+      recoveryCodeHashes: [],
+      phoneE164: '',
+      verifiedPhoneChannels: [],
+      createdAt: new Date().toISOString(),
+    }
+    try {
+      await commitDurableStaffMutation(
+        ['invite', nextRecord.id, JSON.stringify(nextRecord), '', cleanEmail],
+        () => {
+          const existingIdx = staffAccounts.findIndex((s) => s.id === nextRecord.id)
+          if (existingIdx >= 0) staffAccounts[existingIdx] = nextRecord
+          else staffAccounts.push(nextRecord)
+          removedStaffIds.delete(nextRecord.id)
+        }
+      )
+    } catch (err) {
+      if (!hasUpstashStaffStore()) {
+        const rIdx = staffAccounts.findIndex((s) => s.id === nextRecord.id)
+        if (rIdx >= 0) staffAccounts.splice(rIdx, 1)
+      }
+      throw err
+    }
+    return { record: nextRecord, tempPassword: generatedPassword }
+  })
   appendBackofficeAudit(actorEmail, 'staff.invited', cleanEmail)
 
   const origin = resolveBackofficeOrigin().replace(/\\/+$/, '')
@@ -4201,97 +4388,123 @@ export async function updateStaffMemberRole(
   role: StaffRole,
   actorEmail: string
 ): Promise<BackofficeStaffRow> {
-  await ensureStaffStateHydrated()
-  const target = staffAccounts.find((s) => s.id === staffId)
-  if (!target) throw new Error('Staff account not found.')
-  const prevRole = target.role
-  target.role = role
-  try {
-    await commitDurableStaffMutation([
-      ['HSET', 'bo:staff:accounts', target.id, JSON.stringify(target)],
-    ])
-  } catch (err) {
-    target.role = prevRole
-    throw err
-  }
-  appendBackofficeAudit(actorEmail, 'staff.role_updated', \`\${target.email} -> \${role}\`)
+  const updatedEmail = await runSerializedStaffMutation(async () => {
+    await ensureStaffStateHydrated()
+    const target = staffAccounts.find((s) => s.id === staffId)
+    if (!target) throw new Error('Staff account not found.')
+    const prevRole = target.role
+    const nextRecord: StaffAccountRecord = { ...target, role }
+    try {
+      await commitDurableStaffMutation(
+        ['upsert_account', nextRecord.id, JSON.stringify(nextRecord), '', ''],
+        () => {
+          const liveIdx = staffAccounts.findIndex((s) => s.id === staffId)
+          if (liveIdx >= 0) staffAccounts[liveIdx] = { ...staffAccounts[liveIdx]!, role }
+        }
+      )
+    } catch (err) {
+      if (!hasUpstashStaffStore()) {
+        const live = staffAccounts.find((s) => s.id === staffId)
+        if (live) live.role = prevRole
+      }
+      throw err
+    }
+    return nextRecord.email
+  })
+  appendBackofficeAudit(actorEmail, 'staff.role_updated', \`\${updatedEmail} -> \${role}\`)
   return listStaffRoster().find((s) => s.id === staffId)!
 }
 
 export async function revokeStaffMemberSessions(staffId: string, actorEmail: string): Promise<number> {
-  await ensureStaffStateHydrated()
-  const prevCutoff = revokedStaffBeforeMs.get(staffId)
-  const cutoffMs = Date.now()
-  const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
-  revokedStaffBeforeMs.set(staffId, cutoffMs)
-  for (const [sid, meta] of activeSessions.entries()) {
-    if (meta.staffId === staffId) {
-      revokedLocal.push([sid, meta])
-      activeSessions.delete(sid)
-      revokedSessionIds.add(sid)
+  const revokedCount = await runSerializedStaffMutation(async () => {
+    await ensureStaffStateHydrated()
+    const prevCutoff = revokedStaffBeforeMs.get(staffId)
+    const cutoffMs = Date.now()
+    const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
+    for (const [sid, meta] of activeSessions.entries()) {
+      if (meta.staffId === staffId) {
+        revokedLocal.push([sid, meta])
+      }
     }
-  }
-  const commands: unknown[][] = [['HSET', 'bo:staff:revoked_before', staffId, String(cutoffMs)]]
-  if (revokedLocal.length > 0) {
-    commands.push(['SADD', 'bo:staff:revoked_sids', ...revokedLocal.map(([sid]) => sid)])
-  }
-  try {
-    await commitDurableStaffMutation(commands, { strict: true })
-  } catch (err) {
-    if (prevCutoff === undefined) revokedStaffBeforeMs.delete(staffId)
-    else revokedStaffBeforeMs.set(staffId, prevCutoff)
-    for (const [sid, meta] of revokedLocal) {
-      activeSessions.set(sid, meta)
-      revokedSessionIds.delete(sid)
+    try {
+      await commitDurableStaffMutation(
+        ['revoke_staff', staffId, '', String(cutoffMs), '', ...revokedLocal.map(([sid]) => sid)],
+        () => {
+          revokedStaffBeforeMs.set(staffId, cutoffMs)
+          for (const [sid] of revokedLocal) {
+            activeSessions.delete(sid)
+            revokedSessionIds.add(sid)
+          }
+        },
+        { strict: true }
+      )
+    } catch (err) {
+      if (!hasUpstashStaffStore()) {
+        if (prevCutoff === undefined) revokedStaffBeforeMs.delete(staffId)
+        else revokedStaffBeforeMs.set(staffId, prevCutoff)
+        for (const [sid, meta] of revokedLocal) {
+          activeSessions.set(sid, meta)
+          revokedSessionIds.delete(sid)
+        }
+      }
+      throw err
     }
-    throw err
-  }
+    return revokedLocal.length
+  })
   appendBackofficeAudit(actorEmail, 'staff.sessions_revoked', staffId)
-  return revokedLocal.length
+  return revokedCount
 }
 
 export async function removeStaffMember(staffId: string, actorEmail: string): Promise<void> {
-  await ensureStaffStateHydrated()
-  const idx = staffAccounts.findIndex((s) => s.id === staffId)
-  if (idx < 0) throw new Error('Staff account not found.')
-  if (staffAccounts.length <= 1) {
-    throw new Error('Cannot remove the last remaining Backoffice staff account.')
-  }
-  const [removed] = staffAccounts.splice(idx, 1)
-  const cutoffMs = Date.now()
-  const prevCutoff = revokedStaffBeforeMs.get(staffId)
-  const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
-  removedStaffIds.add(staffId)
-  revokedStaffBeforeMs.set(staffId, cutoffMs)
-  for (const [sid, meta] of activeSessions.entries()) {
-    if (meta.staffId === staffId) {
-      revokedLocal.push([sid, meta])
-      activeSessions.delete(sid)
-      revokedSessionIds.add(sid)
+  const removedEmail = await runSerializedStaffMutation(async () => {
+    await ensureStaffStateHydrated()
+    const idx = staffAccounts.findIndex((s) => s.id === staffId)
+    if (idx < 0) throw new Error('Staff account not found.')
+    if (staffAccounts.length <= 1) {
+      throw new Error('Cannot remove the last remaining Backoffice staff account.')
     }
-  }
-  const commands: unknown[][] = [
-    ['HDEL', 'bo:staff:accounts', staffId],
-    ['SADD', 'bo:staff:removed_ids', staffId],
-    ['HSET', 'bo:staff:revoked_before', staffId, String(cutoffMs)],
-  ]
-  if (revokedLocal.length > 0) {
-    commands.push(['SADD', 'bo:staff:revoked_sids', ...revokedLocal.map(([sid]) => sid)])
-  }
-  try {
-    await commitDurableStaffMutation(commands, { strict: true })
-  } catch (err) {
-    if (removed) staffAccounts.splice(idx, 0, removed)
-    removedStaffIds.delete(staffId)
-    if (prevCutoff === undefined) revokedStaffBeforeMs.delete(staffId)
-    else revokedStaffBeforeMs.set(staffId, prevCutoff)
-    for (const [sid, meta] of revokedLocal) {
-      activeSessions.set(sid, meta)
-      revokedSessionIds.delete(sid)
+    const target = staffAccounts[idx]!
+    const cutoffMs = Date.now()
+    const prevCutoff = revokedStaffBeforeMs.get(staffId)
+    const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
+    for (const [sid, meta] of activeSessions.entries()) {
+      if (meta.staffId === staffId) {
+        revokedLocal.push([sid, meta])
+      }
     }
-    throw err
-  }
-  appendBackofficeAudit(actorEmail, 'staff.removed', removed?.email || staffId)
+    try {
+      await commitDurableStaffMutation(
+        ['remove_account', staffId, '', String(cutoffMs), '', ...revokedLocal.map(([sid]) => sid)],
+        () => {
+          const liveIdx = staffAccounts.findIndex((s) => s.id === staffId)
+          if (liveIdx >= 0) staffAccounts.splice(liveIdx, 1)
+          removedStaffIds.add(staffId)
+          revokedStaffBeforeMs.set(staffId, cutoffMs)
+          for (const [sid] of revokedLocal) {
+            activeSessions.delete(sid)
+            revokedSessionIds.add(sid)
+          }
+        },
+        { strict: true }
+      )
+    } catch (err) {
+      if (!hasUpstashStaffStore()) {
+        if (!staffAccounts.some((s) => s.id === staffId)) {
+          staffAccounts.splice(Math.min(idx, staffAccounts.length), 0, target)
+        }
+        removedStaffIds.delete(staffId)
+        if (prevCutoff === undefined) revokedStaffBeforeMs.delete(staffId)
+        else revokedStaffBeforeMs.set(staffId, prevCutoff)
+        for (const [sid, meta] of revokedLocal) {
+          activeSessions.set(sid, meta)
+          revokedSessionIds.delete(sid)
+        }
+      }
+      throw err
+    }
+    return target.email || staffId
+  })
+  appendBackofficeAudit(actorEmail, 'staff.removed', removedEmail)
 }
 
 export async function sendBackofficeResendEmail(
@@ -4513,68 +4726,125 @@ export function verifyStaffPassword(password: string, account = staffAccounts[0]
 
 export async function updateStaffPassword(
   nextPassword: string,
-  account = staffAccounts[0]!
+  account?: StaffAccountRecord
 ): Promise<void> {
-  await ensureStaffStateHydrated()
-  const prevHash = account.passwordHash
-  const prevMustChange = account.mustChangePassword
-  const prevCutoff = revokedStaffBeforeMs.get(account.id)
-  const cutoffMs = Date.now()
-  const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
-  account.passwordHash = hashPasswordScrypt(nextPassword)
-  account.mustChangePassword = false
-  revokedStaffBeforeMs.set(account.id, cutoffMs)
-  for (const [sid, meta] of activeSessions.entries()) {
-    if (meta.staffId === account.id) {
-      revokedLocal.push([sid, meta])
-      activeSessions.delete(sid)
-      revokedSessionIds.add(sid)
+  const requestedId = account?.id
+  await runSerializedStaffMutation(async () => {
+    await ensureStaffStateHydrated()
+    const liveAccount = requestedId
+      ? staffAccounts.find((s) => s.id === requestedId)
+      : staffAccounts[0]
+    if (!liveAccount) throw new Error('Staff account not found.')
+    const prevHash = liveAccount.passwordHash
+    const prevMustChange = liveAccount.mustChangePassword
+    const prevCutoff = revokedStaffBeforeMs.get(liveAccount.id)
+    const nextHash = hashPasswordScrypt(nextPassword)
+    const cutoffMs = Date.now()
+    const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
+    for (const [sid, meta] of activeSessions.entries()) {
+      if (meta.staffId === liveAccount.id) {
+        revokedLocal.push([sid, meta])
+      }
     }
-  }
-  const commands: unknown[][] = [
-    ['HSET', 'bo:staff:accounts', account.id, JSON.stringify(account)],
-    ['HSET', 'bo:staff:revoked_before', account.id, String(cutoffMs)],
-  ]
-  if (revokedLocal.length > 0) {
-    commands.push(['SADD', 'bo:staff:revoked_sids', ...revokedLocal.map(([sid]) => sid)])
-  }
-  try {
-    await commitDurableStaffMutation(commands, { strict: true })
-  } catch (err) {
-    account.passwordHash = prevHash
-    account.mustChangePassword = prevMustChange
-    if (prevCutoff === undefined) revokedStaffBeforeMs.delete(account.id)
-    else revokedStaffBeforeMs.set(account.id, prevCutoff)
-    for (const [sid, meta] of revokedLocal) {
-      activeSessions.set(sid, meta)
-      revokedSessionIds.delete(sid)
+    const nextRecord: StaffAccountRecord = {
+      ...liveAccount,
+      passwordHash: nextHash,
+      mustChangePassword: false,
     }
-    throw err
-  }
+    try {
+      await commitDurableStaffMutation(
+        [
+          'upsert_account',
+          liveAccount.id,
+          JSON.stringify(nextRecord),
+          String(cutoffMs),
+          '',
+          ...revokedLocal.map(([sid]) => sid),
+        ],
+        () => {
+          const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
+          if (liveIdx >= 0) {
+            staffAccounts[liveIdx] = {
+              ...staffAccounts[liveIdx]!,
+              passwordHash: nextHash,
+              mustChangePassword: false,
+            }
+          }
+          revokedStaffBeforeMs.set(liveAccount.id, cutoffMs)
+          for (const [sid] of revokedLocal) {
+            activeSessions.delete(sid)
+            revokedSessionIds.add(sid)
+          }
+        },
+        { strict: true }
+      )
+    } catch (err) {
+      if (!hasUpstashStaffStore()) {
+        const live = staffAccounts.find((s) => s.id === liveAccount.id)
+        if (live) {
+          live.passwordHash = prevHash
+          live.mustChangePassword = prevMustChange
+        }
+        if (prevCutoff === undefined) revokedStaffBeforeMs.delete(liveAccount.id)
+        else revokedStaffBeforeMs.set(liveAccount.id, prevCutoff)
+        for (const [sid, meta] of revokedLocal) {
+          activeSessions.set(sid, meta)
+          revokedSessionIds.delete(sid)
+        }
+      }
+      throw err
+    }
+  })
 }
 
 export async function enableStaffTotp(
   code: string,
-  account = staffAccounts[0]!
+  account?: StaffAccountRecord
 ): Promise<string[] | null> {
-  await ensureStaffStateHydrated()
-  if (!verifyTotpCode(account.totpSecretHex, code)) return null
-  const prevEnabled = account.totpEnabled
-  const prevHashes = account.recoveryCodeHashes
-  account.totpEnabled = true
-  const codes = generateRecoveryCodes(10)
-  account.recoveryCodeHashes = codes.map((c) => hashRecoveryCode(c, resolveBackofficeSecret()))
-  try {
-    await commitDurableStaffMutation(
-      [['HSET', 'bo:staff:accounts', account.id, JSON.stringify(account)]],
-      { strict: true }
-    )
-  } catch (err) {
-    account.totpEnabled = prevEnabled
-    account.recoveryCodeHashes = prevHashes
-    throw err
-  }
-  return codes
+  const requestedId = account?.id
+  return runSerializedStaffMutation(async () => {
+    await ensureStaffStateHydrated()
+    const liveAccount = requestedId
+      ? staffAccounts.find((s) => s.id === requestedId)
+      : staffAccounts[0]
+    if (!liveAccount) return null
+    if (!verifyTotpCode(liveAccount.totpSecretHex, code)) return null
+    const prevEnabled = liveAccount.totpEnabled
+    const prevHashes = liveAccount.recoveryCodeHashes
+    const codes = generateRecoveryCodes(10)
+    const nextHashes = codes.map((c) => hashRecoveryCode(c, resolveBackofficeSecret()))
+    const nextRecord: StaffAccountRecord = {
+      ...liveAccount,
+      totpEnabled: true,
+      recoveryCodeHashes: nextHashes,
+    }
+    try {
+      await commitDurableStaffMutation(
+        ['upsert_account', liveAccount.id, JSON.stringify(nextRecord), '', ''],
+        () => {
+          const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
+          if (liveIdx >= 0) {
+            staffAccounts[liveIdx] = {
+              ...staffAccounts[liveIdx]!,
+              totpEnabled: true,
+              recoveryCodeHashes: nextHashes,
+            }
+          }
+        },
+        { strict: true }
+      )
+    } catch (err) {
+      if (!hasUpstashStaffStore()) {
+        const live = staffAccounts.find((s) => s.id === liveAccount.id)
+        if (live) {
+          live.totpEnabled = prevEnabled
+          live.recoveryCodeHashes = prevHashes
+        }
+      }
+      throw err
+    }
+    return codes
+  })
 }
 
 export function createStaffSessionId(staffId = staffAccounts[0]!.id): string {
@@ -4593,16 +4863,25 @@ export function createStaffSessionId(staffId = staffAccounts[0]!.id): string {
 }
 
 export async function revokeStaffSessionId(sid: string): Promise<void> {
-  const prevMeta = activeSessions.get(sid)
-  activeSessions.delete(sid)
-  revokedSessionIds.add(sid)
-  try {
-    await commitDurableStaffMutation([['SADD', 'bo:staff:revoked_sids', sid]], { strict: true })
-  } catch (err) {
-    if (prevMeta) activeSessions.set(sid, prevMeta)
-    revokedSessionIds.delete(sid)
-    throw err
-  }
+  await runSerializedStaffMutation(async () => {
+    const prevMeta = activeSessions.get(sid)
+    try {
+      await commitDurableStaffMutation(
+        ['revoke_sid', '', '', '', '', sid],
+        () => {
+          activeSessions.delete(sid)
+          revokedSessionIds.add(sid)
+        },
+        { strict: true }
+      )
+    } catch (err) {
+      if (!hasUpstashStaffStore()) {
+        if (prevMeta) activeSessions.set(sid, prevMeta)
+        revokedSessionIds.delete(sid)
+      }
+      throw err
+    }
+  })
 }
 
 function parseStatelessStaffSessionId(
@@ -4644,7 +4923,11 @@ export function assertSameOriginMutation(request: Request): NextResponse | null 
 }
 
 export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewer> => {
-  await ensureStaffStateHydrated()
+  try {
+    await ensureStaffStateHydrated()
+  } catch {
+    return { authenticated: false, authorized: false, role: 'user', user: null }
+  }
   const jar = await cookies()
   const raw = jar.get(BACKOFFICE_SESSION_COOKIE)?.value
   if (!raw) {
@@ -8630,6 +8913,7 @@ export function BackofficeConsoleShell({
   const [activeTab, setActiveTab] = React.useState<BackofficeTabId>(initialTab)
   const [data, setData] = React.useState<BackofficeSnapshot>(initialData)
   const [accountMenuOpen, setAccountMenuOpen] = React.useState(false)
+  const [signOutError, setSignOutError] = React.useState<string | null>(null)
   const [theme, setTheme] = React.useState<'dark' | 'light'>(${JSON.stringify(defaultTheme)})
 
   React.useEffect(() => {
@@ -8643,7 +8927,20 @@ export function BackofficeConsoleShell({
   }
 
   async function handleSignOut() {
-    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined)
+    setSignOutError(null)
+    try {
+      const res = await fetch('/api/auth/logout', { method: 'POST' })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setSignOutError(body.error || 'Sign-out failed; session is still active. Please retry.')
+        setAccountMenuOpen(true)
+        return
+      }
+    } catch {
+      setSignOutError('Network error during sign-out; session may still be active. Please retry.')
+      setAccountMenuOpen(true)
+      return
+    }
     router.replace('/login')
     router.refresh()
   }
@@ -8749,8 +9046,13 @@ export function BackofficeConsoleShell({
                 onClick={() => void handleSignOut()}
               >
                 <Lock className="h-4 w-4" />
-                <span>Sign out</span>
+                <span>{signOutError ? 'Retry sign out' : 'Sign out'}</span>
               </Button>
+              {signOutError ? (
+                <p role="alert" className="px-2 py-1 text-[11px] text-destructive">
+                  {signOutError}
+                </p>
+              ) : null}
             </div>
           ) : null}
 
