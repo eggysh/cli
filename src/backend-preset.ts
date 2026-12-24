@@ -990,6 +990,7 @@ Provision and harden your own Linux VPS in one command with \`eggy coolify\`:
 - **Ed25519 SSH Key-Only Authentication + Fail2ban + 2 GB Swap + Docker Log Rotation**
 - **Tailscale Zero-Trust Mesh VPN (\`tailscale0\`)** blocking public internet access to Coolify port \`:8000\` (plus optional **Cloudflare Tunnel** zero-inbound-port ingress)
 - **Release-Gated Auto-Deploy:** \`.github/workflows/coolify-deploy.yml\` triggers Coolify deployment **only when a verified Release merges into \`${mainBranch}\`** and verifies live \`/api/health\` readiness
+- **Private Secret & Env Security (\`eggy/SECRET_ENV_POLICY.md\`):** Store every secret in Coolify with \`is_shown_once: true\`, \`is_build_time: false\` (never baked into Docker layers), \`is_literal: true\`, and \`is_preview: false\` (isolated from PR previews), and NEVER pass secrets in Docker \`ARG\`, \`--build-arg\`, or \`ENV\`.
 - **Recommended 3rd-Party Integrations for \`${repoName}\` on Coolify:**
   1. **Resend (\`smtp.resend.com:465\` TLS + HTTP API)** — solves VPS port-25 SMTP blocking for both Coolify alerts and app emails
   2. **Cloudflare R2 (zero-egress S3)** — automated daily encrypted off-server backups for Coolify & PostgreSQL
@@ -1339,7 +1340,7 @@ export function buildVercelDeploymentGuideMarkdown(
 
 Provision and link your non-self-hosted Vercel cloud stack in one command with \`eggy vercel\` (or interactively from **Eggy Studio -> Integrations**):
 
-- **Zero-Ops Vercel Production & Preview Pipeline:** Links \`${repoName}\` to Vercel REST API v10, encrypts all environment variables for \`production\` & \`preview\`, configures your custom domain (or free \`https://<project>.vercel.app\` HTTPS URL), and auto-deploys whenever a Release merges into \`${mainBranch}\`.
+- **Zero-Ops Vercel Production & Preview Pipeline:** Links \`${repoName}\` to Vercel REST API v10, stores all secrets and unknown server variables as Always-Private \`type: "sensitive"\` with isolated \`["production"]\` target groups (\`[["production"], ["preview"]]\` / \`[["production"], ["preview", "development"]]\` per \`eggy/SECRET_ENV_POLICY.md\`), forbids secrets in \`NEXT_PUBLIC_*\`, configures your custom domain (or free \`https://<project>.vercel.app\` HTTPS URL), and auto-deploys whenever a Release merges into \`${mainBranch}\`. Use \`eggy vercel env set <KEY>\`, \`eggy vercel harden-secrets --all\`, and \`vercel security check env-vars-non-sensitive\` to keep zero \`readable-secret\` warnings.
 - **First-Class Serverless PostgreSQL (Supabase or Neon):**
   - **Supabase (\`--db-provider supabase\`):** Pooled Supavisor \`DATABASE_URL\` (\`:6543?pgbouncer=true&connection_limit=1\`) + direct \`DIRECT_URL\` (\`:5432\`) + Supabase Auth/Storage keys.
   - **Neon (\`--db-provider neon\`):** Pooled \`-pooler\` \`DATABASE_URL\` + unpooled \`DIRECT_URL\` (\`sslmode=require\`) with instant database branching for Vercel Preview PRs.
@@ -1348,6 +1349,7 @@ Provision and link your non-self-hosted Vercel cloud stack in one command with \
   - **NestJS Observe (\`--nestjs-observe\`):** Live route latency profiling, DI bootstrap diagnostics, and W3C \`traceparent\` correlation with Sentry & OpenTelemetry.
   - **NestJS Mau (\`--nestjs-mau\`):** Optional hybrid deployment hosting \`apps/api\` on Official NestJS Managed AWS Cloud (\`https://mau.nestjs.com\`) while \`apps/web\` runs on Vercel Edge/Serverless.
 - **Connected 3rd-Party Stack:** Upstash Redis & QStash, Inngest / Trigger.dev, Resend + Svix, Sentry + OpenTelemetry/Axiom, Better Stack Uptime / Checkly, Cloudflare Turnstile + R2 + DNS, PostHog / Plausible / Vercel Analytics, and Polar.sh / Stripe / Lemon Squeezy.
+- **Pre-Release AI Security Auditing (Vercel Labs Deepsec):** Run opt-in full-codebase audits before production releases with \`eggy vercel deepsec --max-cost-usd 10 --max-duration 30m\` or \`pnpm security:deepsec\` (\`pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m\`). Use free \`pnpm deepsec scan\` first, \`pnpm deepsec process\` + \`pnpm deepsec revalidate\` (or \`pnpm deepsec sandbox process\` on Vercel Sandboxes for large repos) for deep tracing, and \`pnpm deepsec export --format md-dir --out .deepsec/findings\` for remediation briefs. \`.deepsec/\` is strictly gitignored and blocked by \`scripts/verify-security.mjs\` and \`eggy commit\`.
 `
 }
 
@@ -1490,6 +1492,8 @@ export function buildNestJsMauGuideMarkdown(
    - Enable \`snapshot: true\` in \`NestFactory.create(AppModule, { snapshot: true, rawBody: true })\` to inspect your live DI module/provider graph, run interactive Playground queries, and audit CI/CD graph diffs.
 3. **NestJS Observe (Runtime Performance & DI Diagnostics):**
    - Set \`NESTJS_OBSERVE_ENABLED=true\` and \`NESTJS_DEVTOOLS_API_KEY\` to correlate DI bootstrap timings and slow route spans with Eggy's W3C \`traceparent\`, Sentry Envelope v7, and OpenTelemetry pipeline.
+4. **Secret Management (\`eggy/SECRET_ENV_POLICY.md\`):**
+   - Store \`MAU_API_KEY\`, \`NESTJS_DEVTOOLS_API_KEY\`, \`DATABASE_URL\`, \`AUTH_SECRET\`, and all provider keys exclusively in encrypted GitHub Actions Secrets (\`gh secret set\`) and Mau / AWS Secrets Manager — never plaintext CI variables or committed files.
 `
 }
 

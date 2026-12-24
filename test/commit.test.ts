@@ -1252,6 +1252,19 @@ test('commit security hardening: opt-in trust, +++ hunk diff, dangling symlink e
       () => assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv }),
       /symlink escapes/
     )
+
+    // 6. Staged .deepsec/ audit workspace artifact caught
+    execFileSync('git', ['rm', '-rf', '--cached', '--ignore-unmatch', '.'], {
+      cwd: repoDir,
+      env: gitEnv
+    })
+    mkdirSync(join(repoDir, '.deepsec'), { recursive: true })
+    writeFileSync(join(repoDir, '.deepsec', 'findings.json'), '{"findings":[]}\n', 'utf8')
+    execFileSync('git', ['add', '-f', '.deepsec/findings.json'], { cwd: repoDir, env: gitEnv })
+    assert.throws(
+      () => assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv }),
+      /unignored \.deepsec audit artifact/
+    )
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }

@@ -1,0 +1,865 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
+ * Universal Always-Private Secret & Sensitive Environment Policy across all
+ * 3rd-party providers (Vercel, GitHub Actions, Coolify v4, Cloudflare Workers/Pages,
+ * Supabase, Expo EAS, Netlify, Docker/OCI, and SaaS API webhooks).
+ *
+ * Fail-closed rule: any env var not explicitly verified safe/public in
+ * `PUBLIC_PLAIN_ENV_KEYS` or `isPublicClientEnvKey` defaults to private/secret.
+ */
+
+export type VercelEnvVarType = 'sensitive' | 'plain'
+
+export type GitHubActionsEnvStorage = 'secret' | 'variable'
+
+export type CloudflareEnvBindingType = 'secret_text' | 'plain_text'
+
+export type ExpoEasEnvVisibility = 'secret' | 'plaintext'
+
+export type NetlifyEnvScope = 'builds' | 'functions' | 'runtime' | 'post-processing'
+
+export interface EnvClassification {
+  readonly key: string
+  readonly isSecret: boolean
+  readonly vercelType: VercelEnvVarType
+  readonly githubStorage: GitHubActionsEnvStorage
+  readonly coolify: {
+    readonly is_preview: boolean
+    readonly is_build_time: boolean
+    readonly is_literal: boolean
+    readonly is_shown_once: boolean
+  }
+  readonly cloudflareType: CloudflareEnvBindingType
+  readonly easVisibility: ExpoEasEnvVisibility
+  readonly netlify: {
+    readonly is_secret: boolean
+    readonly scopes: readonly NetlifyEnvScope[]
+  }
+}
+
+export interface EnvClassifyOptions {
+  readonly value?: string
+  readonly explicitPlainKeys?: ReadonlySet<string>
+  readonly forcePlain?: boolean
+}
+
+export interface VercelEnvPayload {
+  readonly key: string
+  readonly value: string
+  readonly type: VercelEnvVarType
+  readonly target: string[]
+  readonly gitBranch?: string
+}
+
+export interface UpsertVercelEnvPrivateParams {
+  readonly fetchFn?: typeof fetch
+  readonly apiBase?: string
+  readonly token: string
+  readonly projectRef: string
+  readonly teamId?: string | null
+  readonly key: string
+  readonly value: string
+  readonly targets?: readonly string[]
+  readonly gitBranch?: string
+  readonly explicitPlainKeys?: ReadonlySet<string>
+  readonly forcePlain?: boolean
+  readonly timeoutMs?: number
+  readonly reconcileExisting?: boolean
+}
+
+export interface UpsertVercelEnvPrivateResult {
+  readonly ok: boolean
+  readonly status: number
+  readonly envType: VercelEnvVarType
+  readonly targetGroups: string[][]
+  readonly reconciledDeletedIds: string[]
+}
+
+/**
+ * Explicit allowlist of non-secret configuration keys safe to store as plain env vars.
+ * Server-side API keys (including `POSTHOG_PROJECT_API_KEY`), tokens, webhooks,
+ * private keys, passwords, and database connection URLs are intentionally excluded.
+ */
+export const PUBLIC_PLAIN_ENV_KEYS: ReadonlySet<string> = new Set([
+  'NODE_ENV',
+  'APP_ENV',
+  'APP_VERSION',
+  'SEO_ALLOW_INDEXING',
+  'APP_URL',
+  'AUTH_BASE_URL',
+  'RESEND_FROM_EMAIL',
+  'RESEND_REPLY_TO_EMAIL',
+  'SENTRY_ENVIRONMENT',
+  'SENTRY_DSN',
+  'OTEL_SERVICE_NAME',
+  'OTEL_EXPORTER_OTLP_ENDPOINT',
+  'BETTERSTACK_STATUS_PAGE_URL',
+  'POSTHOG_HOST',
+  'UPSTASH_REDIS_REST_URL',
+  'GOOGLE_CLIENT_ID',
+  'GOOGLE_OAUTH_REDIRECT_URI',
+  'R2_ACCOUNT_ID',
+  'R2_BUCKET_NAME',
+  'SUPABASE_PROJECT_REF',
+  'NEON_PROJECT_ID',
+  'NEON_BRANCH_ID',
+  'MONGODB_ATLAS_PROJECT_ID',
+  'NESTJS_DEVTOOLS_ENABLED',
+  'NESTJS_DEVTOOLS_PORT',
+  'NESTJS_OBSERVE_ENABLED',
+  'NESTJS_OBSERVE_SLOW_THRESHOLD_MS',
+  'MAU_PROJECT_ENV',
+  'GEMINI_MODEL',
+  'ANTHROPIC_MODEL',
+  'OPENAI_MODEL',
+  'OPENAI_ORG_ID',
+  'SLACK_DEFAULT_CHANNEL',
+  'SLACK_DEFAULT_CHANNEL_ID',
+  'SLACK_OWNER_USER_ID',
+  'SLACK_CHANNEL_MAP_JSON',
+  'DISCORD_PUBLIC_KEY',
+  'DISCORD_APPLICATION_ID',
+  'LINEAR_TEAM_KEY',
+  'NOTION_DATABASE_ID',
+  'CLICKUP_LIST_ID',
+  'JIRA_SITE_URL',
+  'JIRA_USER_EMAIL',
+  'JIRA_PROJECT_KEY',
+  'DOCKER_REGISTRY',
+  'DOCKER_IMAGE_NAME',
+  'PLAYWRIGHT_BASE_URL',
+  'VERCEL_ENV',
+  'EGGY_BACKOFFICE_VPN_MODE',
+  'EGGY_BACKOFFICE_ALLOWED_CIDRS',
+  'EGGY_BACKOFFICE_VPN_HEADER_NAME',
+  'EGGY_BACKOFFICE_TAILSCALE_TAILNET',
+  'EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+])
+
+const PUBLIC_CLIENT_PREFIX_RE = /^(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_/
+const FORBIDDEN_CLIENT_SECRET_SUFFIX_RE =
+  /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)$/
+
+const SECRET_KEY_NAME_RE =
+  /(?:SECRET|SECRETS|TOKEN|TOKENS|API_KEY|PRIVATE_KEY|ACCESS_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|AUTH_KEY|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|SERVICE_ROLE|DATABASE_URL|DIRECT_URL|POSTGRES_URL|POSTGRES_PRISMA_URL|REDIS_URL|MONGO_URI|MONGODB_URI|CONNECTION_STRING|P8_BASE64|KEY_BASE64|VAPID_PRIVATE_KEY|POSTHOG_PROJECT_API_KEY|TURNSTILE_SECRET_KEY)/i
+
+// Value pattern matcher built without literal token prefixes that could trip static scanners.
+const SECRET_VALUE_SHAPE_RE = new RegExp(
+  [
+    '-----BEGIN\\s+[A-Z0-9 ]*PRIVATE\\s+KEY-----',
+    '\\bxox[baprs]-[A-Za-z0-9-]{8,}',
+    '\\bgh[pousr]_[A-Za-z0-9]{20,}',
+    '\\bgithub_pat_[A-Za-z0-9_]{20,}',
+    '\\beggy_cli_[A-Za-z0-9_-]{16,}',
+    '\\btskey-(?:auth|client)-[A-Za-z0-9_-]{8,}',
+    '\\b(?:sk|rk)_live_[A-Za-z0-9]{16,}',
+    '\\bwhsec_[A-Za-z0-9]{16,}',
+    '\\bre_[A-Za-z0-9_]{16,}',
+    '\\bsbp_[a-f0-9]{32,}',
+    '\\bAKIA[0-9A-Z]{16}\\b',
+    '\\bAIza[0-9A-Za-z_-]{35}\\b',
+    '\\bnpm_[A-Za-z0-9]{24,}\\b',
+    'postgres(?:ql)?:\\/\\/[^:\\s/]+:[^@\\s]+@',
+    'rediss?:\\/\\/[^@\\s]*:[^@\\s]+@',
+  ].join('|'),
+  'i'
+)
+
+/**
+ * Returns true when `key` is a public client-bundle variable (`NEXT_PUBLIC_*`, etc.)
+ * that does not carry a secret suffix.
+ */
+export function isPublicClientEnvKey(key: string): boolean {
+  const clean = String(key ?? '').trim()
+  if (!PUBLIC_CLIENT_PREFIX_RE.test(clean)) return false
+  return !FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(clean)
+}
+
+/**
+ * Returns true when an env variable is secret/sensitive by key name or value format.
+ */
+export function isSecretOrSensitiveEnvKey(key: string, value?: string): boolean {
+  const cleanKey = String(key ?? '').trim()
+  const cleanVal = String(value ?? '').trim()
+  if (cleanVal && SECRET_VALUE_SHAPE_RE.test(cleanVal)) {
+    return true
+  }
+  if (!cleanKey) return false
+  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) {
+    return true
+  }
+  if (isPublicClientEnvKey(cleanKey)) {
+    return false
+  }
+  if (PUBLIC_PLAIN_ENV_KEYS.has(cleanKey)) {
+    return false
+  }
+  return SECRET_KEY_NAME_RE.test(cleanKey)
+}
+
+/**
+ * Prevents accidentally publishing a secret under a client-exposed prefix
+ * such as `NEXT_PUBLIC_*`, `VITE_*`, or `EXPO_PUBLIC_*`.
+ */
+export function assertNoClientExposedSecret(key: string, value?: string): void {
+  const cleanKey = String(key ?? '').trim()
+  if (!PUBLIC_CLIENT_PREFIX_RE.test(cleanKey)) return
+  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) {
+    throw new Error(
+      `Refusing to configure '${cleanKey}' with a client-exposed public prefix; move secrets to server-only env vars.`
+    )
+  }
+  const cleanVal = String(value ?? '').trim()
+  if (cleanVal && SECRET_VALUE_SHAPE_RE.test(cleanVal)) {
+    throw new Error(
+      `Refusing to store a secret-shaped value in client-exposed variable '${cleanKey}'.`
+    )
+  }
+}
+
+/**
+ * Fail-closed classifier across all supported 3rd-party platforms.
+ * Any unknown server-side key defaults to private/secret (`isSecret: true`).
+ */
+export function classifyEnvVariable(
+  key: string,
+  options?: EnvClassifyOptions
+): EnvClassification {
+  const cleanKey = String(key ?? '').trim()
+  const secretDetected = isSecretOrSensitiveEnvKey(cleanKey, options?.value)
+  const isAllowedPlain =
+    !secretDetected &&
+    (Boolean(options?.forcePlain) ||
+      isPublicClientEnvKey(cleanKey) ||
+      PUBLIC_PLAIN_ENV_KEYS.has(cleanKey) ||
+      Boolean(options?.explicitPlainKeys?.has(cleanKey)))
+  const isSecret = !isAllowedPlain
+
+  return {
+    key: cleanKey,
+    isSecret,
+    vercelType: isSecret ? 'sensitive' : 'plain',
+    githubStorage: isSecret ? 'secret' : 'variable',
+    coolify: {
+      is_preview: false,
+      is_build_time: isSecret ? false : isPublicClientEnvKey(cleanKey),
+      is_literal: isSecret,
+      is_shown_once: isSecret,
+    },
+    cloudflareType: isSecret ? 'secret_text' : 'plain_text',
+    easVisibility: isSecret ? 'secret' : 'plaintext',
+    netlify: {
+      is_secret: isSecret,
+      scopes: isSecret ? ['functions', 'runtime'] : ['builds', 'functions', 'runtime'],
+    },
+  }
+}
+
+/**
+ * Resolves the Vercel REST API env `type` (`sensitive` vs `plain`).
+ * Never emits `encrypted` for secrets; defaults fail-closed to `sensitive`.
+ */
+export function resolveVercelEnvType(
+  key: string,
+  options?: EnvClassifyOptions
+): VercelEnvVarType {
+  return classifyEnvVariable(key, options).vercelType
+}
+
+/**
+ * Enforces Vercel's Production Sensitive isolation rule:
+ * `sensitive` vars targeting `production` alongside other environments are split
+ * into `[["production"], [...nonProductionTargets]]`.
+ */
+export function resolveVercelEnvTargetGroups(
+  envType: VercelEnvVarType,
+  targets: readonly string[] = ['production', 'preview']
+): string[][] {
+  const deduped: string[] = []
+  const seen = new Set<string>()
+  for (const raw of targets) {
+    const t = String(raw ?? '').trim()
+    if (t && !seen.has(t)) {
+      seen.add(t)
+      deduped.push(t)
+    }
+  }
+  const list = deduped.length > 0 ? deduped : ['production', 'preview']
+  if (envType === 'sensitive' && list.includes('production') && list.length > 1) {
+    return [['production'], list.filter((t) => t !== 'production')]
+  }
+  return [list]
+}
+
+export function buildVercelEnvUpsertPayloads(params: {
+  readonly key: string
+  readonly value: string
+  readonly targets?: readonly string[]
+  readonly gitBranch?: string
+  readonly explicitPlainKeys?: ReadonlySet<string>
+  readonly forcePlain?: boolean
+}): {
+  readonly envType: VercelEnvVarType
+  readonly targetGroups: string[][]
+  readonly payloads: VercelEnvPayload[]
+} {
+  assertNoClientExposedSecret(params.key, params.value)
+  const envType = resolveVercelEnvType(params.key, {
+    value: params.value,
+    explicitPlainKeys: params.explicitPlainKeys,
+    forcePlain: params.forcePlain,
+  })
+  const targetGroups = resolveVercelEnvTargetGroups(envType, params.targets)
+  const payloads = targetGroups.map((target) => ({
+    key: params.key,
+    value: params.value,
+    type: envType,
+    target,
+    ...(params.gitBranch ? { gitBranch: params.gitBranch } : {}),
+  }))
+  return { envType, targetGroups, payloads }
+}
+
+function stripTrailingSlashes(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1
+  }
+  return value.slice(0, end)
+}
+
+function validateSafeVercelApiBase(rawBase?: string): string {
+  const base = stripTrailingSlashes((rawBase || 'https://api.vercel.com').trim())
+  const parsed = new URL(base)
+  const host = parsed.hostname.toLowerCase()
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1'
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    throw new Error(`Refusing insecure Vercel API base URL '${base}'.`)
+  }
+  return base
+}
+
+/**
+ * Upserts a Vercel env var while enforcing `sensitive` for secrets/unknown server keys,
+ * isolating `production`, and reconciling legacy non-sensitive or combined-target conflicts.
+ * Never includes `value` in errors or returned metadata.
+ */
+export async function upsertVercelEnvVarPrivate(
+  params: UpsertVercelEnvPrivateParams
+): Promise<UpsertVercelEnvPrivateResult> {
+  const fetchImpl = params.fetchFn ?? globalThis.fetch
+  const apiBase = validateSafeVercelApiBase(params.apiBase)
+  const timeoutMs = params.timeoutMs ?? 15_000
+  const teamQs = params.teamId ? `?teamId=${encodeURIComponent(params.teamId)}` : ''
+  const teamAmpQs = params.teamId ? `&teamId=${encodeURIComponent(params.teamId)}` : ''
+  const projPath = encodeURIComponent(params.projectRef)
+
+  const { envType, targetGroups, payloads } = buildVercelEnvUpsertPayloads({
+    key: params.key,
+    value: params.value,
+    targets: params.targets,
+    gitBranch: params.gitBranch,
+    explicitPlainKeys: params.explicitPlainKeys,
+    forcePlain: params.forcePlain,
+  })
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${params.token}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  }
+
+  const reconciledDeletedIds: string[] = []
+  let reconciled = false
+
+  const reconcileConflictingEntries = async (): Promise<void> => {
+    if (reconciled) return
+    reconciled = true
+    const listRes = await fetchImpl(`${apiBase}/v9/projects/${projPath}/env${teamQs}`, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!listRes.ok) return
+    const listBody = (await listRes.json().catch(() => ({}))) as {
+      envs?: Array<{ id?: string; key?: string; type?: string; target?: string[]; gitBranch?: string }>
+    }
+    const existing = Array.isArray(listBody.envs) ? listBody.envs : []
+    const wantedBranch = params.gitBranch || null
+
+    for (const entry of existing) {
+      if (!entry?.id || entry.key !== params.key) continue
+      if ((entry.gitBranch || null) !== wantedBranch) continue
+      const entryTargets = Array.isArray(entry.target) ? entry.target : []
+      const overlapsWanted = targetGroups.some((group) =>
+        group.some((t) => entryTargets.includes(t))
+      )
+      if (!overlapsWanted) continue
+      const exactGroupMatch = targetGroups.some(
+        (group) =>
+          group.length === entryTargets.length && group.every((t) => entryTargets.includes(t))
+      )
+      if (entry.type !== envType || !exactGroupMatch) {
+        const delRes = await fetchImpl(
+          `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
+          {
+            method: 'DELETE',
+            headers,
+            redirect: 'error',
+            signal: AbortSignal.timeout(timeoutMs),
+          }
+        ).catch(() => null)
+        if (delRes?.ok) {
+          reconciledDeletedIds.push(entry.id)
+        }
+      }
+    }
+  }
+
+  if (params.reconcileExisting) {
+    await reconcileConflictingEntries()
+  }
+
+  let lastStatus = 200
+  for (const body of payloads) {
+    const url = `${apiBase}/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`
+    let res = await fetchImpl(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok && (res.status === 400 || res.status === 409) && !reconciled) {
+      await reconcileConflictingEntries()
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    }
+    lastStatus = res.status
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        envType,
+        targetGroups,
+        reconciledDeletedIds,
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    status: lastStatus,
+    envType,
+    targetGroups,
+    reconciledDeletedIds,
+  }
+}
+
+/**
+ * Builds a Coolify v4 environment variable payload obeying Coolify's secret best practices:
+ * secrets are write-only (`is_shown_once`), runtime-only (`is_build_time: false`),
+ * literal (`is_literal: true`), and excluded from PR previews (`is_preview: false`).
+ */
+export function buildCoolifyEnvVarPayload(
+  key: string,
+  value: string,
+  options?: { readonly isPreview?: boolean; readonly explicitPlainKeys?: ReadonlySet<string> }
+): {
+  readonly key: string
+  readonly value: string
+  readonly is_preview: boolean
+  readonly is_build_time: boolean
+  readonly is_literal: boolean
+  readonly is_shown_once: boolean
+} {
+  assertNoClientExposedSecret(key, value)
+  const cls = classifyEnvVariable(key, {
+    value,
+    explicitPlainKeys: options?.explicitPlainKeys,
+  })
+  return {
+    key: cls.key,
+    value,
+    is_preview: cls.isSecret ? false : Boolean(options?.isPreview),
+    is_build_time: cls.coolify.is_build_time,
+    is_literal: cls.coolify.is_literal,
+    is_shown_once: cls.coolify.is_shown_once,
+  }
+}
+
+/**
+ * Maps reserved `GITHUB_*` secret names to `GH_*` because GitHub Actions
+ * rejects custom secrets starting with `GITHUB_`.
+ */
+export function resolveGitHubActionsSecretName(key: string): string {
+  const clean = String(key ?? '').trim().toUpperCase()
+  return clean.startsWith('GITHUB_') ? `GH_${clean.slice('GITHUB_'.length)}` : clean
+}
+
+/**
+ * Builds non-interactive `gh` CLI arguments storing secrets via `gh secret set` (stdin only)
+ * and plain non-secret configuration via `gh variable set`.
+ */
+export function buildGitHubActionsEnvCommandArgs(
+  key: string,
+  options?: {
+    readonly repo?: string
+    readonly environment?: string
+    readonly value?: string
+    readonly explicitPlainKeys?: ReadonlySet<string>
+  }
+): {
+  readonly storage: GitHubActionsEnvStorage
+  readonly secretName: string
+  readonly args: string[]
+} {
+  const cls = classifyEnvVariable(key, {
+    value: options?.value,
+    explicitPlainKeys: options?.explicitPlainKeys,
+  })
+  const name =
+    cls.githubStorage === 'secret' ? resolveGitHubActionsSecretName(cls.key) : cls.key
+  const args = [cls.githubStorage, 'set', name]
+  if (options?.repo) args.push('--repo', options.repo)
+  if (options?.environment) args.push('--env', options.environment)
+  return {
+    storage: cls.githubStorage,
+    secretName: name,
+    args,
+  }
+}
+
+/**
+ * Builds a Cloudflare Workers / Pages environment binding (`secret_text` vs `plain_text`).
+ */
+export function buildCloudflareEnvVarBinding(
+  key: string,
+  value: string,
+  options?: { readonly explicitPlainKeys?: ReadonlySet<string> }
+): {
+  readonly name: string
+  readonly text: string
+  readonly type: CloudflareEnvBindingType
+} {
+  assertNoClientExposedSecret(key, value)
+  const cls = classifyEnvVariable(key, {
+    value,
+    explicitPlainKeys: options?.explicitPlainKeys,
+  })
+  return {
+    name: cls.key,
+    text: value,
+    type: cls.cloudflareType,
+  }
+}
+
+/**
+ * Builds Expo EAS `eas env:create` arguments enforcing `--visibility secret`
+ * and per-environment isolation without passing secret values in CLI argv.
+ */
+export function buildExpoEasEnvCreateArgs(
+  key: string,
+  options: {
+    readonly environment: 'production' | 'preview' | 'development'
+    readonly value?: string
+    readonly explicitPlainKeys?: ReadonlySet<string>
+  }
+): string[] {
+  assertNoClientExposedSecret(key, options.value)
+  const cls = classifyEnvVariable(key, {
+    value: options.value,
+    explicitPlainKeys: options.explicitPlainKeys,
+  })
+  return [
+    'env:create',
+    '--name',
+    cls.key,
+    '--environment',
+    options.environment,
+    '--visibility',
+    cls.easVisibility,
+    '--non-interactive',
+  ]
+}
+
+/**
+ * Builds a Netlify Environment Variables API payload enforcing `is_secret: true`
+ * and restricting secrets to `['functions', 'runtime']` (never client `builds`).
+ */
+export function buildNetlifyEnvVarPayload(
+  key: string,
+  value: string,
+  options?: {
+    readonly context?: 'production' | 'deploy-preview' | 'branch-deploy' | 'dev'
+    readonly explicitPlainKeys?: ReadonlySet<string>
+  }
+): {
+  readonly key: string
+  readonly is_secret: boolean
+  readonly scopes: readonly NetlifyEnvScope[]
+  readonly values: Array<{ readonly value: string; readonly context: string }>
+} {
+  assertNoClientExposedSecret(key, value)
+  const cls = classifyEnvVariable(key, {
+    value,
+    explicitPlainKeys: options?.explicitPlainKeys,
+  })
+  return {
+    key: cls.key,
+    is_secret: cls.netlify.is_secret,
+    scopes: cls.netlify.scopes,
+    values: [{ value, context: options?.context ?? 'production' }],
+  }
+}
+
+/**
+ * Renders the canonical `eggy/SECRET_ENV_POLICY.md` governance specification.
+ */
+export function buildEggySecretEnvPolicyMarkdown(options?: { readonly repoName?: string }): string {
+  const scope = options?.repoName ? ` (\`${options.repoName}\`)` : ''
+  return `# Eggy Universal Private Secret & Sensitive Environment Policy${scope} (\`eggy/SECRET_ENV_POLICY.md\`)
+
+> **NON-NEGOTIABLE SECURITY POLICY:** Every secret, API key, token, webhook secret, private key, password, or database connection string MUST **ALWAYS** be stored as **private / Sensitive / Secret** across **every** 3rd-party platform and local store, strictly following each provider's official security best practices so provider security scanners emit **zero** warnings.
+
+## 1. Fail-Closed Default-Private Rule
+
+1. **Allowlist-Only Plaintext (\`PUBLIC_PLAIN_ENV_KEYS\`):** Only explicitly verified non-secret configuration keys (URLs, feature flags, model names, public IDs) and safe client-prefixed variables (\`NEXT_PUBLIC_*\`, \`VITE_*\`, \`EXPO_PUBLIC_*\`, \`PUBLIC_*\` without secret suffixes) may be stored as plain environment variables.
+2. **Everything Else Defaults to Private:** Any key matching secret patterns (including \`POSTHOG_PROJECT_API_KEY\`, \`SLACK_BOT_TOKEN\`, \`*_WEBHOOK_SECRET\`, \`*_CLIENT_SECRET\`, \`*_API_KEY\`, \`DATABASE_URL\`, \`DIRECT_URL\`) or any unrecognized server-side environment variable **MUST** default to private/secret.
+3. **Zero Secrets in Client Prefixes:** NEVER place secrets in \`NEXT_PUBLIC_*\`, \`VITE_*\`, \`EXPO_PUBLIC_*\`, \`NUXT_PUBLIC_*\`, or \`PUBLIC_*\` (enforced by \`assertNoClientExposedSecret\`, preventing client bundle exposure and Vercel \`env-vars-exposed-web-app-fwk\` alerts).
+
+---
+
+## 2. Multi-Provider Best-Practice Matrix
+
+| 3rd-Party Provider | Secret Storage Mode | Mandatory Isolation & Security Best Practices |
+| --- | --- | --- |
+| **Vercel** | \`type: "sensitive"\` (NEVER \`encrypted\` or \`plain\` for secrets) | Split \`["production"]\` into its own env group (\`[["production"], ["preview", "development"]]\`); reconcile legacy combined entries before upsert; audit with \`vercel security check env-vars-non-sensitive\` & \`eggy vercel harden-secrets --all\`. |
+| **Vercel Labs Deepsec (\`.deepsec/\`)** | Local gitignored \`.deepsec/\` + Vercel AI Gateway / private LLM keys | NEVER commit \`.deepsec/\` (contains vulnerability findings, scan logs, & AI Gateway links); run opt-in pre-release audits with budget caps (\`pnpm security:deepsec\` / \`eggy vercel deepsec --max-cost-usd 10 --max-duration 30m\`), NEVER in per-commit hooks or unbudgeted CI. |
+| **GitHub Actions** | \`gh secret set\` over \`stdin\` (Libsodium encrypted Secrets) | NEVER use \`gh variable set\` or CLI flags for secrets; scope per environment (\`--env production\`); rewrite reserved \`GITHUB_*\` -> \`GH_*\`; pass secrets via \`env:\` rather than inline \`\${{ secrets.* }}\` in shell \`run:\`. |
+| **Coolify v4 (Self-Hosted)** | \`is_shown_once: true\`, \`is_build_time: false\`, \`is_literal: true\`, \`is_preview: false\` | Keep secrets write-only in the UI, inject at runtime only (never baked into Docker build layers), preserve \`$\` literals, and isolate production secrets from PR preview deployments. |
+| **Cloudflare Workers / Pages** | \`wrangler secret put\` (\`stdin\`) / \`type: "secret_text"\` | NEVER store secrets in \`wrangler.toml [vars]\` or \`plain_text\`; keep local secrets in gitignored \`0600\` \`.dev.vars\`. |
+| **Supabase (DB & Edge Functions)** | \`supabase secrets set\` / Management Secrets API | Separate public RLS-protected \`NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY\` from server-only \`SUPABASE_SERVICE_ROLE_KEY\`, \`SUPABASE_SECRET_KEY\`, \`DATABASE_URL\`, and \`DIRECT_URL\`. |
+| **Expo EAS (Mobile)** | \`eas env:create --visibility secret\` | Always isolate per environment (\`production\` separate from \`preview\`/\`development\`); pass values via stdin/env, never CLI argv. |
+| **Docker / OCI Builds** | BuildKit \`--secret\` + \`RUN --mount=type=secret\` | NEVER pass secrets via \`ARG\`, \`--build-arg\`, or \`ENV\` in \`Dockerfile\` (prevents image history/layer leaks). |
+| **Netlify / Fly.io / Render** | Provider Secret Vault (\`is_secret: true\` / \`fly secrets set\` / \`sync: false\`) | Restrict Netlify secrets to \`["functions", "runtime"]\` (exclude client \`builds\`) and isolate \`production\` context. |
+| **Local Disk & CLI** | POSIX \`0600\` \`.env*\` & \`~/.config/*\` (gitignored) | NEVER pass secrets via CLI flags (\`--value\`, \`--token\`, \`--secret\`); enforce \`.githooks/pre-commit\` + \`scripts/verify-security.mjs\`. |
+
+---
+
+## 3. Automated CLI & Scaffolding Enforcement
+
+- \`eggy vercel env set <KEY>\` — sets Vercel env vars via stdin/env/prompt, blocks \`--plain\` or \`NEXT_PUBLIC_*\` on secrets, and enforces \`type: "sensitive"\` + isolated \`["production"]\`.
+- \`eggy vercel harden-secrets [--project <name> | --all]\` — scans Vercel projects and converts any \`readable-secret\` or non-\`sensitive\` secret to \`type: "sensitive"\` strictly in memory without exposing values or triggering deployments.
+- \`eggy vercel deepsec [--max-cost-usd 10] [--max-duration 30m]\` & \`pnpm security:deepsec\` — guarantees \`.deepsec/\` is in \`.gitignore\` before running opt-in Vercel Labs Deepsec AI security audits with strict budget and duration caps.
+- \`eggy vercel\`, \`eggy slack\`, and \`eggy coolify\` — consume \`eggy/scaffolding/secret-env-policy.ts\` (\`@eggysh/core/blueprints\`) so every provisioned environment variable obeys this specification automatically.
+`
+}
+
+/**
+ * Generates the standalone zero-dependency `eggy/scaffolding/secret-env-policy.ts`
+ * helper embedded inside scaffolded repositories.
+ */
+export function buildSecretEnvPolicyScaffoldTs(): string {
+  return `/**
+ * Eggy Scaffolding Helper — Universal Private Secret Env Policy
+ * Reference: eggy/SECRET_ENV_POLICY.md
+ */
+
+export type VercelEnvVarType = 'sensitive' | 'plain'
+
+export const PUBLIC_PLAIN_ENV_KEYS: ReadonlySet<string> = new Set([
+${Array.from(PUBLIC_PLAIN_ENV_KEYS)
+  .map((k) => `  '${k}',`)
+  .join('\n')}
+])
+
+const PUBLIC_CLIENT_PREFIX_RE = /^(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_/
+const FORBIDDEN_CLIENT_SECRET_SUFFIX_RE =
+  /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)$/
+const SECRET_KEY_NAME_RE =
+  /(?:SECRET|SECRETS|TOKEN|TOKENS|API_KEY|PRIVATE_KEY|ACCESS_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|AUTH_KEY|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|SERVICE_ROLE|DATABASE_URL|DIRECT_URL|POSTGRES_URL|POSTGRES_PRISMA_URL|REDIS_URL|MONGO_URI|MONGODB_URI|CONNECTION_STRING|P8_BASE64|KEY_BASE64|VAPID_PRIVATE_KEY|POSTHOG_PROJECT_API_KEY|TURNSTILE_SECRET_KEY)/i
+
+export function isPublicClientEnvKey(key: string): boolean {
+  const clean = String(key ?? '').trim()
+  return PUBLIC_CLIENT_PREFIX_RE.test(clean) && !FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(clean)
+}
+
+export function isSecretOrSensitiveEnvKey(key: string): boolean {
+  const cleanKey = String(key ?? '').trim()
+  if (!cleanKey) return false
+  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) return true
+  if (isPublicClientEnvKey(cleanKey)) return false
+  if (PUBLIC_PLAIN_ENV_KEYS.has(cleanKey)) return false
+  return SECRET_KEY_NAME_RE.test(cleanKey)
+}
+
+export function resolveVercelEnvType(
+  key: string,
+  options?: { readonly explicitPlainKeys?: ReadonlySet<string>; readonly forcePlain?: boolean }
+): VercelEnvVarType {
+  const cleanKey = String(key ?? '').trim()
+  if (isSecretOrSensitiveEnvKey(cleanKey)) return 'sensitive'
+  if (
+    options?.forcePlain ||
+    isPublicClientEnvKey(cleanKey) ||
+    PUBLIC_PLAIN_ENV_KEYS.has(cleanKey) ||
+    options?.explicitPlainKeys?.has(cleanKey)
+  ) {
+    return 'plain'
+  }
+  return 'sensitive'
+}
+
+export function resolveVercelEnvTargetGroups(
+  envType: VercelEnvVarType,
+  targets: readonly string[] = ['production', 'preview']
+): string[][] {
+  const list = Array.from(new Set(targets.map((t) => String(t).trim()).filter(Boolean)))
+  const effective = list.length > 0 ? list : ['production', 'preview']
+  if (envType === 'sensitive' && effective.includes('production') && effective.length > 1) {
+    return [['production'], effective.filter((t) => t !== 'production')]
+  }
+  return [effective]
+}
+
+export function buildCoolifyEnvVarPayload(key: string, value: string, isPreview = false) {
+  const isSecret = isSecretOrSensitiveEnvKey(key) || !PUBLIC_PLAIN_ENV_KEYS.has(key)
+  return {
+    key,
+    value,
+    is_preview: isSecret ? false : isPreview,
+    is_build_time: isSecret ? false : isPublicClientEnvKey(key),
+    is_literal: isSecret,
+    is_shown_once: isSecret,
+  }
+}
+
+export function buildCloudflareEnvVarBinding(key: string, value: string) {
+  const isSecret = resolveVercelEnvType(key) === 'sensitive'
+  return {
+    name: key,
+    text: value,
+    type: isSecret ? ('secret_text' as const) : ('plain_text' as const),
+  }
+}
+
+export function buildNetlifyEnvVarPayload(
+  key: string,
+  value: string,
+  context: 'production' | 'deploy-preview' | 'branch-deploy' | 'dev' = 'production'
+) {
+  const isSecret = resolveVercelEnvType(key) === 'sensitive'
+  return {
+    key,
+    is_secret: isSecret,
+    scopes: isSecret ? (['functions', 'runtime'] as const) : (['builds', 'functions', 'runtime'] as const),
+    values: [{ value, context }],
+  }
+}
+`
+}
+
+export const DEEPSEC_GITIGNORE_ENTRY = '.deepsec/'
+export const DEEPSEC_DEFAULT_MAX_COST_USD = 10
+export const DEEPSEC_DEFAULT_MAX_DURATION = '30m'
+export const DEEPSEC_RECOMMENDED_SCRIPT =
+  'pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m'
+
+export type DeepsecAgentBackend = 'claude' | 'codex'
+export type DeepsecModelAuthMode = 'gateway' | 'direct' | 'local'
+export type DeepsecDiffScope = 'working' | 'staged' | 'branch'
+
+export interface DeepsecInitCommandOptions {
+  readonly packageManager?: 'pnpm' | 'npm'
+  readonly maxCostUsd?: number
+  readonly maxDuration?: string
+  readonly agent?: DeepsecAgentBackend
+  readonly modelAuth?: DeepsecModelAuthMode
+  readonly diff?: DeepsecDiffScope
+  readonly headless?: boolean
+}
+
+const DEEPSEC_DURATION_RE = /^[1-9]\d{0,3}[mh]$/
+const DEEPSEC_AGENTS: ReadonlySet<string> = new Set(['claude', 'codex'])
+const DEEPSEC_MODEL_AUTHS: ReadonlySet<string> = new Set(['gateway', 'direct', 'local'])
+const DEEPSEC_DIFF_FLAGS: Readonly<Record<DeepsecDiffScope, string>> = {
+  working: '--diff-working',
+  staged: '--diff-staged',
+  branch: '--diff',
+}
+
+export interface DeepsecInitCommandResult {
+  readonly command: 'pnpm' | 'npx'
+  readonly args: string[]
+}
+
+/**
+ * Builds validated, shell-free argv for invoking Vercel Labs Deepsec (`deepsec init`)
+ * with mandatory cost and duration guardrails.
+ */
+export function buildDeepsecInitCommandArgs(
+  options: DeepsecInitCommandOptions = {}
+): DeepsecInitCommandResult {
+  const pm = options.packageManager ?? 'pnpm'
+  if (pm !== 'pnpm' && pm !== 'npm') {
+    throw new Error(`Unsupported packageManager '${String(pm)}' for deepsec; expected 'pnpm' or 'npm'.`)
+  }
+  const maxCostUsd = options.maxCostUsd ?? DEEPSEC_DEFAULT_MAX_COST_USD
+  if (typeof maxCostUsd !== 'number' || !Number.isFinite(maxCostUsd) || maxCostUsd <= 0 || maxCostUsd > 1000) {
+    throw new Error(
+      `Invalid Deepsec --max-cost-usd '${String(maxCostUsd)}': must be a finite number > 0 and <= 1000.`
+    )
+  }
+  const maxDuration = String(options.maxDuration ?? DEEPSEC_DEFAULT_MAX_DURATION).trim()
+  if (!DEEPSEC_DURATION_RE.test(maxDuration)) {
+    throw new Error(
+      `Invalid Deepsec --max-duration '${maxDuration}': expected format like '30m' or '2h'.`
+    )
+  }
+  if (options.agent !== undefined && !DEEPSEC_AGENTS.has(options.agent)) {
+    throw new Error(`Invalid Deepsec --agent '${String(options.agent)}': expected 'claude' or 'codex'.`)
+  }
+  if (options.modelAuth !== undefined && !DEEPSEC_MODEL_AUTHS.has(options.modelAuth)) {
+    throw new Error(
+      `Invalid Deepsec --model-auth '${String(options.modelAuth)}': expected 'gateway', 'direct', or 'local'.`
+    )
+  }
+  if (options.diff !== undefined && !(options.diff in DEEPSEC_DIFF_FLAGS)) {
+    throw new Error(
+      `Invalid Deepsec diff scope '${String(options.diff)}': expected 'working', 'staged', or 'branch'.`
+    )
+  }
+
+  const command: 'pnpm' | 'npx' = pm === 'npm' ? 'npx' : 'pnpm'
+  const args: string[] = [
+    ...(pm === 'npm' ? ['deepsec', 'init'] : ['dlx', 'deepsec', 'init']),
+    '--max-cost-usd',
+    String(maxCostUsd),
+    '--max-duration',
+    maxDuration,
+  ]
+  if (options.agent) {
+    args.push('--agent', options.agent)
+  }
+  if (options.modelAuth) {
+    args.push('--model-auth', options.modelAuth)
+  }
+  if (options.diff) {
+    args.push(DEEPSEC_DIFF_FLAGS[options.diff])
+  }
+  if (options.headless) {
+    args.push('--headless')
+  }
+  return { command, args }
+}

@@ -2451,3 +2451,71 @@ test('CLI scaffolding, init, and domain helpers preserve distinct service labels
     rmSync(initDir, { recursive: true, force: true })
   }
 })
+
+test('runCli vercel env set & harden-secrets enforce flag safety and JSON output', async () => {
+  const errLines: string[] = []
+  const badCode = await runCli(['vercel', 'env', 'set', 'SLACK_BOT_TOKEN', '--value=secret123'], {
+    stdout: () => {},
+    stderr: (l) => errLines.push(l)
+  })
+  assert.equal(badCode, 1)
+  assert.match(errLines.join('\n'), /strictly forbidden on the command line/)
+
+  const out: string[] = []
+  const code = await runCli(
+    ['vercel', 'env', 'set', 'SLACK_BOT_TOKEN', '--project', 'eggy-web', '--dry-run', '--json'],
+    {
+      stdout: (l) => out.push(l),
+      stderr: () => {},
+      env: { ...process.env }
+    }
+  )
+  assert.equal(code, 0)
+  const parsed = JSON.parse(out.join('\n')) as { key: string; envType: string; targetGroups: string[][] }
+  assert.equal(parsed.key, 'SLACK_BOT_TOKEN')
+  assert.equal(parsed.envType, 'sensitive')
+  assert.deepEqual(parsed.targetGroups, [['production'], ['preview', 'development']])
+
+  const deepsecOut: string[] = []
+  const deepsecCode = await runCli(
+    [
+      'vercel',
+      'deepsec',
+      '--max-cost-usd',
+      '15',
+      '--max-duration',
+      '1h',
+      '--diff',
+      'staged',
+      '--headless',
+      '--dry-run',
+      '--json'
+    ],
+    {
+      stdout: (l) => deepsecOut.push(l),
+      stderr: () => {},
+      env: { ...process.env }
+    }
+  )
+  assert.equal(deepsecCode, 0)
+  const deepsecParsed = JSON.parse(deepsecOut.join('\n')) as {
+    mode: string
+    command: string
+    args: string[]
+    gitignoreHasDeepsec: boolean
+  }
+  assert.equal(deepsecParsed.mode, 'dry-run')
+  assert.equal(deepsecParsed.command, 'pnpm')
+  assert.deepEqual(deepsecParsed.args, [
+    'dlx',
+    'deepsec',
+    'init',
+    '--max-cost-usd',
+    '15',
+    '--max-duration',
+    '1h',
+    '--diff-staged',
+    '--headless'
+  ])
+  assert.equal(deepsecParsed.gitignoreHasDeepsec, true)
+})

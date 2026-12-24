@@ -57,6 +57,7 @@ Staging, Production & Recovery:
 Cloud & Self-Hosted Provisioning:
   vercel [options]           Link Vercel Serverless project, sync Supabase/Neon + NestJS Devtools/Observe/Mau + 3rd-party APIs, & auto-open URL
   coolify [options]          Provision & harden a self-hosted Coolify v4 VPS over Ed25519 SSH (Tailscale, Resend, R2, & auto-deploy on main release)
+  slack [options]            Auto-setup, provision, & scaffold Zero-PII Slack Operations Hub (24/8 channels, manifest, CI/webhook bridges, & secrets)
   npm <trust|status|approve> Link 1-time tokenless npmjs.com OIDC Trusted Publishing for hands-free forever releases (zero manual /access setup)
 
 Eggy Studio Workspaces, Graph, Config & Observability:
@@ -287,7 +288,11 @@ Options:
   --storage-provider <prov>    Object storage preset: cloudflare-r2 (zero-egress S3), supabase-storage, uploadthing, or none
   --e2e-provider <provider>    E2E browser testing preset: playwright (Open Source) or none
   --ai-provider <provider>     AI Foundation Model preset: gemini (gemini-4-hydrogen), claude, chatgpt, or none
-  --messaging-provider <prov>  Team ChatOps preset: slack, discord, telegram, or none
+  --messaging-provider <prov>  Team ChatOps preset: slack, discord, telegram, or none (default: none)
+  --slack                      Opt-in: auto-run 'eggy slack' setup & provisioning after scaffolding (default: off)
+  --slack-preset <full|compact> Slack channel topology when --slack is enabled (default: full)
+  --slack-prefix <slug>        Optional channel prefix override when --slack is enabled (default: unprefixed)
+  --slack-on-conflict <mode>   Existing channel collision policy: prefix-conflict (default), reuse, or prefix-all
   --pm-provider <provider>     Project Management preset: linear, notion, clickup, jira, or none
   --container-registry <prov>  Container Registry preset: docker (Docker Hub) or none
   --whatsapp-gateway <prov>    WhatsApp Gateway preset: meta-cloud (Meta Direct), twilio-whatsapp, custom-webhook, or none
@@ -687,6 +692,67 @@ Examples:
   eggy coolify --provider google-cloud --provision-vm --dry-run
 `
 
+export const SLACK_HELP = `Usage:
+  eggy slack [options]
+
+Description:
+  Auto-setup, provision, and scaffold a Zero-PII, Zero-OTP Slack Operations Hub
+  for your repository (just like 'eggy coolify' and 'eggy vercel'):
+    1. Scaffolds slack/<repo>-ops-app-manifest.json (with incoming webhooks
+       enabled and zero '(local)' suffix), eggy/scaffolding/slack-ops-runtime.ts,
+       .github/workflows/slack-ops-notify.yml, eggy/SLACK_OPS_SETUP.md, empty
+       placeholders in .env.example, and auto-mounts Next.js App Router live routes
+       (/api/webhooks/slack-bridge/[provider], /api/slack/status, and
+       /api/cron/integrations-watchdog) respecting your project SPDX license.
+    2. Authenticates via SLACK_BOT_TOKEN (env var, 0600 .env, or interactive
+       prompt — CLI secret flags like --token are strictly forbidden for security),
+       auto-creates/reuses all 24 clean unprefixed channels (#executive, #github,
+       #ci, #releases, #vercel, ...) or 8 with --preset compact using HTTP 429
+       Retry-After backoff, Smart Collision Guard, topics, and Owner invites.
+    3. Generates 256-bit webhook bridge secrets, writes clean single-quoted
+       SLACK_CHANNEL_MAP_JSON to 0600 .env (or all 5 stages with --all-stages),
+       syncs GitHub Actions secrets via 'gh secret set' stdin, auto-registers
+       GitHub Repo Webhooks (PRs, Issues, CodeRabbit, CodeQL, $0 Vercel fallback)
+       and Resend/Vercel webhooks when credentials & --app-domain exist, plus
+       optional local AGY/Tern hooks.
+
+Options:
+      --prefix <slug>          Optional channel prefix (default: clean unprefixed #github, #ci, ...)
+      --no-prefix              Explicitly force clean unprefixed channel names (default)
+      --on-conflict <policy>   Foreign channel collision policy: prefix-conflict (default), reuse, or prefix-all
+      --rename-legacy-prefix   In-place rename own legacy #<repo>-* channels to clean unprefixed names
+      --preset <full|compact>  Channel topology: full (24 channels, default) or compact (8 channels)
+      --app-name <name>        Slack App display name (default: '<Repo> Ops')
+      --app-domain <domain>    Production app domain for webhook bridge URLs (e.g. api.acme.com)
+      --domain <domain>        Alias for --app-domain
+      --owner-email <email>    Workspace Owner/Founder email for Slack user resolution
+      --owner-user-id <U...>   Explicit Slack Owner/Founder user ID override
+      --repo <owner/repo>      Explicit GitHub repository override (default: inferred from origin)
+      --main-branch <name>     Release branch for workflow notifications (default: main)
+      --all-stages             Write clean Slack envs to .env, .env.dev, .env.stg, .env.hot, & .env.prod
+      --private                Create all provisioned channels as private channels
+      --setup-local            Install local AGY (& Tern when detected) Zero-PII Slack bridges
+      --with-tern              Include Tern Luau plugin when --setup-local is enabled
+      --test-ping              Send an [OK] verification ping to every provisioned Slack channel
+      --scaffold-only          Write Slack manifest, runtime, routes, workflow, & guide without API calls
+      --no-scaffold            Provision remote Slack channels & secrets without writing repo files
+      --no-mount-routes        Skip auto-mounting Next.js App Router API routes
+      --no-sync-secrets        Skip syncing SLACK_* secrets to GitHub Actions via 'gh secret set'
+      --no-sync-vercel         Skip syncing private Sensitive (type: 'sensitive') Slack env vars to Vercel
+      --no-sync-webhooks       Skip auto-registering GitHub/Resend/Vercel outbound webhooks
+      --no-browser             Skip auto-opening api.slack.com/apps?new_app=1 when token is missing
+      --dry-run                Preview full Slack scaffolding & channel plan without writing files
+  -y, --yes                    Non-interactive mode (accept defaults / fall back to scaffold-only if no token)
+      --json                   Output structured JSON result
+  -h, --help                   Show this help message
+
+Examples:
+  eggy slack
+  SLACK_BOT_TOKEN=xoxb-... eggy slack --test-ping --all-stages
+  eggy slack --preset compact --scaffold-only
+  SLACK_BOT_TOKEN=xoxb-... eggy slack --on-conflict prefix-conflict --app-domain api.acme.io
+`
+
 export const VERSION_HELP = `Usage:
   eggy version [options]
   eggy --version | eggy -v
@@ -908,6 +974,9 @@ export function validateAccountTypeFlag(raw: string): GovernanceAccountMode {
 
 export const VERCEL_HELP = `Usage:
   eggy vercel [options]
+  eggy vercel env set <KEY> [--project <name>] [--team <slug>] [--target <csv>] [--plain] [--dry-run] [--json]
+  eggy vercel harden-secrets [--project <name> | --all] [--team <slug>] [--dry-run] [--json]
+  eggy vercel deepsec [--max-cost-usd <n>] [--max-duration <dur>] [--agent <claude|codex>] [--model-auth <gateway|direct|local>] [--diff <working|staged|branch>] [--package-manager <pnpm|npm>] [--headless] [--dry-run] [--json]
 
 Description:
   Turnkey Non-Self-Hosted Vercel + Full 3rd-Party Cloud Provisioner:
@@ -921,9 +990,10 @@ Description:
        Resend+Svix, Sentry+OTel, Better Stack Uptime, Turnstile, Cloudflare R2 & DNS,
        PostHog/Plausible/Vercel Analytics, Polar.sh/Stripe/Lemon Squeezy, and turnkey
        $0 Serverless Backoffice Tailscale OAuth (devices:core:read) + First-Time Owner bootstrap.
-    4. Encrypts & upserts all runtime env vars (Backoffice secrets stored as sensitive)
-       into Vercel Production & Preview, syncs CI secrets via 'gh secret set', and
-       auto-opens your live HTTPS URL in the browser.
+    4. Stores all secret/sensitive & unknown server env vars as Always-Private
+       type 'sensitive' with isolated 'production' target groups (eggy/SECRET_ENV_POLICY.md),
+       syncs CI secrets via 'gh secret set', audits/upgrades legacy readable secrets
+       via 'eggy vercel harden-secrets --all', and auto-opens your live HTTPS URL in the browser.
 
 Options:
   --project <name>             Vercel project name (default: <repo-name>)
@@ -1433,6 +1503,13 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
     aliases: ['self-host', 'selfhost', 'vps']
   },
   {
+    command: 'slack',
+    category: 'provisioning',
+    usage: 'eggy slack [options]',
+    summary: 'Auto-setup, provision, & scaffold Zero-PII Slack Operations Hub (24/8 channels, manifest, CI/webhook bridges, & secrets)',
+    aliases: ['chatops', 'slack-ops']
+  },
+  {
     command: 'npm',
     category: 'provisioning',
     usage: 'eggy npm [trust|status|approve] [options]',
@@ -1677,6 +1754,10 @@ export function renderTopicHelpByCanonicalName(canonical: string): string {
       return HOTFIX_HELP.trimEnd()
     case 'coolify':
       return COOLIFY_HELP.trimEnd()
+    case 'slack':
+    case 'chatops':
+    case 'slack-ops':
+      return SLACK_HELP.trimEnd()
     case 'vercel':
       return VERCEL_HELP.trimEnd()
     case 'npm':

@@ -1118,6 +1118,20 @@ This document defines the **immutable Next.js App Router architecture, React 19 
 1. Enable \`reactStrictMode: true\` and \`poweredByHeader: false\`.
 2. Configure \`images: { formats: ["image/avif", "image/webp"], remotePatterns: [...] }\` for vetted OAuth avatar hosts and \`experimental: { optimizePackageImports: [...] }\` for icon/chart packages.
 3. Emit defense-in-depth HTTP headers (\`Strict-Transport-Security\`, \`Content-Security-Policy\` without \`'unsafe-eval'\` in production, \`Cross-Origin-Opener-Policy: same-origin\`, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, \`X-DNS-Prefetch-Control: off\`, \`Referrer-Policy\`, \`Permissions-Policy\`) and \`no-store\` caching on \`/api/:path*\`.
+
+---
+
+## 8. Deep AI Security Auditing (Vercel Labs Deepsec — Opt-In Pre-Release)
+
+1. **Complement Static Checks with Full-Repo Agentic Auditing:** Next.js App Router apps (\`app/\`, Server Actions, Route Handlers, Middleware) can be audited on-demand before releases using **Vercel Labs Deepsec** (\`vercel-labs/deepsec\`, Apache-2.0) to trace multi-file auth, CSRF, and data-flow risks that static regex SAST cannot see.
+2. **Use \`pnpm dlx\` with Mandatory Budget & Duration Guardrails (Zero Per-Commit AI Scans):** On \`pnpm\` repositories, always invoke \`pnpm security:deepsec\` (which executes \`pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m\`) or \`eggy vercel deepsec\` instead of bare \`npx deepsec init\` (avoids \`EBADDEVENGINES\` and unbounded LLM spend). Never trigger paid AI scans inside \`.githooks/pre-commit\` or unbudgeted CI jobs.
+3. **Recommended Phased Pipeline:**
+   - **Free Pattern Scan (\`$0\`):** \`pnpm deepsec scan\` (fast local regex/matcher discovery).
+   - **Budgeted Investigation & Auto-Resume:** \`pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m\` (or \`pnpm deepsec process\`; re-running resumes cleanly from saved checkpoints).
+   - **False-Positive Validation:** \`pnpm deepsec revalidate\`.
+   - **Diff-Scoped or Parallel Sandbox Runs:** Use \`--diff-staged\` / \`--diff-working\` / \`--diff\` for targeted branch audits, or \`pnpm deepsec sandbox process --sandboxes 10 --concurrency 4\` on Vercel Sandboxes for large monorepos.
+   - **Export Actionable Findings:** \`pnpm deepsec export --format md-dir --out .deepsec/findings\`.
+4. **Strict \`.deepsec/\` Exclusion & Secret Policy:** \`.deepsec/\` stores local vulnerability findings, logs, and AI Gateway credential links — it **MUST** remain in \`.gitignore\` and \`.dockerignore\`, and is fail-closed blocked from Git tracking by \`scripts/verify-security.mjs\` and \`eggy commit\`. Keep all Vercel AI Gateway or LLM keys governed by \`eggy/SECRET_ENV_POLICY.md\`.
 `
 }
 

@@ -1416,4 +1416,12 @@ test('Wave 3A hardening: DOCKER-USER conntrack single-interface firewall, protot
   assert.match(fwSh, /for blocked_port in 8000 6001 6002;/)
   assert.match(fwSh, /-m conntrack --ctorigdstport "\$blocked_port"/)
   assert.doesNotMatch(fwSh, /DOCKER-USER[^\n]*-i [^\n]*-i /)
+
+  // 4. Coolify env payload sets write-only runtime-only secret flags
+  const { buildCoolifyEnvVarPayload } = await import('../src/blueprints/secret-env-policy.js')
+  const coolifySecret = buildCoolifyEnvVarPayload('DATABASE_URL', 'postgres://u:p@host:5432/db')
+  assert.equal(coolifySecret.is_shown_once, true)
+  assert.equal(coolifySecret.is_build_time, false)
+  assert.equal(coolifySecret.is_literal, true)
+  assert.equal(coolifySecret.is_preview, false)
 })

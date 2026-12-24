@@ -21,6 +21,7 @@ This `eggy/` directory centralizes **100% of the AI instructions, architecture s
 | `eggy/GITFLOW_STRICT.md` | Strict Eggy GitFlow, 5 Strict Mandatory Task Rules (100% unit test coverage / zero untested code, integration/E2E/component tests, `README.md` sync, ESLint `--max-warnings=0`, zero-risk security checks), post-task base-sync/auto-commit, & zero out-of-band deployment/publish discipline |
 | `eggy/AI_AUTOPILOT.md` | Prompt-Only Feature Autopilot, zero-untested-code QA gate, & semantic conflict resolution protocol for AI coding agents |
 | `eggy/PRODUCTION_READINESS.md` | Non-negotiable supply-chain security, `scripts/verify-security.mjs` + `scripts/verify-production-readiness.mjs`, ESLint `--max-warnings=0`, 40-char SHA workflows, CodeQL, subprocess & transport allowlist rules |
+| `eggy/SECRET_ENV_POLICY.md` | **Universal Private Secret & Env Policy** — always store secrets as `sensitive` / encrypted Secrets / runtime-only across Vercel & all 3rd parties |
 | `eggy/THIRD_PARTY_STACK.md` | Zero-upfront (`$0` Free-Tier First) 3rd-party ecosystem catalog scaffolded by `eggy create` |
 | `eggy/FEATURES_SETUP.md` | Quick reference for GitHub OAuth / `gh auth` & zero-cost CI/QA services (`eggy`, `coderabbit`, `codecov`) |
 | `eggy/scaffolding/integrations-blueprint.ts` | Reference zero-dependency Node 24 TypeScript integrations emitted into scaffolded projects |

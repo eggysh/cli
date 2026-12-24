@@ -2,7 +2,7 @@
 
 This repository implements **Eggy CLI** (`@eggysh/cli`), a zero-runtime-dependency, 100% deterministic non-AI **Node 24** TypeScript ESM CLI (`eggy`) for creating, hardening, protecting, and scaffolding world-class production GitHub repositories.
 
-See [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md), [eggy/PRODUCTION_READINESS.md](../eggy/PRODUCTION_READINESS.md), [eggy/THIRD_PARTY_STACK.md](../eggy/THIRD_PARTY_STACK.md), and [CONTRIBUTING.md](../CONTRIBUTING.md) for complete rules.
+See [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md), [eggy/PRODUCTION_READINESS.md](../eggy/PRODUCTION_READINESS.md), [eggy/SECRET_ENV_POLICY.md](../eggy/SECRET_ENV_POLICY.md), [eggy/THIRD_PARTY_STACK.md](../eggy/THIRD_PARTY_STACK.md), and [CONTRIBUTING.md](../CONTRIBUTING.md) for complete rules.
 
 ## Key Review & Coding Rules
 

@@ -18,6 +18,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
+import { buildCoolifyEnvVarPayload } from '../blueprints/secret-env-policy.js'
 import {
   buildCloudProvisioningScript,
   buildCoolifyCloudInitYaml,
@@ -2039,7 +2040,14 @@ export function buildCoolifyTurnkeyConfigScript(payload: {
     secretAccessKey: string
     bucket: string
   }
-  envs: Array<{ key: string; value: string; is_preview: boolean }>
+  envs: Array<{
+    key: string
+    value: string
+    is_preview: boolean
+    is_build_time?: boolean
+    is_literal?: boolean
+    is_shown_once?: boolean
+  }>
 }): string {
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')
   const phpBootstrapCode = `<?php
@@ -2354,8 +2362,13 @@ if [ -n "$TOK" ] && [ -n "$UUID" ]; then
   PATCH_APP_PAYLOAD=$(jq -nc --arg git_branch "$BRANCH" --arg domains "$APP_ORIGIN" '{git_branch: $git_branch, domains: $domains}')
   coolify_write "PATCH" "http://127.0.0.1:8000/api/v1/applications/\${UUID}" "$PATCH_APP_PAYLOAD" >/dev/null 2>&1 || true
   printf '%s' "$DATA" | jq -c '.envs[]' | while read -r item; do
-    coolify_write "POST" "http://127.0.0.1:8000/api/v1/applications/\${UUID}/envs" "$item" >/dev/null 2>&1 || \\
-      coolify_write "PATCH" "http://127.0.0.1:8000/api/v1/applications/\${UUID}/envs" "$item" >/dev/null 2>&1 || true
+    if ! coolify_write "POST" "http://127.0.0.1:8000/api/v1/applications/\${UUID}/envs" "$item" >/dev/null 2>&1; then
+      if ! coolify_write "PATCH" "http://127.0.0.1:8000/api/v1/applications/\${UUID}/envs" "$item" >/dev/null 2>&1; then
+        fallback_item=$(printf '%s' "$item" | jq -c 'del(.is_shown_once)' 2>/dev/null || printf '%s' "$item")
+        coolify_write "POST" "http://127.0.0.1:8000/api/v1/applications/\${UUID}/envs" "$fallback_item" >/dev/null 2>&1 || \\
+          coolify_write "PATCH" "http://127.0.0.1:8000/api/v1/applications/\${UUID}/envs" "$fallback_item" >/dev/null 2>&1 || true
+      fi
+    fi
   done
   printf 'EGGY_TURNKEY_API_SYNCED=1\\n'
 fi
@@ -3746,7 +3759,7 @@ export async function runCoolifyWorkflow(
         secretAccessKey: runtimeSecrets.R2_SECRET_ACCESS_KEY ?? '',
         bucket: runtimeSecrets.R2_BUCKET_NAME ?? ''
       },
-      envs: envEntries.map(([key, value]) => ({ key, value, is_preview: false }))
+      envs: envEntries.map(([key, value]) => buildCoolifyEnvVarPayload(key, value))
     })
 
     try {
