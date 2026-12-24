@@ -817,3 +817,76 @@ test('eggy deps supports -C flag, pool subaction (dry-run), and check subaction 
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
   }
 })
+
+test('syncDependabotPoolWithDev resets stale pre-replay pool commits whose PR suffix changed on dev', async () => {
+  const { syncDependabotPoolWithDev } = await import('../src/commands/deps.js')
+  const { createGitHubClient } = await import('../src/github.js')
+
+  let patchedRefBody: Record<string, unknown> | null = null
+  const server = createServer((req, res) => {
+    const url = req.url || '/'
+    const method = req.method || 'GET'
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(Buffer.from(c)))
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json')
+      if (url.includes('/git/ref/heads/dev') && method === 'GET') {
+        res.end(JSON.stringify({ object: { sha: 'd'.repeat(40) } }))
+        return
+      }
+      if (url.includes('/git/ref/heads/chore/dependabot') && method === 'GET') {
+        res.end(JSON.stringify({ object: { sha: 'b'.repeat(40) } }))
+        return
+      }
+      if (url.includes('/compare/dev...chore/dependabot')) {
+        res.end(
+          JSON.stringify({
+            ahead_by: 2,
+            behind_by: 15,
+            commits: [
+              { commit: { message: 'fix: tier 3 zero sync commit linear promotion (#69)' } },
+              { commit: { message: 'chore: bump eggysh/gitops from 0.1.2 to 0.4.0 (#104)' } }
+            ]
+          })
+        )
+        return
+      }
+      if (url.includes('/commits?sha=dev') && method === 'GET') {
+        res.end(
+          JSON.stringify([
+            { commit: { message: 'fix: tier 3 zero sync commit linear promotion (#71)' } }
+          ])
+        )
+        return
+      }
+      if (url.includes('/git/refs/heads/chore/dependabot') && method === 'PATCH') {
+        patchedRefBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+        res.end(JSON.stringify({ ref: 'refs/heads/chore/dependabot', object: { sha: 'd'.repeat(40) } }))
+        return
+      }
+      res.statusCode = 404
+      res.end(JSON.stringify({ message: `unhandled ${method} ${url}` }))
+    })
+  })
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const addr = server.address() as { port: number }
+  const client = createGitHubClient({
+    token: 'gho_test_token',
+    apiUrl: `http://127.0.0.1:${addr.port}`,
+    timeoutMs: 5_000
+  })
+
+  try {
+    const out = await syncDependabotPoolWithDev({
+      client,
+      repoPath: '/repos/eggysh/demo',
+      devBranch: 'dev',
+      poolBranch: 'chore/dependabot'
+    })
+    assert.equal(out.status, 'reset')
+    assert.deepEqual(patchedRefBody, { sha: 'd'.repeat(40), force: true })
+  } finally {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+  }
+})
