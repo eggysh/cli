@@ -24,9 +24,12 @@ import {
   assertPublicDnsResolution,
   checkOnlineAndApiAvailability,
   createGitHubClient,
-  formatUnsupportedPrivateRepoRulesetsMessage,
+  formatUnprotectedRepositoryWarning,
+  isGitHubDraftPrPlanRestrictionError,
+  isGitHubRulesetPlanRestrictionError,
   isPrivateOrReservedIpAddress,
   listOpenRepositoryIssues,
+  parseTimeoutMs,
   type AuthenticatedIdentity,
   type CreatedIssue
 } from '../github.js'
@@ -34,8 +37,10 @@ import {
   inspectRepositoryStashes,
   isLocalBranchSafelyMerged,
   pruneRedundantStashes,
+  pruneRemoteGarbageBranches,
   pruneWorktreesAndReleaseCleanLocks
 } from '../branch-hygiene.js'
+import { resolveEggyAppPoolClient, syncDependabotPoolWithDev } from './deps.js'
 import { selfHealDisabledEggyRulesets } from './ops.js'
 import {
   encodeTier3SyncMetaComment,
@@ -143,6 +148,8 @@ export interface ReleaseWorkflowOptions {
   syncMain?: boolean
   /** Allow cutting a new release branch even if HEAD of `<sourceBranch>` currently reports a failing CI check. */
   allowFailingSource?: boolean
+  /** Allow cutting a new release branch even if non-standing remote branches still exist on `origin`. */
+  allowDirtyRemote?: boolean
   /** Wait for post-release CD & package GitHub Actions workflows (`*-deploy.yml`, `package.yml`) to complete green. */
   waitDeploy?: boolean
   /** Run post-release HTTPS health check against `<productionUrl>/api/health` (or `healthPath`). */
@@ -2259,16 +2266,17 @@ function isFailingConclusion(conclusion: string | null): boolean {
   )
 }
 
-async function assertRemoteProtectedBranchesEnforced(options: {
+async function inspectAndWarnRemoteProtectedBranches(options: {
   client: ReturnType<typeof createGitHubClient>
   repoPath: string
   fullRepo: string
   accountType: 'personal' | 'organization'
   mainBranch: string
   devBranch: string
-  actionLabel: 'release' | 'production'
-}): Promise<void> {
-  const { client, repoPath, fullRepo, accountType, mainBranch, devBranch, actionLabel } = options
+  warnings: string[]
+  log: (line: string) => void
+}): Promise<{ mainBranchUnprotected: boolean; unprotectedBranches: string[] }> {
+  const { client, repoPath, fullRepo, accountType, mainBranch, devBranch, warnings, log } = options
   await selfHealDisabledEggyRulesets({
     client,
     repoPath,
@@ -2276,53 +2284,79 @@ async function assertRemoteProtectedBranchesEnforced(options: {
     devBranch
   }).catch(() => [])
 
-  const rulesetsCheck = await client.request<
-    Array<{ name?: unknown; target?: unknown; enforcement?: unknown }>
-  >(`${repoPath}/rulesets?per_page=100`)
-
-  if (
-    rulesetsCheck.status === 403 &&
-    /upgrade to github pro|make this repository public/i.test(rulesetsCheck.errorMessage)
-  ) {
-    throw new CliError(
-      formatUnsupportedPrivateRepoRulesetsMessage({
-        repository: fullRepo,
-        mode: accountType,
-        mainBranch,
-        devBranch
-      })
+  let planRestricted = false
+  const rulesetsCheck = await client
+    .request<Array<{ name?: unknown; target?: unknown; enforcement?: unknown }>>(
+      `${repoPath}/rulesets?per_page=100`
     )
+    .catch(() => ({ ok: false, status: 0, data: null, errorMessage: '' }))
+
+  if (isGitHubRulesetPlanRestrictionError(rulesetsCheck.status, rulesetsCheck.errorMessage)) {
+    planRestricted = true
   }
 
-  if (!rulesetsCheck.ok) {
-    throw new CliError(
-      `Could not verify GitHub Branch & Tag Rulesets on '${fullRepo}' before ${actionLabel} (${rulesetsCheck.errorMessage || `HTTP ${rulesetsCheck.status}`}).`
-    )
-  }
-
-  // Verify effective branch protection directly for every required branch (`main` and `dev`).
-  // GitHub reports `protected: true` whenever an active Ruleset targets the branch OR classic
-  // branch protection is enabled, preventing a misconfigured ruleset name from bypassing the gate.
   const unprotectedBranches: string[] = []
+  let mainProtectionConfirmed = false
   for (const requiredBranch of Array.from(new Set([mainBranch, devBranch]))) {
-    const brRes = await client.request<{ protected?: unknown }>(
-      `${repoPath}/branches/${encodeRefPath(requiredBranch)}`
-    )
-    if (!brRes.ok && brRes.status !== 404) {
-      throw new CliError(
-        `Could not verify branch protection for '${requiredBranch}' on '${fullRepo}' before ${actionLabel} (${brRes.errorMessage || `HTTP ${brRes.status}`}).`
-      )
-    }
-    if (brRes.status === 404 || brRes.data?.protected !== true) {
+    const brRes = await client
+      .request<{ protected?: unknown }>(`${repoPath}/branches/${encodeRefPath(requiredBranch)}`)
+      .catch(() => ({ ok: false, status: 0, data: null, errorMessage: '' }))
+    if (brRes.ok && brRes.data && brRes.data.protected === true) {
+      if (requiredBranch === mainBranch) {
+        mainProtectionConfirmed = true
+      }
+    } else if (brRes.ok && brRes.data && brRes.data.protected === false) {
+      unprotectedBranches.push(requiredBranch)
+    } else {
+      // Fail-safe: unknown / failed branch protection lookup must NOT be treated as confirmed protection
       unprotectedBranches.push(requiredBranch)
     }
   }
 
-  if (unprotectedBranches.length > 0) {
-    throw new CliError(
-      `Refusing to run ${actionLabel} on '${fullRepo}' because required branch(es) (${unprotectedBranches.map((b) => `'${b}'`).join(', ')}) are NOT protected on GitHub. Run 'eggy init --overwrite' (or '/eggy setup') to enforce Eggy Branch & Tag Rulesets first.`
-    )
+  if (planRestricted || unprotectedBranches.length > 0) {
+    let isPrivate: boolean | undefined = planRestricted ? true : undefined
+    let resolvedMode: 'personal' | 'organization' = accountType
+    let deleteBranchOnMergeDisabled = false
+    const repoMeta = await client
+      .request<{
+        private?: unknown
+        delete_branch_on_merge?: unknown
+        owner?: { type?: unknown }
+      }>(repoPath)
+      .catch(() => ({ ok: false, status: 0, data: null, errorMessage: '' }))
+    if (repoMeta.ok && repoMeta.data) {
+      if (typeof repoMeta.data.private === 'boolean') {
+        isPrivate = repoMeta.data.private
+      }
+      if (repoMeta.data.delete_branch_on_merge === false) {
+        deleteBranchOnMergeDisabled = true
+      }
+      if (String(repoMeta.data.owner?.type || '').toLowerCase() === 'organization') {
+        resolvedMode = 'organization'
+      }
+    }
+    const warning = formatUnprotectedRepositoryWarning({
+      repository: fullRepo,
+      mode: resolvedMode,
+      mainBranch,
+      devBranch,
+      isPrivate: isPrivate ?? planRestricted,
+      unprotectedBranches:
+        unprotectedBranches.length > 0 ? unprotectedBranches : [mainBranch, devBranch],
+      planRestricted,
+      deleteBranchOnMergeDisabled
+    })
+    if (!warnings.includes(warning)) {
+      warnings.push(warning)
+      log(`⚠️  ${warning}`)
+    }
+    return {
+      mainBranchUnprotected: !mainProtectionConfirmed || planRestricted || unprotectedBranches.includes(mainBranch),
+      unprotectedBranches
+    }
   }
+
+  return { mainBranchUnprotected: !mainProtectionConfirmed, unprotectedBranches: [] }
 }
 
 export async function runReleaseWorkflow(
@@ -2498,17 +2532,20 @@ export async function runReleaseWorkflow(
     warnings.push(hooksSetup.untrustedHooksWarning)
   }
 
-  // Fail-closed remote branch protection & ruleset verification (gates both `eggy release` & `eggy production`)
+  // Non-blocking remote branch protection & ruleset verification (emits persistent WARNING on unprotected / Free private repos)
+  let mainBranchUnprotected = false
   if (!options.dryRun) {
-    await assertRemoteProtectedBranchesEnforced({
+    const protectionStatus = await inspectAndWarnRemoteProtectedBranches({
       client,
       repoPath,
       fullRepo,
       accountType: repoCfg.accountType === 'organization' ? 'organization' : 'personal',
       mainBranch,
       devBranch,
-      actionLabel: options.calledFromProduction ? 'production' : 'release'
+      warnings,
+      log
     })
+    mainBranchUnprotected = protectionStatus.mainBranchUnprotected
 
     // Pre-flight Zero-Orphan-Stash sweep & unapplied `[conflict]` Eggy auto-stash gate
     try {
@@ -2570,16 +2607,13 @@ export async function runReleaseWorkflow(
         page === 1 ? basePathWithPerPage : `${basePathWithPerPage}&page=${page}`
       const res = await client.request<T[]>(pagePath)
       if (!res.ok || !Array.isArray(res.data)) {
-        if (page === 1) {
-          return {
-            ok: false,
-            status: res.status,
-            errorMessage: res.errorMessage,
-            items: [],
-            truncated: false
-          }
+        return {
+          ok: false,
+          status: res.status,
+          errorMessage: res.errorMessage,
+          items: [],
+          truncated: page > 1
         }
-        break
       }
       items.push(...res.data)
       if (res.data.length < 100) break
@@ -3356,6 +3390,50 @@ export async function runReleaseWorkflow(
           `${sameRepoOpenDevPrs.length} open Pull Request(s) targeting '${devBranch}' (${devPrList}) are not yet merged and will not be included in this release.`
         )
       }
+
+      // Mandatory Pre-Release Clean Remote Gate: prune stale remote branches and require ONLY standing
+      // branches (`main`, `dev`, and `chore/dependabot`) on `origin` before creating `release/v*`.
+      if (!options.dryRun && !options.calledFromProduction) {
+        await pruneRemoteGarbageBranches({
+          client,
+          repoPath,
+          repoRoot,
+          mainBranch,
+          devBranch,
+          hotfixBranch: repoCfg.hotfixBranch,
+          dependabotPoolBranch: repoCfg.dependabotPoolBranch,
+          exec,
+          env: gitLocalEnv,
+          log
+        }).catch(() => undefined)
+
+        if (!options.allowDirtyRemote) {
+          const liveBranchesRes = await fetchPaginatedArray<{ name?: unknown }>(
+            `${repoPath}/branches?per_page=100`
+          )
+          if (!liveBranchesRes.ok || liveBranchesRes.truncated) {
+            throw new CliError(
+              `Pre-flight clean-remote gate could not verify the complete remote branch inventory (${liveBranchesRes.truncated ? 'branch list truncated beyond pagination limit' : liveBranchesRes.errorMessage || `HTTP ${liveBranchesRes.status}`}). Retry when GitHub API is healthy (or pass '--allow-dirty-remote' to override).`
+            )
+          }
+          const standingRemoteBranches = new Set(
+            [
+              mainBranch,
+              devBranch,
+              repoCfg.dependabotPoolBranch || 'chore/dependabot'
+            ].filter(Boolean)
+          )
+          const nonStandingBranches = liveBranchesRes.items
+            .map((b) => (typeof b?.name === 'string' ? b.name.trim() : ''))
+            .filter((name) => Boolean(name) && !standingRemoteBranches.has(name))
+          if (nonStandingBranches.length > 0) {
+            const allowedList = [...standingRemoteBranches].join(', ')
+            throw new CliError(
+              `Pre-flight clean-remote gate blocked: remote 'origin' still has ${nonStandingBranches.length} non-standing branch(es): ${nonStandingBranches.slice(0, 10).join(', ')}. Before creating 'release/v*', remote must contain ONLY standing branches (${allowedList}). Merge/delete remaining branches or run 'eggy sync --clean' (or pass '--allow-dirty-remote' to override).`
+            )
+          }
+        }
+      }
     }
 
     if (!options.dryRun && !options.allowFailingSource) {
@@ -3770,7 +3848,7 @@ export async function runReleaseWorkflow(
     })
   } else {
     log(`Creating Draft Release Pull Request '${releaseTitle}' (${releaseBranch} -> ${mainBranch})...`)
-    const createPrRes = await client.request<{
+    let createPrRes = await client.request<{
       number?: unknown
       node_id?: unknown
       html_url?: unknown
@@ -3786,6 +3864,31 @@ export async function runReleaseWorkflow(
         draft: true
       }
     })
+    if (
+      !createPrRes.ok &&
+      isGitHubDraftPrPlanRestrictionError(createPrRes.status, createPrRes.errorMessage)
+    ) {
+      const draftWarn =
+        'GitHub Free blocks Draft Pull Requests on private organization repositories; opening non-Draft Release Pull Request under Eggy software CI/review gates — upgrade organization to GitHub Team/Enterprise to enable Draft PRs.'
+      if (!warnings.includes(draftWarn)) warnings.push(draftWarn)
+      log(`⚠️  ${draftWarn}`)
+      createPrRes = await client.request<{
+        number?: unknown
+        node_id?: unknown
+        html_url?: unknown
+        draft?: unknown
+        head?: { sha?: unknown } | null
+      }>(`${repoPath}/pulls`, {
+        method: 'POST',
+        body: {
+          title: releaseTitle,
+          head: releaseBranch,
+          base: mainBranch,
+          body: prBody,
+          draft: false
+        }
+      })
+    }
     if (!createPrRes.ok || typeof createPrRes.data?.number !== 'number') {
       throw new CliError(
         `Failed to create Draft Release Pull Request into '${mainBranch}' (${createPrRes.errorMessage}).`
@@ -3905,6 +4008,14 @@ export async function runReleaseWorkflow(
       if (snap.pending.length === 0) {
         if (missingRequired.length > 0 && missingRequiredPolls < maxMissingRequiredPolls) {
           missingRequiredPolls += 1
+        } else if (mainBranchUnprotected && (missingRequired.length > 0 || snap.totalSeen === 0)) {
+          if (snap.totalSeen === 0 && emptyPolls < maxEmptyPolls) {
+            emptyPolls += 1
+          } else {
+            throw new CliError(
+              `Compensating software CI gate blocked on unprotected '${fullRepo}': required check(s) [${missingRequired.length > 0 ? missingRequired.join(', ') : 'none registered'}] did not register and pass on Release Pull Request #${prNumber}.`
+            )
+          }
         } else if (snap.totalSeen > 0 || emptyPolls >= maxEmptyPolls) {
           if (missingRequired.length > 0 && snap.totalSeen > 0) {
             warnings.push(
@@ -4147,7 +4258,7 @@ export async function runReleaseWorkflow(
       const findings: PushReviewFinding[] = []
       const latestByAuthor = new Map<
         string,
-        { state: string; body: string; isBot: boolean; authorAssociation: string }
+        { state: string; body: string; isBot: boolean; authorAssociation: string; commitId: string }
       >()
       let codeRabbitResponded = false
       hasPeerHumanApproval = false
@@ -4168,7 +4279,7 @@ export async function runReleaseWorkflow(
           (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
         if (!login || !state || state === 'PENDING') continue
         if (state !== 'COMMENTED' || !latestByAuthor.has(login)) {
-          latestByAuthor.set(login, { state, body, isBot: isAnyBot, authorAssociation })
+          latestByAuthor.set(login, { state, body, isBot: isAnyBot, authorAssociation, commitId })
         }
         if (isCrBot && (!commitId || commitId === releaseHeadSha)) {
           codeRabbitResponded = true
@@ -4209,6 +4320,7 @@ export async function runReleaseWorkflow(
         } else if (
           rev.state === 'APPROVED' &&
           !rev.isBot &&
+          rev.commitId === releaseHeadSha &&
           author.toLowerCase() !== identity.login.toLowerCase() &&
           (!rev.authorAssociation || TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation))
         ) {
@@ -4318,6 +4430,7 @@ export async function runReleaseWorkflow(
       fetchPaginatedArray<{
         state?: unknown
         body?: unknown
+        commit_id?: unknown
         author_association?: unknown
         user?: { login?: unknown; type?: unknown } | null
       }>(`${repoPath}/pulls/${prNumber}/reviews?per_page=100`),
@@ -4369,12 +4482,13 @@ export async function runReleaseWorkflow(
 
     const latestHumanByAuthor = new Map<
       string,
-      { state: string; body: string; isBot: boolean; authorAssociation: string }
+      { state: string; body: string; isBot: boolean; authorAssociation: string; commitId: string }
     >()
     for (const rev of reviewsRes.items) {
       const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
       const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
       const body = typeof rev.body === 'string' ? rev.body.trim() : ''
+      const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : ''
       const authorAssociation =
         typeof rev.author_association === 'string'
           ? rev.author_association.trim().toUpperCase()
@@ -4385,7 +4499,7 @@ export async function runReleaseWorkflow(
         (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
       if (!login || !state || state === 'PENDING') continue
       if (state !== 'COMMENTED' || !latestHumanByAuthor.has(login)) {
-        latestHumanByAuthor.set(login, { state, body, isBot, authorAssociation })
+        latestHumanByAuthor.set(login, { state, body, isBot, authorAssociation, commitId })
       }
     }
 
@@ -4401,6 +4515,7 @@ export async function runReleaseWorkflow(
       } else if (
         rev.state === 'APPROVED' &&
         !rev.isBot &&
+        rev.commitId === releaseHeadSha &&
         author.toLowerCase() !== identity.login.toLowerCase() &&
         (!rev.authorAssociation || TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation))
       ) {
@@ -4585,6 +4700,74 @@ export async function runReleaseWorkflow(
       const kindLabel = options.hotfix ? 'hotfix' : 'UAT fix'
       throw new CliError(
         `Refusing to merge '${releaseBranch}' into '${mainBranch}' while ${sameRepoPreMergePrs.length} open ${kindLabel} Pull Request(s) targeting '${releaseBranch}' remain unmerged: ${childList}. Finish merging or close them first.`
+      )
+    }
+  }
+
+  // Software-Layer Guard (Unprotected `main`): enforce Organization 2-member peer review before merging into `main`
+  if (mainBranchUnprotected && repoCfg.accountType === 'organization' && !hasPeerHumanApproval) {
+    if (options.calledFromProduction) {
+      throw new CliError(
+        `Organization governance requires at least 1 peer human approval on ${prHtmlUrl} before 'eggy production' can merge into '${mainBranch}'.`
+      )
+    }
+    warnings.push(
+      `Organization governance requires a peer human approval on ${prHtmlUrl}. Once approved, run 'eggy production --confirm ${fullRepo}@${versionPlan.nextTag}' to ship to '${mainBranch}'.`
+    )
+    return {
+      status: 'ready-for-production',
+      repository: fullRepo,
+      sourceBranch,
+      releaseBranch,
+      mainBranch,
+      devBranch,
+      stagingUrl: envUrls.stagingUrl,
+      productionUrl: envUrls.productionUrl,
+      hasWebDeployment: envUrls.hasWebDeployment,
+      awaitingHumanReview: true,
+      versionPlan,
+      confirmationMatched,
+      resumedExistingReleasePr: Boolean(existingStagedPr),
+      commits: releaseCommits.map((c) => ({ sha: c.sha, subject: c.subject })),
+      issue: releaseIssue,
+      issueReused,
+      pullRequest: {
+        number: prNumber,
+        nodeId: prNodeId,
+        title: releaseTitle,
+        body: prBody,
+        htmlUrl: prHtmlUrl,
+        draft: false,
+        merged: false,
+        mergedSha: null
+      },
+      verification: null,
+      devSyncStatus: 'skipped',
+      failedChecks: [],
+      reviewFindings: [],
+      deletedLocalBranches: [],
+      warnings,
+      actor: identity
+    }
+  }
+
+  // Software-Layer Guard (Unprotected `main`): re-check base-branch drift immediately before merge
+  if (mainBranchUnprotected) {
+    const preMergeMainRef = await client.request<{ object?: { sha?: unknown } }>(
+      `${repoPath}/git/ref/heads/${encodeRefPath(mainBranch)}`
+    )
+    const liveMainSha =
+      preMergeMainRef.ok && typeof preMergeMainRef.data?.object?.sha === 'string'
+        ? preMergeMainRef.data.object.sha.trim()
+        : ''
+    if (!liveMainSha) {
+      throw new CliError(
+        `Could not verify live '${mainBranch}' SHA before merging unprotected Release Pull Request #${prNumber} (${preMergeMainRef.errorMessage || `HTTP ${preMergeMainRef.status}`}). Re-run 'eggy production' once GitHub connectivity is restored.`
+      )
+    }
+    if (liveMainSha !== mainBranchSha) {
+      throw new CliError(
+        `Base branch '${mainBranch}' advanced from ${mainBranchSha.slice(0, 7)} to ${liveMainSha.slice(0, 7)} while release gates ran on unprotected '${fullRepo}'. Sync '${releaseBranch}' with '${mainBranch}' and re-run required CI/review checks before merging.`
       )
     }
   }
@@ -5294,7 +5477,7 @@ export async function runReleaseWorkflow(
             ...(effectiveMetaComment ? [effectiveMetaComment] : [])
           ].join('\n\n')
           if (syncPrNum === null) {
-            const createdSyncPr = await client.request<{ number?: unknown }>(
+            let createdSyncPr = await client.request<{ number?: unknown }>(
               `${repoPath}/pulls`,
               {
                 method: 'POST',
@@ -5307,6 +5490,24 @@ export async function runReleaseWorkflow(
                 }
               }
             )
+            if (
+              !createdSyncPr.ok &&
+              isGitHubDraftPrPlanRestrictionError(createdSyncPr.status, createdSyncPr.errorMessage)
+            ) {
+              createdSyncPr = await client.request<{ number?: unknown }>(
+                `${repoPath}/pulls`,
+                {
+                  method: 'POST',
+                  body: {
+                    title: conflictTitle,
+                    head: syncHeadBranch,
+                    base: devBranch,
+                    draft: false,
+                    body: prSyncBody
+                  }
+                }
+              )
+            }
             if (createdSyncPr.ok && typeof createdSyncPr.data?.number === 'number') {
               syncPrNum = createdSyncPr.data.number
             }
@@ -5335,6 +5536,31 @@ export async function runReleaseWorkflow(
     warnings.push(
       `Post-release back-sync of '${mainBranch}' (${mergedSha.slice(0, 7)}) into '${devBranch}' did not complete automatically${devSyncFailureDetail ? ` (${devSyncFailureDetail})` : ''}. Run 'eggy sync' or open a merge-commit PR '${mainBranch} -> ${devBranch}' so 100% commit-hash parity is preserved.`
     )
+  } else if (
+    (devSyncStatus === 'already-synced' ||
+      devSyncStatus === 'fast-forwarded' ||
+      devSyncStatus === 'linear-replayed') &&
+    repoCfg.dependabotMode === 'branch-pool' &&
+    repoCfg.dependabotPoolBranch
+  ) {
+    try {
+      const appPoolClient = await resolveEggyAppPoolClient({
+        env,
+        owner,
+        repo,
+        timeoutMs: parseTimeoutMs(options.timeoutMs, 15_000)
+      })
+      const poolClient = appPoolClient ?? client
+      await syncDependabotPoolWithDev({
+        client: poolClient,
+        repoPath,
+        devBranch,
+        poolBranch: repoCfg.dependabotPoolBranch,
+        log
+      })
+    } catch {
+      // Best-effort post-production pool alignment (e.g. when local CLI lacks Eggy App bypass token)
+    }
   }
 
   // When a hotfix (or concurrent release) merges to `main`, also sync `mergedSha` into any active open same-repo `release/v* -> main` staging branch
@@ -5862,17 +6088,20 @@ export async function runProductionWorkflow(
     timeoutMs: options.timeoutMs
   })
 
-  if (!options.dryRun) {
-    await assertRemoteProtectedBranchesEnforced({
-      client,
-      repoPath,
-      fullRepo,
-      accountType: repoCfg.accountType === 'organization' ? 'organization' : 'personal',
-      mainBranch,
-      devBranch: repoCfg.devBranch,
-      actionLabel: 'production'
-    })
-  }
+  const prodWarnings: string[] = []
+  const prodProtectionStatus = options.dryRun
+    ? null
+    : await inspectAndWarnRemoteProtectedBranches({
+        client,
+        repoPath,
+        fullRepo,
+        accountType: repoCfg.accountType === 'organization' ? 'organization' : 'personal',
+        mainBranch,
+        devBranch: repoCfg.devBranch,
+        warnings: prodWarnings,
+        log: options.log ?? (() => {})
+      })
+  void prodProtectionStatus
 
   type RawOpenMainPr = {
     number?: unknown

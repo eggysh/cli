@@ -546,7 +546,11 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   done
   case "$remote_ref" in
     refs/heads/release/*)
-      echo "eggy: direct push to ephemeral release branch '\${remote_ref#refs/heads/}' is blocked. Run 'eggy task fix \"<title>\" --release' or 'eggy release' instead." >&2
+      echo "eggy: direct push to ephemeral release branch '\${remote_ref#refs/heads/}' is blocked. Run 'eggy task fix \\"<title>\\" --release' or 'eggy release' instead." >&2
+      exit 1
+      ;;
+    refs/heads/hotfix/*)
+      echo "eggy: direct push to ephemeral hotfix branch '\${remote_ref#refs/heads/}' is blocked. Run 'eggy hotfix \\"<title>\\"' or 'eggy task fix \\"<title>\\" --hotfix' instead." >&2
       exit 1
       ;;
   esac
@@ -756,7 +760,7 @@ const DEPENDENCY_REVIEW_REF =
 const CODEQL_INIT_REF = 'github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7'
 const CODEQL_ANALYZE_REF =
   'github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7'
-const GITOPS_REF = 'eggysh/gitops@17fbd4f6d99a472ccc5f26bf06fbfeabb42abe0d # v0.4.0'
+const GITOPS_REF = 'eggysh/gitops@ef3958556182c37dfe5d7a06fc38ba245d19e906 # v0.5.0'
 
 export function buildProductionReadinessMarkdown(options: {
   repoName: string
@@ -2297,7 +2301,7 @@ jobs:
           fi
           printf 'tarball=%s\\n' "$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest signed SLSA build provenance (Sigstore / GitHub Attestations)
-        if: steps.detect.outputs.should_publish == 'true'
+        if: steps.detect.outputs.should_publish == 'true' && (github.event.repository.private == false || vars.ENABLE_ATTESTATIONS == 'true')
         uses: ${ATTEST_REF}
         with:
           subject-path: \${{ steps.pack.outputs.tarball }}

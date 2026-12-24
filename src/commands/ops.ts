@@ -483,6 +483,25 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     ...(resolvedBypassAppIds.length > 0 ? { eggyAppIds: resolvedBypassAppIds } : {})
   })
   warnings.push(...rulesetRes.warnings)
+  if (!rulesetRes.applied) {
+    const rbRes = await client
+      .request(repoPath, {
+        method: 'PATCH',
+        body: { delete_branch_on_merge: false }
+      })
+      .catch((err) => ({
+        ok: false,
+        status: 0,
+        data: null,
+        errorMessage: err instanceof Error ? err.message : String(err)
+      }))
+    if (!rbRes.ok) {
+      const rollbackMsg = `CRITICAL SAFETY WARNING: Failed to confirm 'delete_branch_on_merge: false' rollback on '${parsedRemote.owner}/${parsedRemote.repo}' (${rbRes.errorMessage || `HTTP ${rbRes.status}`}). Disable "Automatically delete head branches" in GitHub Settings -> General before merging into '${devBranch}'.`
+      if (!warnings.some((w) => w.includes('delete_branch_on_merge'))) {
+        warnings.push(rollbackMsg)
+      }
+    }
+  }
 
   if (isAppMode) {
     let poolStep = "looking up the 'chore: dependabot' pool issue"
@@ -805,7 +824,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       devBranch,
       releaseBranch: 'release/v*',
       hotfixBranch: 'hotfix/v*',
-      isPublic: true
+      isPublic: !repoMeta.data.private
     })
   )
   writeIfAllowed(

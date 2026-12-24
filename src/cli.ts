@@ -248,7 +248,12 @@ import {
   validateTaskTitleAndScope
 } from './commands/task.js'
 import { defaultExecRunner, validateHashAlgorithm, type ExecRunner } from './git.js'
-import { createGitHubClient, type GovernanceAccountMode } from './github.js'
+import {
+  createGitHubClient,
+  inspectRemoteRepositoryProtection,
+  type GovernanceAccountMode
+} from './github.js'
+import { parseGitHubRepoFromRemoteUrl } from './commands/commit.js'
 import { displayManPage } from './man.js'
 import { createReadlinePrompter, createStaticPrompter, type Prompter } from './prompts.js'
 import {
@@ -522,6 +527,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       })
 
       const doctorIssues: string[] = []
+      const doctorWarnings: string[] = []
       if (vFlags.doctor) {
         if (!snapshot.nodeCompatible) {
           doctorIssues.push(
@@ -534,13 +540,48 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         if (!snapshot.tools?.gh) {
           doctorIssues.push("Required binary 'gh' (GitHub CLI) was not found on PATH (https://cli.github.com).")
         }
+        const doctorToken = (env.GH_TOKEN || env.GITHUB_TOKEN || '').trim()
+        if (snapshot.workspace?.governed && doctorToken && snapshot.tools?.git) {
+          try {
+            const originUrl = (io?.exec ?? defaultExecRunner)(
+              'git',
+              ['remote', 'get-url', 'origin'],
+              { cwd: io?.cwd ?? process.cwd(), env }
+            ).trim()
+            const parsedOrigin = parseGitHubRepoFromRemoteUrl(originUrl)
+            if (parsedOrigin) {
+              const ghClient = createGitHubClient({
+                token: doctorToken,
+                apiUrl: env.GITHUB_API_URL,
+                graphqlUrl: env.GITHUB_GRAPHQL_URL
+              })
+              const prot = await inspectRemoteRepositoryProtection(ghClient, {
+                owner: parsedOrigin.owner,
+                repo: parsedOrigin.repo,
+                mainBranch: snapshot.workspace.mainBranch ?? 'main',
+                devBranch: snapshot.workspace.devBranch ?? 'dev',
+                checkRulesetsEndpoint: true
+              })
+              if (prot.warning) {
+                doctorWarnings.push(prot.warning)
+              }
+            }
+          } catch {
+            // Non-fatal: doctor remains offline-safe and never blocks on protection checks
+          }
+        }
       }
 
       if (vFlags.json) {
         stdout(
           JSON.stringify(
             vFlags.doctor
-              ? { ...snapshot, healthy: doctorIssues.length === 0, issues: doctorIssues }
+              ? {
+                  ...snapshot,
+                  healthy: doctorIssues.length === 0,
+                  issues: doctorIssues,
+                  ...(doctorWarnings.length > 0 ? { warnings: doctorWarnings } : {})
+                }
               : snapshot,
             null,
             2
@@ -571,6 +612,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           ? `Workspace     : governed (${snapshot.workspace.projectType ?? 'general'}, ${snapshot.workspace.devBranch ?? 'dev'} -> ${snapshot.workspace.mainBranch ?? 'main'}${snapshot.workspace.gitopsMode ? `, mode=${snapshot.workspace.gitopsMode}` : ''})`
           : 'Workspace     : not inside an Eggy-governed repository (.github/eggy.json not found)'
       )
+      for (const warn of doctorWarnings) {
+        stdout(`Warning       : ⚠️  ${warn}`)
+      }
       if (doctorIssues.length > 0) {
         throw new CliError(doctorIssues.join(' '))
       }
@@ -3490,7 +3534,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'sync-dev': { type: 'boolean' },
             'sync-main': { type: 'boolean' },
             'allow-failing-source': { type: 'boolean' },
+            'allow-dirty-remote': { type: 'boolean' },
             'ignore-stashes': { type: 'boolean' },
+            cwd: { type: 'string', short: 'C' },
             merge: { type: 'boolean' },
             stage: { type: 'boolean' },
             'draft-only': { type: 'boolean' },
@@ -3560,8 +3606,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
               : undefined)
 
       try {
+        const effectiveReleaseCwd =
+          typeof values.cwd === 'string' && values.cwd.trim()
+            ? resolve(io?.cwd ?? process.cwd(), values.cwd.trim())
+            : io?.cwd
         const result = await runReleaseWorkflow({
-          cwd: io?.cwd,
+          cwd: effectiveReleaseCwd,
           repo: values.repo as string | undefined,
           mainBranch: values['main-branch'] as string | undefined,
           devBranch: values['dev-branch'] as string | undefined,
@@ -3576,6 +3626,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           syncDev: Boolean(values['sync-dev']),
           syncMain: Boolean(values['sync-main']),
           allowFailingSource: Boolean(values['allow-failing-source']),
+          allowDirtyRemote: Boolean(values['allow-dirty-remote']),
           ignoreStashes: Boolean(values['ignore-stashes']),
           healthFetch: io?.fetchImpl,
           domain: values.domain as string | undefined,
@@ -3813,6 +3864,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'sync-main': { type: 'boolean' },
             'allow-draft': { type: 'boolean' },
             'ignore-stashes': { type: 'boolean' },
+            cwd: { type: 'string', short: 'C' },
             'wait-deploy': { type: 'boolean' },
             'health-check': { type: 'boolean' },
             'health-path': { type: 'string' },
@@ -3871,8 +3923,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
               : undefined)
 
       try {
+        const effectiveProductionCwd =
+          typeof values.cwd === 'string' && values.cwd.trim()
+            ? resolve(io?.cwd ?? process.cwd(), values.cwd.trim())
+            : io?.cwd
         const result = await runProductionWorkflow({
-          cwd: io?.cwd,
+          cwd: effectiveProductionCwd,
           repo: values.repo as string | undefined,
           mainBranch: values['main-branch'] as string | undefined,
           devBranch: values['dev-branch'] as string | undefined,
@@ -4924,7 +4980,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             all: { type: 'boolean' },
             pool: { type: 'boolean' },
             'no-wait': { type: 'boolean' },
+            'no-local-verify': { type: 'boolean' },
             'dry-run': { type: 'boolean' },
+            cwd: { type: 'string', short: 'C' },
             repo: { type: 'string' },
             'dev-branch': { type: 'string' },
             'timeout-ms': { type: 'string' },
@@ -4950,6 +5008,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         } else if (clean === 'rebase') {
           subaction = 'rebase'
           explicitAction = true
+        } else if (clean === 'pool' || clean === 'merge-pool') {
+          subaction = 'pool'
+          explicitAction = true
+        } else if (clean === 'check' || clean === 'verify') {
+          subaction = 'check'
+          explicitAction = true
         } else if (clean === 'promote' || clean === 'merge') {
           subaction = 'promote'
           explicitAction = true
@@ -4962,7 +5026,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           if (!explicitAction && subaction === 'status') subaction = 'promote'
         } else {
           throw new CliError(
-            `Unknown 'eggy ${argv[0]}' argument '${stripControlChars(pos)}'. Expected status, rebase, promote, or a PR number.`
+            `Unknown 'eggy ${argv[0]}' argument '${stripControlChars(pos)}'. Expected status, init-pool, rebase, pool, check, promote, or a PR number.`
           )
         }
       }
@@ -4970,6 +5034,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         subaction = 'promote'
       }
 
+      const effectiveDepsCwd =
+        typeof parsed.values.cwd === 'string' && parsed.values.cwd.trim()
+          ? resolve(io?.cwd ?? process.cwd(), parsed.values.cwd.trim())
+          : io?.cwd
       const result = await runDepsWorkflow({
         action: subaction,
         prNumbers,
@@ -4977,7 +5045,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         pool: Boolean(parsed.values.pool),
         dryRun: Boolean(parsed.values['dry-run']),
         noWait: Boolean(parsed.values['no-wait']),
-        cwd: io?.cwd,
+        noLocalVerify: Boolean(parsed.values['no-local-verify']),
+        cwd: effectiveDepsCwd,
         repo: parsed.values.repo as string | undefined,
         devBranch: parsed.values['dev-branch'] as string | undefined,
         timeoutMs: parsed.values['timeout-ms'] as string | undefined,

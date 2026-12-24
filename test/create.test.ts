@@ -669,30 +669,32 @@ test('buildRulesetPayloads & hardenRepositorySettings enforce branch+tag ruleset
       ['refs/heads/master']
     )
 
-    // Simulate Free-plan private repo 403 on `/rulesets` -> must disable delete_branch_on_merge AND fail closed!
+    // Simulate Free-plan private repo 403 on `/rulesets` -> must roll back delete_branch_on_merge: false AND warn without throwing!
     calls.length = 0
     rulesetStatus = 403
-    await assert.rejects(
-      () =>
-        client.applyRepositoryRulesets!('mnrendra', 'secure-repo', {
-          mode: 'personal',
-          mainBranch: 'main',
-          devBranch: 'dev'
-        }),
-      /GitHub Pro|make.*public/i
+    const personalFreeRes = await client.applyRepositoryRulesets!('mnrendra', 'secure-repo', {
+      mode: 'personal',
+      mainBranch: 'main',
+      devBranch: 'dev'
+    })
+    assert.equal(personalFreeRes.applied, false)
+    assert.ok(
+      personalFreeRes.warnings.some((w) => /GitHub Pro|make.*public/i.test(w)),
+      `Expected GitHub Pro upgrade warning, got: ${JSON.stringify(personalFreeRes.warnings)}`
     )
     const rollbackPatch = calls.find(
       (c) => c.method === 'PATCH' && c.url.endsWith('/repos/mnrendra/secure-repo')
     )
     assert.deepEqual(rollbackPatch?.body, { delete_branch_on_merge: false })
-    await assert.rejects(
-      () =>
-        client.applyRepositoryRulesets!('eggysh', 'platform', {
-          mode: 'organization',
-          mainBranch: 'main',
-          devBranch: 'dev'
-        }),
-      /GitHub Team\/Enterprise/i
+    const orgFreeRes = await client.applyRepositoryRulesets!('eggysh', 'platform', {
+      mode: 'organization',
+      mainBranch: 'main',
+      devBranch: 'dev'
+    })
+    assert.equal(orgFreeRes.applied, false)
+    assert.ok(
+      orgFreeRes.warnings.some((w) => /GitHub Team\/Enterprise/i.test(w)),
+      `Expected GitHub Team/Enterprise upgrade warning, got: ${JSON.stringify(orgFreeRes.warnings)}`
     )
 
     // Verify `ensureGitHubAppInstalled`: selected -> PUT attach, all -> already active, missing -> pre-filled install URL
@@ -2259,4 +2261,132 @@ test('stage-aware Eggy docs URL helpers and 3-pane Docs UI design system spec', 
   const designMd = buildDesignSystemMarkdown(createDefaultShadcnConfiguration())
   assert.match(designMd, /3-Pane Documentation Surface Architecture/)
   assert.match(designMd, /Right Nav \(Sub-Navigation & Smooth Scroll Up \/ Down\)/)
+})
+
+test('unprotected private repo helpers, pre-push hotfix guard, and private-repo deploy/attestation workflow guards', async () => {
+  const {
+    isGitHubRulesetPlanRestrictionError,
+    isGitHubDraftPrPlanRestrictionError,
+    formatUnprotectedRepositoryWarning,
+    inspectRemoteRepositoryProtection,
+    createGitHubClient,
+    renderPrePushHook,
+    buildBackendCoolifyDeployWorkflowYaml,
+    buildBackendVercelDeployWorkflowYaml,
+    buildBackendMauDeployWorkflowYaml,
+    createDefaultBackendConfiguration
+  } = await import('../src/index.js')
+
+  assert.equal(
+    isGitHubRulesetPlanRestrictionError(
+      403,
+      'Upgrade to GitHub Pro or make this repository public to enable this feature.'
+    ),
+    true
+  )
+  assert.equal(isGitHubRulesetPlanRestrictionError(403, 'Resource not accessible by integration'), false)
+
+  assert.equal(
+    isGitHubDraftPrPlanRestrictionError(
+      422,
+      'Draft pull requests are not supported on private repositories on your current plan.'
+    ),
+    true
+  )
+  assert.equal(isGitHubDraftPrPlanRestrictionError(403, 'Resource not accessible by integration'), false)
+
+  const privWarn = formatUnprotectedRepositoryWarning({
+    repository: 'mnrendra/private-app',
+    mode: 'personal',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    isPrivate: true,
+    unprotectedBranches: ['main', 'dev'],
+    planRestricted: true
+  })
+  assert.match(privWarn, /UNPROTECTED PRIVATE REPOSITORY WARNING/i)
+  assert.match(privWarn, /GitHub Pro/i)
+
+  const orgWarn = formatUnprotectedRepositoryWarning({
+    repository: 'acme/private-app',
+    mode: 'organization',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    isPrivate: true,
+    unprotectedBranches: ['main'],
+    planRestricted: true
+  })
+  assert.match(orgWarn, /GitHub Team\/Enterprise/i)
+
+  const pubWarn = formatUnprotectedRepositoryWarning({
+    repository: 'mnrendra/public-app',
+    mode: 'personal',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    isPrivate: false,
+    unprotectedBranches: ['main']
+  })
+  assert.match(pubWarn, /UNPROTECTED REPOSITORY WARNING/i)
+  assert.match(pubWarn, /\$0/i)
+
+  // Inspect unprotected private Free repo via mock fetch
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input)
+    if (url.endsWith('/repos/mnrendra/free-priv')) {
+      return new Response(
+        JSON.stringify({ private: true, owner: { login: 'mnrendra', type: 'User' } }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    if (url.includes('/rulesets')) {
+      return new Response(
+        JSON.stringify({
+          message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.'
+        }),
+        { status: 403, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    if (url.includes('/branches/')) {
+      return new Response(JSON.stringify({ name: 'main', protected: false }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return new Response(JSON.stringify({ message: 'Not Found' }), {
+      status: 404,
+      headers: { 'content-type': 'application/json' }
+    })
+  }) as typeof fetch
+
+  const ghClient = createGitHubClient({
+    token: 'ghp_testtoken1234567890',
+    apiUrl: 'https://api.github.com',
+    fetch: mockFetch
+  })
+  const status = await inspectRemoteRepositoryProtection(ghClient, {
+    owner: 'mnrendra',
+    repo: 'free-priv',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    checkRulesetsEndpoint: true
+  })
+  assert.equal(status.planRestricted, true)
+  assert.equal(status.isPrivate, true)
+  assert.deepEqual(status.unprotectedBranches, ['main', 'dev'])
+  assert.ok(status.warning && /GitHub Pro/i.test(status.warning))
+
+  // Pre-push hook blocks direct push to hotfix/* as well as release/*
+  const hook = renderPrePushHook(['main', 'dev'])
+  assert.match(hook, /refs\/heads\/hotfix\/\*/)
+  assert.match(hook, /refs\/heads\/release\/\*/)
+
+  // Deploy workflows include Warn When Deploying Unprotected GitHub Repository without node -e scripts
+  const coolifyYaml = buildBackendCoolifyDeployWorkflowYaml('main', 'dev')
+  const vercelYaml = buildBackendVercelDeployWorkflowYaml('main', 'dev')
+  const mauYaml = buildBackendMauDeployWorkflowYaml(createDefaultBackendConfiguration(), 'main')
+  for (const yaml of [coolifyYaml, vercelYaml, mauYaml]) {
+    assert.match(yaml, /Warn When Deploying Unprotected GitHub Repository/)
+    assert.match(yaml, /::warning title=Unprotected GitHub Repository \(Deploy Proceeding\)::/)
+    assert.match(yaml, /GITHUB_STEP_SUMMARY/)
+  }
 })

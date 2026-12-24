@@ -16,7 +16,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
-import { CliError } from '../auth.js'
+import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   buildCloudProvisioningScript,
@@ -32,6 +32,7 @@ import {
   type CoolifyCloudProvider
 } from '../cloud-providers.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
+import { createGitHubClient, inspectRemoteRepositoryProtection } from '../github.js'
 import type { Prompter } from '../prompts.js'
 import { parseGitHubRepoFromRemoteUrl } from './push.js'
 
@@ -4045,6 +4046,48 @@ export async function runCoolifyWorkflow(
       : openCoolifyUrlInBrowser(finalCoolifyUrl, exec)
     if (browserOpened) {
       openedBrowserUrl = finalCoolifyUrl
+    }
+  }
+
+  // Best-effort remote branch protection warning on live Coolify provisioning
+  if (!options.scaffoldOnly && repository) {
+    const [repoOwner, repoName] = repository.split('/')
+    if (repoOwner && repoName) {
+      try {
+        const ghTokenForProtectionCheck = resolveGitHubToken({ env }).token
+        let configuredDevBranch = 'dev'
+        const eggyConfigPath = join(cwd, '.github', 'eggy.json')
+        if (existsSync(eggyConfigPath) && !lstatSync(eggyConfigPath).isSymbolicLink()) {
+          try {
+            const parsedEggy = JSON.parse(readFileSync(eggyConfigPath, 'utf8')) as {
+              devBranch?: unknown
+            }
+            if (typeof parsedEggy.devBranch === 'string' && parsedEggy.devBranch.trim()) {
+              configuredDevBranch = validateCoolifyBranchName(parsedEggy.devBranch)
+            }
+          } catch {
+            // Keep safe 'dev' fallback if optional metadata is malformed
+          }
+        }
+        const ghClient = createGitHubClient({
+          token: ghTokenForProtectionCheck,
+          apiUrl: env.GITHUB_API_URL,
+          graphqlUrl: env.GITHUB_GRAPHQL_URL,
+          fetch: fetchFn
+        })
+        const prot = await inspectRemoteRepositoryProtection(ghClient, {
+          owner: repoOwner,
+          repo: repoName,
+          mainBranch,
+          devBranch: configuredDevBranch
+        })
+        if (prot.warning) {
+          warnings.push(prot.warning)
+          log(`⚠️  ${prot.warning}`)
+        }
+      } catch {
+        // Non-fatal: Coolify provisioning always proceeds
+      }
     }
   }
 

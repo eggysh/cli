@@ -15,7 +15,7 @@ import {
 } from 'node:fs'
 import { isIP } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
-import { CliError } from '../auth.js'
+import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   buildBackendMauDeployWorkflowYaml,
@@ -28,7 +28,12 @@ import {
   validateBackendConfiguration
 } from '../backend-preset.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
-import { assertPublicDnsResolution, isLoopbackHostname } from '../github.js'
+import {
+  assertPublicDnsResolution,
+  createGitHubClient,
+  inspectRemoteRepositoryProtection,
+  isLoopbackHostname
+} from '../github.js'
 import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import type { Prompter } from '../prompts.js'
 
@@ -1867,6 +1872,34 @@ export async function runVercelWorkflow(
         readiness.syncedGitHubSecrets.push(secretName)
       } catch {
         // Non-fatal if `gh` is not authenticated to remote secrets yet
+      }
+    }
+  }
+
+  // Best-effort remote branch protection warning on live Vercel provisioning
+  if (repository) {
+    const [repoOwner, repoName] = repository.split('/')
+    if (repoOwner && repoName) {
+      try {
+        const ghTokenForProtectionCheck = resolveGitHubToken({ env }).token
+        const ghClient = createGitHubClient({
+          token: ghTokenForProtectionCheck,
+          apiUrl: env.GITHUB_API_URL,
+          graphqlUrl: env.GITHUB_GRAPHQL_URL,
+          fetch: fetchFn
+        })
+        const prot = await inspectRemoteRepositoryProtection(ghClient, {
+          owner: repoOwner,
+          repo: repoName,
+          mainBranch,
+          devBranch
+        })
+        if (prot.warning) {
+          warnings.push(prot.warning)
+          log(`⚠️  ${prot.warning}`)
+        }
+      } catch {
+        // Non-fatal: deployment provisioning always proceeds
       }
     }
   }

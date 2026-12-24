@@ -42,7 +42,7 @@ jobs:
       tag: ${{ steps.gitops.outputs.tag }}
     steps:
       - id: gitops
-        uses: eggysh/gitops@17fbd4f6d99a472ccc5f26bf06fbfeabb42abe0d # v0.4.0
+        uses: eggysh/gitops@ef3958556182c37dfe5d7a06fc38ba245d19e906 # v0.5.0
         with:
           mode: release
           use-oidc: "true"
@@ -80,6 +80,7 @@ jobs:
           TARBALL="$(pnpm pack --out "%s-%v.tgz" | tail -n 1)"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest package provenance
+        if: github.event.repository.private == false || vars.ENABLE_ATTESTATIONS == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ steps.pack.outputs.tarball }}
@@ -124,6 +125,7 @@ jobs:
           TARBALL="$(pnpm pack --out "%s-%v.tgz" | tail -n 1)"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest SLSA build provenance (Sigstore)
+        if: github.event.repository.private == false || vars.ENABLE_ATTESTATIONS == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ steps.pack.outputs.tarball }}
@@ -172,3 +174,46 @@ jobs:
             echo "::error::Configure NPM_TOKEN (or npmjs OIDC Trusted Publishing on a public repository) to publish to npmjs.com."
             exit 1
           fi
+
+  notify-slack:
+    if: always() && (needs.verify.result == 'failure' || needs.release.result == 'failure' || needs.package.result == 'failure' || needs.publish-npmjs.result == 'failure' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/hotfix/'))
+    needs: [verify, release, package, publish-npmjs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    steps:
+      - name: Notify Eggy Slack (#eggy-releases)
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_MAP_JSON: ${{ secrets.SLACK_CHANNEL_MAP_JSON }}
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          node -e '
+            const token = (process.env.SLACK_BOT_TOKEN || "").trim();
+            if (!token) process.exit(0);
+            let channel = "#eggy-releases";
+            try {
+              const map = JSON.parse(process.env.SLACK_CHANNEL_MAP_JSON || "{}");
+              if (map["releases"]) channel = map["releases"];
+            } catch {}
+            const needs = JSON.parse(process.env.JOB_RESULTS || "{}");
+            const results = Object.entries(needs).map(([k, v]) => k + "=" + v.result);
+            const vals = Object.values(needs).map((v) => v.result);
+            const failed = vals.includes("failure");
+            const cancelled = !failed && vals.includes("cancelled");
+            const allSkipped = !failed && !cancelled && vals.length > 0 && vals.every((r) => r === "skipped");
+            const status = failed ? "[CRITICAL] FAILED" : cancelled ? "[CANCELLED] CANCELLED" : allSkipped ? "[SKIPPED] SKIPPED" : "[OK] PASSED";
+            const text = status + " — Release (" + process.env.GITHUB_REPOSITORY + " @ " + process.env.GITHUB_REF_NAME + ")\nJobs: " + results.join(", ") + "\nRun: " + process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + process.env.GITHUB_RUN_ID;
+            (async () => {
+              try {
+                await fetch("https://slack.com/api/chat.postMessage", {
+              method: "POST",
+              headers: { authorization: "Bearer " + token, "content-type": "application/json; charset=utf-8" },
+              body: JSON.stringify({ channel, text, unfurl_links: false, unfurl_media: false }),
+              redirect: "error",
+              signal: AbortSignal.timeout(8000),
+                });
+              } catch {}
+            })();
+          '
