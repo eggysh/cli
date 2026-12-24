@@ -129,6 +129,12 @@ const HARDCODED_SECRET_RE =
 const TROJAN_BIDI_RE = /[\\u202A-\\u202E\\u2066-\\u2069]/;
 const UNSAFE_EVAL_RE = /\\b(?:eval\\s*\\(|new\\s+Function\\s*\\()/;
 const UNSAFE_SHELL_TRUE_RE = /\\bshell\\s*:\\s*true\\b/;
+const CLIENT_EXPOSED_SECRET_RE =
+  /(?:^|[\\s"'\\\`])(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_SERVICE_ROLE|_API_KEY|_AUTH_TOKEN|_BOT_TOKEN|_ACCESS_TOKEN)\\b/;
+const VERCEL_ENV_ENDPOINT_RE = /\\/v\\d+\\/projects\\/[^\\n]*\\/env\\b/;
+const VERCEL_ENCRYPTED_TYPE_RE = /\\btype\\s*:\\s*['"]encrypted['"]/;
+const GH_PLAIN_VARIABLE_SECRET_RE =
+  /\\bgh\\s+variable\\s+set\\s+[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PRIVATE_KEY|API_KEY)\\b/;
 
 function isTestOrVerifierPath(rel) {
   return (
@@ -196,11 +202,24 @@ function walk(dir, prefix = "") {
       fail(\`\${rel}: potential hardcoded secret, private key, or API token detected.\`);
     }
     if (
+      !isTestOrVerifierPath(rel) &&
+      !rel.startsWith("eggy/") &&
+      CLIENT_EXPOSED_SECRET_RE.test(text)
+    ) {
+      fail(\`\${rel}: secret/credential variable uses a client-exposed public prefix (NEXT_PUBLIC_*/VITE_*/EXPO_PUBLIC_*); move secrets to server-only private env vars per eggy/SECRET_ENV_POLICY.md.\`);
+    }
+    if (
       CODE_EXTS.has(ext) &&
       !isTestOrVerifierPath(rel) &&
       !rel.startsWith("eggy/scaffolding/") &&
       !rel.includes("/blueprints/")
     ) {
+      if (VERCEL_ENV_ENDPOINT_RE.test(text) && VERCEL_ENCRYPTED_TYPE_RE.test(text)) {
+        fail(\`\${rel}: Vercel env API call uses 'type: "encrypted"' instead of 'type: "sensitive"'; follow eggy/scaffolding/secret-env-policy.ts (eggy/SECRET_ENV_POLICY.md).\`);
+      }
+      if (GH_PLAIN_VARIABLE_SECRET_RE.test(text)) {
+        fail(\`\${rel}: 'gh variable set' used for a secret/token; use 'gh secret set' via stdin instead (eggy/SECRET_ENV_POLICY.md).\`);
+      }
       if (UNSAFE_EVAL_RE.test(text)) {
         fail(\`\${rel}: forbidden dynamic code execution ('eval' or 'new Function') detected.\`);
       }
@@ -379,6 +398,7 @@ export function buildEggyDirectoryReadme(params: EggyDirectoryBlueprintParams): 
     '| `eggy/GITFLOW_STRICT.md` | **Strict Eggy GitFlow & Deployment Discipline** — zero-exception ban on out-of-band CLI deployments before governed PR merge & SemVer release |',
     '| `eggy/AI_AUTOPILOT.md` | **Prompt-Only Feature Autopilot** — how AI agents turn 1-sentence feature prompts into governed PRs without user Git/setup friction |',
     '| `eggy/PRODUCTION_READINESS.md` | Non-negotiable supply-chain security, 40-char SHA workflows, CodeQL, security headers, rate-limiting, & zero-PII telemetry rules |',
+    '| `eggy/SECRET_ENV_POLICY.md` | **Universal Private Secret Env Policy** — mandatory private/Sensitive storage (`type: "sensitive"`, encrypted Secrets, `is_shown_once`) across Vercel & all 3rd parties |',
     '| `eggy/THIRD_PARTY_STACK.md` | Complete World-Class 3rd-Party Stack specification & integration invariants |',
     '| `eggy/FEATURES_SETUP.md` | Step-by-step zero-cost account activation & `.env` wiring guide for every configured 3rd-party service |',
     ...(params.hasShadcn
@@ -403,6 +423,7 @@ export function buildEggyDirectoryReadme(params: EggyDirectoryBlueprintParams): 
         ]
       : []),
     '| `eggy/scaffolding/integrations-blueprint.ts` | Ready-to-use, zero-dependency Node 24 TypeScript implementations for 14-Provider Hardened OAuth 2.0/OIDC PKCE + Apple Zero-Rotation `ES256` JWT + `nOAuth` Email-Verification Guard (`autoProvisionSocialOAuthProviderLive`), Zero-Touch 2FA (`RFC 6238 TOTP` + `AES-256-GCM` Envelope Rotation + `10 Keyed HMAC-SHA256 Recovery Codes`) & WebAuthn/FIDO2 Passkeys (`autoProvisionAuthMfaAndPasskeys`), 3-Channel Phone Security + Automated Live Provisioner (`autoProvisionPhoneChannelsLive`), Sentry+OTel, Turnstile, Resend+Svix, PostHog, Polar/Stripe, Cloudflare R2 SigV4, Upstash, & `/api/health` |',
+    '| `eggy/scaffolding/secret-env-policy.ts` | Zero-dependency TypeScript classifier & payload builders enforcing private/Secret env storage across Vercel (`sensitive` + isolated `production`), GitHub Actions, Coolify v4, Cloudflare, Expo EAS, & Netlify |',
     '| `scripts/provision-auth-mfa.mjs` | **1-Command Zero-Touch 2FA & Passkey Auto-Provisioner** — auto-generates 256-bit `AUTH_SECRET` & `ENCRYPTION_MASTER_KEY`, auto-derives `TOTP_ISSUER`, `WEBAUTHN_RP_NAME`, `WEBAUTHN_RP_ID`, and `GET /.well-known/webauthn` with zero manual setup; prints 1-click official console URLs only for optional Turnstile/OAuth tokens |',
     '| `scripts/provision-oauth.mjs` | **1-Command Zero-Touch 14-Provider Social Auth Auto-Provisioner** — paste only Client ID/Secret (or drop Apple `AuthKey_<KID>.p8`) in `.env` and run `node scripts/provision-oauth.mjs` to auto-encode Apple `.p8` & verify non-expiring runtime `ES256` JWT synthesis, default `MICROSOFT_TENANT_ID=common`, clear stale localhost redirect overrides in HTTPS production, live-verify credentials against provider token endpoints, and print exact Callback URLs + 1-click official Developer Console links |',
     '| `scripts/provision-messaging.mjs` | **1-Command Zero-Manual-ID Auto-Provisioner** — paste only your raw WhatsApp / Telegram / SMS tokens in `.env` and run `node scripts/provision-messaging.mjs` to auto-discover Meta Phone Number IDs, auto-create Twilio Verify Services (`VA...`), detect `@BotFather` usernames, generate webhook secrets, and register HTTPS webhooks |',
@@ -645,6 +666,7 @@ export function buildEggyAiAutopilotMarkdown(params: EggyDirectoryBlueprintParam
 3. **Obey Every Specification in \`eggy/*.md\` Without Exception:**
    - Strict Eggy GitFlow, 1:1 Issue<->branch naming, clean standing-only local branches (\`${params.mainBranch}\` & \`${params.devBranch}\`), cloud-signed tags (never ask users for local GPG keys), & zero out-of-band deployments: \`eggy/GITFLOW_STRICT.md\`
    - Security, supply chain, headers, & zero-PII scrubbing: \`eggy/PRODUCTION_READINESS.md\`
+   - Universal private/Sensitive secret & env storage across Vercel and all 3rd-party providers: \`eggy/SECRET_ENV_POLICY.md\`
    - 3rd-party Free-Tier & tokenless OIDC package/Marketplace setup (\`eggy npm trust\` for npm packages — never ask users to open \`npmjs.com/.../access\` manually): \`eggy/THIRD_PARTY_STACK.md\` & \`eggy/FEATURES_SETUP.md\`${params.hasShadcn ? '\n   - UI Design System (`shadcn/ui` locked preset): `eggy/DESIGN_SYSTEM.md`' : ''}${params.hasNextJs ? '\n   - Next.js App Router, Server Components, URL state, & SEO: `eggy/NEXTJS_BEST_PRACTICES.md`' : ''}${params.hasBackend ? '\n   - NestJS 11, `pnpm`, Prisma/Supabase transactions, & Serverless safety: `eggy/BACKEND_ARCHITECTURE.md`' : ''}
 4. **Enforce Eggy's 5 Strict Mandatory Task Rules (Zero-Exception Task Definition of Done — Must Run Before Completing Every Task):**
    Whenever Eggy starts a new task (\`eggy task\`, \`eggy hotfix\`, or Eggy Studio), you **MUST** complete all 5 rules before ending the task:
@@ -802,6 +824,8 @@ This repository is pre-configured with best-in-class, production-proven 3rd-part
    - Every 3rd-party integration MUST support zero-crash local development before API keys are populated while staying fail-closed in \`NODE_ENV=production\` (e.g. Resend \`onboarding@resend.dev\` dry-run log locally, Turnstile standby locally & **fail-closed in \`production\`** until \`TURNSTILE_SECRET_KEY\` is set, bounded in-memory sliding-window rate-limit fallback when \`UPSTASH_REDIS_REST_URL\` is unset, and Sentry standby when \`SENTRY_DSN\` is empty).
 4. **Hardened Outbound \`fetch\` Calls:**
    - Always pass \`redirect: 'error'\` and \`signal: AbortSignal.timeout(...)\` on every outbound HTTP call to external APIs.
+5. **Universal Private Secret & Env Policy (\`eggy/SECRET_ENV_POLICY.md\`):**
+   - Always store every API key, token, webhook secret, private key, password, and database connection string as **private / Sensitive / Secret** per each provider's security best practices (Vercel \`type: "sensitive"\` with isolated \`["production"]\`, GitHub Actions \`gh secret set\` over \`stdin\`, Coolify \`is_shown_once: true\` + \`is_build_time: false\` + \`is_literal: true\` + \`is_preview: false\`, Cloudflare \`secret_text\`, Supabase \`secrets set\`, Expo EAS \`--visibility secret\`, Netlify \`is_secret: true\`, Docker BuildKit \`--secret\`) using \`eggy/scaffolding/secret-env-policy.ts\`, and NEVER expose secrets in \`NEXT_PUBLIC_*\` or CLI flags.
 `
 }
 

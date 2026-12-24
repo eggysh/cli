@@ -738,7 +738,7 @@ Options:
       --no-scaffold            Provision remote Slack channels & secrets without writing repo files
       --no-mount-routes        Skip auto-mounting Next.js App Router API routes
       --no-sync-secrets        Skip syncing SLACK_* secrets to GitHub Actions via 'gh secret set'
-      --no-sync-vercel         Skip syncing encrypted Slack env vars to Vercel
+      --no-sync-vercel         Skip syncing private Sensitive (type: 'sensitive') Slack env vars to Vercel
       --no-sync-webhooks       Skip auto-registering GitHub/Resend/Vercel outbound webhooks
       --no-browser             Skip auto-opening api.slack.com/apps?new_app=1 when token is missing
       --dry-run                Preview full Slack scaffolding & channel plan without writing files
@@ -973,6 +973,8 @@ export function validateAccountTypeFlag(raw: string): GovernanceAccountMode {
 
 export const VERCEL_HELP = `Usage:
   eggy vercel [options]
+  eggy vercel env set <KEY> [--project <name>] [--team <slug>] [--target <csv>] [--plain] [--dry-run] [--json]
+  eggy vercel harden-secrets [--project <name> | --all] [--team <slug>] [--dry-run] [--json]
 
 Description:
   Turnkey Non-Self-Hosted Vercel + Full 3rd-Party Cloud Provisioner:
@@ -985,8 +987,10 @@ Description:
        Devtools, NestJS Observe, NestJS Mau, Upstash Redis/QStash, Inngest/Trigger.dev,
        Resend+Svix, Sentry+OTel, Better Stack Uptime, Turnstile, Cloudflare R2 & DNS,
        PostHog/Plausible/Vercel Analytics, and Polar.sh/Stripe/Lemon Squeezy.
-    4. Encrypts & upserts all runtime env vars into Vercel Production & Preview, syncs
-       CI secrets via 'gh secret set', and auto-opens your live HTTPS URL in the browser.
+    4. Stores all secret/sensitive & unknown server env vars as Always-Private
+       type 'sensitive' with isolated 'production' target groups (eggy/SECRET_ENV_POLICY.md),
+       syncs CI secrets via 'gh secret set', and audits/upgrades legacy readable secrets
+       via 'eggy vercel harden-secrets --all'.
 
 Options:
   --project <name>             Vercel project name (default: <repo-name>)

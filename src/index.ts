@@ -808,3 +808,13 @@ export {
   type SlackWorkflowResult
 } from './commands/slack.js'
 export { readPackageVersion, runCli, type CliIo } from './cli.js'
+export {
+  runVercelEnvSetWorkflow,
+  runVercelHardenSecretsWorkflow,
+  type VercelEnvSetOptions,
+  type VercelEnvSetResult,
+  type VercelHardenedEnvItem,
+  type VercelHardenSecretsOptions,
+  type VercelHardenSecretsResult
+} from './commands/vercel.js'
+export * from './blueprints/secret-env-policy.js'

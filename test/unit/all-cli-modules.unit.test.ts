@@ -21,6 +21,7 @@ import * as generatedHeader from '../../src/blueprints/generated-header.js'
 import * as blueprintsIndex from '../../src/blueprints/index.js'
 import * as integrationsRuntime from '../../src/blueprints/integrations-runtime.js'
 import * as provisionScripts from '../../src/blueprints/provision-scripts.js'
+import * as secretEnvPolicy from '../../src/blueprints/secret-env-policy.js'
 import * as branchHygiene from '../../src/branch-hygiene.js'
 import * as cliHelpCatalog from '../../src/cli-help-catalog.js'
 import * as cliMod from '../../src/cli.js'
@@ -77,6 +78,7 @@ const DIRECTLY_TESTED_MODULES: Record<string, unknown> = {
   'blueprints/index.ts': blueprintsIndex,
   'blueprints/integrations-runtime.ts': integrationsRuntime,
   'blueprints/provision-scripts.ts': provisionScripts,
+  'blueprints/secret-env-policy.ts': secretEnvPolicy,
   'branch-hygiene.ts': branchHygiene,
   'cli-help-catalog.ts': cliHelpCatalog,
   'cli.ts': cliMod,

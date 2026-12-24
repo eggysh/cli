@@ -331,7 +331,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       botReviewer: 'coderabbit',
       mode: 'actions'
     })
-    assert.equal(scaffoldedActions.length, 43)
+    assert.equal(scaffoldedActions.length, 45)
     assert.match(
       readFileSync(join(rootActions, '.github/workflows/ci.yml'), 'utf8'),
       /Copyright \(c\) \d{4} Eggy \(https:\/\/eggy\.sh\)/
@@ -380,9 +380,15 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
     assert.equal(existsSync(join(rootActions, 'eggy/README.md')), true)
     assert.equal(existsSync(join(rootActions, 'eggy/AI_AUTOPILOT.md')), true)
     assert.equal(existsSync(join(rootActions, 'eggy/PRODUCTION_READINESS.md')), true)
+    assert.equal(existsSync(join(rootActions, 'eggy/SECRET_ENV_POLICY.md')), true)
     assert.equal(existsSync(join(rootActions, 'eggy/THIRD_PARTY_STACK.md')), true)
     assert.equal(existsSync(join(rootActions, 'eggy/FEATURES_SETUP.md')), true)
     assert.equal(existsSync(join(rootActions, 'eggy/scaffolding/integrations-blueprint.ts')), true)
+    assert.equal(existsSync(join(rootActions, 'eggy/scaffolding/secret-env-policy.ts')), true)
+    assert.match(
+      readFileSync(join(rootActions, 'scripts/verify-security.mjs'), 'utf8'),
+      /CLIENT_EXPOSED_SECRET_RE/
+    )
     assert.equal(existsSync(join(rootActions, 'eggy/scaffolding/unit-and-ui.test.ts')), true)
     assert.equal(existsSync(join(rootActions, 'eggy/scaffolding/e2e.spec.ts')), true)
     assert.equal(existsSync(join(rootActions, 'eggy/scaffolding/playwright.config.ts')), true)
@@ -439,7 +445,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       mode: 'app',
       preserveExisting: true
     })
-    assert.equal(scaffoldedApp.length, 38)
+    assert.equal(scaffoldedApp.length, 40)
     assert.equal(existsSync(join(rootApp, '.github/release.yml')), true)
     assert.equal(existsSync(join(rootApp, '.github/workflows/package.yml')), true)
     assert.equal(readFileSync(join(rootApp, 'AGENTS.md'), 'utf8'), '# Custom User Agents\n')
@@ -945,7 +951,7 @@ test('Official shadcn preset codec & web-frontend scaffolding generate executabl
       devBranch: 'dev',
       projectType: 'web-frontend'
     })
-    assert.equal(written.length, 56)
+    assert.equal(written.length, 58)
     assert.deepEqual(
       written,
       getScaffoldingPaths('actions', { projectType: 'web-frontend', monorepo: true })

@@ -84,6 +84,7 @@ import {
   buildEggyAiAutopilotMarkdown,
   buildEggyDirectoryReadme,
   buildEggyGitflowStrictMarkdown,
+  buildEggySecretEnvPolicyMarkdown,
   buildFullstackAppBlueprintMarkdown,
   buildFullstackUiBlocksTsx,
   buildIntegrationsBlueprintTs,
@@ -93,6 +94,7 @@ import {
   buildProvisionMessagingScriptMjs,
   buildProvisionNotificationsScriptMjs,
   buildProvisionOAuthScriptMjs,
+  buildSecretEnvPolicyScaffoldTs,
   buildThirdPartyStackMarkdown,
   buildUnitAndUiTestBlueprintTs,
   buildVerifySecurityScriptMjs
@@ -233,9 +235,11 @@ const SCAFFOLDING_PATHS = [
   'eggy/GITFLOW_STRICT.md',
   'eggy/AI_AUTOPILOT.md',
   'eggy/PRODUCTION_READINESS.md',
+  'eggy/SECRET_ENV_POLICY.md',
   'eggy/THIRD_PARTY_STACK.md',
   'eggy/FEATURES_SETUP.md',
   'eggy/scaffolding/integrations-blueprint.ts',
+  'eggy/scaffolding/secret-env-policy.ts',
   'eggy/scaffolding/unit-and-ui.test.ts',
   'eggy/scaffolding/e2e.spec.ts',
   'eggy/scaffolding/playwright.config.ts',
@@ -848,8 +852,10 @@ for (const reqFile of [
   "eggy/GITFLOW_STRICT.md",
   "eggy/AI_AUTOPILOT.md",
   "eggy/PRODUCTION_READINESS.md",
+  "eggy/SECRET_ENV_POLICY.md",
   "eggy/THIRD_PARTY_STACK.md",
   "eggy/scaffolding/integrations-blueprint.ts",
+  "eggy/scaffolding/secret-env-policy.ts",
   "scripts/verify-security.mjs",
   "SECURITY.md",
   "AGENTS.md",
@@ -871,18 +877,22 @@ for (const reqFile of [
 for (const [docPath, marker] of [
   ["AGENTS.md", "eggy/GITFLOW_STRICT.md"],
   ["AGENTS.md", "eggy/PRODUCTION_READINESS.md"],
+  ["AGENTS.md", "eggy/SECRET_ENV_POLICY.md"],
   ["AGENTS.md", "eggy/AI_AUTOPILOT.md"],
   ["AGENTS.md", "eggy commit"],
   ["eggy/GITFLOW_STRICT.md", "eggy commit"],
   ["eggy/AI_AUTOPILOT.md", "eggy commit"],
   ["CLAUDE.md", "@eggy/GITFLOW_STRICT.md"],
   ["CLAUDE.md", "@eggy/PRODUCTION_READINESS.md"],
+  ["CLAUDE.md", "@eggy/SECRET_ENV_POLICY.md"],
   ["CLAUDE.md", "@eggy/AI_AUTOPILOT.md"],
   ["GEMINI.md", "@eggy/GITFLOW_STRICT.md"],
   ["GEMINI.md", "@eggy/PRODUCTION_READINESS.md"],
+  ["GEMINI.md", "@eggy/SECRET_ENV_POLICY.md"],
   ["GEMINI.md", "@eggy/AI_AUTOPILOT.md"],
   [".github/copilot-instructions.md", "eggy/GITFLOW_STRICT.md"],
   [".github/copilot-instructions.md", "eggy/PRODUCTION_READINESS.md"],
+  [".github/copilot-instructions.md", "eggy/SECRET_ENV_POLICY.md"],
   [".github/copilot-instructions.md", "eggy commit"],
 ]) {
   const full = join(ROOT_DIR, docPath);
@@ -1609,6 +1619,7 @@ trim_trailing_whitespace = false
     `/.githooks/ @${owner}`,
     `/eggy/ @${owner}`,
     `/eggy/GITFLOW_STRICT.md @${owner}`,
+    `/eggy/SECRET_ENV_POLICY.md @${owner}`,
     `/.gitattributes @${owner}`,
     `/.editorconfig @${owner}`,
     `/SECURITY.md @${owner}`,
@@ -1694,7 +1705,8 @@ trim_trailing_whitespace = false
     ...(hasNextJs ? ['@eggy/NEXTJS_BEST_PRACTICES.md'] : []),
     ...(validBackend ? ['@eggy/BACKEND_ARCHITECTURE.md'] : []),
     '@eggy/THIRD_PARTY_STACK.md',
-    '@eggy/PRODUCTION_READINESS.md'
+    '@eggy/PRODUCTION_READINESS.md',
+    '@eggy/SECRET_ENV_POLICY.md'
   ]
   const agentsDesignImport =
     agentsImportList.length > 0 ? `${agentsImportList.join('\n')}\n\n` : ''
@@ -1855,6 +1867,7 @@ Check [README.md](./README.md) and [CONTRIBUTING.md](./CONTRIBUTING.md) first.
       : []),
     '[eggy/THIRD_PARTY_STACK.md](../eggy/THIRD_PARTY_STACK.md)',
     '[eggy/PRODUCTION_READINESS.md](../eggy/PRODUCTION_READINESS.md) (**mandatory GitHub & Production Readiness**)',
+    '[eggy/SECRET_ENV_POLICY.md](../eggy/SECRET_ENV_POLICY.md) (**mandatory Universal Private Secret Policy**)',
     '[CONTRIBUTING.md](../CONTRIBUTING.md)'
   ]
   const copilotDesignSee = `See ${copilotDocLinks.join(', ')} for architecture and GitOps rules.`
@@ -2600,7 +2613,8 @@ ${ciPresetBlock}
     ...(hasNextJs ? ['@eggy/NEXTJS_BEST_PRACTICES.md'] : []),
     ...(validBackend ? ['@eggy/BACKEND_ARCHITECTURE.md'] : []),
     '@eggy/THIRD_PARTY_STACK.md',
-    '@eggy/PRODUCTION_READINESS.md'
+    '@eggy/PRODUCTION_READINESS.md',
+    '@eggy/SECRET_ENV_POLICY.md'
   ]
   const claudeAndGeminiMd = `${claudeAndGeminiImports.join('\n')}\n`
 
@@ -2659,6 +2673,10 @@ ${ciPresetBlock}
         projectType
       })
     ],
+    [
+      'eggy/SECRET_ENV_POLICY.md',
+      buildEggySecretEnvPolicyMarkdown({ repoName })
+    ],
     ['eggy/THIRD_PARTY_STACK.md', buildThirdPartyStackMarkdown(blueprintParams)],
     [
       'eggy/FEATURES_SETUP.md',
@@ -2675,6 +2693,7 @@ ${ciPresetBlock}
       })
     ],
     ['eggy/scaffolding/integrations-blueprint.ts', buildIntegrationsBlueprintTs()],
+    ['eggy/scaffolding/secret-env-policy.ts', buildSecretEnvPolicyScaffoldTs()],
     ['eggy/scaffolding/unit-and-ui.test.ts', buildUnitAndUiTestBlueprintTs(repoName)],
     ['eggy/scaffolding/e2e.spec.ts', buildPlaywrightE2ESpecBlueprintTs(repoName)],
     ['eggy/scaffolding/playwright.config.ts', buildPlaywrightBlueprintTs()],

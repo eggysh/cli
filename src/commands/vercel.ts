@@ -18,6 +18,15 @@ import { dirname, join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
+  assertNoClientExposedSecret,
+  isPublicClientEnvKey,
+  isSecretOrSensitiveEnvKey,
+  PUBLIC_PLAIN_ENV_KEYS,
+  resolveVercelEnvType,
+  upsertVercelEnvVarPrivate,
+  type VercelEnvVarType
+} from '../blueprints/secret-env-policy.js'
+import {
   buildBackendMauDeployWorkflowYaml,
   buildBackendMauJsonContent,
   buildBackendVercelDeployWorkflowYaml,
@@ -54,50 +63,6 @@ export const VERCEL_DB_PROVIDERS = ['supabase', 'neon', 'mongodb-atlas', 'none']
 export type VercelDatabaseProvider = (typeof VERCEL_DB_PROVIDERS)[number]
 
 const PROJECT_NAME_RE = /^[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?$/
-
-const PUBLIC_PLAIN_ENV_KEYS = new Set<string>([
-  'NODE_ENV',
-  'APP_ENV',
-  'APP_VERSION',
-  'SEO_ALLOW_INDEXING',
-  'APP_URL',
-  'AUTH_BASE_URL',
-  'RESEND_FROM_EMAIL',
-  'RESEND_REPLY_TO_EMAIL',
-  'SENTRY_ENVIRONMENT',
-  'OTEL_SERVICE_NAME',
-  'OTEL_EXPORTER_OTLP_ENDPOINT',
-  'BETTERSTACK_STATUS_PAGE_URL',
-  'POSTHOG_HOST',
-  'POSTHOG_PROJECT_API_KEY',
-  'R2_ACCOUNT_ID',
-  'R2_BUCKET_NAME',
-  'SUPABASE_PROJECT_REF',
-  'NEON_PROJECT_ID',
-  'NEON_BRANCH_ID',
-  'MONGODB_ATLAS_PROJECT_ID',
-  'NESTJS_DEVTOOLS_ENABLED',
-  'NESTJS_DEVTOOLS_PORT',
-  'NESTJS_OBSERVE_ENABLED',
-  'NESTJS_OBSERVE_SLOW_THRESHOLD_MS',
-  'MAU_PROJECT_ENV',
-  'GEMINI_MODEL',
-  'ANTHROPIC_MODEL',
-  'OPENAI_MODEL',
-  'OPENAI_ORG_ID',
-  'SLACK_DEFAULT_CHANNEL',
-  'DISCORD_PUBLIC_KEY',
-  'DISCORD_APPLICATION_ID',
-  'LINEAR_TEAM_KEY',
-  'NOTION_DATABASE_ID',
-  'CLICKUP_LIST_ID',
-  'JIRA_SITE_URL',
-  'JIRA_USER_EMAIL',
-  'JIRA_PROJECT_KEY',
-  'DOCKER_REGISTRY',
-  'DOCKER_IMAGE_NAME',
-  'PLAYWRIGHT_BASE_URL'
-])
 
 export interface VercelThirdPartyReadiness {
   vercelApiVerified: boolean
@@ -1688,26 +1653,17 @@ export async function runVercelWorkflow(
   }
   const targetProjectRef = readiness.vercelProjectId || projectName
   for (const [key, value] of runtimeEnv.entries()) {
-    const isPlain = key.startsWith('NEXT_PUBLIC_') || PUBLIC_PLAIN_ENV_KEYS.has(key)
-    const upsertRes = await fetchJsonSafe(
+    const upsertRes = await upsertVercelEnvVarPrivate({
       fetchFn,
-      `https://api.vercel.com/v10/projects/${encodeURIComponent(targetProjectRef)}/env?upsert=true${teamAmpQs}`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${vercelToken}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json'
-        },
-        body: JSON.stringify({
-          key,
-          value,
-          type: isPlain ? 'plain' : 'encrypted',
-          target: ['production', 'preview']
-        })
-      },
+      token: vercelToken,
+      projectRef: targetProjectRef,
+      teamId: readiness.vercelOrgId || teamParam || undefined,
+      key,
+      value,
+      targets: ['production', 'preview'],
+      explicitPlainKeys: PUBLIC_PLAIN_ENV_KEYS,
       timeoutMs
-    )
+    })
     if (!upsertRes.ok) {
       throw new CliError(
         `Failed to sync '${key}' to Vercel project '${projectName}' (HTTP ${upsertRes.status}).`
@@ -1988,5 +1944,399 @@ export async function runVercelWorkflow(
     browserOpenedUrl,
     warnings,
     thirdPartyReadiness: readiness
+  }
+}
+
+export interface VercelEnvSetOptions {
+  key: string
+  value?: string
+  stdinText?: string
+  projectName?: string
+  team?: string
+  targets?: string[]
+  gitBranch?: string
+  plain?: boolean
+  dryRun?: boolean
+  timeoutMs?: number
+  env?: NodeJS.ProcessEnv
+  prompter?: Prompter
+  fetchFn?: typeof fetch
+  apiBase?: string
+}
+
+export interface VercelEnvSetResult {
+  mode: 'dry-run' | 'updated'
+  projectRef: string
+  teamId: string | null
+  key: string
+  envType: VercelEnvVarType
+  targetGroups: string[][]
+  reconciledDeletedIds: string[]
+}
+
+const ENV_KEY_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+/**
+ * Sets a Vercel environment variable while enforcing Always-Private `sensitive`
+ * storage for secrets & unknown server keys, isolating `production`, and
+ * refusing `--plain` or client-exposed prefixes on secret keys/values.
+ */
+export async function runVercelEnvSetWorkflow(
+  options: VercelEnvSetOptions
+): Promise<VercelEnvSetResult> {
+  const key = String(options.key ?? '').trim()
+  if (!ENV_KEY_NAME_RE.test(key)) {
+    throw new CliError(
+      `Invalid environment variable name '${key}'. Expected letters, digits, and underscores.`
+    )
+  }
+
+  const env = options.env ?? process.env
+  const timeoutMs = options.timeoutMs ?? 15_000
+  const fetchFn = options.fetchFn ?? NATIVE_FETCH
+  const apiBase = (options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com')
+    .trim()
+    .replace(/\/+$/, '')
+
+  let resolvedValue =
+    options.value !== undefined
+      ? String(options.value)
+      : options.stdinText !== undefined
+        ? options.stdinText.replace(/\r?\n$/, '')
+        : env[key] !== undefined
+          ? String(env[key])
+          : undefined
+
+  if (resolvedValue === undefined && options.prompter) {
+    resolvedValue = await options.prompter.askText({
+      label: `Enter value for ${key}`,
+      required: !options.dryRun
+    })
+  }
+
+  if (resolvedValue === undefined || resolvedValue === '') {
+    if (!options.dryRun) {
+      throw new CliError(
+        `Missing value for '${key}'. Pipe value via stdin, set env ${key}, or enter interactively (never pass secrets via CLI flags).`
+      )
+    }
+    resolvedValue = ''
+  }
+
+  assertNoClientExposedSecret(key, resolvedValue)
+  if (options.plain && isSecretOrSensitiveEnvKey(key, resolvedValue)) {
+    throw new CliError(
+      `Refusing --plain for secret/sensitive key '${key}'. Secrets MUST be stored as type 'sensitive' (see eggy/SECRET_ENV_POLICY.md).`
+    )
+  }
+
+  const envType = resolveVercelEnvType(key, {
+    value: resolvedValue,
+    explicitPlainKeys: PUBLIC_PLAIN_ENV_KEYS,
+    forcePlain: Boolean(options.plain)
+  })
+  const targets =
+    options.targets && options.targets.length > 0
+      ? options.targets
+      : ['production', 'preview', 'development']
+  const targetGroups =
+    envType === 'sensitive' && targets.includes('production') && targets.length > 1
+      ? [['production'], targets.filter((t) => t !== 'production')]
+      : [targets]
+
+  const projectRef = (options.projectName || env.VERCEL_PROJECT_ID || '').trim()
+  if (!projectRef) {
+    throw new CliError(
+      "Missing Vercel project name or ID. Pass '--project <name>' or set VERCEL_PROJECT_ID."
+    )
+  }
+  const teamId = (options.team || env.VERCEL_ORG_ID || '').trim() || null
+
+  if (options.dryRun) {
+    return {
+      mode: 'dry-run',
+      projectRef,
+      teamId,
+      key,
+      envType,
+      targetGroups,
+      reconciledDeletedIds: []
+    }
+  }
+
+  const vercelToken = (env.VERCEL_TOKEN || '').trim()
+  if (!vercelToken) {
+    throw new CliError(
+      'Missing VERCEL_TOKEN. Export VERCEL_TOKEN (from https://vercel.com/account/tokens) to update Vercel environment variables.'
+    )
+  }
+
+  const res = await upsertVercelEnvVarPrivate({
+    fetchFn,
+    apiBase,
+    token: vercelToken,
+    projectRef,
+    teamId,
+    key,
+    value: resolvedValue,
+    targets,
+    gitBranch: options.gitBranch,
+    explicitPlainKeys: PUBLIC_PLAIN_ENV_KEYS,
+    forcePlain: Boolean(options.plain),
+    timeoutMs,
+    reconcileExisting: true
+  })
+
+  if (!res.ok) {
+    throw new CliError(
+      `Failed to set '${key}' on Vercel project '${projectRef}' (HTTP ${res.status}).`
+    )
+  }
+
+  return {
+    mode: 'updated',
+    projectRef,
+    teamId,
+    key,
+    envType: res.envType,
+    targetGroups: res.targetGroups,
+    reconciledDeletedIds: res.reconciledDeletedIds
+  }
+}
+
+export interface VercelHardenSecretsOptions {
+  projectName?: string
+  allProjects?: boolean
+  team?: string
+  dryRun?: boolean
+  timeoutMs?: number
+  env?: NodeJS.ProcessEnv
+  fetchFn?: typeof fetch
+  apiBase?: string
+}
+
+export interface VercelHardenedEnvItem {
+  project: string
+  key: string
+  id: string
+  action: 'planned' | 'split-sensitive' | 'patched-sensitive'
+  targetGroups: string[][]
+}
+
+export interface VercelHardenSecretsResult {
+  mode: 'dry-run' | 'hardened'
+  teamId: string | null
+  scannedProjects: string[]
+  hardenedCount: number
+  items: VercelHardenedEnvItem[]
+}
+
+/**
+ * Audits Vercel projects for `readable-secret` issues or non-`sensitive`
+ * secret/sensitive env vars and upgrades them to `type: "sensitive"` in memory
+ * with strict `production` isolation and zero deployment triggers.
+ */
+export async function runVercelHardenSecretsWorkflow(
+  options: VercelHardenSecretsOptions = {}
+): Promise<VercelHardenSecretsResult> {
+  const env = options.env ?? process.env
+  const timeoutMs = options.timeoutMs ?? 15_000
+  const fetchFn = options.fetchFn ?? NATIVE_FETCH
+  const apiBase = (options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com')
+    .trim()
+    .replace(/\/+$/, '')
+  const vercelToken = (env.VERCEL_TOKEN || '').trim()
+  if (!vercelToken) {
+    throw new CliError(
+      'Missing VERCEL_TOKEN. Export VERCEL_TOKEN (from https://vercel.com/account/tokens) to audit or harden Vercel secrets.'
+    )
+  }
+
+  const teamId = (options.team || env.VERCEL_ORG_ID || '').trim() || null
+  const teamQs = teamId ? `?teamId=${encodeURIComponent(teamId)}` : ''
+  const teamAmpQs = teamId ? `&teamId=${encodeURIComponent(teamId)}` : ''
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${vercelToken}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
+  }
+
+  const projects: string[] = []
+  if (options.projectName && !options.allProjects) {
+    projects.push(options.projectName.trim())
+  } else {
+    const listUrl = `${apiBase}/v9/projects?limit=100${teamAmpQs}`
+    const listRes = await fetchJsonSafe(fetchFn, listUrl, { method: 'GET', headers }, timeoutMs)
+    if (!listRes.ok) {
+      throw new CliError(`Failed to list Vercel projects (HTTP ${listRes.status}).`)
+    }
+    const body = listRes.data as { projects?: Array<{ name?: string }> } | null
+    for (const p of body?.projects ?? []) {
+      if (p?.name) projects.push(p.name)
+    }
+  }
+
+  const items: VercelHardenedEnvItem[] = []
+  for (const projName of projects) {
+    const projPath = encodeURIComponent(projName)
+    const envRes = await fetchJsonSafe(
+      fetchFn,
+      `${apiBase}/v10/projects/${projPath}/env${teamQs}`,
+      { method: 'GET', headers },
+      timeoutMs
+    )
+    if (!envRes.ok) {
+      throw new CliError(`Failed to list env vars for '${projName}' (HTTP ${envRes.status}).`)
+    }
+    const envs =
+      ((envRes.data as { envs?: Array<Record<string, unknown>> } | null)?.envs as Array<{
+        id?: string
+        key?: string
+        type?: string
+        target?: string[]
+        gitBranch?: string
+        securityIssues?: string[]
+      }>) ?? []
+
+    const flagged = envs.filter((e) => {
+      if (!e?.id || !e?.key) return false
+      if (Array.isArray(e.securityIssues) && e.securityIssues.includes('readable-secret')) {
+        return true
+      }
+      if (e.type !== 'sensitive' && !isPublicClientEnvKey(e.key) && isSecretOrSensitiveEnvKey(e.key)) {
+        return true
+      }
+      return false
+    })
+
+    for (const entry of flagged) {
+      const id = String(entry.id)
+      const key = String(entry.key)
+      const targets = Array.isArray(entry.target) ? entry.target : ['production', 'preview']
+      const hasProd = targets.includes('production')
+      const nonProd = targets.filter((t) => t !== 'production')
+      const targetGroups =
+        hasProd && nonProd.length > 0 ? [['production'], nonProd] : [targets]
+
+      if (options.dryRun) {
+        items.push({
+          project: projName,
+          key,
+          id,
+          action: 'planned',
+          targetGroups
+        })
+        continue
+      }
+
+      const detailRes = await fetchJsonSafe(
+        fetchFn,
+        `${apiBase}/v1/projects/${projPath}/env/${encodeURIComponent(id)}${teamQs}`,
+        { method: 'GET', headers },
+        timeoutMs
+      )
+      const rawVal = (detailRes.data as { value?: unknown } | null)?.value
+      if (!detailRes.ok || typeof rawVal !== 'string') {
+        throw new CliError(
+          `Failed to read decrypted value for '${key}' on '${projName}' (HTTP ${detailRes.status}).`
+        )
+      }
+
+      if (hasProd && nonProd.length > 0) {
+        const sameKeyOthers = envs.filter(
+          (other) =>
+            other.id &&
+            other.id !== id &&
+            other.key === key &&
+            (other.gitBranch || null) === (entry.gitBranch || null)
+        )
+        for (const other of sameKeyOthers) {
+          const otherTargets = Array.isArray(other.target) ? other.target : []
+          if (otherTargets.includes('production') || otherTargets.some((t) => nonProd.includes(t))) {
+            await fetchJsonSafe(
+              fetchFn,
+              `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(String(other.id))}${teamQs}`,
+              { method: 'DELETE', headers },
+              timeoutMs
+            )
+          }
+        }
+        const patchRes = await fetchJsonSafe(
+          fetchFn,
+          `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(id)}${teamQs}`,
+          {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify({ type: 'sensitive', target: ['production'] })
+          },
+          timeoutMs
+        )
+        if (!patchRes.ok) {
+          throw new CliError(
+            `Failed to patch '${key}' production target on '${projName}' (HTTP ${patchRes.status}).`
+          )
+        }
+        const postPayload: Record<string, unknown> = {
+          key,
+          value: rawVal,
+          type: 'sensitive',
+          target: nonProd
+        }
+        if (entry.gitBranch) postPayload.gitBranch = entry.gitBranch
+        const postRes = await fetchJsonSafe(
+          fetchFn,
+          `${apiBase}/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(postPayload)
+          },
+          timeoutMs
+        )
+        if (!postRes.ok) {
+          throw new CliError(
+            `Failed to create split non-production sensitive env '${key}' on '${projName}' (HTTP ${postRes.status}).`
+          )
+        }
+        items.push({
+          project: projName,
+          key,
+          id,
+          action: 'split-sensitive',
+          targetGroups
+        })
+      } else {
+        const patchRes = await fetchJsonSafe(
+          fetchFn,
+          `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(id)}${teamQs}`,
+          {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify({ type: 'sensitive' })
+          },
+          timeoutMs
+        )
+        if (!patchRes.ok) {
+          throw new CliError(
+            `Failed to patch '${key}' to sensitive on '${projName}' (HTTP ${patchRes.status}).`
+          )
+        }
+        items.push({
+          project: projName,
+          key,
+          id,
+          action: 'patched-sensitive',
+          targetGroups
+        })
+      }
+    }
+  }
+
+  return {
+    mode: options.dryRun ? 'dry-run' : 'hardened',
+    teamId,
+    scannedProjects: projects,
+    hardenedCount: items.length,
+    items
   }
 }

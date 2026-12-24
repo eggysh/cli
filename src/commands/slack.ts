@@ -17,6 +17,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
+import { upsertVercelEnvVarPrivate } from '../blueprints/secret-env-policy.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
 import { createGitHubClient, inspectRemoteRepositoryProtection } from '../github.js'
 import type { Prompter } from '../prompts.js'
@@ -1198,7 +1199,7 @@ This single command automatically:
 - Protects pre-existing human channels in shared workspaces via the **Smart Collision Guard** (\`--on-conflict prefix-conflict|reuse|prefix-all\`): channels already owned by your bot or \`.env\` are auto-reused; colliding foreign human/archived channels or names reserved by installed Slack App bot handles (such as \`@vercel\`, \`@coderabbit\`, or \`@betterstack\` returning \`name_taken\`) automatically isolate to \`#${slug}-<channel>\` without crashing or touching human discussions.
 - Auto-mounts live Next.js App Router endpoints (\`/api/webhooks/slack-bridge/[provider]\`, \`/api/slack/status\`, \`/api/cron/integrations-watchdog\`) when a Next.js App Router is detected.
 - Generates 256-bit bridge secrets (\`VERCEL_WEBHOOK_SECRET\`, \`SENTRY_WEBHOOK_SECRET\`, \`BETTERSTACK_WEBHOOK_SECRET\`, \`EGGY_SLACK_BRIDGE_SECRET\`) and writes clean single-quoted \`SLACK_CHANNEL_MAP_JSON\` into \`0600\` \`.env\`.
-- Syncs \`SLACK_BOT_TOKEN\` and \`SLACK_CHANNEL_MAP_JSON\` to GitHub Actions Secrets via \`gh secret set\` over \`stdin\`, registers a GitHub Repository Webhook (when \`--app-domain\` is provided, covering PRs, Issues, Releases, CodeRabbit, CodeQL, Dependabot, and \`$0\` Vercel \`deployment_status\`), and syncs encrypted Slack env vars to Vercel / Resend webhooks when credentials are present.
+- Syncs \`SLACK_BOT_TOKEN\` and \`SLACK_CHANNEL_MAP_JSON\` to GitHub Actions Secrets via \`gh secret set\` over \`stdin\`, registers a GitHub Repository Webhook (when \`--app-domain\` is provided, covering PRs, Issues, Releases, CodeRabbit, CodeQL, Dependabot, and \`$0\` Vercel \`deployment_status\`), and syncs private Sensitive (\`type: 'sensitive'\`, isolated \`production\`) Slack secrets and plain channel maps to Vercel per \`eggy/SECRET_ENV_POLICY.md\` / Resend webhooks when credentials are present.
 
 ## 3. Auto-Mounted Webhook Endpoints
 
@@ -2431,33 +2432,19 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
               : {}),
             ...bridgeSecrets
           }
-          const isSlackSecretEnvKey = (envKey: string): boolean =>
-            envKey === 'SLACK_BOT_TOKEN' || /(_SECRET|_TOKEN|_KEY|_PASSWORD)$/.test(envKey)
           let allOk = true
           for (const [k, v] of Object.entries(syncMap)) {
-            const envType = isSlackSecretEnvKey(k) ? 'sensitive' : 'plain'
-            const targetGroups: string[][] =
-              envType === 'sensitive'
-                ? [['production'], ['preview', 'development']]
-                : [['production', 'preview', 'development']]
-            for (const target of targetGroups) {
-              const up = await fetchImpl(
-                `${vercelApiBase}/v10/projects/${encodeURIComponent(proj.id)}/env?upsert=true`,
-                {
-                  method: 'POST',
-                  headers: vercelHeaders,
-                  body: JSON.stringify({
-                    key: k,
-                    value: v,
-                    type: envType,
-                    target
-                  }),
-                  redirect: 'error',
-                  signal: AbortSignal.timeout(15_000)
-                }
-              )
-              if (!up.ok) allOk = false
-            }
+            const res = await upsertVercelEnvVarPrivate({
+              fetchFn: fetchImpl,
+              apiBase: vercelApiBase,
+              token: vercelToken,
+              projectRef: proj.id,
+              key: k,
+              value: v,
+              targets: ['production', 'preview', 'development'],
+              timeoutMs: 15_000
+            })
+            if (!res.ok) allOk = false
           }
           if (allOk) syncedVercelProjects.push(proj.name || repoName)
         }

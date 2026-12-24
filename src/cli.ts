@@ -207,6 +207,8 @@ import {
   runSlackWorkflow
 } from './commands/slack.js'
 import {
+  runVercelEnvSetWorkflow,
+  runVercelHardenSecretsWorkflow,
   runVercelWorkflow
 } from './commands/vercel.js'
 import {
@@ -4671,14 +4673,109 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           '--database-url',
           '--direct-url',
           '--auth-secret',
-          '--mau-api-key'
+          '--mau-api-key',
+          '--value',
+          '--secret'
         ]) {
           if (arg === forbiddenSecretFlag || arg.startsWith(`${forbiddenSecretFlag}=`)) {
             throw new CliError(
-              `Flag '${forbiddenSecretFlag}' is strictly forbidden on the command line (exposes secrets in process tables and shell history). Pass secrets via environment variables (e.g. VERCEL_TOKEN, SUPABASE_ACCESS_TOKEN, NEON_API_KEY, RESEND_API_KEY) or interactive prompt.`
+              `Flag '${forbiddenSecretFlag}' is strictly forbidden on the command line (exposes secrets in process tables and shell history). Pass secrets via environment variables (e.g. VERCEL_TOKEN, SUPABASE_ACCESS_TOKEN, NEON_API_KEY, RESEND_API_KEY), stdin, or interactive prompt.`
             )
           }
         }
+      }
+      if (rest[0] === 'env') {
+        const subParsed = parseArgs({
+          args: rest.slice(1),
+          allowPositionals: true,
+          strict: true,
+          options: {
+            project: { type: 'string' },
+            team: { type: 'string' },
+            target: { type: 'string' },
+            'git-branch': { type: 'string' },
+            plain: { type: 'boolean' },
+            'dry-run': { type: 'boolean' },
+            'timeout-ms': { type: 'string' },
+            json: { type: 'boolean' }
+          }
+        })
+        const action = (subParsed.positionals[0] || '').trim().toLowerCase()
+        const keyArg = (subParsed.positionals[1] || '').trim()
+        if (action !== 'set' || !keyArg) {
+          throw new CliError("Usage: eggy vercel env set <KEY> [--project <name>] [--team <slug>] [--target production,preview] [--plain] [--dry-run] [--json]")
+        }
+        const isInteractive =
+          io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
+        const ownedPrompter = !io?.prompter && isInteractive ? createReadlinePrompter() : null
+        try {
+          const result = await runVercelEnvSetWorkflow({
+            key: keyArg,
+            projectName: subParsed.values.project as string | undefined,
+            team: subParsed.values.team as string | undefined,
+            targets: subParsed.values.target
+              ? String(subParsed.values.target)
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              : undefined,
+            gitBranch: subParsed.values['git-branch'] as string | undefined,
+            plain: Boolean(subParsed.values.plain),
+            dryRun: Boolean(subParsed.values['dry-run']),
+            timeoutMs:
+              subParsed.values['timeout-ms'] !== undefined
+                ? Number(subParsed.values['timeout-ms'])
+                : undefined,
+            env,
+            prompter: io?.prompter ?? ownedPrompter ?? undefined,
+            fetchFn: io?.fetchImpl
+          })
+          if (subParsed.values.json) {
+            stdout(JSON.stringify(result, null, 2))
+          } else {
+            stdout(
+              `Vercel env '${stripControlChars(result.key)}' (${result.mode}) -> type=${result.envType}, targets=${result.targetGroups.map((g) => g.join('+')).join(' | ')}`
+            )
+          }
+          return 0
+        } finally {
+          ;(ownedPrompter as Prompter | null)?.close()
+        }
+      }
+      if (rest[0] === 'harden-secrets') {
+        const subParsed = parseArgs({
+          args: rest.slice(1),
+          allowPositionals: false,
+          strict: true,
+          options: {
+            project: { type: 'string' },
+            all: { type: 'boolean' },
+            team: { type: 'string' },
+            'dry-run': { type: 'boolean' },
+            'timeout-ms': { type: 'string' },
+            json: { type: 'boolean' }
+          }
+        })
+        const result = await runVercelHardenSecretsWorkflow({
+          projectName: subParsed.values.project as string | undefined,
+          allProjects: Boolean(subParsed.values.all) || !subParsed.values.project,
+          team: subParsed.values.team as string | undefined,
+          dryRun: Boolean(subParsed.values['dry-run']),
+          timeoutMs:
+            subParsed.values['timeout-ms'] !== undefined
+              ? Number(subParsed.values['timeout-ms'])
+              : undefined,
+          env,
+          fetchFn: io?.fetchImpl
+        })
+        if (subParsed.values.json) {
+          stdout(JSON.stringify(result, null, 2))
+        } else {
+          stdout(
+            `Vercel secret hardening (${result.mode}): scanned ${result.scannedProjects.length} project(s), ${result.hardenedCount} variable(s) ${result.mode === 'dry-run' ? 'flagged' : 'converted to sensitive'}.`
+          )
+        }
+        return 0
       }
       let parsed
       try {

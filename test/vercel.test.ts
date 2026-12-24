@@ -101,7 +101,12 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
       return ''
     }
 
-    const upsertedVercelEnvs: Array<{ key: string; value: string; type: string }> = []
+    const upsertedVercelEnvs: Array<{
+      key: string
+      value: string
+      type: string
+      target?: string[]
+    }> = []
     let attachedDomain = ''
     const attachedDomains: string[] = []
     let betterStackMonitoredUrl = ''
@@ -134,6 +139,7 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
           key: string
           value: string
           type: string
+          target?: string[]
         }
         upsertedVercelEnvs.push(body)
         return new Response(JSON.stringify({ created: { key: body.key } }), { status: 200 })
@@ -242,7 +248,7 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
       upsertedVercelEnvs.some(
         (e) =>
           e.key === 'DATABASE_URL' &&
-          e.type === 'encrypted' &&
+          e.type === 'sensitive' &&
           e.value.includes('-pooler.us-east-2.aws.neon.tech')
       )
     )
@@ -250,9 +256,15 @@ test('eggy vercel turnkey workflow verifies Vercel + Neon API v2 + Resend + Upst
       upsertedVercelEnvs.some(
         (e) =>
           e.key === 'DIRECT_URL' &&
-          e.type === 'encrypted' &&
+          e.type === 'sensitive' &&
           e.value.includes('ep-fast.us-east-2.aws.neon.tech')
       )
+    )
+    assert.ok(
+      upsertedVercelEnvs
+        .filter((e) => e.type === 'sensitive' && Array.isArray(e.target))
+        .every((e) => !e.target!.includes('production') || e.target!.length === 1),
+      'Sensitive production env vars must never be combined with preview/development targets'
     )
     assert.ok(
       upsertedVercelEnvs.some(
@@ -293,7 +305,7 @@ test('eggy vercel --db-provider mongodb-atlas wires Gemini 4, Claude, ChatGPT, S
       return ''
     }
 
-    const upsertedEnvs: Array<{ key: string; value: string; type: string }> = []
+    const upsertedEnvs: Array<{ key: string; value: string; type: string; target?: string[] }> = []
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       const method = (init?.method || 'GET').toUpperCase()
@@ -312,6 +324,7 @@ test('eggy vercel --db-provider mongodb-atlas wires Gemini 4, Claude, ChatGPT, S
           key: string
           value: string
           type: string
+          target?: string[]
         }
         upsertedEnvs.push(body)
         return new Response(JSON.stringify({ created: { key: body.key } }), { status: 200 })
@@ -388,7 +401,25 @@ test('eggy vercel --db-provider mongodb-atlas wires Gemini 4, Claude, ChatGPT, S
       upsertedEnvs.some((e) => e.key === 'GEMINI_MODEL' && e.value === 'gemini-4-hydrogen')
     )
     assert.ok(
-      upsertedEnvs.some((e) => e.key === 'GEMINI_API_KEY' && e.type === 'encrypted')
+      upsertedEnvs.some((e) => e.key === 'GEMINI_API_KEY' && e.type === 'sensitive')
+    )
+    assert.ok(
+      upsertedEnvs.some(
+        (e) =>
+          e.key === 'GEMINI_API_KEY' &&
+          e.type === 'sensitive' &&
+          Array.isArray(e.target) &&
+          e.target.length === 1 &&
+          e.target[0] === 'production'
+      ) &&
+        upsertedEnvs.some(
+          (e) =>
+            e.key === 'GEMINI_API_KEY' &&
+            e.type === 'sensitive' &&
+            Array.isArray(e.target) &&
+            e.target.length === 1 &&
+            e.target[0] === 'preview'
+        )
     )
     assert.ok(
       execCalls.some(
@@ -603,4 +634,107 @@ test('runVercelWorkflow syncs full Slack Operations Hub channel map & webhook br
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
+})
+
+test('runVercelEnvSetWorkflow & runVercelHardenSecretsWorkflow enforce Always-Private sensitive policy', async () => {
+  const { runVercelEnvSetWorkflow, runVercelHardenSecretsWorkflow } = await import(
+    '../src/commands/vercel.js'
+  )
+
+  const fakeBotTok = `${'xoxb'}-999999-test-tok`
+  await assert.rejects(
+    () =>
+      runVercelEnvSetWorkflow({
+        key: 'SLACK_BOT_TOKEN',
+        value: fakeBotTok,
+        projectName: 'eggy-web',
+        plain: true,
+        dryRun: true
+      }),
+    /Refusing --plain/
+  )
+
+  const posted: Array<{ url: string; method: string; body?: string }> = []
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method || 'GET'
+    posted.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined })
+    if (method === 'GET' && url.includes('/v9/projects/eggy-web/env')) {
+      return new Response(
+        JSON.stringify({
+          envs: [
+            {
+              id: 'env_legacy_1',
+              key: 'SLACK_BOT_TOKEN',
+              type: 'encrypted',
+              target: ['production', 'preview', 'development']
+            }
+          ]
+        }),
+        { status: 200 }
+      )
+    }
+    if (method === 'GET' && url.includes('/v9/projects?')) {
+      return new Response(JSON.stringify({ projects: [{ name: 'eggy-web' }] }), { status: 200 })
+    }
+    if (method === 'GET' && url.includes('/v10/projects/eggy-web/env')) {
+      return new Response(
+        JSON.stringify({
+          envs: [
+            {
+              id: 'env_flag_1',
+              key: 'SLACK_BOT_TOKEN',
+              type: 'encrypted',
+              target: ['production', 'preview', 'development'],
+              securityIssues: ['readable-secret']
+            },
+            {
+              id: 'env_plain_1',
+              key: 'APP_URL',
+              type: 'plain',
+              target: ['production', 'preview']
+            }
+          ]
+        }),
+        { status: 200 }
+      )
+    }
+    if (method === 'GET' && url.includes('/v1/projects/eggy-web/env/env_flag_1')) {
+      return new Response(JSON.stringify({ id: 'env_flag_1', key: 'SLACK_BOT_TOKEN', value: fakeBotTok }), {
+        status: 200
+      })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }) as typeof fetch
+
+  const setRes = await runVercelEnvSetWorkflow({
+    key: 'SLACK_BOT_TOKEN',
+    value: fakeBotTok,
+    projectName: 'eggy-web',
+    env: { VERCEL_TOKEN: 'v_tok' },
+    fetchFn: mockFetch
+  })
+  assert.equal(setRes.envType, 'sensitive')
+  assert.deepEqual(setRes.targetGroups, [['production'], ['preview', 'development']])
+  assert.deepEqual(setRes.reconciledDeletedIds, ['env_legacy_1'])
+
+  const dryHarden = await runVercelHardenSecretsWorkflow({
+    allProjects: true,
+    dryRun: true,
+    env: { VERCEL_TOKEN: 'v_tok' },
+    fetchFn: mockFetch
+  })
+  assert.equal(dryHarden.mode, 'dry-run')
+  assert.equal(dryHarden.hardenedCount, 1)
+  assert.equal(dryHarden.items[0]?.key, 'SLACK_BOT_TOKEN')
+
+  const liveHarden = await runVercelHardenSecretsWorkflow({
+    allProjects: true,
+    dryRun: false,
+    env: { VERCEL_TOKEN: 'v_tok' },
+    fetchFn: mockFetch
+  })
+  assert.equal(liveHarden.mode, 'hardened')
+  assert.equal(liveHarden.hardenedCount, 1)
+  assert.equal(liveHarden.items[0]?.action, 'split-sensitive')
 })
