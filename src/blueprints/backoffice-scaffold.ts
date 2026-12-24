@@ -487,6 +487,7 @@ export function buildBackofficeOwnerBootstrapScriptMjs(params: {
   const totpIssuer = `${brandName} Backoffice`
   return `import { randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const ROOT = process.cwd()
@@ -860,6 +861,7 @@ export function buildBackofficeProvisionScriptMjs(params: {
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const ROOT = process.cwd()
@@ -1027,6 +1029,28 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value 
   return envType
 }
 
+function resolveVercelCliToken() {
+  const fromEnv = String(process.env.VERCEL_TOKEN || '').trim()
+  if (fromEnv) return fromEnv
+  const home = homedir()
+  const candidates = [
+    join(home, 'Library', 'Application Support', 'com.vercel.cli', 'auth.json'),
+    join(home, '.local', 'share', 'com.vercel.cli', 'auth.json'),
+  ]
+  for (const authPath of candidates) {
+    if (!existsSync(authPath)) continue
+    try {
+      const parsed = JSON.parse(readFileSync(authPath, 'utf8'))
+      if (typeof parsed?.token === 'string' && parsed.token.trim()) {
+        return parsed.token.trim()
+      }
+    } catch {
+      // Ignore unreadable auth cache
+    }
+  }
+  return ''
+}
+
 async function main() {
   const args = process.argv.slice(2)
   const readFlag = (flag) => {
@@ -1037,7 +1061,14 @@ async function main() {
   }
   const dryRun = args.includes('--dry-run')
   const jsonMode = args.includes('--json')
-  const syncVercel = args.includes('--vercel') || (Boolean(process.env.VERCEL_TOKEN) && !args.includes('--no-vercel'))
+  const explicitVercel = args.includes('--vercel')
+  const vercelToken = resolveVercelCliToken()
+  const syncVercel = explicitVercel || (Boolean(vercelToken) && !args.includes('--no-vercel'))
+  if (!dryRun && explicitVercel && !vercelToken) {
+    throw new Error(
+      "Flag '--vercel' requires VERCEL_TOKEN or an authenticated Vercel CLI session (or pass '--no-vercel' for local-only provisioning)."
+    )
+  }
   const verifyLive = args.includes('--verify-live')
   const bootstrapOwner = !args.includes('--no-bootstrap-owner')
   const resetOwner = args.includes('--reset-owner')
@@ -1139,7 +1170,6 @@ async function main() {
   }
 
   const syncedVercelKeys = []
-  const vercelToken = String(process.env.VERCEL_TOKEN || '').trim()
   const projectRef = readFlag('--project') || pick('VERCEL_BACKOFFICE_PROJECT_ID', 'VERCEL_PROJECT_ID') || DEFAULT_PROJECT
   const teamId = readFlag('--team') || pick('VERCEL_ORG_ID', 'VERCEL_TEAM_ID')
   if (!dryRun && syncVercel && vercelToken) {
@@ -1492,27 +1522,29 @@ export function extractTrustedBackofficeClientIp(
     const vercelIp = readHeaderValue(headers, 'x-vercel-forwarded-for')?.split(',')[0]?.trim()
     return normalizeClientIp(vercelIp)
   }
-  const directCandidates = [
-    readHeaderValue(headers, 'x-vercel-forwarded-for'),
-    readHeaderValue(headers, 'cf-connecting-ip'),
-    readHeaderValue(headers, 'fly-client-ip'),
-    readHeaderValue(headers, 'x-real-ip'),
-  ]
-  for (const cand of directCandidates) {
-    const first = cand?.split(',')[0]?.trim()
-    const norm = normalizeClientIp(first)
-    if (norm) return norm
+  if (env.TRUST_CLOUDFLARE_PROXY === '1') {
+    const cfIp = readHeaderValue(headers, 'cf-connecting-ip')?.split(',')[0]?.trim()
+    return normalizeClientIp(cfIp)
   }
-  const xff = readHeaderValue(headers, 'x-forwarded-for')
-  if (xff) {
-    const hops = xff
-      .split(',')
-      .map((s) => normalizeClientIp(s))
-      .filter((s): s is string => Boolean(s))
-    if (hops.length > 0) {
-      const trustedHops = Math.max(1, Number(env.TRUSTED_PROXY_HOPS ?? 1) || 1)
-      const idx = Math.max(0, hops.length - trustedHops)
-      return hops[idx] ?? hops[0] ?? null
+  if (env.TRUST_FLY_PROXY === '1' || Boolean(env.FLY_APP_NAME)) {
+    const flyIp = readHeaderValue(headers, 'fly-client-ip')?.split(',')[0]?.trim()
+    return normalizeClientIp(flyIp)
+  }
+  if (env.TRUST_PROXY === '1') {
+    const realIp = readHeaderValue(headers, 'x-real-ip')?.split(',')[0]?.trim()
+    const normReal = normalizeClientIp(realIp)
+    if (normReal) return normReal
+    const xff = readHeaderValue(headers, 'x-forwarded-for')
+    if (xff) {
+      const hops = xff
+        .split(',')
+        .map((s) => normalizeClientIp(s))
+        .filter((s): s is string => Boolean(s))
+      if (hops.length > 0) {
+        const trustedHops = Math.max(1, Number(env.TRUSTED_PROXY_HOPS ?? 1) || 1)
+        const idx = Math.max(0, hops.length - trustedHops)
+        return hops[idx] ?? hops[0] ?? null
+      }
     }
   }
   return null
@@ -1698,7 +1730,7 @@ export function hasTailscaleControlPlaneConfig(
     'BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS',
     'EGGY_BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS'
   ).toLowerCase()
-  if (allowPublicRaw === '0' || allowPublicRaw === 'false' || allowPublicRaw === 'off') {
+  if (allowPublicRaw !== '1' && allowPublicRaw !== 'true') {
     return false
   }
   if (
@@ -1947,6 +1979,9 @@ function extractActiveTailscaleSnapshot(
       : allowedTags.size === 0
         ? staffFallback
         : new Set<string>()
+  if (allowedUsers.size === 0 && allowedTags.size === 0) {
+    return snapshot
+  }
 
   for (const rawDevice of devices) {
     if (!rawDevice || typeof rawDevice !== 'object') continue
@@ -2165,6 +2200,8 @@ async function matchTailscaleSnapshotTier(
       ? (readHeaderValue(headers, 'x-vercel-ip-country') || '').trim().toUpperCase()
       : ''
 
+  // Intentional opt-in Tier-2 coarse network pre-filter for mobile CGNAT/NAT64 ahead of mandatory Passkey/2FA + RBAC
+  // (disableable via BACKOFFICE_TAILSCALE_STRICT_EXACT_IP=1; never a substitute for device-bound authentication).
   const [clientBgp, ...endpointBgps] = await Promise.all([
     lookupPrefixBgpRecord(parsedClient, resolveTxtFn, nowMs),
     ...Array.from(osPrefixes.values()).map((ep) => lookupPrefixBgpRecord(ep, resolveTxtFn, nowMs)),
@@ -2349,7 +2386,7 @@ Even if you have never used a VPN before, connecting and automating Backoffice t
    - Eggy automatically verifies your Tailscale tailnet & connected devices, generates \`BACKOFFICE_VPN_HEADER_SECRET\`, bootstraps your Superadmin Owner (\`BACKOFFICE_OWNER_PASSWORD_HASH\`), delivers the First-Time Owner Access email via Resend, and syncs all secrets to Vercel as **Sensitive** environment variables.
 4. **Daily Usage (Local & Production):**
    - **Connect Tailscale:** Open the Tailscale app and click **Connect** (or \`tailscale up\`). Both \`http://localhost:3005/login\` and your production Vercel \`https://backoffice.<domain>/login\` immediately unlock with **HTTP 200** — even on mobile CGNAT, Dual-SIM, or IPv6 DNS64/NAT64 networks, with **zero Exit Node VPS required**.
-   - **Disconnect Tailscale:** Turning Tailscale OFF on your laptop re-locks Backoffice with **HTTP 403** within **4 seconds** (strict per-OS isolation prevents a still-connected phone on the same Wi-Fi from keeping your laptop unlocked).
+   - **Disconnect Tailscale:** Turning Tailscale OFF on your laptop re-locks Backoffice with **HTTP 403** within **4 seconds** (per-OS header matching filters out unspoofed cross-OS browsers on shared Wi-Fi/CGNAT; note that client \`Sec-CH-UA-Platform\`/\`User-Agent\` headers are a coarse pre-filter rather than cryptographic device authentication — strict device/staff isolation is enforced by mandatory Passkey/2FA + RBAC, cryptographic tunnel ingress, or \`BACKOFFICE_TAILSCALE_STRICT_EXACT_IP=1\`).
    - **Self-hosted VPS / Coolify:** You can alternatively install Tailscale on the VPS (\`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up\`) and serve Backoffice privately via \`tailscale serve --bg 3005\` (zero public ports open).
 
 ### Option B (Self-Hosted Open-Source): WireGuard
@@ -3269,7 +3306,7 @@ export function createInitialBackofficeSnapshot(): BackofficeSnapshot {
     [
       'apps/backoffice/lib/backoffice-session-server.ts',
       `import 'server-only'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { resolveMx as dnsResolveMx } from 'node:dns/promises'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -3310,7 +3347,9 @@ export const BACKOFFICE_MFA_COOKIE = 'bo_mfa_pending'
 export const BACKOFFICE_TOTP_ISSUER = SITE_NAME
 const EPHEMERAL_SECRET = randomBytes(32).toString('hex')
 const WORKSPACE_ROOT = join(process.cwd(), '..', '..')
-const STAFF_STORE_PATH = join(WORKSPACE_ROOT, '.eggy-backoffice-staff.json')
+const STAFF_STORE_PATH =
+  process.env.BACKOFFICE_STAFF_STORE_PATH?.trim() ||
+  join(WORKSPACE_ROOT, '.eggy-backoffice-staff.json')
 const TELEMETRY_STORE_PATH = join(WORKSPACE_ROOT, '.eggy-platform-telemetry.json')
 
 export function resolveBackofficeSecret(): string {
@@ -3457,16 +3496,152 @@ function loadOrInitStaffAccounts(): StaffAccountRecord[] {
   return [normalizeStaffRecord({})]
 }
 
-const staffAccounts: StaffAccountRecord[] = loadOrInitStaffAccounts()
 const revokedStaffBeforeMs = new Map<string, number>()
 const revokedSessionIds = new Set<string>()
+let staffStoreWritable = false
 
-function persistStaffAccounts(): void {
+function applySerializedRevocations(parsed: unknown): void {
+  if (!parsed || typeof parsed !== 'object') return
+  const obj = parsed as {
+    revokedStaffBefore?: Record<string, number>
+    revokedSessionIds?: string[]
+  }
+  if (obj.revokedStaffBefore && typeof obj.revokedStaffBefore === 'object') {
+    for (const [staffId, ts] of Object.entries(obj.revokedStaffBefore)) {
+      if (typeof ts === 'number' && Number.isFinite(ts)) {
+        const prev = revokedStaffBeforeMs.get(staffId) ?? 0
+        if (ts > prev) revokedStaffBeforeMs.set(staffId, ts)
+      }
+    }
+  }
+  if (Array.isArray(obj.revokedSessionIds)) {
+    for (const sid of obj.revokedSessionIds) {
+      if (typeof sid === 'string' && sid) revokedSessionIds.add(sid)
+    }
+  }
+}
+
+function hasUpstashStaffStore(): boolean {
+  return Boolean(
+    process.env.UPSTASH_REDIS_REST_URL?.trim() && process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
+  )
+}
+
+function hasDurableStaffStore(): boolean {
+  return hasUpstashStaffStore() || staffStoreWritable || existsSync(STAFF_STORE_PATH)
+}
+
+function computeStaffCredTag(account: StaffAccountRecord): string {
+  return createHmac('sha256', resolveBackofficeSecret())
+    .update(\`\${account.id}:\${account.passwordHash}:\${account.role}\`)
+    .digest('hex')
+    .slice(0, 16)
+}
+
+async function syncStaffStateFromDurableStore(): Promise<void> {
+  if (existsSync(STAFF_STORE_PATH)) {
+    try {
+      const parsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')) as unknown
+      applySerializedRevocations(parsed)
+    } catch {
+      // Ignore unreadable store snapshot
+    }
+  }
+  if (!hasUpstashStaffStore()) return
   try {
-    const payload = staffAccounts.length === 1 ? staffAccounts[0] : { staff: staffAccounts }
-    writeFileSync(STAFF_STORE_PATH, \`\${JSON.stringify(payload, null, 2)}\\n\`, { mode: 0o600 })
+    const base = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\\/+$/, '')
+    const res = await fetch(\`\${base}/get/bo%3Astaff_state\`, {
+      headers: { Authorization: \`Bearer \${process.env.UPSTASH_REDIS_REST_TOKEN!.trim()}\` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(4_000),
+    })
+    if (!res.ok) return
+    const body = (await res.json().catch(() => null)) as { result?: string | null } | null
+    if (!body?.result) return
+    const parsed = JSON.parse(body.result) as {
+      staff?: Partial<StaffAccountRecord>[]
+      revokedStaffBefore?: Record<string, number>
+      revokedSessionIds?: string[]
+    }
+    applySerializedRevocations(parsed)
+    if (Array.isArray(parsed.staff) && parsed.staff.length > 0) {
+      const loaded = parsed.staff
+        .filter((item) => Boolean(item?.email && item?.passwordHash))
+        .map((item, idx) => normalizeStaffRecord(item, \`bo_staff_\${idx + 1}\`))
+      if (loaded.length > 0) {
+        staffAccounts.splice(0, staffAccounts.length, ...loaded)
+      }
+    }
   } catch {
-    // Non-fatal in read-only serverless runtimes
+    // Preserve local state on transient Redis read failure
+  }
+}
+
+async function persistStaffStateToUpstash(serialized: string): Promise<boolean> {
+  if (!hasUpstashStaffStore()) return false
+  try {
+    const base = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\\/+$/, '')
+    const res = await fetch(\`\${base}/set/bo%3Astaff_state\`, {
+      method: 'POST',
+      headers: {
+        Authorization: \`Bearer \${process.env.UPSTASH_REDIS_REST_TOKEN!.trim()}\`,
+        'Content-Type': 'application/json',
+      },
+      body: serialized,
+      redirect: 'error',
+      signal: AbortSignal.timeout(4_000),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+function serializeStaffState(): string {
+  return \`\${JSON.stringify(
+    {
+      staff: staffAccounts,
+      revokedStaffBefore: Object.fromEntries(revokedStaffBeforeMs.entries()),
+      revokedSessionIds: [...revokedSessionIds],
+    },
+    null,
+    2
+  )}\\n\`
+}
+
+function persistStaffAccounts(options?: { strict?: boolean }): boolean {
+  const serialized = serializeStaffState()
+  let fileOk = false
+  try {
+    writeFileSync(STAFF_STORE_PATH, serialized, { mode: 0o600 })
+    fileOk = true
+    staffStoreWritable = true
+  } catch {
+    fileOk = false
+  }
+  const hasRedis = hasUpstashStaffStore()
+  if (hasRedis) {
+    void persistStaffStateToUpstash(serialized)
+  }
+  if (
+    options?.strict &&
+    !fileOk &&
+    !hasRedis &&
+    (process.env.NODE_ENV === 'production' || Boolean(process.env.BACKOFFICE_OWNER_PASSWORD_HASH?.trim()))
+  ) {
+    throw new Error(
+      'Durable staff storage (UPSTASH_REDIS_REST_URL/TOKEN or writable BACKOFFICE_STAFF_STORE_PATH) is required to persist password or revocation changes across serverless instances; rotate BACKOFFICE_OWNER_PASSWORD_HASH via pnpm backoffice:provision --vercel.'
+    )
+  }
+  return fileOk || hasRedis
+}
+
+const staffAccounts: StaffAccountRecord[] = loadOrInitStaffAccounts()
+if (existsSync(STAFF_STORE_PATH)) {
+  try {
+    applySerializedRevocations(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
+  } catch {
+    // Ignore malformed revocation metadata
   }
 }
 
@@ -3929,6 +4104,7 @@ export function revokeStaffMemberSessions(staffId: string, actorEmail: string): 
       count += 1
     }
   }
+  persistStaffAccounts()
   appendBackofficeAudit(actorEmail, 'staff.sessions_revoked', staffId)
   return count
 }
@@ -4095,9 +4271,10 @@ export function getBackofficeSnapshot(): BackofficeSnapshot {
 
   const boSessions: BackofficeActiveSessionCookieRow[] = [...activeSessions.values()]
     .filter((s) => Date.parse(s.expiresAt) > nowMs)
-    .map((s) => {
-      const owner = staffAccounts.find((st) => st.id === s.staffId) ?? staffAccounts[0]!
-      return {
+    .flatMap((s) => {
+      const owner = staffAccounts.find((st) => st.id === s.staffId)
+      if (!owner) return []
+      return [{
         id: s.sid,
         cookieName: 'bo_session' as const,
         realm: 'backoffice' as const,
@@ -4107,7 +4284,7 @@ export function getBackofficeSnapshot(): BackofficeSnapshot {
         ipMasked: null,
         createdAt: s.createdAt,
         expiresAt: s.expiresAt,
-      }
+      }]
     })
 
   const webSessions = (telemetry.sessions ?? []).filter(
@@ -4161,9 +4338,18 @@ export function verifyStaffPassword(password: string, account = staffAccounts[0]
 }
 
 export function updateStaffPassword(nextPassword: string, account = staffAccounts[0]!): void {
+  const prevHash = account.passwordHash
+  const prevMustChange = account.mustChangePassword
   account.passwordHash = hashPasswordScrypt(nextPassword)
   account.mustChangePassword = false
-  persistStaffAccounts()
+  try {
+    revokeStaffMemberSessions(account.id, account.email)
+    persistStaffAccounts({ strict: true })
+  } catch (err) {
+    account.passwordHash = prevHash
+    account.mustChangePassword = prevMustChange
+    throw err
+  }
 }
 
 export function enableStaffTotp(code: string, account = staffAccounts[0]!): string[] | null {
@@ -4177,11 +4363,13 @@ export function enableStaffTotp(code: string, account = staffAccounts[0]!): stri
 
 export function createStaffSessionId(staffId = staffAccounts[0]!.id): string {
   const issuedAtMs = Date.now()
-  const sid = \`bo_\${encodeURIComponent(staffId)}__\${issuedAtMs.toString(36)}_\${randomUUID().replace(/-/g, '')}\`
+  const account = staffAccounts.find((s) => s.id === staffId) ?? staffAccounts[0]!
+  const credTag = computeStaffCredTag(account)
+  const sid = \`bo_\${encodeURIComponent(account.id)}__\${issuedAtMs.toString(36)}_\${credTag}_\${randomUUID().replace(/-/g, '')}\`
   const now = new Date(issuedAtMs)
   activeSessions.set(sid, {
     sid,
-    staffId,
+    staffId: account.id,
     createdAt: now.toISOString(),
     expiresAt: new Date(issuedAtMs + 7 * 86_400_000).toISOString(),
   })
@@ -4191,21 +4379,24 @@ export function createStaffSessionId(staffId = staffAccounts[0]!.id): string {
 export function revokeStaffSessionId(sid: string): void {
   activeSessions.delete(sid)
   revokedSessionIds.add(sid)
+  persistStaffAccounts()
 }
 
-function parseStatelessStaffSessionId(sid: string): { staffId: string; issuedAtMs: number } | null {
+function parseStatelessStaffSessionId(
+  sid: string
+): { staffId: string; issuedAtMs: number; credTag: string | null } | null {
   if (!sid.startsWith('bo_')) return null
   const sepIdx = sid.indexOf('__')
   if (sepIdx <= 3) return null
   const rawStaffId = sid.slice(3, sepIdx)
-  const rest = sid.slice(sepIdx + 2)
-  const underIdx = rest.indexOf('_')
-  if (underIdx <= 0) return null
-  const issuedAtMs = Number.parseInt(rest.slice(0, underIdx), 36)
+  const parts = sid.slice(sepIdx + 2).split('_')
+  if (parts.length < 2) return null
+  const issuedAtMs = Number.parseInt(parts[0] || '', 36)
   if (!Number.isFinite(issuedAtMs) || issuedAtMs <= 0) return null
+  const credTag = parts.length >= 3 && /^[a-f0-9]{16}$/i.test(parts[1] || '') ? parts[1]! : null
   try {
     const staffId = decodeURIComponent(rawStaffId)
-    return staffId ? { staffId, issuedAtMs } : null
+    return staffId ? { staffId, issuedAtMs, credTag } : null
   } catch {
     return null
   }
@@ -4230,6 +4421,7 @@ export function assertSameOriginMutation(request: Request): NextResponse | null 
 }
 
 export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewer> => {
+  await syncStaffStateFromDurableStore()
   const jar = await cookies()
   const raw = jar.get(BACKOFFICE_SESSION_COOKIE)?.value
   if (!raw) {
@@ -4241,12 +4433,16 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
   }
   const meta = activeSessions.get(sid)
   let resolvedStaffId: string | null = null
+  let statelessCredTag: string | null = null
   if (meta) {
     if (Date.parse(meta.expiresAt) <= Date.now()) {
       return { authenticated: false, authorized: false, role: 'user', user: null }
     }
     resolvedStaffId = meta.staffId
   } else {
+    if (process.env.NODE_ENV === 'production' && !hasDurableStaffStore()) {
+      return { authenticated: false, authorized: false, role: 'user', user: null }
+    }
     const stateless = parseStatelessStaffSessionId(sid)
     if (!stateless) {
       return { authenticated: false, authorized: false, role: 'user', user: null }
@@ -4256,9 +4452,15 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
       return { authenticated: false, authorized: false, role: 'user', user: null }
     }
     resolvedStaffId = stateless.staffId
+    statelessCredTag = stateless.credTag
   }
-  const staffAccount =
-    staffAccounts.find((s) => s.id === resolvedStaffId) ?? staffAccounts[0]!
+  const staffAccount = staffAccounts.find((s) => s.id === resolvedStaffId)
+  if (!staffAccount) {
+    return { authenticated: false, authorized: false, role: 'user', user: null }
+  }
+  if (!meta && statelessCredTag && statelessCredTag !== computeStaffCredTag(staffAccount)) {
+    return { authenticated: false, authorized: false, role: 'user', user: null }
+  }
   const allowlist = String(process.env.BACKOFFICE_SUPERADMIN_EMAILS ?? '')
     .split(',')
     .map((s) => s.trim().toLowerCase())
@@ -8559,11 +8761,11 @@ import {
   getServerBackofficeViewer,
 } from '@/lib/backoffice-session-server'
 import { resolveRuntimeStageLabel } from '@/lib/site-config'
-import { evaluateBackofficeVpnAccess } from '@/lib/vpn-access'
+import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
 
 export default async function BackofficeHomePage() {
   const hdrs = await headers()
-  const vpn = evaluateBackofficeVpnAccess({ headers: hdrs })
+  const vpn = await evaluateBackofficeVpnAccessAsync({ headers: hdrs })
   if (!vpn.allowed) {
     return <BackofficeVpnRequiredCard maskedClientIp={vpn.maskedClientIp} />
   }
@@ -9018,7 +9220,14 @@ export async function POST(
         { status: 400 }
       )
     }
-    updateStaffPassword(password)
+    try {
+      updateStaffPassword(password)
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'Unable to persist password update.' },
+        { status: 503 }
+      )
+    }
     return NextResponse.json({ ok: true })
   }
 
@@ -9037,7 +9246,14 @@ export async function POST(
         { status: 400 }
       )
     }
-    updateStaffPassword(newPassword)
+    try {
+      updateStaffPassword(newPassword)
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'Unable to persist password update.' },
+        { status: 503 }
+      )
+    }
     return NextResponse.json({ ok: true, mustChangePassword: false })
   }
 
@@ -9341,17 +9557,26 @@ test('Backoffice Zero-Trust VPN Gate blocks public IPs in production and allows 
       url: 'https://backoffice.example.com/',
       headers: { 'x-forwarded-for': '203.0.113.42' },
     },
-    { NODE_ENV: 'production', BACKOFFICE_REQUIRE_VPN: '1' }
+    { NODE_ENV: 'production', BACKOFFICE_REQUIRE_VPN: '1', TRUST_PROXY: '1' }
   )
   assert.equal(denied.allowed, false)
   assert.equal(denied.reason, 'public_ip_denied')
+
+  const spoofedNoTrustedIngress = evaluateBackofficeVpnAccess(
+    {
+      url: 'https://backoffice.example.com/',
+      headers: { 'x-forwarded-for': '100.88.10.20' },
+    },
+    { NODE_ENV: 'production', BACKOFFICE_REQUIRE_VPN: '1' }
+  )
+  assert.equal(spoofedNoTrustedIngress.allowed, false)
 
   const tailscale = evaluateBackofficeVpnAccess(
     {
       url: 'https://backoffice.example.com/',
       headers: { 'x-forwarded-for': '100.88.10.20' },
     },
-    { NODE_ENV: 'production', BACKOFFICE_REQUIRE_VPN: '1' }
+    { NODE_ENV: 'production', BACKOFFICE_REQUIRE_VPN: '1', TRUST_PROXY: '1' }
   )
   assert.equal(tailscale.allowed, true)
   assert.equal(tailscale.reason, 'tailscale_cgnat')
@@ -9387,6 +9612,7 @@ test('Backoffice 2-Tier $0 Serverless Tailscale gate handles first-connect CGNAT
     VERCEL: '1',
     BACKOFFICE_REQUIRE_VPN: '1',
     BACKOFFICE_SUPERADMIN_EMAILS: 'owner@acme.example',
+    BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
     BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: fakeSecret,
   }
 

@@ -142,7 +142,7 @@ export const PUBLIC_PLAIN_ENV_KEYS: ReadonlySet<string> = new Set([
 
 const PUBLIC_CLIENT_PREFIX_RE = /^(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_/
 const FORBIDDEN_CLIENT_SECRET_SUFFIX_RE =
-  /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)$/
+  /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)$|(?:^|_)(?:SERVICE_ROLE|SECRET_KEY|PRIVATE_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET|BOT_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|API_SECRET)(?:_|$)/i
 
 const SECRET_KEY_NAME_RE =
   /(?:SECRET|SECRETS|TOKEN|TOKENS|API_KEY|PRIVATE_KEY|ACCESS_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|AUTH_KEY|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|SERVICE_ROLE|DATABASE_URL|DIRECT_URL|POSTGRES_URL|POSTGRES_PRISMA_URL|REDIS_URL|MONGO_URI|MONGODB_URI|CONNECTION_STRING|P8_BASE64|KEY_BASE64|VAPID_PRIVATE_KEY|POSTHOG_PROJECT_API_KEY|TURNSTILE_SECRET_KEY)/i
@@ -392,6 +392,7 @@ export async function upsertVercelEnvVarPrivate(
     const existing = Array.isArray(listBody.envs) ? listBody.envs : []
     const wantedBranch = params.gitBranch || null
 
+    const wantedTargetSet = new Set(targetGroups.flat())
     for (const entry of existing) {
       if (!entry?.id || entry.key !== params.key) continue
       if ((entry.gitBranch || null) !== wantedBranch) continue
@@ -405,6 +406,24 @@ export async function upsertVercelEnvVarPrivate(
           group.length === entryTargets.length && group.every((t) => entryTargets.includes(t))
       )
       if (entry.type !== envType || !exactGroupMatch) {
+        const unrequestedTargets = entryTargets.filter((t) => !wantedTargetSet.has(t))
+        if (unrequestedTargets.length > 0) {
+          const patchRes = await fetchImpl(
+            `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
+            {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify({ target: unrequestedTargets }),
+              redirect: 'error',
+              signal: AbortSignal.timeout(timeoutMs),
+            }
+          ).catch(() => null)
+          if (patchRes?.ok) {
+            continue
+          }
+          // Preserve unrequested targets if in-place narrowing did not succeed
+          continue
+        }
         const delRes = await fetchImpl(
           `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
           {
@@ -686,7 +705,7 @@ ${Array.from(PUBLIC_PLAIN_ENV_KEYS)
 
 const PUBLIC_CLIENT_PREFIX_RE = /^(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_/
 const FORBIDDEN_CLIENT_SECRET_SUFFIX_RE =
-  /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)$/
+  /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)$|(?:^|_)(?:SERVICE_ROLE|SECRET_KEY|PRIVATE_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET|BOT_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|API_SECRET)(?:_|$)/i
 const SECRET_KEY_NAME_RE =
   /(?:SECRET|SECRETS|TOKEN|TOKENS|API_KEY|PRIVATE_KEY|ACCESS_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|AUTH_KEY|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|SERVICE_ROLE|DATABASE_URL|DIRECT_URL|POSTGRES_URL|POSTGRES_PRISMA_URL|REDIS_URL|MONGO_URI|MONGODB_URI|CONNECTION_STRING|P8_BASE64|KEY_BASE64|VAPID_PRIVATE_KEY|POSTHOG_PROJECT_API_KEY|TURNSTILE_SECRET_KEY)/i
 
@@ -734,7 +753,7 @@ export function resolveVercelEnvTargetGroups(
 }
 
 export function buildCoolifyEnvVarPayload(key: string, value: string, isPreview = false) {
-  const isSecret = isSecretOrSensitiveEnvKey(key) || !PUBLIC_PLAIN_ENV_KEYS.has(key)
+  const isSecret = resolveVercelEnvType(key) === 'sensitive'
   return {
     key,
     value,
