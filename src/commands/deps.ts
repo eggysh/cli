@@ -206,6 +206,7 @@ async function fetchCheckSummaryForSha(
 
   const checksRes = await client.request<{
     check_runs?: Array<{
+      id?: unknown
       name?: unknown
       status?: unknown
       conclusion?: unknown
@@ -217,12 +218,36 @@ async function fetchCheckSummaryForSha(
     throw new CliError(`Failed to inspect check-runs for ${headSha.slice(0, 7)} (${checksRes.errorMessage}).`)
   }
 
+  // Keep only the latest check-run per `(appSlug, name)` so an older `cancelled` run from
+  // GitHub Actions `concurrency: cancel-in-progress` never masks a newer queued/passing run.
+  const latestRunByKey = new Map<
+    string,
+    {
+      id: number
+      name: string
+      status: string
+      conclusion: string | null
+      appSlug: string
+    }
+  >()
+  let syntheticSeq = 0
   for (const run of checksRes.data.check_runs) {
-    total += 1
+    syntheticSeq += 1
     const name = typeof run.name === 'string' ? run.name.trim() : ''
     const status = typeof run.status === 'string' ? run.status.toLowerCase() : ''
     const conclusion = typeof run.conclusion === 'string' ? run.conclusion.toLowerCase() : null
     const appSlug = typeof run.app?.slug === 'string' ? run.app.slug.toLowerCase() : ''
+    const runId = typeof run.id === 'number' && Number.isFinite(run.id) ? run.id : syntheticSeq
+    const key = `${appSlug}:${name.toLowerCase()}`
+    const prev = latestRunByKey.get(key)
+    if (!prev || runId >= prev.id) {
+      latestRunByKey.set(key, { id: runId, name, status, conclusion, appSlug })
+    }
+  }
+
+  for (const run of latestRunByKey.values()) {
+    total += 1
+    const { name, status, conclusion, appSlug } = run
     const isReviewer =
       appSlug.includes(CODERABBIT_GITHUB_APP_SLUG) || name.toLowerCase().includes('coderabbit')
 
