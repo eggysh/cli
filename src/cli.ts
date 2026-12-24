@@ -248,7 +248,12 @@ import {
   validateTaskTitleAndScope
 } from './commands/task.js'
 import { defaultExecRunner, validateHashAlgorithm, type ExecRunner } from './git.js'
-import { createGitHubClient, type GovernanceAccountMode } from './github.js'
+import {
+  createGitHubClient,
+  inspectRemoteRepositoryProtection,
+  type GovernanceAccountMode
+} from './github.js'
+import { parseGitHubRepoFromRemoteUrl } from './commands/commit.js'
 import { displayManPage } from './man.js'
 import { createReadlinePrompter, createStaticPrompter, type Prompter } from './prompts.js'
 import {
@@ -522,6 +527,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       })
 
       const doctorIssues: string[] = []
+      const doctorWarnings: string[] = []
       if (vFlags.doctor) {
         if (!snapshot.nodeCompatible) {
           doctorIssues.push(
@@ -534,13 +540,48 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         if (!snapshot.tools?.gh) {
           doctorIssues.push("Required binary 'gh' (GitHub CLI) was not found on PATH (https://cli.github.com).")
         }
+        const doctorToken = (env.GH_TOKEN || env.GITHUB_TOKEN || '').trim()
+        if (snapshot.workspace?.governed && doctorToken && snapshot.tools?.git) {
+          try {
+            const originUrl = (io?.exec ?? defaultExecRunner)(
+              'git',
+              ['remote', 'get-url', 'origin'],
+              { cwd: io?.cwd ?? process.cwd(), env }
+            ).trim()
+            const parsedOrigin = parseGitHubRepoFromRemoteUrl(originUrl)
+            if (parsedOrigin) {
+              const ghClient = createGitHubClient({
+                token: doctorToken,
+                apiUrl: env.GITHUB_API_URL,
+                graphqlUrl: env.GITHUB_GRAPHQL_URL
+              })
+              const prot = await inspectRemoteRepositoryProtection(ghClient, {
+                owner: parsedOrigin.owner,
+                repo: parsedOrigin.repo,
+                mainBranch: snapshot.workspace.mainBranch ?? 'main',
+                devBranch: snapshot.workspace.devBranch ?? 'dev',
+                checkRulesetsEndpoint: true
+              })
+              if (prot.warning) {
+                doctorWarnings.push(prot.warning)
+              }
+            }
+          } catch {
+            // Non-fatal: doctor remains offline-safe and never blocks on protection checks
+          }
+        }
       }
 
       if (vFlags.json) {
         stdout(
           JSON.stringify(
             vFlags.doctor
-              ? { ...snapshot, healthy: doctorIssues.length === 0, issues: doctorIssues }
+              ? {
+                  ...snapshot,
+                  healthy: doctorIssues.length === 0,
+                  issues: doctorIssues,
+                  ...(doctorWarnings.length > 0 ? { warnings: doctorWarnings } : {})
+                }
               : snapshot,
             null,
             2
@@ -571,6 +612,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           ? `Workspace     : governed (${snapshot.workspace.projectType ?? 'general'}, ${snapshot.workspace.devBranch ?? 'dev'} -> ${snapshot.workspace.mainBranch ?? 'main'}${snapshot.workspace.gitopsMode ? `, mode=${snapshot.workspace.gitopsMode}` : ''})`
           : 'Workspace     : not inside an Eggy-governed repository (.github/eggy.json not found)'
       )
+      for (const warn of doctorWarnings) {
+        stdout(`Warning       : ⚠️  ${warn}`)
+      }
       if (doctorIssues.length > 0) {
         throw new CliError(doctorIssues.join(' '))
       }

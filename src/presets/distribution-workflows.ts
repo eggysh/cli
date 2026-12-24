@@ -276,11 +276,11 @@ jobs:
           sbom: true
 
       - name: Install Sigstore Cosign for Keyless OIDC Signing
-        if: ${params.dockerConfig.cosignOidcSign ? "steps.meta.outputs.should_push == 'true'" : 'false'}
+        if: ${params.dockerConfig.cosignOidcSign ? "steps.meta.outputs.should_push == 'true' && (github.event.repository.private == false || vars.ENABLE_COSIGN_PUBLIC_REKOR == 'true')" : 'false'}
         uses: ${PINNED_WORKFLOW_SHAS.cosignInstaller}
 
       - name: Keyless OIDC Sign Immutable Container Digest (Zero Private Keys)
-        if: ${params.dockerConfig.cosignOidcSign ? "steps.meta.outputs.should_push == 'true'" : 'false'}
+        if: ${params.dockerConfig.cosignOidcSign ? "steps.meta.outputs.should_push == 'true' && (github.event.repository.private == false || vars.ENABLE_COSIGN_PUBLIC_REKOR == 'true')" : 'false'}
         env:
           PRIMARY_REPO: \${{ steps.meta.outputs.primary_repo }}
           IMAGE_DIGEST: \${{ steps.build.outputs.digest }}
@@ -392,7 +392,7 @@ jobs:
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
 
       - name: Attest SLSA Build Provenance
-        if: steps.stage.outputs.should_publish == 'true'
+        if: steps.stage.outputs.should_publish == 'true' && (github.event.repository.private == false || vars.ENABLE_ATTESTATIONS == 'true')
         uses: ${PINNED_WORKFLOW_SHAS.attestProvenance}
         with:
           subject-path: \${{ steps.stage.outputs.tarball }}
@@ -3032,17 +3032,17 @@ jobs:
           echo "archive_name=\${ARCHIVE_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Attest Official GitHub SLSA v1.0 Build Provenance
-        if: ${cfg.slsaProvenance ? 'true' : 'false'}
+        if: ${cfg.slsaProvenance ? "github.event.repository.private == false || vars.ENABLE_ATTESTATIONS == 'true'" : 'false'}
         uses: ${PINNED_WORKFLOW_SHAS.attestProvenance}
         with:
           subject-path: "dist-release/*"
 
       - name: Install Sigstore Cosign for Keyless OIDC Package Signing
-        if: ${cfg.cosignOidcSign ? 'true' : 'false'}
+        if: ${cfg.cosignOidcSign ? "github.event.repository.private == false || vars.ENABLE_COSIGN_PUBLIC_REKOR == 'true'" : 'false'}
         uses: ${PINNED_WORKFLOW_SHAS.cosignInstaller}
 
       - name: Keyless OIDC Sign Release Package & Checksums (Sigstore Bundle)
-        if: ${cfg.cosignOidcSign ? 'true' : 'false'}
+        if: ${cfg.cosignOidcSign ? "github.event.repository.private == false || vars.ENABLE_COSIGN_PUBLIC_REKOR == 'true'" : 'false'}
         env:
           ARCHIVE_NAME: \${{ steps.package.outputs.archive_name }}
         run: |

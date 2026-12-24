@@ -483,6 +483,14 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     ...(resolvedBypassAppIds.length > 0 ? { eggyAppIds: resolvedBypassAppIds } : {})
   })
   warnings.push(...rulesetRes.warnings)
+  if (!rulesetRes.applied) {
+    await client
+      .request(repoPath, {
+        method: 'PATCH',
+        body: { delete_branch_on_merge: false }
+      })
+      .catch(() => undefined)
+  }
 
   if (isAppMode) {
     let poolStep = "looking up the 'chore: dependabot' pool issue"
@@ -805,7 +813,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       devBranch,
       releaseBranch: 'release/v*',
       hotfixBranch: 'hotfix/v*',
-      isPublic: true
+      isPublic: !repoMeta.data.private
     })
   )
   writeIfAllowed(

@@ -778,6 +778,38 @@ jobs:
       TS_OAUTH_CLIENT_ID: \${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
       TS_OAUTH_SECRET: \${{ secrets.TAILSCALE_OAUTH_SECRET }}
     steps:
+      - name: Warn When Deploying Unprotected GitHub Repository
+        if: \${{ github.event_name != 'delete' }}
+        env:
+          GITHUB_API_BASE: \${{ github.api_url }}
+          REPO_FULL_NAME: \${{ github.repository }}
+          MAIN_BRANCH: "${safeMain}"
+          DEV_BRANCH: "${safeDev}"
+          IS_PRIVATE_REPO: \${{ github.event.repository.private }}
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "\${GH_TOKEN:-}" ] || [ -z "\${REPO_FULL_NAME:-}" ]; then exit 0; fi
+          API_BASE="\${GITHUB_API_BASE%/}"
+          UNPROTECTED=""
+          for br in "$MAIN_BRANCH" "$DEV_BRANCH"; do
+            [ -z "$br" ] && continue
+            RESP=$(printf 'header = "Authorization: Bearer %s"\\nheader = "Accept: application/vnd.github+json"\\nheader = "User-Agent: eggy-deploy-guard"\\n' "$GH_TOKEN" | curl -sS --max-time 8 --config - "\${API_BASE}/repos/\${REPO_FULL_NAME}/branches/\${br}" 2>/dev/null || true)
+            PROT=$(printf '%s' "$RESP" | jq -r 'if has("protected") then (.protected | tostring) else "" end' 2>/dev/null || true)
+            if [ "$PROT" = "false" ]; then
+              UNPROTECTED="\${UNPROTECTED:+\${UNPROTECTED}, }\${br}"
+            fi
+          done
+          if [ -n "$UNPROTECTED" ]; then
+            if [ "\${IS_PRIVATE_REPO:-}" = "true" ]; then
+              MSG="UNPROTECTED PRIVATE REPOSITORY: Branches (\${UNPROTECTED}) on '\${REPO_FULL_NAME}' are NOT protected on GitHub. Deployment proceeds under Eggy software guards — upgrade your GitHub account (Pro/Team) or make the repo public, then run 'eggy init' or '/eggy setup' to lock Branch & Tag Rulesets."
+            else
+              MSG="UNPROTECTED REPOSITORY: Branches (\${UNPROTECTED}) on '\${REPO_FULL_NAME}' are NOT protected on GitHub. Rulesets are \$0 free on public repos — run 'eggy init' or '/eggy setup' to enable protection."
+            fi
+            echo "::warning title=Unprotected GitHub Repository (Deploy Proceeding)::\${MSG}"
+            if [ -n "\${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '> [!WARNING]\\n> **Unprotected GitHub Repository (Deploy Proceeding)**\\n> %s\\n\\n' "$MSG" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
       - name: Connect ephemeral Tailscale Zero-Trust node (when Coolify API is private on tailnet)
         if: \${{ env.TS_OAUTH_CLIENT_ID != '' && env.TS_OAUTH_SECRET != '' }}
         run: |
@@ -1016,6 +1048,38 @@ jobs:
       contents: read
       pull-requests: write
     steps:
+      - name: Warn When Deploying Unprotected GitHub Repository
+        if: \${{ github.event_name != 'delete' && !(github.event_name == 'pull_request' && github.event.action == 'closed') }}
+        env:
+          GITHUB_API_BASE: \${{ github.api_url }}
+          REPO_FULL_NAME: \${{ github.repository }}
+          MAIN_BRANCH: "${safeMain}"
+          DEV_BRANCH: "${safeDev}"
+          IS_PRIVATE_REPO: \${{ github.event.repository.private }}
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "\${GH_TOKEN:-}" ] || [ -z "\${REPO_FULL_NAME:-}" ]; then exit 0; fi
+          API_BASE="\${GITHUB_API_BASE%/}"
+          UNPROTECTED=""
+          for br in "$MAIN_BRANCH" "$DEV_BRANCH"; do
+            [ -z "$br" ] && continue
+            RESP=$(printf 'header = "Authorization: Bearer %s"\\nheader = "Accept: application/vnd.github+json"\\nheader = "User-Agent: eggy-deploy-guard"\\n' "$GH_TOKEN" | curl -sS --max-time 8 --config - "\${API_BASE}/repos/\${REPO_FULL_NAME}/branches/\${br}" 2>/dev/null || true)
+            PROT=$(printf '%s' "$RESP" | jq -r 'if has("protected") then (.protected | tostring) else "" end' 2>/dev/null || true)
+            if [ "$PROT" = "false" ]; then
+              UNPROTECTED="\${UNPROTECTED:+\${UNPROTECTED}, }\${br}"
+            fi
+          done
+          if [ -n "$UNPROTECTED" ]; then
+            if [ "\${IS_PRIVATE_REPO:-}" = "true" ]; then
+              MSG="UNPROTECTED PRIVATE REPOSITORY: Branches (\${UNPROTECTED}) on '\${REPO_FULL_NAME}' are NOT protected on GitHub. Deployment proceeds under Eggy software guards — upgrade your GitHub account (Pro/Team) or make the repo public, then run 'eggy init' or '/eggy setup' to lock Branch & Tag Rulesets."
+            else
+              MSG="UNPROTECTED REPOSITORY: Branches (\${UNPROTECTED}) on '\${REPO_FULL_NAME}' are NOT protected on GitHub. Rulesets are \$0 free on public repos — run 'eggy init' or '/eggy setup' to enable protection."
+            fi
+            echo "::warning title=Unprotected GitHub Repository (Deploy Proceeding)::\${MSG}"
+            if [ -n "\${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '> [!WARNING]\\n> **Unprotected GitHub Repository (Deploy Proceeding)**\\n> %s\\n\\n' "$MSG" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
       - name: Checkout repository
         if: \${{ github.event_name != 'delete' && !(github.event_name == 'pull_request' && github.event.action == 'closed') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1356,6 +1420,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Warn When Deploying Unprotected GitHub Repository
+        env:
+          GITHUB_API_BASE: \${{ github.api_url }}
+          REPO_FULL_NAME: \${{ github.repository }}
+          MAIN_BRANCH: "${safeBranch}"
+          IS_PRIVATE_REPO: \${{ github.event.repository.private }}
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "\${GH_TOKEN:-}" ] || [ -z "\${REPO_FULL_NAME:-}" ]; then exit 0; fi
+          API_BASE="\${GITHUB_API_BASE%/}"
+          RESP=$(printf 'header = "Authorization: Bearer %s"\\nheader = "Accept: application/vnd.github+json"\\nheader = "User-Agent: eggy-deploy-guard"\\n' "$GH_TOKEN" | curl -sS --max-time 8 --config - "\${API_BASE}/repos/\${REPO_FULL_NAME}/branches/\${MAIN_BRANCH}" 2>/dev/null || true)
+          PROT=$(printf '%s' "$RESP" | jq -r 'if has("protected") then (.protected | tostring) else "" end' 2>/dev/null || true)
+          if [ "$PROT" = "false" ]; then
+            if [ "\${IS_PRIVATE_REPO:-}" = "true" ]; then
+              MSG="UNPROTECTED PRIVATE REPOSITORY: Branch '\${MAIN_BRANCH}' on '\${REPO_FULL_NAME}' is NOT protected on GitHub. Deployment proceeds under Eggy software guards — upgrade your GitHub account (Pro/Team) or make the repo public, then run 'eggy init' or '/eggy setup' to lock Branch & Tag Rulesets."
+            else
+              MSG="UNPROTECTED REPOSITORY: Branch '\${MAIN_BRANCH}' on '\${REPO_FULL_NAME}' is NOT protected on GitHub. Rulesets are \$0 free on public repos — run 'eggy init' or '/eggy setup' to enable protection."
+            fi
+            echo "::warning title=Unprotected GitHub Repository (Deploy Proceeding)::\${MSG}"
+            if [ -n "\${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '> [!WARNING]\\n> **Unprotected GitHub Repository (Deploy Proceeding)**\\n> %s\\n\\n' "$MSG" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

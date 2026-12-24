@@ -40,7 +40,9 @@ import {
   DEPENDABOT_POOL_BRANCH,
   DEPENDABOT_POOL_RULESET_NAME,
   ensureDependabotPoolLabels,
+  formatUnprotectedRepositoryWarning,
   formatUnsupportedPrivateRepoRulesetsMessage,
+  isGitHubDraftPrPlanRestrictionError,
   GITHUB_ACTIONS_INTEGRATION_ID,
   resolveEnvironmentBypassAppIds,
   resolveKnownEggyAppId,
@@ -2547,8 +2549,9 @@ export async function runFullCreateWorkflow(
     assertNoDependabotPoolRefConflict([mainBranch, devBranch, hotfixBranch])
   }
 
-  // Pre-flight GitHub plan check for private repositories so GitHub Free accounts/orgs
-  // fail closed BEFORE creating an unprotected empty repository on GitHub.
+  // Pre-flight GitHub plan notice for private repositories: GitHub Free blocks Rulesets on private repos,
+  // so Eggy warns prominently, disables `delete_branch_on_merge`, and continues under software GitFlow guards.
+  let privatePlanRestrictedWarning: string | null = null
   if (visibility === 'private') {
     const planOwnerMode: GovernanceAccountMode = availability.ownerType
     const planPath =
@@ -2559,14 +2562,16 @@ export async function runFullCreateWorkflow(
         ? planRes.data.plan.name.trim().toLowerCase()
         : ''
     if (planName === 'free') {
-      throw new CliError(
-        formatUnsupportedPrivateRepoRulesetsMessage({
-          repository: `${canonicalOwner}/${repoName}`,
-          mode: planOwnerMode,
-          mainBranch,
-          devBranch
-        })
-      )
+      privatePlanRestrictedWarning = formatUnprotectedRepositoryWarning({
+        repository: `${canonicalOwner}/${repoName}`,
+        mode: planOwnerMode,
+        mainBranch,
+        devBranch,
+        isPrivate: true,
+        planRestricted: true
+      })
+      warnings.push(privatePlanRestrictedWarning)
+      log(`⚠️  ${privatePlanRestrictedWarning}`)
     }
   }
 
@@ -2605,7 +2610,19 @@ export async function runFullCreateWorkflow(
       phase: 'tags-only',
       ...(gitopsMode === 'app' ? { statusCheckIntegrationId: null } : {})
     })
-    warnings.push(...tagRulesetRes.warnings)
+    for (const w of tagRulesetRes.warnings) {
+      if (!warnings.includes(w)) {
+        warnings.push(w)
+      }
+    }
+    if (!tagRulesetRes.applied) {
+      await client
+        .request(`/repos/${encodeURIComponent(canonicalOwner)}/${encodeURIComponent(repoName)}`, {
+          method: 'PATCH',
+          body: { delete_branch_on_merge: false }
+        })
+        .catch(() => undefined)
+    }
     completedStages.push('tag-rulesets')
 
     // Commit at least 1 file (`README.md`) directly via GitHub Contents API -> Verified green commit on `<mainBranch>`!
@@ -3828,7 +3845,7 @@ export async function runFullCreateWorkflow(
         `commits:\n- feat: init scaff (${initHeadSha.slice(0, 7)})`
       ].join('\n\n')
       log(`Opening Draft Pull Request 'feat: init scaff' (${initProjectBranch} -> ${devBranch})...`)
-      const createPrRes = await client.request<{
+      let createPrRes = await client.request<{
         number?: unknown
         node_id?: unknown
         html_url?: unknown
@@ -3842,6 +3859,29 @@ export async function runFullCreateWorkflow(
           draft: true
         }
       })
+      if (
+        !createPrRes.ok &&
+        isGitHubDraftPrPlanRestrictionError(createPrRes.status, createPrRes.errorMessage)
+      ) {
+        const draftWarn =
+          'GitHub Free blocks Draft Pull Requests on private organization repositories; opening non-Draft Pull Request under Eggy software CI/review gates.'
+        if (!warnings.includes(draftWarn)) warnings.push(draftWarn)
+        log(`⚠️  ${draftWarn}`)
+        createPrRes = await client.request<{
+          number?: unknown
+          node_id?: unknown
+          html_url?: unknown
+        }>(`${repoPath}/pulls`, {
+          method: 'POST',
+          body: {
+            title: 'feat: init scaff',
+            head: initProjectBranch,
+            base: devBranch,
+            body: initPrBody,
+            draft: false
+          }
+        })
+      }
       if (!createPrRes.ok || typeof createPrRes.data?.number !== 'number') {
         throw new CliError(
           `Failed to open Draft Pull Request 'feat: init scaff' (${createPrRes.errorMessage}).`

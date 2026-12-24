@@ -16,6 +16,8 @@ import {
 import {
   checkOnlineAndApiAvailability,
   createGitHubClient,
+  inspectRemoteRepositoryProtection,
+  isGitHubDraftPrPlanRestrictionError,
   listOpenRepositoryIssues,
   type AuthenticatedIdentity,
   type CreatedIssue
@@ -822,6 +824,23 @@ export async function runPushWorkflow(
     options.draftOnly || options.asyncMode ? 'draft' : 'ready-or-merge'
   )
 
+  // Persistent unprotected branch/repository warning on every `eggy push` (non-blocking)
+  const remoteProtection = await inspectRemoteRepositoryProtection(client, {
+    owner,
+    repo,
+    mainBranch: repoCfg.mainBranch,
+    devBranch: repoCfg.devBranch,
+    branchesToCheck: [repoCfg.mainBranch, targetBaseBranch],
+    fallbackMode: repoCfg.accountType === 'organization' ? 'organization' : 'personal'
+  })
+  const targetBranchUnprotected =
+    remoteProtection.unprotectedBranches.includes(targetBaseBranch) ||
+    remoteProtection.planRestricted
+  if (remoteProtection.warning && !warnings.includes(remoteProtection.warning)) {
+    warnings.push(remoteProtection.warning)
+    log(`⚠️  ${remoteProtection.warning}`)
+  }
+
   // Steps 1–4: Delegate 100% of conflict check, remote base-branch sync, fast governance/uncommitted verification,
   // staging (`git add` / `--staged` / `--tracked`), secret/BiDi/symlink security guards, and Conventional Commit + description creation to `eggy commit`!
   const committed = await runCommitWorkflow({
@@ -1261,7 +1280,7 @@ export async function runPushWorkflow(
     })
   } else {
     log(`Creating Draft Pull Request '${prTitle}' -> '${targetBaseBranch}'...`)
-    const createPrRes = await client.request<{
+    let createPrRes = await client.request<{
       number?: unknown
       node_id?: unknown
       html_url?: unknown
@@ -1276,6 +1295,30 @@ export async function runPushWorkflow(
         draft: true
       }
     })
+    if (
+      !createPrRes.ok &&
+      isGitHubDraftPrPlanRestrictionError(createPrRes.status, createPrRes.errorMessage)
+    ) {
+      const draftWarn =
+        'GitHub Free blocks Draft Pull Requests on private organization repositories; opening non-Draft Pull Request under Eggy software CI/review gates — upgrade organization to GitHub Team/Enterprise to enable Draft PRs.'
+      if (!warnings.includes(draftWarn)) warnings.push(draftWarn)
+      log(`⚠️  ${draftWarn}`)
+      createPrRes = await client.request<{
+        number?: unknown
+        node_id?: unknown
+        html_url?: unknown
+        draft?: unknown
+      }>(`${repoPath}/pulls`, {
+        method: 'POST',
+        body: {
+          title: prTitle,
+          head: currentBranch,
+          base: targetBaseBranch,
+          body: prBody,
+          draft: false
+        }
+      })
+    }
     if (!createPrRes.ok || typeof createPrRes.data?.number !== 'number') {
       throw new CliError(
         `Failed to create Draft Pull Request into '${targetBaseBranch}' (${createPrRes.errorMessage}).`
@@ -2153,6 +2196,7 @@ export async function runPushWorkflow(
         rev.state === 'APPROVED' &&
         !rev.isBot &&
         author.toLowerCase() !== identity.login.toLowerCase() &&
+        (!rev.commitId || rev.commitId === headSha) &&
         (!rev.authorAssociation || TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation))
       ) {
         humanApproved = true
@@ -2563,6 +2607,198 @@ export async function runPushWorkflow(
 
   for (let mergeAttempt = 0; !alreadyMerged && mergeAttempt < 2; mergeAttempt += 1) {
     await assertRemoteTargetBranchUnlocked(prNumber, 'ready-or-merge')
+
+    // Software-Layer Guard (Unprotected Branch): enforce Organization 2-member peer review before calling GitHub merge API
+    if (
+      targetBranchUnprotected &&
+      repoCfg.accountType === 'organization' &&
+      !hasPeerHumanApproval
+    ) {
+      log(
+        `Pull Request #${prNumber} passed all CI & CodeRabbit gates and is Ready for Organization Peer Review (${prHtmlUrl}).`
+      )
+      return {
+        status: 'ready-for-review',
+        repository: fullRepo,
+        featureBranch: currentBranch,
+        devBranch: targetBaseBranch,
+        commitCreated,
+        commitTitle: branchCommitTitle,
+        commitDescription: branchCommitDescription,
+        firstCommitTitle,
+        headSha,
+        issue: matchedIssue,
+        issueAutoCreated,
+        pullRequest: {
+          number: prNumber,
+          nodeId: prNodeId,
+          title: prTitle,
+          htmlUrl: prHtmlUrl,
+          draft: false,
+          merged: false,
+          mergedSha: null
+        },
+        failedChecks: [],
+        reviewFindings: [],
+        deletedLocalBranches: [],
+        preservedLocalBranches: [],
+        awaitingHumanReview: true,
+        warnings,
+        actor: identity
+      }
+    }
+
+    // Software-Layer Guard (Unprotected Branch): enforce up-to-date base branch before merge (`strict_required_status_checks_policy` parity)
+    if (targetBranchUnprotected && mergeAttempt === 0) {
+      let preMergeBehind = 0
+      try {
+        exec('git', [...credArgs, 'fetch', '--prune', 'origin'], {
+          cwd: repoRoot,
+          env: gitNetEnv,
+          timeoutMs: gitNetworkTimeoutMs
+        })
+        preMergeBehind = countCommitsBehindBase()
+      } catch {
+        preMergeBehind = 0
+      }
+      if (preMergeBehind > 0) {
+        log(
+          `'origin/${targetBaseBranch}' advanced by ${preMergeBehind} commit(s) while checks ran on unprotected branch; auto-syncing '${currentBranch}' and re-verifying checks before merge...`
+        )
+        try {
+          exec('git', ['merge', '--no-edit', `origin/${targetBaseBranch}`], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          })
+        } catch (err) {
+          assertNoLocalConflictsOrInProgressGitOp({
+            repoRoot,
+            exec,
+            env: gitLocalEnv,
+            devBranch: targetBaseBranch,
+            stageLabel: `auto-syncing 'origin/${targetBaseBranch}' into '${currentBranch}'`
+          })
+          throw new CliError(
+            `Failed to auto-sync 'origin/${targetBaseBranch}' into '${currentBranch}': ${formatGitExecError(err)}`
+          )
+        }
+        assertNoLocalConflictsOrInProgressGitOp({
+          repoRoot,
+          exec,
+          env: gitLocalEnv,
+          devBranch: targetBaseBranch,
+          stageLabel: 'post-drift auto-sync verification'
+        })
+        headSha = exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitLocalEnv }).trim()
+        exec('git', [...credArgs, 'push', '--set-upstream', 'origin', currentBranch], {
+          cwd: repoRoot,
+          env: gitNetEnv,
+          timeoutMs: gitNetworkTimeoutMs
+        })
+        const retryCiGate = await waitForCiChecksGate('Re-synced')
+        if (retryCiGate.outcome === 'already-merged') {
+          mergedSha = retryCiGate.mergedSha
+          break
+        }
+        if (retryCiGate.outcome === 'failed') {
+          return {
+            status: 'draft-checks-failed',
+            repository: fullRepo,
+            featureBranch: currentBranch,
+            devBranch: targetBaseBranch,
+            commitCreated,
+            commitTitle: branchCommitTitle,
+            commitDescription: branchCommitDescription,
+            firstCommitTitle,
+            headSha,
+            issue: matchedIssue,
+            issueAutoCreated,
+            pullRequest: {
+              number: prNumber,
+              nodeId: prNodeId,
+              title: prTitle,
+              htmlUrl: prHtmlUrl,
+              draft: false,
+              merged: false,
+              mergedSha: null
+            },
+            failedChecks: retryCiGate.failures,
+            reviewFindings: [],
+            deletedLocalBranches: [],
+            preservedLocalBranches: [],
+            warnings,
+            actor: identity
+          }
+        }
+        const retryReviewGate = await runCodeRabbitReviewGate()
+        if (retryReviewGate.outcome === 'already-merged') {
+          mergedSha = retryReviewGate.mergedSha
+          break
+        }
+        if (retryReviewGate.outcome === 'checks-failed') {
+          return {
+            status: 'draft-checks-failed',
+            repository: fullRepo,
+            featureBranch: currentBranch,
+            devBranch: targetBaseBranch,
+            commitCreated,
+            commitTitle: branchCommitTitle,
+            commitDescription: branchCommitDescription,
+            firstCommitTitle,
+            headSha,
+            issue: matchedIssue,
+            issueAutoCreated,
+            pullRequest: {
+              number: prNumber,
+              nodeId: prNodeId,
+              title: prTitle,
+              htmlUrl: prHtmlUrl,
+              draft: false,
+              merged: false,
+              mergedSha: null
+            },
+            failedChecks: retryReviewGate.failures,
+            reviewFindings: retryReviewGate.findings,
+            deletedLocalBranches: [],
+            preservedLocalBranches: [],
+            warnings,
+            actor: identity
+          }
+        }
+        if (retryReviewGate.outcome === 'changes-requested') {
+          return {
+            status: 'review-changes-requested',
+            repository: fullRepo,
+            featureBranch: currentBranch,
+            devBranch: targetBaseBranch,
+            commitCreated,
+            commitTitle: branchCommitTitle,
+            commitDescription: branchCommitDescription,
+            firstCommitTitle,
+            headSha,
+            issue: matchedIssue,
+            issueAutoCreated,
+            pullRequest: {
+              number: prNumber,
+              nodeId: prNodeId,
+              title: prTitle,
+              htmlUrl: prHtmlUrl,
+              draft: false,
+              merged: false,
+              mergedSha: null
+            },
+            failedChecks: [],
+            reviewFindings: retryReviewGate.findings,
+            deletedLocalBranches: [],
+            preservedLocalBranches: [],
+            warnings,
+            actor: identity
+          }
+        }
+        continue
+      }
+    }
+
     log(
       `All checks and reviews passed! Squash-merging Pull Request #${prNumber} into '${targetBaseBranch}'...`
     )
