@@ -80,6 +80,7 @@ jobs:
           TARBALL="$(pnpm pack --out "%s-%v.tgz" | tail -n 1)"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest package provenance
+        if: github.event.repository.private == false || vars.ENABLE_ATTESTATIONS == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ steps.pack.outputs.tarball }}
@@ -124,6 +125,7 @@ jobs:
           TARBALL="$(pnpm pack --out "%s-%v.tgz" | tail -n 1)"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest SLSA build provenance (Sigstore)
+        if: github.event.repository.private == false || vars.ENABLE_ATTESTATIONS == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ steps.pack.outputs.tarball }}

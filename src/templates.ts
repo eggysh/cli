@@ -549,6 +549,10 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       echo "eggy: direct push to ephemeral release branch '\${remote_ref#refs/heads/}' is blocked. Run 'eggy task fix \"<title>\" --release' or 'eggy release' instead." >&2
       exit 1
       ;;
+    refs/heads/hotfix/*)
+      echo "eggy: direct push to ephemeral hotfix branch '\${remote_ref#refs/heads/}' is blocked. Run 'eggy hotfix \"<title>\"' or 'eggy task fix \"<title>\" --hotfix' instead." >&2
+      exit 1
+      ;;
   esac
 done
 
@@ -2297,7 +2301,7 @@ jobs:
           fi
           printf 'tarball=%s\\n' "$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest signed SLSA build provenance (Sigstore / GitHub Attestations)
-        if: steps.detect.outputs.should_publish == 'true'
+        if: steps.detect.outputs.should_publish == 'true' && (github.event.repository.private == false || vars.ENABLE_ATTESTATIONS == 'true')
         uses: ${ATTEST_REF}
         with:
           subject-path: \${{ steps.pack.outputs.tarball }}

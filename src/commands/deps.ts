@@ -17,6 +17,8 @@ import {
   EGGY_STAGE_ENVIRONMENTS,
   encodeRefPath,
   ensureDependabotPoolLabels,
+  formatUnprotectedRepositoryWarning,
+  isGitHubRulesetPlanRestrictionError,
   parseTimeoutMs,
   resolveEnvironmentBypassAppIds,
   resolveEnvironmentEggyAppId,
@@ -694,8 +696,7 @@ async function assertPoolMutationAuthorized(options: {
   >(`${repoPath}/rules/branches/${encodeRefPath(poolBranch)}?per_page=100`)
   if (
     rulesRes.status === 404 ||
-    (rulesRes.status === 403 &&
-      /upgrade to github pro|make this repository public/i.test(rulesRes.errorMessage))
+    isGitHubRulesetPlanRestrictionError(rulesRes.status, rulesRes.errorMessage)
   ) {
     // No rulesets apply (or the plan does not support rulesets): the caller's token is sufficient.
     return
@@ -1142,11 +1143,19 @@ export async function runDepsWorkflow(
               applied = true
               break
             }
-            if (
-              writeRes.status === 403 &&
-              /upgrade to github pro|make this repository public/i.test(writeRes.errorMessage)
-            ) {
+            if (isGitHubRulesetPlanRestrictionError(writeRes.status, writeRes.errorMessage)) {
               planUnsupported = true
+              initWarnings.push(
+                formatUnprotectedRepositoryWarning({
+                  repository,
+                  mode: accountMode,
+                  mainBranch: cfg.mainBranch,
+                  devBranch: cfg.devBranch,
+                  isPrivate: true,
+                  unprotectedBranches: [targetPool],
+                  planRestricted: true
+                })
+              )
               break
             }
             if (writeRes.status !== 422) {

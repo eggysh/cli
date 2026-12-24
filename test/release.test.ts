@@ -3850,7 +3850,7 @@ test('resolveRepoReleaseEnvironmentUrls detects npm-library, cli, github-action,
   }
 })
 
-test('eggy release & production fail closed when remote protected branches lack active GitHub Rulesets or branch protection', async () => {
+test('eggy release & production allow proceeding with persistent warning when remote branches lack GitHub Rulesets or branch protection', async () => {
   const root = mkdtempSync(join(tmpdir(), 'eggy-unprotected-rel-'))
   const gitEnv: NodeJS.ProcessEnv = {
     ...process.env,
@@ -3860,6 +3860,7 @@ test('eggy release & production fail closed when remote protected branches lack 
     GIT_COMMITTER_EMAIL: 'maintainer@example.com'
   }
   let rulesetMode: 'empty' | '403' | 'misconfigured-name' = 'empty'
+  let isPrivateRepo = false
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const method = (req.method || 'GET').toUpperCase()
     const url = req.url || '/'
@@ -3867,6 +3868,13 @@ test('eggy release & production fail closed when remote protected branches lack 
     if (url === '/user') return sendJson(res, 200, { id: 101, login: 'mnrendra', type: 'User' })
     if (url === '/graphql' && method === 'POST') {
       return sendJson(res, 200, { data: { viewer: { login: 'mnrendra' } } })
+    }
+    if (url === '/repos/mnrendra/unprotected-demo' && method === 'GET') {
+      return sendJson(res, 200, {
+        full_name: 'mnrendra/unprotected-demo',
+        private: isPrivateRepo,
+        owner: { login: 'mnrendra', type: 'User' }
+      })
     }
     if (url.startsWith('/repos/mnrendra/unprotected-demo/rulesets') && method === 'GET') {
       if (rulesetMode === '403') {
@@ -3903,6 +3911,7 @@ test('eggy release & production fail closed when remote protected branches lack 
     execFileSync('git', ['add', '.'], { cwd: root, env: gitEnv })
     execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: root, env: gitEnv })
 
+    const outLogs: string[] = []
     const errLogs: string[] = []
     const runEnv: NodeJS.ProcessEnv = {
       ...gitEnv,
@@ -3913,46 +3922,47 @@ test('eggy release & production fail closed when remote protected branches lack 
     }
 
     rulesetMode = 'empty'
-    const codeUnprotected = await runCli(
-      ['release', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'],
-      {
-        cwd: root,
-        env: runEnv,
-        stdout: () => undefined,
-        stderr: (s: string) => errLogs.push(s)
-      }
-    )
-    assert.notEqual(codeUnprotected, 0)
-    assert.match(errLogs.join('\n'), /NOT protected on GitHub/i)
+    isPrivateRepo = false
+    await runCli(['release', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'], {
+      cwd: root,
+      env: runEnv,
+      stdout: (s: string) => outLogs.push(s),
+      stderr: (s: string) => errLogs.push(s)
+    })
+    const combinedEmpty = `${outLogs.join('\n')}\n${errLogs.join('\n')}`
+    assert.match(combinedEmpty, /UNPROTECTED REPOSITORY WARNING/i)
+    assert.doesNotMatch(combinedEmpty, /Cannot proceed with eggy|Refusing to release/i)
 
-    // Matching ruleset names alone must NOT bypass per-branch effective protection check
+    // Matching ruleset names alone must still emit warning when per-branch effective protection is false
+    outLogs.length = 0
     errLogs.length = 0
     rulesetMode = 'misconfigured-name'
-    const codeMisconfigured = await runCli(
-      ['release', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'],
-      {
-        cwd: root,
-        env: runEnv,
-        stdout: () => undefined,
-        stderr: (s: string) => errLogs.push(s)
-      }
-    )
-    assert.notEqual(codeMisconfigured, 0)
-    assert.match(errLogs.join('\n'), /NOT protected on GitHub/i)
+    isPrivateRepo = false
+    await runCli(['release', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'], {
+      cwd: root,
+      env: runEnv,
+      stdout: (s: string) => outLogs.push(s),
+      stderr: (s: string) => errLogs.push(s)
+    })
+    const combinedMisconfigured = `${outLogs.join('\n')}\n${errLogs.join('\n')}`
+    assert.match(combinedMisconfigured, /UNPROTECTED REPOSITORY WARNING/i)
+    assert.doesNotMatch(combinedMisconfigured, /Cannot proceed with eggy|Refusing to release/i)
 
+    // GitHub Free Private repo 403 must warn with GitHub Pro upgrade guidance instead of blocking preflight
+    outLogs.length = 0
     errLogs.length = 0
     rulesetMode = '403'
-    const codeFreePlan = await runCli(
-      ['production', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'],
-      {
-        cwd: root,
-        env: runEnv,
-        stdout: () => undefined,
-        stderr: (s: string) => errLogs.push(s)
-      }
-    )
-    assert.notEqual(codeFreePlan, 0)
-    assert.match(errLogs.join('\n'), /GitHub Pro|make.*public/i)
+    isPrivateRepo = true
+    await runCli(['production', '--confirm', 'mnrendra/unprotected-demo@v0.1.0'], {
+      cwd: root,
+      env: runEnv,
+      stdout: (s: string) => outLogs.push(s),
+      stderr: (s: string) => errLogs.push(s)
+    })
+    const combinedFreePlan = `${outLogs.join('\n')}\n${errLogs.join('\n')}`
+    assert.match(combinedFreePlan, /UNPROTECTED PRIVATE REPOSITORY WARNING/i)
+    assert.match(combinedFreePlan, /GitHub Pro|make.*public/i)
+    assert.doesNotMatch(combinedFreePlan, /Cannot proceed with eggy|Refusing to release/i)
   } finally {
     await new Promise<void>((r) => server.close(() => r()))
     rmSync(root, { recursive: true, force: true })

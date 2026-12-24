@@ -24,7 +24,9 @@ import {
   assertPublicDnsResolution,
   checkOnlineAndApiAvailability,
   createGitHubClient,
-  formatUnsupportedPrivateRepoRulesetsMessage,
+  formatUnprotectedRepositoryWarning,
+  isGitHubDraftPrPlanRestrictionError,
+  isGitHubRulesetPlanRestrictionError,
   isPrivateOrReservedIpAddress,
   listOpenRepositoryIssues,
   type AuthenticatedIdentity,
@@ -2259,16 +2261,17 @@ function isFailingConclusion(conclusion: string | null): boolean {
   )
 }
 
-async function assertRemoteProtectedBranchesEnforced(options: {
+async function inspectAndWarnRemoteProtectedBranches(options: {
   client: ReturnType<typeof createGitHubClient>
   repoPath: string
   fullRepo: string
   accountType: 'personal' | 'organization'
   mainBranch: string
   devBranch: string
-  actionLabel: 'release' | 'production'
-}): Promise<void> {
-  const { client, repoPath, fullRepo, accountType, mainBranch, devBranch, actionLabel } = options
+  warnings: string[]
+  log: (line: string) => void
+}): Promise<{ mainBranchUnprotected: boolean; unprotectedBranches: string[] }> {
+  const { client, repoPath, fullRepo, accountType, mainBranch, devBranch, warnings, log } = options
   await selfHealDisabledEggyRulesets({
     client,
     repoPath,
@@ -2276,53 +2279,64 @@ async function assertRemoteProtectedBranchesEnforced(options: {
     devBranch
   }).catch(() => [])
 
-  const rulesetsCheck = await client.request<
-    Array<{ name?: unknown; target?: unknown; enforcement?: unknown }>
-  >(`${repoPath}/rulesets?per_page=100`)
-
-  if (
-    rulesetsCheck.status === 403 &&
-    /upgrade to github pro|make this repository public/i.test(rulesetsCheck.errorMessage)
-  ) {
-    throw new CliError(
-      formatUnsupportedPrivateRepoRulesetsMessage({
-        repository: fullRepo,
-        mode: accountType,
-        mainBranch,
-        devBranch
-      })
+  let planRestricted = false
+  const rulesetsCheck = await client
+    .request<Array<{ name?: unknown; target?: unknown; enforcement?: unknown }>>(
+      `${repoPath}/rulesets?per_page=100`
     )
+    .catch(() => ({ ok: false, status: 0, data: null, errorMessage: '' }))
+
+  if (isGitHubRulesetPlanRestrictionError(rulesetsCheck.status, rulesetsCheck.errorMessage)) {
+    planRestricted = true
   }
 
-  if (!rulesetsCheck.ok) {
-    throw new CliError(
-      `Could not verify GitHub Branch & Tag Rulesets on '${fullRepo}' before ${actionLabel} (${rulesetsCheck.errorMessage || `HTTP ${rulesetsCheck.status}`}).`
-    )
-  }
-
-  // Verify effective branch protection directly for every required branch (`main` and `dev`).
-  // GitHub reports `protected: true` whenever an active Ruleset targets the branch OR classic
-  // branch protection is enabled, preventing a misconfigured ruleset name from bypassing the gate.
   const unprotectedBranches: string[] = []
   for (const requiredBranch of Array.from(new Set([mainBranch, devBranch]))) {
-    const brRes = await client.request<{ protected?: unknown }>(
-      `${repoPath}/branches/${encodeRefPath(requiredBranch)}`
-    )
-    if (!brRes.ok && brRes.status !== 404) {
-      throw new CliError(
-        `Could not verify branch protection for '${requiredBranch}' on '${fullRepo}' before ${actionLabel} (${brRes.errorMessage || `HTTP ${brRes.status}`}).`
-      )
-    }
-    if (brRes.status === 404 || brRes.data?.protected !== true) {
+    const brRes = await client
+      .request<{ protected?: unknown }>(`${repoPath}/branches/${encodeRefPath(requiredBranch)}`)
+      .catch(() => ({ ok: false, status: 0, data: null, errorMessage: '' }))
+    if (brRes.ok && brRes.data && brRes.data.protected === false) {
+      unprotectedBranches.push(requiredBranch)
+    } else if (planRestricted && (!brRes.ok || brRes.data?.protected !== true)) {
       unprotectedBranches.push(requiredBranch)
     }
   }
 
-  if (unprotectedBranches.length > 0) {
-    throw new CliError(
-      `Refusing to run ${actionLabel} on '${fullRepo}' because required branch(es) (${unprotectedBranches.map((b) => `'${b}'`).join(', ')}) are NOT protected on GitHub. Run 'eggy init --overwrite' (or '/eggy setup') to enforce Eggy Branch & Tag Rulesets first.`
-    )
+  if (planRestricted || unprotectedBranches.length > 0) {
+    let isPrivate: boolean | undefined = planRestricted ? true : undefined
+    let resolvedMode: 'personal' | 'organization' = accountType
+    const repoMeta = await client
+      .request<{ private?: unknown; owner?: { type?: unknown } }>(repoPath)
+      .catch(() => ({ ok: false, status: 0, data: null, errorMessage: '' }))
+    if (repoMeta.ok && repoMeta.data) {
+      if (typeof repoMeta.data.private === 'boolean') {
+        isPrivate = repoMeta.data.private
+      }
+      if (String(repoMeta.data.owner?.type || '').toLowerCase() === 'organization') {
+        resolvedMode = 'organization'
+      }
+    }
+    const warning = formatUnprotectedRepositoryWarning({
+      repository: fullRepo,
+      mode: resolvedMode,
+      mainBranch,
+      devBranch,
+      isPrivate: isPrivate ?? planRestricted,
+      unprotectedBranches:
+        unprotectedBranches.length > 0 ? unprotectedBranches : [mainBranch, devBranch],
+      planRestricted
+    })
+    if (!warnings.includes(warning)) {
+      warnings.push(warning)
+      log(`⚠️  ${warning}`)
+    }
+    return {
+      mainBranchUnprotected: planRestricted || unprotectedBranches.includes(mainBranch),
+      unprotectedBranches
+    }
   }
+
+  return { mainBranchUnprotected: false, unprotectedBranches: [] }
 }
 
 export async function runReleaseWorkflow(
@@ -2498,17 +2512,20 @@ export async function runReleaseWorkflow(
     warnings.push(hooksSetup.untrustedHooksWarning)
   }
 
-  // Fail-closed remote branch protection & ruleset verification (gates both `eggy release` & `eggy production`)
+  // Non-blocking remote branch protection & ruleset verification (emits persistent WARNING on unprotected / Free private repos)
+  let mainBranchUnprotected = false
   if (!options.dryRun) {
-    await assertRemoteProtectedBranchesEnforced({
+    const protectionStatus = await inspectAndWarnRemoteProtectedBranches({
       client,
       repoPath,
       fullRepo,
       accountType: repoCfg.accountType === 'organization' ? 'organization' : 'personal',
       mainBranch,
       devBranch,
-      actionLabel: options.calledFromProduction ? 'production' : 'release'
+      warnings,
+      log
     })
+    mainBranchUnprotected = protectionStatus.mainBranchUnprotected
 
     // Pre-flight Zero-Orphan-Stash sweep & unapplied `[conflict]` Eggy auto-stash gate
     try {
@@ -3770,7 +3787,7 @@ export async function runReleaseWorkflow(
     })
   } else {
     log(`Creating Draft Release Pull Request '${releaseTitle}' (${releaseBranch} -> ${mainBranch})...`)
-    const createPrRes = await client.request<{
+    let createPrRes = await client.request<{
       number?: unknown
       node_id?: unknown
       html_url?: unknown
@@ -3786,6 +3803,31 @@ export async function runReleaseWorkflow(
         draft: true
       }
     })
+    if (
+      !createPrRes.ok &&
+      isGitHubDraftPrPlanRestrictionError(createPrRes.status, createPrRes.errorMessage)
+    ) {
+      const draftWarn =
+        'GitHub Free blocks Draft Pull Requests on private organization repositories; opening non-Draft Release Pull Request under Eggy software CI/review gates — upgrade organization to GitHub Team/Enterprise to enable Draft PRs.'
+      if (!warnings.includes(draftWarn)) warnings.push(draftWarn)
+      log(`⚠️  ${draftWarn}`)
+      createPrRes = await client.request<{
+        number?: unknown
+        node_id?: unknown
+        html_url?: unknown
+        draft?: unknown
+        head?: { sha?: unknown } | null
+      }>(`${repoPath}/pulls`, {
+        method: 'POST',
+        body: {
+          title: releaseTitle,
+          head: releaseBranch,
+          base: mainBranch,
+          body: prBody,
+          draft: false
+        }
+      })
+    }
     if (!createPrRes.ok || typeof createPrRes.data?.number !== 'number') {
       throw new CliError(
         `Failed to create Draft Release Pull Request into '${mainBranch}' (${createPrRes.errorMessage}).`
@@ -4589,6 +4631,53 @@ export async function runReleaseWorkflow(
     }
   }
 
+  // Software-Layer Guard (Unprotected `main`): enforce Organization 2-member peer review before merging into `main`
+  if (mainBranchUnprotected && repoCfg.accountType === 'organization' && !hasPeerHumanApproval) {
+    if (options.calledFromProduction) {
+      throw new CliError(
+        `Organization governance requires at least 1 peer human approval on ${prHtmlUrl} before 'eggy production' can merge into '${mainBranch}'.`
+      )
+    }
+    warnings.push(
+      `Organization governance requires a peer human approval on ${prHtmlUrl}. Once approved, run 'eggy production --confirm ${fullRepo}@${versionPlan.nextTag}' to ship to '${mainBranch}'.`
+    )
+    return {
+      status: 'ready-for-production',
+      repository: fullRepo,
+      sourceBranch,
+      releaseBranch,
+      mainBranch,
+      devBranch,
+      stagingUrl: envUrls.stagingUrl,
+      productionUrl: envUrls.productionUrl,
+      hasWebDeployment: envUrls.hasWebDeployment,
+      awaitingHumanReview: true,
+      versionPlan,
+      confirmationMatched,
+      resumedExistingReleasePr: Boolean(existingStagedPr),
+      commits: releaseCommits.map((c) => ({ sha: c.sha, subject: c.subject })),
+      issue: releaseIssue,
+      issueReused,
+      pullRequest: {
+        number: prNumber,
+        nodeId: prNodeId,
+        title: releaseTitle,
+        body: prBody,
+        htmlUrl: prHtmlUrl,
+        draft: false,
+        merged: false,
+        mergedSha: null
+      },
+      verification: null,
+      devSyncStatus: 'skipped',
+      failedChecks: [],
+      reviewFindings: [],
+      deletedLocalBranches: [],
+      warnings,
+      actor: identity
+    }
+  }
+
   // Step #14 & #15: Merge into `<mainBranch>` using `merge_method: 'merge'` ONLY (never squash or rebase!)
   log(
     `All checks and reviews passed! Merging Release Pull Request #${prNumber} into '${mainBranch}' (merge commit)...`
@@ -5294,7 +5383,7 @@ export async function runReleaseWorkflow(
             ...(effectiveMetaComment ? [effectiveMetaComment] : [])
           ].join('\n\n')
           if (syncPrNum === null) {
-            const createdSyncPr = await client.request<{ number?: unknown }>(
+            let createdSyncPr = await client.request<{ number?: unknown }>(
               `${repoPath}/pulls`,
               {
                 method: 'POST',
@@ -5307,6 +5396,24 @@ export async function runReleaseWorkflow(
                 }
               }
             )
+            if (
+              !createdSyncPr.ok &&
+              isGitHubDraftPrPlanRestrictionError(createdSyncPr.status, createdSyncPr.errorMessage)
+            ) {
+              createdSyncPr = await client.request<{ number?: unknown }>(
+                `${repoPath}/pulls`,
+                {
+                  method: 'POST',
+                  body: {
+                    title: conflictTitle,
+                    head: syncHeadBranch,
+                    base: devBranch,
+                    draft: false,
+                    body: prSyncBody
+                  }
+                }
+              )
+            }
             if (createdSyncPr.ok && typeof createdSyncPr.data?.number === 'number') {
               syncPrNum = createdSyncPr.data.number
             }
@@ -5862,17 +5969,20 @@ export async function runProductionWorkflow(
     timeoutMs: options.timeoutMs
   })
 
-  if (!options.dryRun) {
-    await assertRemoteProtectedBranchesEnforced({
-      client,
-      repoPath,
-      fullRepo,
-      accountType: repoCfg.accountType === 'organization' ? 'organization' : 'personal',
-      mainBranch,
-      devBranch: repoCfg.devBranch,
-      actionLabel: 'production'
-    })
-  }
+  const prodWarnings: string[] = []
+  const prodProtectionStatus = options.dryRun
+    ? null
+    : await inspectAndWarnRemoteProtectedBranches({
+        client,
+        repoPath,
+        fullRepo,
+        accountType: repoCfg.accountType === 'organization' ? 'organization' : 'personal',
+        mainBranch,
+        devBranch: repoCfg.devBranch,
+        warnings: prodWarnings,
+        log: options.log ?? (() => {})
+      })
+  void prodProtectionStatus
 
   type RawOpenMainPr = {
     number?: unknown
