@@ -3534,7 +3534,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'sync-dev': { type: 'boolean' },
             'sync-main': { type: 'boolean' },
             'allow-failing-source': { type: 'boolean' },
+            'allow-dirty-remote': { type: 'boolean' },
             'ignore-stashes': { type: 'boolean' },
+            cwd: { type: 'string', short: 'C' },
             merge: { type: 'boolean' },
             stage: { type: 'boolean' },
             'draft-only': { type: 'boolean' },
@@ -3605,7 +3607,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
 
       try {
         const result = await runReleaseWorkflow({
-          cwd: io?.cwd,
+          cwd: (values.cwd as string | undefined) || io?.cwd,
           repo: values.repo as string | undefined,
           mainBranch: values['main-branch'] as string | undefined,
           devBranch: values['dev-branch'] as string | undefined,
@@ -3620,6 +3622,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           syncDev: Boolean(values['sync-dev']),
           syncMain: Boolean(values['sync-main']),
           allowFailingSource: Boolean(values['allow-failing-source']),
+          allowDirtyRemote: Boolean(values['allow-dirty-remote']),
           ignoreStashes: Boolean(values['ignore-stashes']),
           healthFetch: io?.fetchImpl,
           domain: values.domain as string | undefined,
@@ -3857,6 +3860,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'sync-main': { type: 'boolean' },
             'allow-draft': { type: 'boolean' },
             'ignore-stashes': { type: 'boolean' },
+            cwd: { type: 'string', short: 'C' },
             'wait-deploy': { type: 'boolean' },
             'health-check': { type: 'boolean' },
             'health-path': { type: 'string' },
@@ -3916,7 +3920,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
 
       try {
         const result = await runProductionWorkflow({
-          cwd: io?.cwd,
+          cwd: (values.cwd as string | undefined) || io?.cwd,
           repo: values.repo as string | undefined,
           mainBranch: values['main-branch'] as string | undefined,
           devBranch: values['dev-branch'] as string | undefined,
@@ -4968,7 +4972,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             all: { type: 'boolean' },
             pool: { type: 'boolean' },
             'no-wait': { type: 'boolean' },
+            'no-local-verify': { type: 'boolean' },
             'dry-run': { type: 'boolean' },
+            cwd: { type: 'string', short: 'C' },
             repo: { type: 'string' },
             'dev-branch': { type: 'string' },
             'timeout-ms': { type: 'string' },
@@ -4994,6 +5000,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         } else if (clean === 'rebase') {
           subaction = 'rebase'
           explicitAction = true
+        } else if (clean === 'pool' || clean === 'merge-pool') {
+          subaction = 'pool'
+          explicitAction = true
+        } else if (clean === 'check' || clean === 'verify') {
+          subaction = 'check'
+          explicitAction = true
         } else if (clean === 'promote' || clean === 'merge') {
           subaction = 'promote'
           explicitAction = true
@@ -5006,7 +5018,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           if (!explicitAction && subaction === 'status') subaction = 'promote'
         } else {
           throw new CliError(
-            `Unknown 'eggy ${argv[0]}' argument '${stripControlChars(pos)}'. Expected status, rebase, promote, or a PR number.`
+            `Unknown 'eggy ${argv[0]}' argument '${stripControlChars(pos)}'. Expected status, init-pool, rebase, pool, check, promote, or a PR number.`
           )
         }
       }
@@ -5021,7 +5033,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         pool: Boolean(parsed.values.pool),
         dryRun: Boolean(parsed.values['dry-run']),
         noWait: Boolean(parsed.values['no-wait']),
-        cwd: io?.cwd,
+        noLocalVerify: Boolean(parsed.values['no-local-verify']),
+        cwd: (parsed.values.cwd as string | undefined) || io?.cwd,
         repo: parsed.values.repo as string | undefined,
         devBranch: parsed.values['dev-branch'] as string | undefined,
         timeoutMs: parsed.values['timeout-ms'] as string | undefined,

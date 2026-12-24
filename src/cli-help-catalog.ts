@@ -1007,23 +1007,27 @@ Examples:
 `
 
 export const DEPS_HELP = `Usage:
-  eggy deps [status|init-pool|rebase|promote] [<pr-number>] [options]
-  eggy dependabot [status|init-pool|rebase|promote] [<pr-number>] [options]
+  eggy deps [status|init-pool|rebase|pool|check|promote] [<pr-number>] [options]
+  eggy dependabot [status|init-pool|rebase|pool|check|promote] [<pr-number>] [options]
 
-Manage, retarget, rebase, and safely promote trusted dependency bot PRs
-(dependabot[bot], renovate[bot], step-security-bot[bot]) parked in Eggy's
+Manage, retarget, rebase, pool-merge, verify, and safely promote trusted dependency
+bot PRs (dependabot[bot], renovate[bot], step-security-bot[bot]) parked in Eggy's
 Virtual Draft Pool or bot-only 'chore/dependabot' branch pool onto 'dev'.
 
 Subactions:
   status                 List open dependency bot PRs on 'dev', 'main', & pool (default)
   init-pool              Initialize bot-only 'chore/dependabot' pool branch + 'chore: dependabot' Issue
   rebase [<pr>]          Retarget security PRs to 'dev'/pool (if on 'main') and request bot rebase
-  promote [<pr>]         Retarget/rebase, mark Ready, gate CI+CodeRabbit, & squash-merge into 'dev'
+  pool [<pr>]            Sync 'dev' -> 'chore/dependabot' & squash-merge open bot PRs into the pool
+  check                  Verify remote CI & isolated local 'pnpm verify' on 'chore/dependabot'
+  promote [<pr>]         Promote verified 'chore/dependabot' pool (--pool) or single PR into 'dev'
 
 Options:
-  --all                  Apply rebase/promote sequentially to all open trusted bot PRs
+  -C, --cwd <dir>        Run as if started in <dir>
+  --all                  Apply rebase/pool/promote sequentially to all open trusted bot PRs
   --pool                 Promote the pooled 'chore/dependabot' branch into 'dev' (branch-pool mode)
   --no-wait              Mark Ready & trigger checks/review without waiting to merge
+  --no-local-verify      Skip isolated local worktree 'pnpm verify' during 'eggy deps check'
   --dry-run              Preview planned actions without mutating GitHub PRs
   --repo <owner/name>    Target GitHub repository (defaults to origin remote)
   --dev-branch <name>    Override target integration branch (default: 'dev')
@@ -1379,8 +1383,8 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
   {
     command: 'deps',
     category: 'delivery',
-    usage: 'eggy deps [status|rebase|promote] [<pr>] [options]',
-    summary: 'List, retarget, rebase, & promote Virtual Draft Pool dependency bot PRs onto dev',
+    usage: 'eggy deps [status|init-pool|rebase|pool|check|promote] [<pr>] [options]',
+    summary: 'List, rebase, pool-merge, verify, & promote dependency bot PRs into chore/dependabot and dev',
     aliases: ['dependabot']
   },
   {

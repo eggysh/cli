@@ -4241,3 +4241,135 @@ test('Strict Release Freeze: active hotfix priority lock, pre-flight main->dev s
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('eggy release pre-flight clean-remote gate blocks when non-standing remote branches remain', async () => {
+  const { runCli } = await import('../src/cli.js')
+  const root = mkdtempSync(join(tmpdir(), 'eggy-clean-gate-'))
+  const bareRemote = join(root, 'remote.git')
+  const localRepo = join(root, 'local')
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Rendra',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
+    GIT_COMMITTER_NAME: 'Rendra',
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com'
+  }
+  execFileSync('git', ['init', '--bare', bareRemote], { env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['init', '-b', 'main', localRepo], { env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: localRepo, env: gitEnv })
+  mkdirSync(join(localRepo, '.github'), { recursive: true })
+  writeFileSync(
+    join(localRepo, '.github', 'eggy.json'),
+    JSON.stringify({
+      mainBranch: 'main',
+      devBranch: 'dev',
+      releaseBranch: 'release/v*',
+      hotfixBranch: 'hotfix/v*',
+      dependabotMode: 'branch-pool',
+      dependabotPoolBranch: 'chore/dependabot',
+      reviewer: { provider: 'none' },
+      tester: { provider: 'none' }
+    }),
+    'utf8'
+  )
+  writeFileSync(join(localRepo, 'README.md'), '# clean-gate-demo\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['checkout', '-b', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  writeFileSync(join(localRepo, 'feat.txt'), 'v1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'feat: initial'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+
+  const mainSha = execFileSync('git', ['rev-parse', 'main'], { cwd: localRepo, env: gitEnv, encoding: 'utf8' }).trim()
+  const devSha = execFileSync('git', ['rev-parse', 'dev'], { cwd: localRepo, env: gitEnv, encoding: 'utf8' }).trim()
+
+  const server = createServer((req, res) => {
+    const url = req.url || '/'
+    res.setHeader('Content-Type', 'application/json')
+    if (url === '/rate_limit') {
+      res.end(JSON.stringify({ resources: {} }))
+      return
+    }
+    if (url === '/user') {
+      res.end(JSON.stringify({ login: 'mnrendra', id: 1, type: 'User' }))
+      return
+    }
+    if (url === '/graphql') {
+      res.end(JSON.stringify({ data: { viewer: { login: 'mnrendra' } } }))
+      return
+    }
+    if (url === '/repos/mnrendra/clean-gate-demo') {
+      res.end(JSON.stringify({ full_name: 'mnrendra/clean-gate-demo', private: false, owner: { type: 'User' } }))
+      return
+    }
+    if (url.startsWith('/repos/mnrendra/clean-gate-demo/rulesets')) {
+      res.end(JSON.stringify([]))
+      return
+    }
+    if (url.startsWith('/repos/mnrendra/clean-gate-demo/branches/')) {
+      res.end(JSON.stringify({ name: 'main', protected: true, commit: { sha: mainSha } }))
+      return
+    }
+    if (url.startsWith('/repos/mnrendra/clean-gate-demo/branches?')) {
+      res.end(
+        JSON.stringify([
+          { name: 'main' },
+          { name: 'dev' },
+          { name: 'chore/dependabot' },
+          { name: 'feat/leftover-unmerged-branch' }
+        ])
+      )
+      return
+    }
+    if (url.includes('/git/ref/heads/main')) {
+      res.end(JSON.stringify({ object: { sha: mainSha } }))
+      return
+    }
+    if (url.includes('/git/ref/heads/dev')) {
+      res.end(JSON.stringify({ object: { sha: devSha } }))
+      return
+    }
+    if (url.includes('/pulls?') || url.includes('/issues?') || url.includes('/tags?')) {
+      res.end(JSON.stringify([]))
+      return
+    }
+    if (url.includes('/check-runs')) {
+      res.end(JSON.stringify({ check_runs: [] }))
+      return
+    }
+    if (url.endsWith('/status')) {
+      res.end(JSON.stringify({ statuses: [] }))
+      return
+    }
+    res.statusCode = 404
+    res.end(JSON.stringify({ message: `unhandled ${url}` }))
+  })
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const addr = server.address() as { port: number }
+  const apiUrl = `http://127.0.0.1:${addr.port}`
+
+  try {
+    const runEnv: NodeJS.ProcessEnv = {
+      ...gitEnv,
+      GH_TOKEN: 'gho_test_token',
+      GITHUB_API_URL: apiUrl,
+      GITHUB_GRAPHQL_URL: `${apiUrl}/graphql`,
+      GITHUB_STATUS_URL: `${apiUrl}/status`
+    }
+    const errLines: string[] = []
+    const code = await runCli(['release', '--repo', 'mnrendra/clean-gate-demo', '-y', '-C', localRepo], {
+      env: runEnv,
+      stdout: () => {},
+      stderr: (l) => errLines.push(l)
+    })
+    assert.equal(code, 1)
+    assert.match(errLines.join('\n'), /Pre-flight clean-remote gate blocked/)
+    assert.match(errLines.join('\n'), /feat\/leftover-unmerged-branch/)
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()))
+    rmSync(root, { recursive: true, force: true })
+  }
+})

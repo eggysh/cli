@@ -29,6 +29,7 @@ import {
   isGitHubRulesetPlanRestrictionError,
   isPrivateOrReservedIpAddress,
   listOpenRepositoryIssues,
+  parseTimeoutMs,
   type AuthenticatedIdentity,
   type CreatedIssue
 } from '../github.js'
@@ -36,8 +37,10 @@ import {
   inspectRepositoryStashes,
   isLocalBranchSafelyMerged,
   pruneRedundantStashes,
+  pruneRemoteGarbageBranches,
   pruneWorktreesAndReleaseCleanLocks
 } from '../branch-hygiene.js'
+import { resolveEggyAppPoolClient, syncDependabotPoolWithDev } from './deps.js'
 import { selfHealDisabledEggyRulesets } from './ops.js'
 import {
   encodeTier3SyncMetaComment,
@@ -145,6 +148,8 @@ export interface ReleaseWorkflowOptions {
   syncMain?: boolean
   /** Allow cutting a new release branch even if HEAD of `<sourceBranch>` currently reports a failing CI check. */
   allowFailingSource?: boolean
+  /** Allow cutting a new release branch even if non-standing remote branches still exist on `origin`. */
+  allowDirtyRemote?: boolean
   /** Wait for post-release CD & package GitHub Actions workflows (`*-deploy.yml`, `package.yml`) to complete green. */
   waitDeploy?: boolean
   /** Run post-release HTTPS health check against `<productionUrl>/api/health` (or `healthPath`). */
@@ -3373,6 +3378,47 @@ export async function runReleaseWorkflow(
           `${sameRepoOpenDevPrs.length} open Pull Request(s) targeting '${devBranch}' (${devPrList}) are not yet merged and will not be included in this release.`
         )
       }
+
+      // Mandatory Pre-Release Clean Remote Gate: prune stale remote branches and require ONLY standing
+      // branches (`main`, `dev`, and `chore/dependabot`) on `origin` before creating `release/v*`.
+      if (!options.dryRun && !options.calledFromProduction) {
+        await pruneRemoteGarbageBranches({
+          client,
+          repoPath,
+          repoRoot,
+          mainBranch,
+          devBranch,
+          hotfixBranch: repoCfg.hotfixBranch,
+          dependabotPoolBranch: repoCfg.dependabotPoolBranch,
+          exec,
+          env: gitLocalEnv,
+          log
+        }).catch(() => undefined)
+
+        if (!options.allowDirtyRemote) {
+          const liveBranchesRes = await fetchPaginatedArray<{ name?: unknown }>(
+            `${repoPath}/branches?per_page=100`
+          )
+          if (liveBranchesRes.ok) {
+            const standingRemoteBranches = new Set(
+              [
+                mainBranch,
+                devBranch,
+                repoCfg.dependabotPoolBranch || 'chore/dependabot'
+              ].filter(Boolean)
+            )
+            const nonStandingBranches = liveBranchesRes.items
+              .map((b) => (typeof b?.name === 'string' ? b.name.trim() : ''))
+              .filter((name) => Boolean(name) && !standingRemoteBranches.has(name))
+            if (nonStandingBranches.length > 0) {
+              const allowedList = [...standingRemoteBranches].join(', ')
+              throw new CliError(
+                `Pre-flight clean-remote gate blocked: remote 'origin' still has ${nonStandingBranches.length} non-standing branch(es): ${nonStandingBranches.slice(0, 10).join(', ')}. Before creating 'release/v*', remote must contain ONLY standing branches (${allowedList}). Merge/delete remaining branches or run 'eggy sync --clean' (or pass '--allow-dirty-remote' to override).`
+              )
+            }
+          }
+        }
+      }
     }
 
     if (!options.dryRun && !options.allowFailingSource) {
@@ -5442,6 +5488,31 @@ export async function runReleaseWorkflow(
     warnings.push(
       `Post-release back-sync of '${mainBranch}' (${mergedSha.slice(0, 7)}) into '${devBranch}' did not complete automatically${devSyncFailureDetail ? ` (${devSyncFailureDetail})` : ''}. Run 'eggy sync' or open a merge-commit PR '${mainBranch} -> ${devBranch}' so 100% commit-hash parity is preserved.`
     )
+  } else if (
+    (devSyncStatus === 'already-synced' ||
+      devSyncStatus === 'fast-forwarded' ||
+      devSyncStatus === 'linear-replayed') &&
+    repoCfg.dependabotMode === 'branch-pool' &&
+    repoCfg.dependabotPoolBranch
+  ) {
+    try {
+      const appPoolClient = await resolveEggyAppPoolClient({
+        env,
+        owner,
+        repo,
+        timeoutMs: parseTimeoutMs(options.timeoutMs, 15_000)
+      })
+      const poolClient = appPoolClient ?? client
+      await syncDependabotPoolWithDev({
+        client: poolClient,
+        repoPath,
+        devBranch,
+        poolBranch: repoCfg.dependabotPoolBranch,
+        log
+      })
+    } catch {
+      // Best-effort post-production pool alignment (e.g. when local CLI lacks Eggy App bypass token)
+    }
   }
 
   // When a hotfix (or concurrent release) merges to `main`, also sync `mergedSha` into any active open same-repo `release/v* -> main` staging branch

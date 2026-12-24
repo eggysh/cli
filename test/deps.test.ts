@@ -4,6 +4,7 @@
  * @license MIT
  */
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -672,6 +673,145 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
     assert.equal(events.includes('create-issue:102:chore: dependabot'), true)
     assert.equal(events.includes('reset-ref:true'), true)
     assert.equal(events.includes('comment:@dependabot rebase'), true)
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true })
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+  }
+})
+
+test('eggy deps supports -C flag, pool subaction (dry-run), and check subaction (--no-local-verify)', async () => {
+  const { runCli } = await import('../src/cli.js')
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'eggy-deps-pool-check-'))
+  execFileSync('git', ['init'], { cwd: tmpRepo, stdio: 'ignore' })
+  mkdirSync(join(tmpRepo, '.github'), { recursive: true })
+  writeFileSync(
+    join(tmpRepo, '.github/eggy.json'),
+    JSON.stringify({
+      mainBranch: 'main',
+      devBranch: 'dev',
+      dependabotMode: 'branch-pool',
+      dependabotPoolBranch: 'chore/dependabot'
+    }),
+    'utf8'
+  )
+
+  const server = createServer((req, res) => {
+    const url = req.url || '/'
+    res.setHeader('Content-Type', 'application/json')
+    if (url.includes('/pulls?state=open&base=chore%2Fdependabot')) {
+      res.end(
+        JSON.stringify([
+          {
+            number: 141,
+            node_id: 'PR_141',
+            title: 'chore: bump nestjs group',
+            state: 'open',
+            draft: false,
+            mergeable: true,
+            mergeable_state: 'clean',
+            html_url: 'https://github.com/eggysh/demo/pull/141',
+            user: { login: 'dependabot[bot]', type: 'Bot' },
+            base: { ref: 'chore/dependabot', repo: { full_name: 'eggysh/demo' } },
+            head: {
+              ref: 'dependabot/npm_and_yarn/chore/dependabot/nestjs',
+              sha: 'b'.repeat(40),
+              repo: { full_name: 'eggysh/demo', fork: false }
+            },
+            labels: [{ name: 'dependencies' }]
+          }
+        ])
+      )
+      return
+    }
+    if (url.includes('/pulls?state=open')) {
+      res.end(JSON.stringify([]))
+      return
+    }
+    if (url.endsWith('/pulls/141')) {
+      res.end(
+        JSON.stringify({
+          number: 141,
+          node_id: 'PR_141',
+          title: 'chore: bump nestjs group',
+          state: 'open',
+          draft: false,
+          mergeable: true,
+          mergeable_state: 'clean',
+          html_url: 'https://github.com/eggysh/demo/pull/141',
+          user: { login: 'dependabot[bot]', type: 'Bot' },
+          base: { ref: 'chore/dependabot', repo: { full_name: 'eggysh/demo' } },
+          head: {
+            ref: 'dependabot/npm_and_yarn/chore/dependabot/nestjs',
+            sha: 'b'.repeat(40),
+            repo: { full_name: 'eggysh/demo', fork: false }
+          },
+          labels: [{ name: 'dependencies' }]
+        })
+      )
+      return
+    }
+    if (url.includes('/issues?state=open')) {
+      res.end(JSON.stringify([{ number: 19, node_id: 'I_19', title: 'chore: dependabot' }]))
+      return
+    }
+    if (url.includes('/git/ref/heads/chore/dependabot')) {
+      res.end(JSON.stringify({ object: { sha: 'a'.repeat(40) } }))
+      return
+    }
+    if (url.includes('/compare/dev...chore/dependabot')) {
+      res.end(JSON.stringify({ ahead_by: 1, behind_by: 0, commits: [] }))
+      return
+    }
+    if (url.includes('/check-runs')) {
+      res.end(
+        JSON.stringify({
+          check_runs: [
+            { name: 'validate', status: 'completed', conclusion: 'success' },
+            { name: 'test', status: 'completed', conclusion: 'success' }
+          ]
+        })
+      )
+      return
+    }
+    if (url.endsWith('/status')) {
+      res.end(JSON.stringify({ statuses: [] }))
+      return
+    }
+    res.statusCode = 404
+    res.end(JSON.stringify({ message: `unhandled ${url}` }))
+  })
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const addr = server.address() as { port: number }
+  const apiUrl = `http://127.0.0.1:${addr.port}`
+
+  try {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GH_TOKEN: 'gho_test_token',
+      GITHUB_API_URL: apiUrl,
+      GITHUB_GRAPHQL_URL: `${apiUrl}/graphql`
+    }
+
+    const poolOut: string[] = []
+    const poolCode = await runCli(
+      ['deps', 'pool', '--all', '--dry-run', '-C', tmpRepo, '--repo', 'eggysh/demo', '--json'],
+      { env, stdout: (l) => poolOut.push(l), stderr: () => {} }
+    )
+    assert.equal(poolCode, 0)
+    const poolJson = JSON.parse(poolOut.join('\n'))
+    assert.equal(poolJson.action, 'pool')
+    assert.equal(poolJson.processed[0]?.toBase, 'chore/dependabot')
+
+    const checkOut: string[] = []
+    const checkCode = await runCli(
+      ['deps', 'check', '--no-local-verify', '-C', tmpRepo, '--repo', 'eggysh/demo', '--json'],
+      { env, stdout: (l) => checkOut.push(l), stderr: () => {} }
+    )
+    assert.equal(checkCode, 0)
+    const checkJson = JSON.parse(checkOut.join('\n'))
+    assert.equal(checkJson.action, 'check')
+    assert.equal(checkJson.safe, true)
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true })
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()))

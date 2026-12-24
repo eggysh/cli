@@ -67,7 +67,7 @@ Full flag-by-flag documentation for every command lives on [`docs.eggy.sh/guides
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
-| **`eggy deps <subcommand>`** | `dependabot` | Manage the bot-only `chore/dependabot` pool (`status`, `init-pool`, `rebase`, `promote [--pool \| --all \| <pr...>]`) and Virtual Draft Pool |
+| **`eggy deps <subcommand>`** | `dependabot` | Manage the bot-only `chore/dependabot` pool (`status`, `init-pool`, `rebase`, `pool [--all \| <pr...>]`, `check`, `promote [--pool \| --all \| <pr...>]`) and Virtual Draft Pool |
 
 ### 5. Cloud, Self-Hosted, & Tokenless NPM OIDC Provisioning
 
