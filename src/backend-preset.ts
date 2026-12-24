@@ -1349,6 +1349,7 @@ Provision and link your non-self-hosted Vercel cloud stack in one command with \
   - **NestJS Observe (\`--nestjs-observe\`):** Live route latency profiling, DI bootstrap diagnostics, and W3C \`traceparent\` correlation with Sentry & OpenTelemetry.
   - **NestJS Mau (\`--nestjs-mau\`):** Optional hybrid deployment hosting \`apps/api\` on Official NestJS Managed AWS Cloud (\`https://mau.nestjs.com\`) while \`apps/web\` runs on Vercel Edge/Serverless.
 - **Connected 3rd-Party Stack:** Upstash Redis & QStash, Inngest / Trigger.dev, Resend + Svix, Sentry + OpenTelemetry/Axiom, Better Stack Uptime / Checkly, Cloudflare Turnstile + R2 + DNS, PostHog / Plausible / Vercel Analytics, and Polar.sh / Stripe / Lemon Squeezy.
+- **Pre-Release AI Security Auditing (Vercel Labs Deepsec):** Run opt-in full-codebase audits before production releases with \`eggy vercel deepsec --max-cost-usd 10 --max-duration 30m\` or \`pnpm security:deepsec\` (\`pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m\`). Use free \`pnpm deepsec scan\` first, \`pnpm deepsec process\` + \`pnpm deepsec revalidate\` (or \`pnpm deepsec sandbox process\` on Vercel Sandboxes for large repos) for deep tracing, and \`pnpm deepsec export --format md-dir --out .deepsec/findings\` for remediation briefs. \`.deepsec/\` is strictly gitignored and blocked by \`scripts/verify-security.mjs\` and \`eggy commit\`.
 `
 }
 

@@ -2395,4 +2395,37 @@ test('unprotected private repo helpers, pre-push hotfix guard, and private-repo 
     assert.match(yaml, /::warning title=Unprotected GitHub Repository \(Deploy Proceeding\)::/)
     assert.match(yaml, /GITHUB_STEP_SUMMARY/)
   }
+
+  // Scaffolded .gitignore, package.json, and security verifier include Vercel Labs Deepsec guards
+  const tempRoot = mkdtempSync(join(tmpdir(), 'eggy-cli-deepsec-scaffold-'))
+  try {
+    writeInitialRepositoryFiles({
+      localPath: tempRoot,
+      repoName: 'acme-deepsec-app',
+      copyrightHolder: 'mnrendra',
+      description: 'Test app',
+      projectType: 'fullstack',
+      license: 'MIT'
+    })
+    const written = writeRunnableProjectFiles({
+      localPath: tempRoot,
+      owner: 'mnrendra',
+      repoName: 'acme-deepsec-app',
+      description: 'Test app',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      projectType: 'fullstack'
+    })
+    assert.ok(written.includes('package.json'))
+    assert.match(readFileSync(join(tempRoot, '.gitignore'), 'utf8'), /\.deepsec\//)
+    const pkg = JSON.parse(readFileSync(join(tempRoot, 'package.json'), 'utf8')) as {
+      scripts?: Record<string, string>
+    }
+    assert.equal(
+      pkg.scripts?.['security:deepsec'],
+      'pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m'
+    )
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
 })

@@ -809,8 +809,11 @@ export {
 } from './commands/slack.js'
 export { readPackageVersion, runCli, type CliIo } from './cli.js'
 export {
+  runVercelDeepsecWorkflow,
   runVercelEnvSetWorkflow,
   runVercelHardenSecretsWorkflow,
+  type VercelDeepsecOptions,
+  type VercelDeepsecResult,
   type VercelEnvSetOptions,
   type VercelEnvSetResult,
   type VercelHardenedEnvItem,

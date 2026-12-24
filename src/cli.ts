@@ -208,6 +208,7 @@ import {
 } from './commands/slack.js'
 import {
   runVercelEnvSetWorkflow,
+  runVercelDeepsecWorkflow,
   runVercelHardenSecretsWorkflow,
   runVercelWorkflow
 } from './commands/vercel.js'
@@ -4773,6 +4774,46 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         } else {
           stdout(
             `Vercel secret hardening (${result.mode}): scanned ${result.scannedProjects.length} project(s), ${result.hardenedCount} variable(s) ${result.mode === 'dry-run' ? 'flagged' : 'converted to sensitive'}.`
+          )
+        }
+        return 0
+      }
+      if (rest[0] === 'deepsec') {
+        const subParsed = parseArgs({
+          args: rest.slice(1),
+          allowPositionals: false,
+          strict: true,
+          options: {
+            'max-cost-usd': { type: 'string' },
+            'max-duration': { type: 'string' },
+            agent: { type: 'string' },
+            'model-auth': { type: 'string' },
+            diff: { type: 'string' },
+            'package-manager': { type: 'string' },
+            headless: { type: 'boolean' },
+            'dry-run': { type: 'boolean' },
+            json: { type: 'boolean' }
+          }
+        })
+        const result = await runVercelDeepsecWorkflow({
+          cwd: io?.cwd,
+          packageManager: subParsed.values['package-manager'] as 'pnpm' | 'npm' | undefined,
+          maxCostUsd:
+            subParsed.values['max-cost-usd'] !== undefined
+              ? Number(subParsed.values['max-cost-usd'])
+              : undefined,
+          maxDuration: subParsed.values['max-duration'] as string | undefined,
+          agent: subParsed.values.agent as 'claude' | 'codex' | undefined,
+          modelAuth: subParsed.values['model-auth'] as 'gateway' | 'direct' | 'local' | undefined,
+          diff: subParsed.values.diff as 'working' | 'staged' | 'branch' | undefined,
+          headless: Boolean(subParsed.values.headless),
+          dryRun: Boolean(subParsed.values['dry-run'])
+        })
+        if (subParsed.values.json) {
+          stdout(JSON.stringify(result, null, 2))
+        } else {
+          stdout(
+            `Deepsec (${result.mode}): ${result.command} ${result.args.join(' ')} (gitignoreHasDeepsec=${result.gitignoreHasDeepsec}, gitignoreUpdated=${result.gitignoreUpdated})`
           )
         }
         return 0

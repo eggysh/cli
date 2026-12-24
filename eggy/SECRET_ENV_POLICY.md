@@ -15,6 +15,7 @@
 | 3rd-Party Provider | Secret Storage Mode | Mandatory Isolation & Security Best Practices |
 | --- | --- | --- |
 | **Vercel** | `type: "sensitive"` (NEVER `encrypted` or `plain` for secrets) | Split `["production"]` into its own env group (`[["production"], ["preview", "development"]]`); reconcile legacy combined entries before upsert; audit with `vercel security check env-vars-non-sensitive` & `eggy vercel harden-secrets --all`. |
+| **Vercel Labs Deepsec (`.deepsec/`)** | Local gitignored `.deepsec/` + Vercel AI Gateway / private LLM keys | NEVER commit `.deepsec/` (contains vulnerability findings, scan logs, & AI Gateway links); run opt-in pre-release audits with budget caps (`pnpm security:deepsec` / `eggy vercel deepsec --max-cost-usd 10 --max-duration 30m`), NEVER in per-commit hooks or unbudgeted CI. |
 | **GitHub Actions** | `gh secret set` over `stdin` (Libsodium encrypted Secrets) | NEVER use `gh variable set` or CLI flags for secrets; scope per environment (`--env production`); rewrite reserved `GITHUB_*` -> `GH_*`; pass secrets via `env:` rather than inline `${{ secrets.* }}` in shell `run:`. |
 | **Coolify v4 (Self-Hosted)** | `is_shown_once: true`, `is_build_time: false`, `is_literal: true`, `is_preview: false` | Keep secrets write-only in the UI, inject at runtime only (never baked into Docker build layers), preserve `$` literals, and isolate production secrets from PR preview deployments. |
 | **Cloudflare Workers / Pages** | `wrangler secret put` (`stdin`) / `type: "secret_text"` | NEVER store secrets in `wrangler.toml [vars]` or `plain_text`; keep local secrets in gitignored `0600` `.dev.vars`. |
@@ -29,4 +30,4 @@
 ## 3. Single Source of Truth Enforcement (`@eggysh/core`)
 
 - Canonical implementation: [`core/src/blueprints/secret-env-policy.ts`](./core/src/blueprints/secret-env-policy.ts) (synced to `@eggysh/cli` and `@eggysh/platform`).
-- CLI commands enforcing this policy: `eggy vercel env set`, `eggy vercel harden-secrets`, `eggy vercel`, `eggy slack`, and `eggy coolify`.
+- CLI commands enforcing this policy: `eggy vercel env set`, `eggy vercel harden-secrets`, `eggy vercel deepsec`, `eggy vercel`, `eggy slack`, and `eggy coolify`.

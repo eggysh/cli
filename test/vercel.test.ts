@@ -9,7 +9,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { runCli } from '../src/cli.js'
-import { runVercelWorkflow, validateSafeUpstashRestUrl } from '../src/commands/vercel.js'
+import {
+  runVercelDeepsecWorkflow,
+  runVercelWorkflow,
+  validateSafeUpstashRestUrl
+} from '../src/commands/vercel.js'
 import type { ExecRunner } from '../src/git.js'
 
 test('eggy vercel --dry-run and --scaffold-only emit Vercel + Official NestJS Mau/Devtools/Observe 40-char SHA workflows cleanly', async () => {
@@ -737,4 +741,71 @@ test('runVercelEnvSetWorkflow & runVercelHardenSecretsWorkflow enforce Always-Pr
   assert.equal(liveHarden.mode, 'hardened')
   assert.equal(liveHarden.hardenedCount, 1)
   assert.equal(liveHarden.items[0]?.action, 'split-sensitive')
+})
+
+test('runVercelDeepsecWorkflow enforces .gitignore .deepsec/, validates caps, and executes shell-free', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-deepsec-'))
+  try {
+    writeFileSync(join(workDir, 'pnpm-workspace.yaml'), 'packages:\n', 'utf8')
+    writeFileSync(join(workDir, '.gitignore'), 'node_modules/\n', 'utf8')
+
+    const dry = await runVercelDeepsecWorkflow({ cwd: workDir, dryRun: true })
+    assert.equal(dry.mode, 'dry-run')
+    assert.equal(dry.command, 'pnpm')
+    assert.deepEqual(dry.args, [
+      'dlx',
+      'deepsec',
+      'init',
+      '--max-cost-usd',
+      '10',
+      '--max-duration',
+      '30m'
+    ])
+    assert.equal(dry.gitignoreHasDeepsec, false)
+    assert.equal(dry.gitignoreUpdated, false)
+
+    const recorded: Array<{ cmd: string; args: readonly string[] }> = []
+    const live = await runVercelDeepsecWorkflow({
+      cwd: workDir,
+      maxCostUsd: 20,
+      maxDuration: '1h',
+      agent: 'codex',
+      modelAuth: 'gateway',
+      diff: 'working',
+      spawnRunner: (cmd, args) => {
+        recorded.push({ cmd, args })
+        return { status: 0 }
+      }
+    })
+    assert.equal(live.mode, 'completed')
+    assert.equal(live.gitignoreHasDeepsec, true)
+    assert.equal(live.gitignoreUpdated, true)
+    assert.match(readFileSync(join(workDir, '.gitignore'), 'utf8'), /\.deepsec\//)
+    assert.equal(recorded.length, 1)
+    assert.deepEqual(recorded[0]?.args, [
+      'dlx',
+      'deepsec',
+      'init',
+      '--max-cost-usd',
+      '20',
+      '--max-duration',
+      '1h',
+      '--agent',
+      'codex',
+      '--model-auth',
+      'gateway',
+      '--diff-working'
+    ])
+
+    await assert.rejects(
+      () => runVercelDeepsecWorkflow({ cwd: workDir, maxCostUsd: -5, dryRun: true }),
+      /max-cost-usd/
+    )
+    await assert.rejects(
+      () => runVercelDeepsecWorkflow({ cwd: workDir, maxDuration: '5d', dryRun: true }),
+      /max-duration/
+    )
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
 })

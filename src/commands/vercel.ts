@@ -3,6 +3,7 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
+import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   existsSync,
@@ -19,11 +20,18 @@ import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   assertNoClientExposedSecret,
+  buildDeepsecInitCommandArgs,
+  DEEPSEC_DEFAULT_MAX_COST_USD,
+  DEEPSEC_DEFAULT_MAX_DURATION,
+  DEEPSEC_GITIGNORE_ENTRY,
   isPublicClientEnvKey,
   isSecretOrSensitiveEnvKey,
   PUBLIC_PLAIN_ENV_KEYS,
   resolveVercelEnvType,
   upsertVercelEnvVarPrivate,
+  type DeepsecAgentBackend,
+  type DeepsecDiffScope,
+  type DeepsecModelAuthMode,
   type VercelEnvVarType
 } from '../blueprints/secret-env-policy.js'
 import {
@@ -2338,5 +2346,127 @@ export async function runVercelHardenSecretsWorkflow(
     scannedProjects: projects,
     hardenedCount: items.length,
     items
+  }
+}
+
+export interface VercelDeepsecOptions {
+  cwd?: string
+  packageManager?: 'pnpm' | 'npm'
+  maxCostUsd?: number
+  maxDuration?: string
+  agent?: DeepsecAgentBackend
+  modelAuth?: DeepsecModelAuthMode
+  diff?: DeepsecDiffScope
+  headless?: boolean
+  dryRun?: boolean
+  spawnRunner?: (
+    command: string,
+    args: readonly string[],
+    cwd: string
+  ) => { status: number | null; error?: Error }
+}
+
+export interface VercelDeepsecResult {
+  mode: 'dry-run' | 'completed'
+  cwd: string
+  command: 'pnpm' | 'npx'
+  args: string[]
+  gitignoreHasDeepsec: boolean
+  gitignoreUpdated: boolean
+  maxCostUsd: number
+  maxDuration: string
+  exitCode: number
+}
+
+const DEEPSEC_GITIGNORE_LINE_RE = /(?:^|\r?\n)\s*\.deepsec\/?\s*(?:\r?\n|$)/
+
+export async function runVercelDeepsecWorkflow(
+  options: VercelDeepsecOptions = {}
+): Promise<VercelDeepsecResult> {
+  const cwd = resolve(options.cwd || process.cwd())
+  const maxCostUsd = options.maxCostUsd ?? DEEPSEC_DEFAULT_MAX_COST_USD
+  const maxDuration = (options.maxDuration ?? DEEPSEC_DEFAULT_MAX_DURATION).trim()
+  const detectedPm: 'pnpm' | 'npm' =
+    options.packageManager ??
+    (existsSync(join(cwd, 'pnpm-lock.yaml')) || !existsSync(join(cwd, 'package-lock.json'))
+      ? 'pnpm'
+      : 'npm')
+
+  let built: { readonly command: 'pnpm' | 'npx'; readonly args: string[] }
+  try {
+    built = buildDeepsecInitCommandArgs({
+      packageManager: detectedPm,
+      maxCostUsd,
+      maxDuration,
+      agent: options.agent,
+      modelAuth: options.modelAuth,
+      diff: options.diff,
+      headless: options.headless
+    })
+  } catch (err) {
+    throw new CliError(err instanceof Error ? err.message : String(err))
+  }
+
+  const gitignorePath = join(cwd, '.gitignore')
+  let gitignoreText = ''
+  let gitignoreIsSymlink = false
+  if (existsSync(gitignorePath)) {
+    const lst = lstatSync(gitignorePath)
+    if (lst.isSymbolicLink()) {
+      gitignoreIsSymlink = true
+    } else {
+      gitignoreText = readFileSync(gitignorePath, 'utf8')
+    }
+  }
+  const gitignoreHasDeepsec = DEEPSEC_GITIGNORE_LINE_RE.test(gitignoreText)
+  let gitignoreUpdated = false
+
+  if (!gitignoreHasDeepsec && !options.dryRun) {
+    if (gitignoreIsSymlink) {
+      throw new CliError(`Refusing to modify symlinked .gitignore at '${gitignorePath}'.`)
+    }
+    const prefix = gitignoreText.length > 0 && !gitignoreText.endsWith('\n') ? '\n' : ''
+    const addition = `${prefix}\n# Vercel Labs Deepsec local audit workspace & vulnerability findings\n${DEEPSEC_GITIGNORE_ENTRY}\n`
+    writeFileSync(gitignorePath, `${gitignoreText}${addition}`, 'utf8')
+    gitignoreUpdated = true
+  }
+
+  if (options.dryRun) {
+    return {
+      mode: 'dry-run',
+      cwd,
+      command: built.command,
+      args: built.args,
+      gitignoreHasDeepsec,
+      gitignoreUpdated: false,
+      maxCostUsd,
+      maxDuration,
+      exitCode: 0
+    }
+  }
+
+  const runner =
+    options.spawnRunner ??
+    ((command: string, args: readonly string[], runCwd: string) =>
+      spawnSync(command, [...args], { cwd: runCwd, stdio: 'inherit', shell: false }))
+  const proc = runner(built.command, built.args, cwd)
+  if (proc.error) {
+    throw new CliError(`Failed to run Deepsec ('${built.command}'): ${proc.error.message}`)
+  }
+  const exitCode = typeof proc.status === 'number' ? proc.status : 1
+  if (exitCode !== 0) {
+    throw new CliError(`Deepsec exited with code ${exitCode}.`)
+  }
+
+  return {
+    mode: 'completed',
+    cwd,
+    command: built.command,
+    args: built.args,
+    gitignoreHasDeepsec: true,
+    gitignoreUpdated,
+    maxCostUsd,
+    maxDuration,
+    exitCode: 0
   }
 }

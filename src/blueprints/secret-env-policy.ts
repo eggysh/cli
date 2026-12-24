@@ -637,6 +637,7 @@ export function buildEggySecretEnvPolicyMarkdown(options?: { readonly repoName?:
 | 3rd-Party Provider | Secret Storage Mode | Mandatory Isolation & Security Best Practices |
 | --- | --- | --- |
 | **Vercel** | \`type: "sensitive"\` (NEVER \`encrypted\` or \`plain\` for secrets) | Split \`["production"]\` into its own env group (\`[["production"], ["preview", "development"]]\`); reconcile legacy combined entries before upsert; audit with \`vercel security check env-vars-non-sensitive\` & \`eggy vercel harden-secrets --all\`. |
+| **Vercel Labs Deepsec (\`.deepsec/\`)** | Local gitignored \`.deepsec/\` + Vercel AI Gateway / private LLM keys | NEVER commit \`.deepsec/\` (contains vulnerability findings, scan logs, & AI Gateway links); run opt-in pre-release audits with budget caps (\`pnpm security:deepsec\` / \`eggy vercel deepsec --max-cost-usd 10 --max-duration 30m\`), NEVER in per-commit hooks or unbudgeted CI. |
 | **GitHub Actions** | \`gh secret set\` over \`stdin\` (Libsodium encrypted Secrets) | NEVER use \`gh variable set\` or CLI flags for secrets; scope per environment (\`--env production\`); rewrite reserved \`GITHUB_*\` -> \`GH_*\`; pass secrets via \`env:\` rather than inline \`\${{ secrets.* }}\` in shell \`run:\`. |
 | **Coolify v4 (Self-Hosted)** | \`is_shown_once: true\`, \`is_build_time: false\`, \`is_literal: true\`, \`is_preview: false\` | Keep secrets write-only in the UI, inject at runtime only (never baked into Docker build layers), preserve \`$\` literals, and isolate production secrets from PR preview deployments. |
 | **Cloudflare Workers / Pages** | \`wrangler secret put\` (\`stdin\`) / \`type: "secret_text"\` | NEVER store secrets in \`wrangler.toml [vars]\` or \`plain_text\`; keep local secrets in gitignored \`0600\` \`.dev.vars\`. |
@@ -652,6 +653,7 @@ export function buildEggySecretEnvPolicyMarkdown(options?: { readonly repoName?:
 
 - \`eggy vercel env set <KEY>\` — sets Vercel env vars via stdin/env/prompt, blocks \`--plain\` or \`NEXT_PUBLIC_*\` on secrets, and enforces \`type: "sensitive"\` + isolated \`["production"]\`.
 - \`eggy vercel harden-secrets [--project <name> | --all]\` — scans Vercel projects and converts any \`readable-secret\` or non-\`sensitive\` secret to \`type: "sensitive"\` strictly in memory without exposing values or triggering deployments.
+- \`eggy vercel deepsec [--max-cost-usd 10] [--max-duration 30m]\` & \`pnpm security:deepsec\` — guarantees \`.deepsec/\` is in \`.gitignore\` before running opt-in Vercel Labs Deepsec AI security audits with strict budget and duration caps.
 - \`eggy vercel\`, \`eggy slack\`, and \`eggy coolify\` — consume \`eggy/scaffolding/secret-env-policy.ts\` (\`@eggysh/core/blueprints\`) so every provisioned environment variable obeys this specification automatically.
 `
 }
@@ -758,4 +760,98 @@ export function buildNetlifyEnvVarPayload(
   }
 }
 `
+}
+
+export const DEEPSEC_GITIGNORE_ENTRY = '.deepsec/'
+export const DEEPSEC_DEFAULT_MAX_COST_USD = 10
+export const DEEPSEC_DEFAULT_MAX_DURATION = '30m'
+export const DEEPSEC_RECOMMENDED_SCRIPT =
+  'pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m'
+
+export type DeepsecAgentBackend = 'claude' | 'codex'
+export type DeepsecModelAuthMode = 'gateway' | 'direct' | 'local'
+export type DeepsecDiffScope = 'working' | 'staged' | 'branch'
+
+export interface DeepsecInitCommandOptions {
+  readonly packageManager?: 'pnpm' | 'npm'
+  readonly maxCostUsd?: number
+  readonly maxDuration?: string
+  readonly agent?: DeepsecAgentBackend
+  readonly modelAuth?: DeepsecModelAuthMode
+  readonly diff?: DeepsecDiffScope
+  readonly headless?: boolean
+}
+
+const DEEPSEC_DURATION_RE = /^[1-9]\d{0,3}[mh]$/
+const DEEPSEC_AGENTS: ReadonlySet<string> = new Set(['claude', 'codex'])
+const DEEPSEC_MODEL_AUTHS: ReadonlySet<string> = new Set(['gateway', 'direct', 'local'])
+const DEEPSEC_DIFF_FLAGS: Readonly<Record<DeepsecDiffScope, string>> = {
+  working: '--diff-working',
+  staged: '--diff-staged',
+  branch: '--diff',
+}
+
+export interface DeepsecInitCommandResult {
+  readonly command: 'pnpm' | 'npx'
+  readonly args: string[]
+}
+
+/**
+ * Builds validated, shell-free argv for invoking Vercel Labs Deepsec (`deepsec init`)
+ * with mandatory cost and duration guardrails.
+ */
+export function buildDeepsecInitCommandArgs(
+  options: DeepsecInitCommandOptions = {}
+): DeepsecInitCommandResult {
+  const pm = options.packageManager ?? 'pnpm'
+  if (pm !== 'pnpm' && pm !== 'npm') {
+    throw new Error(`Unsupported packageManager '${String(pm)}' for deepsec; expected 'pnpm' or 'npm'.`)
+  }
+  const maxCostUsd = options.maxCostUsd ?? DEEPSEC_DEFAULT_MAX_COST_USD
+  if (typeof maxCostUsd !== 'number' || !Number.isFinite(maxCostUsd) || maxCostUsd <= 0 || maxCostUsd > 1000) {
+    throw new Error(
+      `Invalid Deepsec --max-cost-usd '${String(maxCostUsd)}': must be a finite number > 0 and <= 1000.`
+    )
+  }
+  const maxDuration = String(options.maxDuration ?? DEEPSEC_DEFAULT_MAX_DURATION).trim()
+  if (!DEEPSEC_DURATION_RE.test(maxDuration)) {
+    throw new Error(
+      `Invalid Deepsec --max-duration '${maxDuration}': expected format like '30m' or '2h'.`
+    )
+  }
+  if (options.agent !== undefined && !DEEPSEC_AGENTS.has(options.agent)) {
+    throw new Error(`Invalid Deepsec --agent '${String(options.agent)}': expected 'claude' or 'codex'.`)
+  }
+  if (options.modelAuth !== undefined && !DEEPSEC_MODEL_AUTHS.has(options.modelAuth)) {
+    throw new Error(
+      `Invalid Deepsec --model-auth '${String(options.modelAuth)}': expected 'gateway', 'direct', or 'local'.`
+    )
+  }
+  if (options.diff !== undefined && !(options.diff in DEEPSEC_DIFF_FLAGS)) {
+    throw new Error(
+      `Invalid Deepsec diff scope '${String(options.diff)}': expected 'working', 'staged', or 'branch'.`
+    )
+  }
+
+  const command: 'pnpm' | 'npx' = pm === 'npm' ? 'npx' : 'pnpm'
+  const args: string[] = [
+    ...(pm === 'npm' ? ['deepsec', 'init'] : ['dlx', 'deepsec', 'init']),
+    '--max-cost-usd',
+    String(maxCostUsd),
+    '--max-duration',
+    maxDuration,
+  ]
+  if (options.agent) {
+    args.push('--agent', options.agent)
+  }
+  if (options.modelAuth) {
+    args.push('--model-auth', options.modelAuth)
+  }
+  if (options.diff) {
+    args.push(DEEPSEC_DIFF_FLAGS[options.diff])
+  }
+  if (options.headless) {
+    args.push('--headless')
+  }
+  return { command, args }
 }

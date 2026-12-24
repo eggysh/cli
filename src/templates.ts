@@ -807,7 +807,9 @@ export function buildProductionReadinessMarkdown(options: {
    - Emit \`Strict-Transport-Security\`, \`Content-Security-Policy\`, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, \`Cross-Origin-Opener-Policy: same-origin\`, \`Permissions-Policy\`, and \`Cache-Control: no-store\` on dynamic/API responses.
    - Propagate and echo \`X-Request-Id\` across frontend, backend, and sanitized error responses without leaking internal stack traces.
 4. **Health Probes, Timeouts, & Serverless Resilience:**
-   - Apply explicit \`AbortSignal.timeout(...)\` and \`redirect: "error"\` on outbound \`fetch\` calls, \`await\` audit/sync persistence before returning serverless responses, verify live database/capability readiness on health endpoints, and evict rejected cold-start promises so serverless containers recover automatically.`
+   - Apply explicit \`AbortSignal.timeout(...)\` and \`redirect: "error"\` on outbound \`fetch\` calls, \`await\` audit/sync persistence before returning serverless responses, verify live database/capability readiness on health endpoints, and evict rejected cold-start promises so serverless containers recover automatically.
+5. **Opt-In Pre-Release AI Security Auditing (\`deepsec\`):**
+   - For Next.js & Vercel apps, run **Vercel Labs Deepsec** on-demand before releases via \`pnpm security:deepsec\` (\`pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m\`) or \`eggy vercel deepsec\`; keep \`.deepsec/\` strictly gitignored (enforced by \`scripts/verify-security.mjs\` and \`eggy commit\`) and never run unbudgeted AI scans in per-commit hooks or PR CI.`
 
   return `# GitHub & Production Readiness Specification (Non-Negotiable)
 
@@ -1070,6 +1072,8 @@ yarn-error.log*
 *.key
 .env*
 !.env.example
+# Vercel Labs Deepsec local audit workspace, AI Gateway links & vulnerability findings
+.deepsec/
 .eggy-local-session.enc
 .eggy-backoffice-staff.json
 .eggy-platform-telemetry.json

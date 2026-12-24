@@ -60,7 +60,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Notify Eggy Slack (#eggy-ci)
+      - name: Notify Eggy Slack (#ci)
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_MAP_JSON: ${{ secrets.SLACK_CHANNEL_MAP_JSON }}
@@ -69,7 +69,7 @@ jobs:
           node -e '
             const token = (process.env.SLACK_BOT_TOKEN || "").trim();
             if (!token) process.exit(0);
-            let channel = "#eggy-ci";
+            let channel = "#ci";
             try {
               const map = JSON.parse(process.env.SLACK_CHANNEL_MAP_JSON || "{}");
               if (map["ci"]) channel = map["ci"];

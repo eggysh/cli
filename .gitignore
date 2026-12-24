@@ -23,6 +23,7 @@ yarn-error.log*
 *.key
 .env*
 !.env.example
+.deepsec/
 
 # Editor & IDE Directories
 .idea/

@@ -748,8 +748,9 @@ Options:
 
 Examples:
   eggy slack
-  eggy slack --prefix acme --preset compact --scaffold-only
-  SLACK_BOT_TOKEN=xoxb-... eggy slack --prefix acme --test-ping --all-stages
+  SLACK_BOT_TOKEN=xoxb-... eggy slack --test-ping --all-stages
+  eggy slack --preset compact --scaffold-only
+  SLACK_BOT_TOKEN=xoxb-... eggy slack --on-conflict prefix-conflict --app-domain api.acme.io
 `
 
 export const VERSION_HELP = `Usage:
@@ -975,6 +976,7 @@ export const VERCEL_HELP = `Usage:
   eggy vercel [options]
   eggy vercel env set <KEY> [--project <name>] [--team <slug>] [--target <csv>] [--plain] [--dry-run] [--json]
   eggy vercel harden-secrets [--project <name> | --all] [--team <slug>] [--dry-run] [--json]
+  eggy vercel deepsec [--max-cost-usd <n>] [--max-duration <dur>] [--agent <claude|codex>] [--model-auth <gateway|direct|local>] [--diff <working|staged|branch>] [--package-manager <pnpm|npm>] [--headless] [--dry-run] [--json]
 
 Description:
   Turnkey Non-Self-Hosted Vercel + Full 3rd-Party Cloud Provisioner:

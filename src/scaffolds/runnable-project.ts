@@ -58,6 +58,7 @@ import {
   resolveProjectLicenseLabel,
   stampEggyGeneratedFileHeader,
 } from '../blueprints/generated-header.js'
+import { DEEPSEC_RECOMMENDED_SCRIPT } from '../blueprints/secret-env-policy.js'
 import type {
   AuthFeatureConfiguration,
   EmailFeatureConfiguration,
@@ -4656,7 +4657,8 @@ function buildNestCompatibleApiFiles(repoName: string, monorepo: boolean): Array
             ...(!monorepo
               ? {
                   'check:security':
-                    'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs'
+                    'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
+                  'security:deepsec': DEEPSEC_RECOMMENDED_SCRIPT
                 }
               : {}),
             build: 'node --check src/main.ts',
@@ -5177,7 +5179,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n`
+          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n`
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5275,6 +5277,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         lint: 'node --check src/github-app.mjs && node --check test/github-app.test.mjs',
         'check:security':
           'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
+        'security:deepsec': DEEPSEC_RECOMMENDED_SCRIPT,
         build: 'node --check src/github-app.mjs && node scripts/verify-marketplace-readiness.mjs',
         'test:unit': 'node --test test/github-app.test.mjs',
         'test:integration':
@@ -5396,7 +5399,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n`
+          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n`
         ]
       )
       if (options.includeDocker) {
@@ -5443,6 +5446,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         lint: 'node --check src/index.mjs && node --check test/index.test.mjs',
         'check:security':
           'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
+        'security:deepsec': DEEPSEC_RECOMMENDED_SCRIPT,
         build: 'node --check src/index.mjs',
         'test:unit': 'node --test test/index.test.mjs',
         'test:integration': 'node --test test/index.test.mjs',
@@ -5582,6 +5586,7 @@ test('OCI container service exposes deterministic health payload', () => {
           : 'node --check src/index.mjs && node --check test/index.test.mjs',
         'check:security':
           'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
+        'security:deepsec': DEEPSEC_RECOMMENDED_SCRIPT,
         build: 'node --check src/index.mjs',
         'test:unit': 'node --test test/index.test.mjs',
         'test:integration': 'node --test test/index.test.mjs',
@@ -5652,7 +5657,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n`
+          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n`
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5712,6 +5717,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
               lint: 'node --check apps/api/src/main.ts && node --check apps/api/test/api.test.mjs',
               'check:security':
                 'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
+              'security:deepsec': DEEPSEC_RECOMMENDED_SCRIPT,
               build: 'node --check apps/api/src/main.ts',
               start: 'node apps/api/src/main.ts',
               'test:unit': 'node --test apps/api/test/api.test.mjs',
@@ -5736,7 +5742,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n`
+          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n`
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5822,6 +5828,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
             lint: 'eslint --max-warnings=0 .',
             'check:security':
               'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
+            'security:deepsec': DEEPSEC_RECOMMENDED_SCRIPT,
             'test:unit': 'node --test packages/core/test/core.test.mjs',
             'test:component': hasBackoffice
               ? 'node --test apps/web/test/ui-surface.test.mjs apps/backoffice/test/backoffice.test.mjs'

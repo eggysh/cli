@@ -98,6 +98,7 @@ const SKIP_DIRS = new Set([
   "out",
   "build",
   "target",
+  ".deepsec",
 ]);
 
 const TEXT_EXTS = new Set([
@@ -122,6 +123,7 @@ const CODE_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs",
 
 const FORBIDDEN_SECRET_PATH_RE =
   /(?:^|\\/)(\\.env(?:\\.[^/]+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|(?:credentials|auth)\\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;
+const FORBIDDEN_DEEPSEC_PATH_RE = /(?:^|\\/)\\.deepsec(?:\\/|$)/i;
 const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\\/)(\\.env|[^/]+\\.env)\\.(?:example|sample|template|test)$/i;
 
 const HARDCODED_SECRET_RE =
@@ -157,6 +159,10 @@ try {
   for (const rel of trackedRaw.split("\\0")) {
     if (!rel) continue;
     const norm = rel.replace(/\\\\/g, "/");
+    if (FORBIDDEN_DEEPSEC_PATH_RE.test(norm)) {
+      fail(\`\${norm}: local .deepsec/ audit workspace (vulnerability findings & AI Gateway credentials) must never be tracked in Git; add '.deepsec/' to .gitignore.\`);
+      continue;
+    }
     if (FORBIDDEN_SECRET_PATH_RE.test(norm) && !ALLOWED_ENV_TEMPLATE_RE.test(norm)) {
       fail(\`\${norm}: sensitive credential/private-key file must never be tracked in Git.\`);
     }
@@ -238,6 +244,14 @@ function walk(dir, prefix = "") {
 }
 
 walk(ROOT_DIR);
+
+if (existsSync(join(ROOT_DIR, ".deepsec"))) {
+  const gitignorePath = join(ROOT_DIR, ".gitignore");
+  const gitignoreText = existsSync(gitignorePath) ? readFileSync(gitignorePath, "utf8") : "";
+  if (!/(?:^|\\r?\\n)\\s*\\.deepsec\\/?\\s*(?:\\r?\\n|$)/.test(gitignoreText)) {
+    fail(".deepsec/ directory exists on disk without '.deepsec/' in .gitignore; add '.deepsec/' to .gitignore immediately.");
+  }
+}
 
 if (existsSync(join(ROOT_DIR, "package-lock.json")) || existsSync(join(ROOT_DIR, "yarn.lock"))) {
   fail("Forbidden lockfile detected; use pnpm exclusively.");
@@ -449,6 +463,8 @@ This \`eggy/\` directory centralizes **100% of the AI instructions, architecture
      - \`eggy hotfix <slug>\` — cuts a GitHub-signed production hotfix via \`fix/<slug> -> ${params.hotfixBranch ?? 'hotfix'} -> ${params.mainBranch}\`.
      - \`eggy release\` — computes monotonic SemVer, cuts ephemeral \`release/v*\` from \`${params.devBranch}\` to deploy Staging (\`stg\`), and gates CI/Codecov & CodeRabbit.
      - \`eggy production\` — promotes staged \`release/v*\` (or \`${params.hotfixBranch ?? 'hotfix'}\`) into \`${params.mainBranch}\` via GitHub-Verified Merge Commit, publishes cloud SSH-signed annotated tags (\`api.eggy.sh\` Ed25519 \`SSHSIG\`, zero local user GPG required) & GitHub Release notes, deletes the ephemeral branch, prunes merged local branches, and syncs \`${params.mainBranch} -> ${params.devBranch}\`.${params.projectType === 'cli' || params.projectType === 'npm-library' ? '\n     - `eggy npm trust` — 1-time CLI setup linking tokenless `npmjs.com` OIDC Trusted Publishing (`--allow-publish --allow-stage-publish`) so every `eggy production` release publishes 100% automatically forever with the green Sigstore Provenance badge (zero manual browser `/access` clicks, zero `NPM_TOKEN`).' : ''}
+     - \`eggy vercel\` / \`eggy coolify\` — turnkey cloud serverless or Zero-Trust self-hosted Coolify v4 VPS provisioning enforcing Always-Private \`eggy/SECRET_ENV_POLICY.md\` secret storage.
+     - \`eggy slack\` — 1-command Zero-PII, Zero-OTP 24-channel Slack Operations Hub provisioner (\`SLACK_BOT_TOKEN=xoxb-... eggy slack --test-ping\`) with clean unprefixed channels, 3-Tier Smart Collision Guard, 9 auto-mounted inbound webhook bridges, and Always-Private \`type: "sensitive"\` secret sync.
 2. **Prompt-Only AI Feature Mode (Zero Git/Setup Overhead — \`1 Prompt Completed = 1 Local Commit\`):**
    - Root pointer files (\`AGENTS.md\`, \`CLAUDE.md\`, \`GEMINI.md\`, \`.github/copilot-instructions.md\`) automatically load the specifications in \`eggy/\`.
    - You simply type your feature idea or follow-up prompt — the AI agent reads \`eggy/*\` and handles branch creation (\`eggy task\`), architecture compliance, 3rd-party wiring from \`eggy/scaffolding/*\`, and enforces **Eggy's 5 Strict Mandatory Task Rules**: (1) adding unit tests (+ integration, component, & E2E tests as needed), (2) updating \`README.md\` whenever documented or user-facing behavior is affected, (3) executing unit, integration, component, & E2E test suites at the end of every task, (4) running code lint checks (\`eslint\` by default), and (5) running security checks — followed by remote-first base-branch sync, conflict resolution, and **automatic local task-branch commits at the end of every completed prompt that modifies any file (\`1 completed prompt = 1 new local commit\` via \`eggy commit --check\`, or \`npx --yes @eggysh/cli@latest commit --check\` when \`eggy\` is not globally installed)** — only running \`eggy push\` / \`eggy release\` / \`eggy production\` when you explicitly ask to push or release.
@@ -794,7 +810,7 @@ This repository is pre-configured with best-in-class, production-proven 3rd-part
 | **Serverless Databases** | **Supabase** (\`:6543\`), **Neon** (\`-pooler\`), & **MongoDB Atlas** (\`M0 Free\` + \`@nestjs/mongoose\` / \`Prisma\`) | Free Tier (500 MB + Branching / M0 Cluster) | \`DATABASE_URL\` + \`DIRECT_URL\` |
 | **Official NestJS Suite** | **NestJS Devtools, NestJS Observe, & NestJS Mau** | Official DI Graph, Route Profiling & Cloud | \`@nestjs/devtools-integration\` + \`@nestjs/mau\` |
 | **AI Foundation Models** | **Google Gemini (\`gemini-4-hydrogen\`), Anthropic Claude, & OpenAI ChatGPT** | Free Tier (Gemini AI Studio) / Pay-As-You-Go | \`eggy/scaffolding/integrations-blueprint.ts\` |
-| **Team ChatOps & Alerts** | **Slack** (\`xoxb-*\` + Signing HMAC) & **Discord** (Bot v10 + Webhooks) | Free Tier | \`eggy/scaffolding/integrations-blueprint.ts\` |
+| **Team ChatOps & Alerts** | **Slack Operations Hub** (\`eggy slack\`, 24 clean unprefixed channels + Smart Collision Guard + 9 inbound bridges) & **Discord** (Bot v10 + Webhooks) | Free Tier | \`eggy/SLACK_OPS_SETUP.md\` + \`eggy/scaffolding/slack-ops-runtime.ts\` + \`eggy/scaffolding/integrations-blueprint.ts\` |
 | **Project Management Sync** | **Linear**, **Notion**, **ClickUp**, & **Jira Cloud** | Free Plans | \`eggy/scaffolding/integrations-blueprint.ts\` |
 | **AI Code Review** | **CodeRabbit** (\`coderabbitai\`) | Free Plan | \`.coderabbit.yaml\` (auto-reviews Ready PRs) |
 | **Test Coverage Gate** | **Codecov** (\`codecov\`) | Free Plan (OIDC tokenless) | \`codecov.yml\` + \`.github/workflows/ci.yml\` |
