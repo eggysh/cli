@@ -38,3 +38,43 @@ jobs:
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:javascript-typescript"
+
+  notify-slack:
+    if: always() && (needs.analyze.result == 'failure' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/hotfix/'))
+    needs: [analyze]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    steps:
+      - name: Notify Eggy Slack (#eggy-codeql-security)
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_MAP_JSON: ${{ secrets.SLACK_CHANNEL_MAP_JSON }}
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          node -e '
+            const token = (process.env.SLACK_BOT_TOKEN || "").trim();
+            if (!token) process.exit(0);
+            let channel = "#eggy-codeql-security";
+            try {
+              const map = JSON.parse(process.env.SLACK_CHANNEL_MAP_JSON || "{}");
+              if (map["codeql"]) channel = map["codeql"];
+            } catch {}
+            const needs = JSON.parse(process.env.JOB_RESULTS || "{}");
+            const results = Object.entries(needs).map(([k, v]) => k + "=" + v.result);
+            const failed = Object.values(needs).some((v) => v.result === "failure");
+            const status = failed ? "[CRITICAL] FAILED" : "[OK] PASSED";
+            const text = status + " — CodeQL Security (" + process.env.GITHUB_REPOSITORY + " @ " + process.env.GITHUB_REF_NAME + ")\nJobs: " + results.join(", ") + "\nRun: " + process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + process.env.GITHUB_RUN_ID;
+            (async () => {
+              try {
+                await fetch("https://slack.com/api/chat.postMessage", {
+              method: "POST",
+              headers: { authorization: "Bearer " + token, "content-type": "application/json; charset=utf-8" },
+              body: JSON.stringify({ channel, text, unfurl_links: false, unfurl_media: false }),
+              redirect: "error",
+              signal: AbortSignal.timeout(8000),
+                });
+              } catch {}
+            })();
+          '
