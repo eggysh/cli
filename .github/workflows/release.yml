@@ -199,8 +199,11 @@ jobs:
             } catch {}
             const needs = JSON.parse(process.env.JOB_RESULTS || "{}");
             const results = Object.entries(needs).map(([k, v]) => k + "=" + v.result);
-            const failed = Object.values(needs).some((v) => v.result === "failure");
-            const status = failed ? "[CRITICAL] FAILED" : "[OK] PASSED";
+            const vals = Object.values(needs).map((v) => v.result);
+            const failed = vals.includes("failure");
+            const cancelled = !failed && vals.includes("cancelled");
+            const allSkipped = !failed && !cancelled && vals.length > 0 && vals.every((r) => r === "skipped");
+            const status = failed ? "[CRITICAL] FAILED" : cancelled ? "[CANCELLED] CANCELLED" : allSkipped ? "[SKIPPED] SKIPPED" : "[OK] PASSED";
             const text = status + " — Release (" + process.env.GITHUB_REPOSITORY + " @ " + process.env.GITHUB_REF_NAME + ")\nJobs: " + results.join(", ") + "\nRun: " + process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + process.env.GITHUB_RUN_ID;
             (async () => {
               try {

@@ -2616,12 +2616,23 @@ export async function runFullCreateWorkflow(
       }
     }
     if (!tagRulesetRes.applied) {
-      await client
+      const rbRes = await client
         .request(`/repos/${encodeURIComponent(canonicalOwner)}/${encodeURIComponent(repoName)}`, {
           method: 'PATCH',
           body: { delete_branch_on_merge: false }
         })
-        .catch(() => undefined)
+        .catch((err) => ({
+          ok: false,
+          status: 0,
+          data: null,
+          errorMessage: err instanceof Error ? err.message : String(err)
+        }))
+      if (!rbRes.ok) {
+        const rollbackMsg = `CRITICAL SAFETY WARNING: Failed to confirm 'delete_branch_on_merge: false' rollback on '${canonicalOwner}/${repoName}' (${rbRes.errorMessage || `HTTP ${rbRes.status}`}). Disable "Automatically delete head branches" in GitHub Settings -> General before merging into '${devBranch}'.`
+        if (!warnings.some((w) => w.includes('delete_branch_on_merge'))) {
+          warnings.push(rollbackMsg)
+        }
+      }
     }
     completedStages.push('tag-rulesets')
 
@@ -2709,6 +2720,7 @@ export async function runFullCreateWorkflow(
           ]
         : [{ context: 'test', integrationId: actionsIntegrationId }]
 
+    let branchRulesetsApplied = false
     if (tagRulesetRes.applied) {
       currentStage = 'applying branch protection rulesets'
       log(
@@ -2731,6 +2743,7 @@ export async function runFullCreateWorkflow(
         ...(preConfiguredBypassAppIds.length > 0 ? { eggyAppIds: preConfiguredBypassAppIds } : {})
       })
       warnings.push(...branchRulesetRes.warnings)
+      branchRulesetsApplied = branchRulesetRes.applied
       const devId = branchRulesetRes.rulesetIdsByName?.[`Eggy ${devBranch} Protection`]
       if (typeof devId === 'number') {
         createdDevRulesetId = devId
@@ -4001,10 +4014,18 @@ export async function runFullCreateWorkflow(
           `Waiting for GitHub Actions CI & security checks on PR #${prNumber} — watch live progress at: ${actionsLiveUrl}`
         )
         const maxColdStartEmptyPolls = pollIntervalMs >= 1_000 ? 8 : 3
-        const waitChecks = async (includeCodeRabbit: boolean): Promise<void> => {
+        const expectedBootstrapContexts = initialStatusCheckSpecs.map((spec) =>
+          spec.context.toLowerCase()
+        )
+        const waitChecks = async (
+          includeCodeRabbit: boolean,
+          targetSha: string = initHeadSha,
+          prRefNumber: number = prNumber
+        ): Promise<void> => {
           const start = Date.now()
           let emptyPolls = 0
           let crWaitPolls = 0
+          let apiErrorPolls = 0
           while (true) {
             const checksRes = await client.request<{
               check_runs?: Array<{
@@ -4013,11 +4034,27 @@ export async function runFullCreateWorkflow(
                 conclusion?: unknown
                 app?: { slug?: unknown } | null
               }>
-            }>(`${repoPath}/commits/${encodeURIComponent(initHeadSha)}/check-runs?per_page=100`)
+            }>(`${repoPath}/commits/${encodeURIComponent(targetSha)}/check-runs?per_page=100`)
+            if (!checksRes.ok) {
+              apiErrorPolls += 1
+              if (!branchRulesetsApplied && (apiErrorPolls >= 3 || Date.now() - start >= waitTimeoutMs)) {
+                throw new CliError(
+                  `Failed to verify CI check-runs on unprotected repository Pull Request #${prRefNumber} (${checksRes.errorMessage || `HTTP ${checksRes.status}`}). Refusing to merge without verified passing CI checks.`
+                )
+              }
+              if (Date.now() - start >= waitTimeoutMs) {
+                throw new CliError(
+                  `Timed out waiting for checks on Pull Request #${prRefNumber}. Inspect ${actionsLiveUrl} and run 'eggy push'.`
+                )
+              }
+              await sleep(pollIntervalMs)
+              continue
+            }
             const runs = Array.isArray(checksRes.data?.check_runs) ? checksRes.data.check_runs : []
             let pending = 0
             let seenCr = false
             const failed: string[] = []
+            const passedLowerNames = new Set<string>()
             for (const run of runs) {
               const name = typeof run.name === 'string' ? run.name : 'check'
               const slug = typeof run.app?.slug === 'string' ? run.app.slug.toLowerCase() : ''
@@ -4033,11 +4070,16 @@ export async function runFullCreateWorkflow(
                 )
               ) {
                 failed.push(`${name} (${run.conclusion})`)
+              } else if (
+                typeof run.conclusion === 'string' &&
+                ['success', 'neutral', 'skipped'].includes(run.conclusion.toLowerCase())
+              ) {
+                passedLowerNames.add(name.toLowerCase())
               }
             }
             if (failed.length > 0) {
               throw new CliError(
-                `CI/security checks failed on initial Pull Request #${prNumber} (${prHtmlUrl}): ${failed.join(', ')}. Fix locally or connect an AI coding agent, re-commit, and run 'eggy push'.`
+                `CI/security checks failed on initial Pull Request #${prRefNumber} (${prHtmlUrl}): ${failed.join(', ')}. Fix locally or connect an AI coding agent, re-commit, and run 'eggy push'.`
               )
             }
             if (includeCodeRabbit && reviewerAppResult.installed) {
@@ -4047,7 +4089,7 @@ export async function runFullCreateWorkflow(
                   body?: unknown
                   user?: { login?: unknown; type?: unknown } | null
                 }>
-              >(`${repoPath}/pulls/${prNumber}/reviews?per_page=50`)
+              >(`${repoPath}/pulls/${prRefNumber}/reviews?per_page=50`)
               const crReviews = Array.isArray(reviewsRes.data)
                 ? reviewsRes.data.filter((rv) => isVerifiedCodeRabbitBotUser(rv?.user))
                 : []
@@ -4057,7 +4099,7 @@ export async function runFullCreateWorkflow(
                 String(latestCrReview.state || '').toUpperCase() === 'CHANGES_REQUESTED'
               ) {
                 throw new CliError(
-                  `CodeRabbit requested changes on initial Pull Request #${prNumber} (${prHtmlUrl}). Inspect the review findings and run 'eggy push'.`
+                  `CodeRabbit requested changes on initial Pull Request #${prRefNumber} (${prHtmlUrl}). Inspect the review findings and run 'eggy push'.`
                 )
               }
               if (!seenCr && crReviews.length === 0 && crWaitPolls < (pollIntervalMs >= 1_000 ? 6 : 2)) {
@@ -4085,25 +4127,44 @@ export async function runFullCreateWorkflow(
                     }
                   }
                 }`,
-                { owner: canonicalOwner, name: repoName, number: prNumber }
+                { owner: canonicalOwner, name: repoName, number: prRefNumber }
               )
               const unresolved = (
                 threadsGql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []
               ).filter((t) => t && t.isResolved === false && t.isOutdated !== true)
               if (unresolved.length > 0) {
                 throw new CliError(
-                  `CodeRabbit reported ${unresolved.length} unresolved review thread(s) on initial Pull Request #${prNumber} (${prHtmlUrl}). Inspect and resolve them, then run 'eggy push'.`
+                  `CodeRabbit reported ${unresolved.length} unresolved review thread(s) on initial Pull Request #${prRefNumber} (${prHtmlUrl}). Inspect and resolve them, then run 'eggy push'.`
                 )
               }
             }
-            if (runs.length > 0 && pending === 0) break
-            if (runs.length === 0) {
+            const missingExpected = expectedBootstrapContexts.filter(
+              (ctx) => !passedLowerNames.has(ctx)
+            )
+            if (runs.length > 0 && pending === 0) {
+              if (branchRulesetsApplied || missingExpected.length === 0) {
+                break
+              }
               emptyPolls += 1
-              if (emptyPolls >= maxColdStartEmptyPolls) break
+              if (emptyPolls >= maxColdStartEmptyPolls) {
+                throw new CliError(
+                  `Required CI check(s) [${missingExpected.join(', ')}] did not pass on unprotected repository Pull Request #${prRefNumber} (${prHtmlUrl}). Refusing to merge without verified passing CI checks.`
+                )
+              }
+            } else if (runs.length === 0) {
+              emptyPolls += 1
+              if (emptyPolls >= maxColdStartEmptyPolls) {
+                if (!branchRulesetsApplied) {
+                  throw new CliError(
+                    `No CI check-runs registered for unprotected repository Pull Request #${prRefNumber} (${prHtmlUrl}). Refusing to merge without verified passing CI checks (${expectedBootstrapContexts.join(', ')}).`
+                  )
+                }
+                break
+              }
             }
             if (Date.now() - start >= waitTimeoutMs) {
               throw new CliError(
-                `Timed out waiting for checks on Pull Request #${prNumber}. Inspect ${actionsLiveUrl} and run 'eggy push'.`
+                `Timed out waiting for checks on Pull Request #${prRefNumber}. Inspect ${actionsLiveUrl} and run 'eggy push'.`
               )
             }
             await sleep(pollIntervalMs)
@@ -4313,7 +4374,7 @@ export async function runFullCreateWorkflow(
               ? relPrRes.data.number
               : null
           if (relPrNum !== null) {
-            await waitChecks(false).catch(() => undefined)
+            await waitChecks(false, devShaAfterScaffolding, relPrNum)
             const relMergeRes = await client
               .request<{ merged?: unknown; sha?: unknown }>(
                 `${repoPath}/pulls/${relPrNum}/merge`,

@@ -1057,6 +1057,7 @@ export function formatUnprotectedRepositoryWarning(params: {
   isPrivate?: boolean
   unprotectedBranches?: readonly string[]
   planRestricted?: boolean
+  deleteBranchOnMergeDisabled?: boolean
 }): string {
   const owner = params.repository.split('/')[0] || params.repository
   const branchList = (
@@ -1072,7 +1073,11 @@ export function formatUnprotectedRepositoryWarning(params: {
       params.mode === 'organization'
         ? `Upgrade organization '${owner}' to GitHub Team/Enterprise`
         : `Upgrade '${owner}' to GitHub Pro`
-    return `UNPROTECTED PRIVATE REPOSITORY WARNING: '${params.repository}' is proceeding without GitHub Branch & Tag Rulesets on ${branchList} (GitHub Free blocks Rulesets on private repositories). Eggy software GitFlow guards & local .githooks remain active and auto-delete-branch-on-merge is disabled to protect '${params.devBranch}', but server-side GitHub branch protection is NOT active. ${upgradeTarget} (or make '${params.repository}' public) and run 'eggy init' (or comment '/eggy setup') to lock zero-bypass protection.`
+    const deleteGuardText =
+      params.deleteBranchOnMergeDisabled === true
+        ? ` and auto-delete-branch-on-merge is disabled to protect '${params.devBranch}'`
+        : ''
+    return `UNPROTECTED PRIVATE REPOSITORY WARNING: '${params.repository}' is proceeding without GitHub Branch & Tag Rulesets on ${branchList} (GitHub Free blocks Rulesets on private repositories). Eggy software GitFlow guards & local .githooks remain active${deleteGuardText}, but server-side GitHub branch protection is NOT active. ${upgradeTarget} (or make '${params.repository}' public) and run 'eggy init' (or comment '/eggy setup') to lock zero-bypass protection.`
   }
 
   return `UNPROTECTED REPOSITORY WARNING: '${params.repository}' is proceeding while required branch(es) (${branchList}) are unprotected on GitHub. GitHub Branch & Tag Rulesets are 100% free ($0) on public repositories — run 'eggy init' (or comment '/eggy setup') to lock zero-bypass branch & tag protection.`
@@ -1111,55 +1116,70 @@ export async function inspectRemoteRepositoryProtection(
   let isPrivate: boolean | null = null
   let ownerMode: GovernanceAccountMode = params.fallbackMode ?? 'personal'
   let planRestricted = false
+  let deleteBranchOnMergeDisabled = false
   const unprotectedBranches: string[] = []
 
-  try {
-    if (params.checkRulesetsEndpoint) {
+  if (params.checkRulesetsEndpoint) {
+    try {
       const rsRes = await client.request<unknown>(`${repoPath}/rulesets?per_page=100`)
       if (isGitHubRulesetPlanRestrictionError(rsRes.status, rsRes.errorMessage)) {
         planRestricted = true
       }
+    } catch {
+      // Preserve remaining branch observations even if rulesets endpoint fails
     }
-    for (const br of branchesToCheck) {
+  }
+  for (const br of branchesToCheck) {
+    try {
       const brRes = await client.request<{ protected?: unknown }>(
         `${repoPath}/branches/${encodeRefPath(br)}`
       )
       if (brRes.ok && brRes.data && typeof brRes.data === 'object' && brRes.data.protected === false) {
         unprotectedBranches.push(br)
       }
+    } catch {
+      // Continue inspecting remaining branches
     }
-    if (planRestricted || unprotectedBranches.length > 0) {
-      const repoRes = await client.request<{ private?: unknown; owner?: { type?: unknown } }>(
-        repoPath
-      )
+  }
+  if (planRestricted || unprotectedBranches.length > 0) {
+    try {
+      const repoRes = await client.request<{
+        private?: unknown
+        delete_branch_on_merge?: unknown
+        owner?: { type?: unknown }
+      }>(repoPath)
       if (repoRes.ok && repoRes.data && typeof repoRes.data === 'object') {
         if (typeof repoRes.data.private === 'boolean') {
           isPrivate = repoRes.data.private
+        }
+        if (repoRes.data.delete_branch_on_merge === false) {
+          deleteBranchOnMergeDisabled = true
         }
         if (String(repoRes.data.owner?.type || '').toLowerCase() === 'organization') {
           ownerMode = 'organization'
         }
       }
-      const warning = formatUnprotectedRepositoryWarning({
-        repository: fullRepo,
-        mode: ownerMode,
-        mainBranch: params.mainBranch,
-        devBranch: params.devBranch,
-        isPrivate: isPrivate ?? planRestricted,
-        unprotectedBranches:
-          unprotectedBranches.length > 0 ? unprotectedBranches : [params.mainBranch, params.devBranch],
-        planRestricted
-      })
-      return {
-        isPrivate,
-        ownerMode,
-        unprotectedBranches,
-        planRestricted,
-        warning
-      }
+    } catch {
+      // Metadata lookup is best-effort; preserve already-collected protection observations
     }
-  } catch {
-    // Non-blocking best-effort inspection
+    const warning = formatUnprotectedRepositoryWarning({
+      repository: fullRepo,
+      mode: ownerMode,
+      mainBranch: params.mainBranch,
+      devBranch: params.devBranch,
+      isPrivate: isPrivate ?? planRestricted,
+      unprotectedBranches:
+        unprotectedBranches.length > 0 ? unprotectedBranches : [params.mainBranch, params.devBranch],
+      planRestricted,
+      deleteBranchOnMergeDisabled
+    })
+    return {
+      isPrivate,
+      ownerMode,
+      unprotectedBranches,
+      planRestricted,
+      warning
+    }
   }
 
   return {
@@ -2154,10 +2174,15 @@ export function createGitHubClient(options: {
 
       if (isGitHubRulesetPlanRestrictionError(res.status, res.errorMessage)) {
         // Safety rollback: disable delete_branch_on_merge so merging `dev -> main` never deletes an unprotected `dev` branch!
-        await request(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
+        const rbRes = await request(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
           method: 'PATCH',
           body: { delete_branch_on_merge: false }
         })
+        if (!rbRes.ok) {
+          warnings.push(
+            `CRITICAL SAFETY WARNING: Failed to roll back 'delete_branch_on_merge: false' on '${owner}/${repo}' (${rbRes.errorMessage || `HTTP ${rbRes.status}`}). Disable "Automatically delete head branches" in GitHub Settings -> General immediately before merging into '${rulesetOpts.devBranch}'.`
+          )
+        }
         warnings.push(
           formatUnprotectedRepositoryWarning({
             repository: `${owner}/${repo}`,
@@ -2165,7 +2190,8 @@ export function createGitHubClient(options: {
             mainBranch: rulesetOpts.mainBranch,
             devBranch: rulesetOpts.devBranch,
             isPrivate: true,
-            planRestricted: true
+            planRestricted: true,
+            deleteBranchOnMergeDisabled: rbRes.ok
           })
         )
         return { applied: false, warnings, rulesetIdsByName }

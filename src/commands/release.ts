@@ -2296,13 +2296,19 @@ async function inspectAndWarnRemoteProtectedBranches(options: {
   }
 
   const unprotectedBranches: string[] = []
+  let mainProtectionConfirmed = false
   for (const requiredBranch of Array.from(new Set([mainBranch, devBranch]))) {
     const brRes = await client
       .request<{ protected?: unknown }>(`${repoPath}/branches/${encodeRefPath(requiredBranch)}`)
       .catch(() => ({ ok: false, status: 0, data: null, errorMessage: '' }))
-    if (brRes.ok && brRes.data && brRes.data.protected === false) {
+    if (brRes.ok && brRes.data && brRes.data.protected === true) {
+      if (requiredBranch === mainBranch) {
+        mainProtectionConfirmed = true
+      }
+    } else if (brRes.ok && brRes.data && brRes.data.protected === false) {
       unprotectedBranches.push(requiredBranch)
-    } else if (planRestricted && (!brRes.ok || brRes.data?.protected !== true)) {
+    } else {
+      // Fail-safe: unknown / failed branch protection lookup must NOT be treated as confirmed protection
       unprotectedBranches.push(requiredBranch)
     }
   }
@@ -2310,12 +2316,20 @@ async function inspectAndWarnRemoteProtectedBranches(options: {
   if (planRestricted || unprotectedBranches.length > 0) {
     let isPrivate: boolean | undefined = planRestricted ? true : undefined
     let resolvedMode: 'personal' | 'organization' = accountType
+    let deleteBranchOnMergeDisabled = false
     const repoMeta = await client
-      .request<{ private?: unknown; owner?: { type?: unknown } }>(repoPath)
+      .request<{
+        private?: unknown
+        delete_branch_on_merge?: unknown
+        owner?: { type?: unknown }
+      }>(repoPath)
       .catch(() => ({ ok: false, status: 0, data: null, errorMessage: '' }))
     if (repoMeta.ok && repoMeta.data) {
       if (typeof repoMeta.data.private === 'boolean') {
         isPrivate = repoMeta.data.private
+      }
+      if (repoMeta.data.delete_branch_on_merge === false) {
+        deleteBranchOnMergeDisabled = true
       }
       if (String(repoMeta.data.owner?.type || '').toLowerCase() === 'organization') {
         resolvedMode = 'organization'
@@ -2329,19 +2343,20 @@ async function inspectAndWarnRemoteProtectedBranches(options: {
       isPrivate: isPrivate ?? planRestricted,
       unprotectedBranches:
         unprotectedBranches.length > 0 ? unprotectedBranches : [mainBranch, devBranch],
-      planRestricted
+      planRestricted,
+      deleteBranchOnMergeDisabled
     })
     if (!warnings.includes(warning)) {
       warnings.push(warning)
       log(`⚠️  ${warning}`)
     }
     return {
-      mainBranchUnprotected: planRestricted || unprotectedBranches.includes(mainBranch),
+      mainBranchUnprotected: !mainProtectionConfirmed || planRestricted || unprotectedBranches.includes(mainBranch),
       unprotectedBranches
     }
   }
 
-  return { mainBranchUnprotected: false, unprotectedBranches: [] }
+  return { mainBranchUnprotected: !mainProtectionConfirmed, unprotectedBranches: [] }
 }
 
 export async function runReleaseWorkflow(
@@ -2592,16 +2607,13 @@ export async function runReleaseWorkflow(
         page === 1 ? basePathWithPerPage : `${basePathWithPerPage}&page=${page}`
       const res = await client.request<T[]>(pagePath)
       if (!res.ok || !Array.isArray(res.data)) {
-        if (page === 1) {
-          return {
-            ok: false,
-            status: res.status,
-            errorMessage: res.errorMessage,
-            items: [],
-            truncated: false
-          }
+        return {
+          ok: false,
+          status: res.status,
+          errorMessage: res.errorMessage,
+          items: [],
+          truncated: page > 1
         }
-        break
       }
       items.push(...res.data)
       if (res.data.length < 100) break
@@ -3399,23 +3411,26 @@ export async function runReleaseWorkflow(
           const liveBranchesRes = await fetchPaginatedArray<{ name?: unknown }>(
             `${repoPath}/branches?per_page=100`
           )
-          if (liveBranchesRes.ok) {
-            const standingRemoteBranches = new Set(
-              [
-                mainBranch,
-                devBranch,
-                repoCfg.dependabotPoolBranch || 'chore/dependabot'
-              ].filter(Boolean)
+          if (!liveBranchesRes.ok || liveBranchesRes.truncated) {
+            throw new CliError(
+              `Pre-flight clean-remote gate could not verify the complete remote branch inventory (${liveBranchesRes.truncated ? 'branch list truncated beyond pagination limit' : liveBranchesRes.errorMessage || `HTTP ${liveBranchesRes.status}`}). Retry when GitHub API is healthy (or pass '--allow-dirty-remote' to override).`
             )
-            const nonStandingBranches = liveBranchesRes.items
-              .map((b) => (typeof b?.name === 'string' ? b.name.trim() : ''))
-              .filter((name) => Boolean(name) && !standingRemoteBranches.has(name))
-            if (nonStandingBranches.length > 0) {
-              const allowedList = [...standingRemoteBranches].join(', ')
-              throw new CliError(
-                `Pre-flight clean-remote gate blocked: remote 'origin' still has ${nonStandingBranches.length} non-standing branch(es): ${nonStandingBranches.slice(0, 10).join(', ')}. Before creating 'release/v*', remote must contain ONLY standing branches (${allowedList}). Merge/delete remaining branches or run 'eggy sync --clean' (or pass '--allow-dirty-remote' to override).`
-              )
-            }
+          }
+          const standingRemoteBranches = new Set(
+            [
+              mainBranch,
+              devBranch,
+              repoCfg.dependabotPoolBranch || 'chore/dependabot'
+            ].filter(Boolean)
+          )
+          const nonStandingBranches = liveBranchesRes.items
+            .map((b) => (typeof b?.name === 'string' ? b.name.trim() : ''))
+            .filter((name) => Boolean(name) && !standingRemoteBranches.has(name))
+          if (nonStandingBranches.length > 0) {
+            const allowedList = [...standingRemoteBranches].join(', ')
+            throw new CliError(
+              `Pre-flight clean-remote gate blocked: remote 'origin' still has ${nonStandingBranches.length} non-standing branch(es): ${nonStandingBranches.slice(0, 10).join(', ')}. Before creating 'release/v*', remote must contain ONLY standing branches (${allowedList}). Merge/delete remaining branches or run 'eggy sync --clean' (or pass '--allow-dirty-remote' to override).`
+            )
           }
         }
       }
@@ -3993,6 +4008,14 @@ export async function runReleaseWorkflow(
       if (snap.pending.length === 0) {
         if (missingRequired.length > 0 && missingRequiredPolls < maxMissingRequiredPolls) {
           missingRequiredPolls += 1
+        } else if (mainBranchUnprotected && (missingRequired.length > 0 || snap.totalSeen === 0)) {
+          if (snap.totalSeen === 0 && emptyPolls < maxEmptyPolls) {
+            emptyPolls += 1
+          } else {
+            throw new CliError(
+              `Compensating software CI gate blocked on unprotected '${fullRepo}': required check(s) [${missingRequired.length > 0 ? missingRequired.join(', ') : 'none registered'}] did not register and pass on Release Pull Request #${prNumber}.`
+            )
+          }
         } else if (snap.totalSeen > 0 || emptyPolls >= maxEmptyPolls) {
           if (missingRequired.length > 0 && snap.totalSeen > 0) {
             warnings.push(
@@ -4235,7 +4258,7 @@ export async function runReleaseWorkflow(
       const findings: PushReviewFinding[] = []
       const latestByAuthor = new Map<
         string,
-        { state: string; body: string; isBot: boolean; authorAssociation: string }
+        { state: string; body: string; isBot: boolean; authorAssociation: string; commitId: string }
       >()
       let codeRabbitResponded = false
       hasPeerHumanApproval = false
@@ -4256,7 +4279,7 @@ export async function runReleaseWorkflow(
           (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
         if (!login || !state || state === 'PENDING') continue
         if (state !== 'COMMENTED' || !latestByAuthor.has(login)) {
-          latestByAuthor.set(login, { state, body, isBot: isAnyBot, authorAssociation })
+          latestByAuthor.set(login, { state, body, isBot: isAnyBot, authorAssociation, commitId })
         }
         if (isCrBot && (!commitId || commitId === releaseHeadSha)) {
           codeRabbitResponded = true
@@ -4297,6 +4320,7 @@ export async function runReleaseWorkflow(
         } else if (
           rev.state === 'APPROVED' &&
           !rev.isBot &&
+          rev.commitId === releaseHeadSha &&
           author.toLowerCase() !== identity.login.toLowerCase() &&
           (!rev.authorAssociation || TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation))
         ) {
@@ -4406,6 +4430,7 @@ export async function runReleaseWorkflow(
       fetchPaginatedArray<{
         state?: unknown
         body?: unknown
+        commit_id?: unknown
         author_association?: unknown
         user?: { login?: unknown; type?: unknown } | null
       }>(`${repoPath}/pulls/${prNumber}/reviews?per_page=100`),
@@ -4457,12 +4482,13 @@ export async function runReleaseWorkflow(
 
     const latestHumanByAuthor = new Map<
       string,
-      { state: string; body: string; isBot: boolean; authorAssociation: string }
+      { state: string; body: string; isBot: boolean; authorAssociation: string; commitId: string }
     >()
     for (const rev of reviewsRes.items) {
       const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
       const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
       const body = typeof rev.body === 'string' ? rev.body.trim() : ''
+      const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : ''
       const authorAssociation =
         typeof rev.author_association === 'string'
           ? rev.author_association.trim().toUpperCase()
@@ -4473,7 +4499,7 @@ export async function runReleaseWorkflow(
         (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
       if (!login || !state || state === 'PENDING') continue
       if (state !== 'COMMENTED' || !latestHumanByAuthor.has(login)) {
-        latestHumanByAuthor.set(login, { state, body, isBot, authorAssociation })
+        latestHumanByAuthor.set(login, { state, body, isBot, authorAssociation, commitId })
       }
     }
 
@@ -4489,6 +4515,7 @@ export async function runReleaseWorkflow(
       } else if (
         rev.state === 'APPROVED' &&
         !rev.isBot &&
+        rev.commitId === releaseHeadSha &&
         author.toLowerCase() !== identity.login.toLowerCase() &&
         (!rev.authorAssociation || TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation))
       ) {
@@ -4721,6 +4748,27 @@ export async function runReleaseWorkflow(
       deletedLocalBranches: [],
       warnings,
       actor: identity
+    }
+  }
+
+  // Software-Layer Guard (Unprotected `main`): re-check base-branch drift immediately before merge
+  if (mainBranchUnprotected) {
+    const preMergeMainRef = await client.request<{ object?: { sha?: unknown } }>(
+      `${repoPath}/git/ref/heads/${encodeRefPath(mainBranch)}`
+    )
+    const liveMainSha =
+      preMergeMainRef.ok && typeof preMergeMainRef.data?.object?.sha === 'string'
+        ? preMergeMainRef.data.object.sha.trim()
+        : ''
+    if (!liveMainSha) {
+      throw new CliError(
+        `Could not verify live '${mainBranch}' SHA before merging unprotected Release Pull Request #${prNumber} (${preMergeMainRef.errorMessage || `HTTP ${preMergeMainRef.status}`}). Re-run 'eggy production' once GitHub connectivity is restored.`
+      )
+    }
+    if (liveMainSha !== mainBranchSha) {
+      throw new CliError(
+        `Base branch '${mainBranch}' advanced from ${mainBranchSha.slice(0, 7)} to ${liveMainSha.slice(0, 7)} while release gates ran on unprotected '${fullRepo}'. Sync '${releaseBranch}' with '${mainBranch}' and re-run required CI/review checks before merging.`
+      )
     }
   }
 
