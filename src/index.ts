@@ -156,6 +156,7 @@ export {
   type CreateDeploymentProvisioningSummary,
   type CreateRepoOptions,
   type CreateRepoResult,
+  type CreateSlackProvisioningSummary,
   type FullCreateOptions,
   type FullCreateResult,
   type RepoTarget,
@@ -787,6 +788,7 @@ export {
 } from './commands/npm.js'
 export {
   buildSlackChannelCatalog,
+  normalizeSlackConflictPolicy,
   normalizeSlackPrefix,
   normalizeSlackPreset,
   renderSlackAppManifest,
@@ -795,10 +797,12 @@ export {
   renderUserSlackOpsWorkflowYaml,
   runSlackWorkflow,
   SLACK_CHANNEL_KEYS,
+  SLACK_CONFLICT_POLICIES,
   SLACK_PRESETS,
   type SlackChannelCatalog,
   type SlackChannelKey,
   type SlackChannelSpec,
+  type SlackConflictPolicy,
   type SlackPreset,
   type SlackWorkflowOptions,
   type SlackWorkflowResult

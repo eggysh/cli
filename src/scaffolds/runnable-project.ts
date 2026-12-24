@@ -17,6 +17,7 @@ import {
   buildStandardVercelGitDeploymentEnabled,
   type BackendConfiguration
 } from '../backend-preset.js'
+import { renderUserSlackOpsRuntimeModule } from '../commands/slack.js'
 import {
   buildDefaultMarketplaceIconSvg,
   buildDesktopDownloadRouteTsContent,
@@ -4824,13 +4825,43 @@ Module({
 `
     ],
     [
+      `${prefix}src/slack-ops.ts`,
+      renderUserSlackOpsRuntimeModule({ license: activeScaffoldLicense })
+    ],
+    [
       `${prefix}src/app.factory.ts`,
       `import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { AppModule } from './app.module.ts'
 import { HealthController } from './health.controller.ts'
+import {
+  getSlackOpsPublicStatus,
+  handleInboundSlackBridgeRequest,
+  runSlackIntegrationsWatchdog
+} from './slack-ops.ts'
 
 const MAX_BODY_BYTES = 1_048_576
+
+async function readNodeRequestBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    total += buf.length
+    if (total > MAX_BODY_BYTES) throw new Error('PAYLOAD_TOO_LARGE')
+    chunks.push(buf)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+function toWebHeaders(req: IncomingMessage): Headers {
+  const headers = new Headers()
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (Array.isArray(v)) headers.set(k, v.join(', '))
+    else if (typeof v === 'string') headers.set(k, v)
+  }
+  return headers
+}
 
 /**
  * Hardened HTTP/NestJS-compatible bootstrap enforcing ValidationPipe DTO semantics,
@@ -4867,11 +4898,47 @@ export function createConfiguredApiServer(): Server {
         return
       }
 
-      if (req.url?.startsWith('/api/health') || req.url === '/health') {
+      const urlPath = (req.url || '/').split('?')[0] || '/'
+
+      if (urlPath.startsWith('/api/health') || urlPath === '/health') {
         const payload = await healthController.getHealth()
         res.statusCode = 200
         res.setHeader('Content-Type', 'application/json; charset=utf-8')
         res.end(JSON.stringify({ ...payload, requestId }))
+        return
+      }
+
+      if (urlPath === '/api/slack/status' && req.method === 'GET') {
+        res.statusCode = 200
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.end(JSON.stringify({ ...getSlackOpsPublicStatus(), requestId }))
+        return
+      }
+
+      if (urlPath.startsWith('/api/webhooks/slack-bridge/') && req.method === 'POST') {
+        const provider = decodeURIComponent(urlPath.slice('/api/webhooks/slack-bridge/'.length))
+        const rawBody = await readNodeRequestBody(req)
+        const webReq = new Request(\`https://localhost\${req.url || urlPath}\`, {
+          method: 'POST',
+          headers: toWebHeaders(req),
+          body: rawBody
+        })
+        const out = await handleInboundSlackBridgeRequest(provider, webReq)
+        res.statusCode = out.status
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.end(await out.text())
+        return
+      }
+
+      if (urlPath === '/api/cron/integrations-watchdog' && (req.method === 'GET' || req.method === 'POST')) {
+        const webReq = new Request(\`https://localhost\${req.url || urlPath}\`, {
+          method: req.method,
+          headers: toWebHeaders(req)
+        })
+        const out = await runSlackIntegrationsWatchdog(webReq)
+        res.statusCode = out.status
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.end(await out.text())
         return
       }
 
@@ -7350,10 +7417,61 @@ export default function TermsPage() {
 `
     ],
     [
+      'apps/web/lib/slack-ops.ts',
+      renderUserSlackOpsRuntimeModule({ license: activeScaffoldLicense })
+    ],
+    [
+      'apps/web/app/api/slack/status/route.ts',
+      `import { getSlackOpsPublicStatus } from '@/lib/slack-ops'
+
+export const runtime = 'nodejs'
+export const dynamic = 'force-dynamic'
+
+export async function GET(): Promise<Response> {
+  return Response.json(getSlackOpsPublicStatus(), {
+    headers: { 'Cache-Control': 'no-store' }
+  })
+}
+`
+    ],
+    [
+      'apps/web/app/api/webhooks/slack-bridge/[provider]/route.ts',
+      `import { handleInboundSlackBridgeRequest } from '@/lib/slack-ops'
+
+export const runtime = 'nodejs'
+export const dynamic = 'force-dynamic'
+
+export async function POST(
+  request: Request,
+  context: { params: Promise<{ provider: string }> }
+): Promise<Response> {
+  const { provider } = await context.params
+  return handleInboundSlackBridgeRequest(provider, request)
+}
+`
+    ],
+    [
+      'apps/web/app/api/cron/integrations-watchdog/route.ts',
+      `import { runSlackIntegrationsWatchdog } from '@/lib/slack-ops'
+
+export const runtime = 'nodejs'
+export const dynamic = 'force-dynamic'
+
+export async function GET(request: Request): Promise<Response> {
+  return runSlackIntegrationsWatchdog(request)
+}
+
+export async function POST(request: Request): Promise<Response> {
+  return runSlackIntegrationsWatchdog(request)
+}
+`
+    ],
+    [
       'apps/web/app/api/feedback/route.ts',
       `import { randomUUID } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { isSameOriginRequest } from '@workspace/core'
+import { dispatchSlackOpsNotification } from '@/lib/slack-ops'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -7444,10 +7562,19 @@ export async function POST(request: Request) {
       ? body.surface.trim().toLowerCase()
       : 'footer'
 
+  const feedbackId = \`fb_\${randomUUID().slice(0, 8)}\`
+  void dispatchSlackOpsNotification({
+    channel: 'support',
+    severity: category === 'bug' ? 'warning' : 'info',
+    source: 'feedback',
+    title: \`Feedback [\${category}] (\${surface})\`,
+    summary: message.slice(0, 240)
+  }).catch(() => undefined)
+
   return NextResponse.json(
     {
       ok: true,
-      id: \`fb_\${randomUUID().slice(0, 8)}\`,
+      id: feedbackId,
       category,
       surface,
     },
@@ -8150,6 +8277,7 @@ import {
   requireAuthenticatedSession,
   resolveAuthSecret
 } from '@/lib/session-server'
+import { dispatchSlackOpsNotification } from '@/lib/slack-ops'
 
 export const runtime = 'nodejs'
 
@@ -8247,6 +8375,13 @@ export async function POST(
     record.recoveryCodeHashes = recoveryCodes.map((c) => hashRecoveryCode(c, secret))
     record.profile.recoveryCodesRemaining = recoveryCodes.length
     await persistSessionRecord(record)
+    void dispatchSlackOpsNotification({
+      channel: 'auth',
+      severity: 'info',
+      source: 'profile-security',
+      title: '2FA TOTP Enabled',
+      summary: 'User enabled TOTP two-factor authentication with recovery codes.'
+    }).catch(() => undefined)
     return NextResponse.json({ ok: true, recoveryCodes })
   }
 
@@ -8266,6 +8401,13 @@ export async function POST(
     record.recoveryCodeHashes = []
     record.pendingTotpSecretHex = null
     await persistSessionRecord(record)
+    void dispatchSlackOpsNotification({
+      channel: 'auth',
+      severity: 'warning',
+      source: 'profile-security',
+      title: '2FA TOTP Disabled',
+      summary: 'User disabled TOTP two-factor authentication after step-up verification.'
+    }).catch(() => undefined)
     return NextResponse.json({ ok: true })
   }
 
@@ -8289,6 +8431,14 @@ export async function POST(
       code: otpCode
     })
     await persistSessionRecord(record)
+    // Zero-OTP operational status alert (never logs or sends OTP digits)
+    void dispatchSlackOpsNotification({
+      channel: channel === 'telegram' ? 'telegram' : channel === 'sms' ? 'sms' : 'whatsapp',
+      severity: 'info',
+      source: 'phone-verification',
+      title: \`Phone verification dispatched (\${channel})\`,
+      summary: \`Target: \${maskPhoneE164(e164)}, provider: \${dispatch.provider}, mode: \${dispatch.deliveredLive ? 'live' : 'sandbox'}\`
+    }).catch(() => undefined)
     return NextResponse.json({
       ok: true,
       masked: maskPhoneE164(e164),
@@ -8382,6 +8532,13 @@ export async function POST(
     record.passwordHash = hashPasswordScrypt(newPassword)
     record.profile.hasPassword = true
     await persistSessionRecord(record)
+    void dispatchSlackOpsNotification({
+      channel: 'auth',
+      severity: 'info',
+      source: 'profile-security',
+      title: 'Account Password Updated',
+      summary: 'User updated their account password.'
+    }).catch(() => undefined)
     return NextResponse.json({ ok: true })
   }
 
@@ -8399,6 +8556,13 @@ export async function DELETE(request: Request) {
     )
   }
   await deleteSessionRecord(auth.record.sessionId)
+  void dispatchSlackOpsNotification({
+    channel: 'auth',
+    severity: 'warning',
+    source: 'profile-security',
+    title: 'Account Deleted (Right to Erasure)',
+    summary: 'User completed confirmed self-service account deletion.'
+  }).catch(() => undefined)
   const res = NextResponse.json({ ok: true })
   res.cookies.delete(SESSION_COOKIE_NAME)
   res.cookies.delete(PENDING_2FA_COOKIE_NAME)
@@ -8463,6 +8627,10 @@ test('Generated web app includes Landing, non-blocking Cookie Dialog, Auth, Empt
     'components/dashboard-shell.tsx',
     'components/profile-view.tsx',
     'app/api/feedback/route.ts',
+    'app/api/slack/status/route.ts',
+    'app/api/webhooks/slack-bridge/[provider]/route.ts',
+    'app/api/cron/integrations-watchdog/route.ts',
+    'lib/slack-ops.ts',
     'app/terms/page.tsx',
     'app/privacy/page.tsx',
     'app/not-found.tsx',

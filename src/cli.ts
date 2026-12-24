@@ -202,6 +202,8 @@ import {
   runCoolifyWorkflow
 } from './commands/coolify.js'
 import {
+  normalizeSlackConflictPolicy,
+  normalizeSlackPreset,
   runSlackWorkflow
 } from './commands/slack.js'
 import {
@@ -1072,6 +1074,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'e2e-provider': { type: 'string' },
             'ai-provider': { type: 'string' },
             'messaging-provider': { type: 'string' },
+            slack: { type: 'boolean' },
+            'slack-preset': { type: 'string' },
+            'slack-prefix': { type: 'string' },
+            'slack-on-conflict': { type: 'string' },
             'pm-provider': { type: 'string' },
             'container-registry': { type: 'string' },
             'whatsapp-gateway': { type: 'string' },
@@ -2594,6 +2600,16 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           executeAiPrompt: Boolean(values['execute-ai-prompt']),
           testDesktopTray: Boolean(values['test-desktop-tray']),
           deployment: parsedDeployment,
+          slack: Boolean(values.slack),
+          slackPreset:
+            values['slack-preset'] !== undefined
+              ? normalizeSlackPreset(String(values['slack-preset']))
+              : undefined,
+          slackPrefix: values['slack-prefix'] as string | undefined,
+          slackOnConflict:
+            values['slack-on-conflict'] !== undefined
+              ? normalizeSlackConflictPolicy(String(values['slack-on-conflict']))
+              : undefined,
           vercelDedupeBuilds: values['vercel-dedupe-builds']
             ? true
             : values['no-vercel-dedupe-builds']
@@ -2693,6 +2709,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
                 signing_configured: result.signingConfigured,
                 ...(result.domains ? { domains: result.domains } : {}),
                 deployment_provisioning: result.deploymentProvisioning,
+                ...(result.slackProvisioning
+                  ? { slack_provisioning: result.slackProvisioning }
+                  : {}),
                 ...(result.initProjectPullRequest
                   ? { init_project_pull_request: result.initProjectPullRequest }
                   : {}),
@@ -4494,6 +4513,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           strict: true,
           options: {
             prefix: { type: 'string' },
+            'no-prefix': { type: 'boolean' },
+            'on-conflict': { type: 'string' },
+            'rename-legacy-prefix': { type: 'boolean' },
             preset: { type: 'string' },
             'app-name': { type: 'string' },
             'app-domain': { type: 'string' },
@@ -4509,8 +4531,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'test-ping': { type: 'boolean' },
             'scaffold-only': { type: 'boolean' },
             'no-scaffold': { type: 'boolean' },
+            'no-mount-routes': { type: 'boolean' },
             'no-sync-secrets': { type: 'boolean' },
             'no-sync-vercel': { type: 'boolean' },
+            'no-sync-webhooks': { type: 'boolean' },
             'no-browser': { type: 'boolean' },
             'dry-run': { type: 'boolean' },
             yes: { type: 'boolean', short: 'y' },
@@ -4548,9 +4572,14 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           dryRun: Boolean(values['dry-run']),
           scaffoldOnly: Boolean(values['scaffold-only']),
           noScaffold: Boolean(values['no-scaffold']),
+          noMountRoutes: Boolean(values['no-mount-routes']),
           noBrowser: Boolean(values['no-browser']),
           noSyncSecrets: Boolean(values['no-sync-secrets']),
           noSyncVercel: Boolean(values['no-sync-vercel']),
+          noSyncWebhooks: Boolean(values['no-sync-webhooks']),
+          noPrefix: Boolean(values['no-prefix']),
+          renameLegacyPrefix: Boolean(values['rename-legacy-prefix']),
+          onConflict: values['on-conflict'] as string | undefined,
           allStages: Boolean(values['all-stages']),
           allPrivate: Boolean(values.private),
           setupLocal: Boolean(values['setup-local']),
@@ -4587,7 +4616,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
               : `🚀 Slack Operations Hub '${stripControlChars(result.appName)}' provisioned in '${stripControlChars(result.workspaceName || 'Slack')}' (${result.channelCount} channel(s) ready)!`
         )
         stdout('')
-        stdout(`  Prefix / Preset : #${stripControlChars(result.prefix)}-* (${result.preset}, ${result.channelCount} channel(s))`)
+        const channelStyle = result.prefix
+          ? `#${stripControlChars(result.prefix)}-*`
+          : 'unprefixed (#github, #ci, #executive, ...)'
+        stdout(`  Channels / Mode : ${channelStyle} (${result.preset}, ${result.channelCount} channel(s), conflict: ${result.conflictPolicy})`)
         stdout(`  Project License : ${stripControlChars(result.license)}`)
         if (result.repository) {
           stdout(`  Repository      : ${stripControlChars(result.repository)} (main: ${stripControlChars(result.mainBranch)})`)
@@ -4595,11 +4627,17 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         if (result.writtenFiles.length > 0) {
           stdout(`  Files Written   : ${stripControlChars(result.writtenFiles.join(', '))}`)
         }
+        if (result.mountedRouteFiles.length > 0) {
+          stdout(`  Mounted Routes  : ${stripControlChars(result.mountedRouteFiles.join(', '))}`)
+        }
         if (result.updatedEnvFiles.length > 0) {
           stdout(`  Updated Env(s)  : ${stripControlChars(result.updatedEnvFiles.join(', '))} (mode 0600)`)
         }
         if (result.syncedGithubSecrets.length > 0) {
           stdout(`  GitHub Secrets  : ${stripControlChars(result.syncedGithubSecrets.join(', '))}`)
+        }
+        if (result.registeredWebhooks.length > 0) {
+          stdout(`  API Webhooks    : ${stripControlChars(result.registeredWebhooks.join(', '))}`)
         }
         if (result.syncedVercelProjects.length > 0) {
           stdout(`  Vercel Synced   : ${stripControlChars(result.syncedVercelProjects.join(', '))}${result.vercelWebhookRegistered ? ' (+ account webhook registered)' : ''}`)

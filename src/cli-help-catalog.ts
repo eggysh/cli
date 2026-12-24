@@ -288,7 +288,11 @@ Options:
   --storage-provider <prov>    Object storage preset: cloudflare-r2 (zero-egress S3), supabase-storage, uploadthing, or none
   --e2e-provider <provider>    E2E browser testing preset: playwright (Open Source) or none
   --ai-provider <provider>     AI Foundation Model preset: gemini (gemini-4-hydrogen), claude, chatgpt, or none
-  --messaging-provider <prov>  Team ChatOps preset: slack, discord, telegram, or none
+  --messaging-provider <prov>  Team ChatOps preset: slack, discord, telegram, or none (default: none)
+  --slack                      Opt-in: auto-run 'eggy slack' setup & provisioning after scaffolding (default: off)
+  --slack-preset <full|compact> Slack channel topology when --slack is enabled (default: full)
+  --slack-prefix <slug>        Optional channel prefix override when --slack is enabled (default: unprefixed)
+  --slack-on-conflict <mode>   Existing channel collision policy: prefix-conflict (default), reuse, or prefix-all
   --pm-provider <provider>     Project Management preset: linear, notion, clickup, jira, or none
   --container-registry <prov>  Container Registry preset: docker (Docker Hub) or none
   --whatsapp-gateway <prov>    WhatsApp Gateway preset: meta-cloud (Meta Direct), twilio-whatsapp, custom-webhook, or none
@@ -694,23 +698,31 @@ export const SLACK_HELP = `Usage:
 Description:
   Auto-setup, provision, and scaffold a Zero-PII, Zero-OTP Slack Operations Hub
   for your repository (just like 'eggy coolify' and 'eggy vercel'):
-    1. Scaffolds slack/<prefix>-ops-app-manifest.json (with incoming webhooks
+    1. Scaffolds slack/<repo>-ops-app-manifest.json (with incoming webhooks
        enabled and zero '(local)' suffix), eggy/scaffolding/slack-ops-runtime.ts,
-       .github/workflows/slack-ops-notify.yml, eggy/SLACK_OPS_SETUP.md, and
-       empty placeholders in .env.example respecting your project SPDX license.
+       .github/workflows/slack-ops-notify.yml, eggy/SLACK_OPS_SETUP.md, empty
+       placeholders in .env.example, and auto-mounts Next.js App Router live routes
+       (/api/webhooks/slack-bridge/[provider], /api/slack/status, and
+       /api/cron/integrations-watchdog) respecting your project SPDX license.
     2. Authenticates via SLACK_BOT_TOKEN (env var, 0600 .env, or interactive
        prompt — CLI secret flags like --token are strictly forbidden for security),
-       auto-creates/reuses all 24 '#<prefix>-*' channels (or 8 with --preset compact)
-       with HTTP 429 Retry-After backoff, sets topics, and invites Workspace Owner.
+       auto-creates/reuses all 24 clean unprefixed channels (#executive, #github,
+       #ci, #releases, #vercel, ...) or 8 with --preset compact using HTTP 429
+       Retry-After backoff, Smart Collision Guard, topics, and Owner invites.
     3. Generates 256-bit webhook bridge secrets, writes clean single-quoted
        SLACK_CHANNEL_MAP_JSON to 0600 .env (or all 5 stages with --all-stages),
-       syncs GitHub Actions secrets via 'gh secret set' stdin, and optionally
-       syncs encrypted Vercel env vars, Vercel webhooks, and local AGY/Tern hooks.
+       syncs GitHub Actions secrets via 'gh secret set' stdin, auto-registers
+       GitHub Repo Webhooks (PRs, Issues, CodeRabbit, CodeQL, $0 Vercel fallback)
+       and Resend/Vercel webhooks when credentials & --app-domain exist, plus
+       optional local AGY/Tern hooks.
 
 Options:
-      --prefix <slug>          Channel prefix (default: inferred from repo name, e.g. acme -> #acme-*)
+      --prefix <slug>          Optional channel prefix (default: clean unprefixed #github, #ci, ...)
+      --no-prefix              Explicitly force clean unprefixed channel names (default)
+      --on-conflict <policy>   Foreign channel collision policy: prefix-conflict (default), reuse, or prefix-all
+      --rename-legacy-prefix   In-place rename own legacy #<repo>-* channels to clean unprefixed names
       --preset <full|compact>  Channel topology: full (24 channels, default) or compact (8 channels)
-      --app-name <name>        Slack App display name (default: '<Prefix> Ops')
+      --app-name <name>        Slack App display name (default: '<Repo> Ops')
       --app-domain <domain>    Production app domain for webhook bridge URLs (e.g. api.acme.com)
       --domain <domain>        Alias for --app-domain
       --owner-email <email>    Workspace Owner/Founder email for Slack user resolution
@@ -722,10 +734,12 @@ Options:
       --setup-local            Install local AGY (& Tern when detected) Zero-PII Slack bridges
       --with-tern              Include Tern Luau plugin when --setup-local is enabled
       --test-ping              Send an [OK] verification ping to every provisioned Slack channel
-      --scaffold-only          Write Slack manifest, runtime, workflow, & guide without API calls
+      --scaffold-only          Write Slack manifest, runtime, routes, workflow, & guide without API calls
       --no-scaffold            Provision remote Slack channels & secrets without writing repo files
+      --no-mount-routes        Skip auto-mounting Next.js App Router API routes
       --no-sync-secrets        Skip syncing SLACK_* secrets to GitHub Actions via 'gh secret set'
       --no-sync-vercel         Skip syncing encrypted Slack env vars to Vercel
+      --no-sync-webhooks       Skip auto-registering GitHub/Resend/Vercel outbound webhooks
       --no-browser             Skip auto-opening api.slack.com/apps?new_app=1 when token is missing
       --dry-run                Preview full Slack scaffolding & channel plan without writing files
   -y, --yes                    Non-interactive mode (accept defaults / fall back to scaffold-only if no token)

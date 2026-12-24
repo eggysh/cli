@@ -206,9 +206,23 @@ import {
 import { runCoolifyWorkflow } from './coolify.js'
 import { runNpmTrustWorkflow } from './npm.js'
 import { isVerifiedCodeRabbitBotUser } from './push.js'
+import {
+  runSlackWorkflow,
+  type SlackConflictPolicy,
+  type SlackPreset
+} from './slack.js'
 import { runVercelWorkflow } from './vercel.js'
 
 export type CreateDeploymentMethod = 'vercel' | 'coolify' | 'mau' | 'none'
+
+export interface CreateSlackProvisioningSummary {
+  executed: boolean
+  mode: 'provisioned' | 'scaffold-only' | 'skipped'
+  channelCount: number
+  writtenFiles: string[]
+  mountedRouteFiles: string[]
+  registeredWebhooks: string[]
+}
 
 export interface CreateDeploymentProvisioningSummary {
   provider: CreateDeploymentMethod
@@ -488,6 +502,11 @@ export interface FullCreateOptions {
   previewUi?: boolean
   executeAiPrompt?: boolean
   testDesktopTray?: boolean
+  /** Optional opt-in flag enabling automatic 'eggy slack' setup during 'eggy create' (default: false). */
+  slack?: boolean
+  slackPreset?: SlackPreset
+  slackPrefix?: string
+  slackOnConflict?: SlackConflictPolicy
   /** Unified deployment method (`vercel` -> auto-runs `eggy vercel`, `coolify` -> auto-runs `eggy coolify`, `mau`, or `none`). */
   deployment?: CreateDeploymentMethod
   /** Optional flag deduplicating Vercel Git & GitHub Actions builds (default: false — keeps native Vercel Git builds active). */
@@ -584,6 +603,7 @@ export interface FullCreateResult {
     development: string
   } | null
   deploymentProvisioning: CreateDeploymentProvisioningSummary
+  slackProvisioning?: CreateSlackProvisioningSummary
   localTestsVerified?: boolean
   deletedLocalBranches?: string[]
   localBranches: string[]
@@ -3503,11 +3523,62 @@ export async function runFullCreateWorkflow(
       syncedGitHubSecrets: [],
       tokenSetupUrl: null
     }
+    let slackProvisioning: CreateSlackProvisioningSummary = {
+      executed: false,
+      mode: 'skipped',
+      channelCount: 0,
+      writtenFiles: [],
+      mountedRouteFiles: [],
+      registeredWebhooks: []
+    }
 
     const isMockedGitHubWithoutDeployFetch =
       Boolean(
         env.GITHUB_API_URL && !/^https:\/\/api\.github\.com\/?$/i.test(env.GITHUB_API_URL.trim())
       ) && !options.fetchImpl
+
+    const executeOptionalSlackWorkflow = async (): Promise<void> => {
+      // Strictly opt-in: NEVER auto-run 'eggy slack' during 'eggy create' unless explicitly requested (--slack or --messaging-provider slack / preset chatops=slack)
+      const shouldRunSlack = Boolean(options.slack) || resolvedStack.messaging === 'slack'
+      if (!shouldRunSlack) {
+        return
+      }
+      const fullRepoSlug = `${canonicalOwner}/${repoName}`
+      log(`Running opt-in 'eggy slack' workflow for '${fullRepoSlug}'...`)
+      const appDomain =
+        resolvedDomains?.production ??
+        (deploymentProvisioning.deploymentUrl
+          ? deploymentProvisioning.deploymentUrl.replace(/^https?:\/\//, '').replace(/\/+$/, '')
+          : undefined)
+      const slackRes = await runSlackWorkflow({
+        cwd: localPath,
+        repo: fullRepoSlug,
+        mainBranch,
+        appDomain,
+        prefix: options.slackPrefix,
+        preset: options.slackPreset,
+        onConflict: options.slackOnConflict,
+        scaffoldOnly: isMockedGitHubWithoutDeployFetch,
+        noBrowser: Boolean(options.yes),
+        yes: Boolean(options.yes),
+        isInteractiveTty: options.isInteractiveTty,
+        prompter,
+        env,
+        exec: options.exec,
+        fetchImpl: options.fetchImpl,
+        log
+      })
+      warnings.push(...slackRes.warnings)
+      scaffoldingFiles = [...new Set([...scaffoldingFiles, ...slackRes.writtenFiles])]
+      slackProvisioning = {
+        executed: true,
+        mode: slackRes.mode === 'provisioned' ? 'provisioned' : 'scaffold-only',
+        channelCount: slackRes.channelCount,
+        writtenFiles: slackRes.writtenFiles,
+        mountedRouteFiles: slackRes.mountedRouteFiles,
+        registeredWebhooks: slackRes.registeredWebhooks
+      }
+    }
 
     const executeSelectedDeploymentWorkflow = async (): Promise<void> => {
       if (!isDeployableProject || selectedDeploymentMethod === 'none') {
@@ -3781,6 +3852,7 @@ export async function runFullCreateWorkflow(
       log(`Generating runnable '${projectType}' application & governance scaffolding on '${initProjectBranch}'...`)
       scaffoldingFiles = writeAllProjectScaffolds()
       await executeSelectedDeploymentWorkflow()
+      await executeOptionalSlackWorkflow()
       localTestsVerified = runLocalProjectVerificationSuite(localPath, log)
       completedStages.push('local-precommit-tests-passed')
 
@@ -4741,6 +4813,7 @@ export async function runFullCreateWorkflow(
       log(`Adding .gitignore, LICENSE, runnable project, and GitOps scaffolding files on '${featureBranch}'...`)
       scaffoldingFiles = writeAllProjectScaffolds()
       await executeSelectedDeploymentWorkflow()
+      await executeOptionalSlackWorkflow()
       bootstrapLocalEnvFileWithSecret(localPath)
       localTestsVerified = runLocalProjectVerificationSuite(localPath, log)
     }
@@ -4797,6 +4870,7 @@ export async function runFullCreateWorkflow(
       initProjectPullRequest,
       domains: resolvedDomains,
       deploymentProvisioning,
+      slackProvisioning,
       localTestsVerified,
       deletedLocalBranches,
       localBranches,
