@@ -1752,11 +1752,13 @@ export async function runVercelWorkflow(
       if (allowCgnatAsn) {
         runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', allowCgnatAsn)
       }
-      if (env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP?.trim()) {
-        runtimeEnv.set(
-          'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
-          env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP.trim()
-        )
+      const strictExactIp = (
+        env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP ||
+        env.EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP ||
+        ''
+      ).trim()
+      if (strictExactIp) {
+        runtimeEnv.set('BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', strictExactIp)
       }
     }
 
@@ -1846,11 +1848,12 @@ export async function runVercelWorkflow(
             } else if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
               rawStaff = [parsed]
             }
-            const usedStaffIds = new Set(
-              rawStaff
+            const usedStaffIds = new Set([
+              ...rawStaff
                 .filter((item) => typeof item.id === 'string' && item.id.trim().length > 0)
-                .map((item) => String(item.id).trim())
-            )
+                .map((item) => String(item.id).trim()),
+              ...existingRemovedIds.map((id) => id.trim()).filter(Boolean),
+            ])
             let nextGeneratedStaffNum = 1
             existingStaff = rawStaff.map((item) => {
               if (typeof item.id === 'string' && item.id.trim().length > 0) return item

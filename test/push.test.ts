@@ -3067,7 +3067,7 @@ test('cli buildCodeRabbitYamlContent and .coderabbit.yaml use quiet major-blocki
   })
   assert.match(generated, /profile:\s*"quiet"/)
   assert.match(generated, /min_blocking_severity:\s*"major"/)
-  assert.match(generated, /approve_on_skipped_review:\s*true/)
+  assert.match(generated, /approve_on_skipped_review:\s*false/)
   assert.doesNotMatch(generated, /request_changes_workflow/)
 
   const repoCfg = readFileSync(join(process.cwd(), '.coderabbit.yaml'), 'utf8')

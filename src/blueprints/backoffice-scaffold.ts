@@ -614,11 +614,12 @@ async function main() {
       } else if (parsed && typeof parsed === 'object' && parsed.email) {
         rawStaff = [parsed]
       }
-      const usedStaffIds = new Set(
-        rawStaff
+      const usedStaffIds = new Set([
+        ...rawStaff
           .filter((item) => typeof item.id === 'string' && item.id.trim())
-          .map((item) => item.id.trim())
-      )
+          .map((item) => item.id.trim()),
+        ...existingRemovedStaffIds.map((id) => id.trim()).filter(Boolean),
+      ])
       let nextGeneratedStaffNum = 1
       existingStaff = rawStaff.map((item) => {
         if (typeof item.id === 'string' && item.id.trim()) return item
@@ -1210,6 +1211,10 @@ async function main() {
   const allowCgnatAsn = allowCgnatAsnFlag
     ? '1'
     : pick('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', 'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN')
+  const strictExactIp = pick(
+    'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+    'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP'
+  )
   const ownerEnv = readEnvFile(OWNER_ENV_PATH)
   const envToSync = {
     NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl,
@@ -1221,6 +1226,7 @@ async function main() {
     BACKOFFICE_TAILSCALE_TAILNET: tailnet,
     BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
     ...(allowCgnatAsn ? { BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: allowCgnatAsn } : {}),
+    ...(strictExactIp ? { BACKOFFICE_TAILSCALE_STRICT_EXACT_IP: strictExactIp } : {}),
     ...(oauthClientId ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: oauthClientId } : {}),
     ...(oauthSecret ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: oauthSecret } : {}),
     ...(apiKey ? { BACKOFFICE_TAILSCALE_API_KEY: apiKey } : {}),
@@ -3896,7 +3902,13 @@ if op == 'check' then
     if chal >= maxChal then return 'LOCKED' end
   end
   return 'OK'
-elseif op == 'record_failure' then
+elseif op == 'reserve' then
+  local curAcct = tonumber(redis.call('GET', acctKey)) or 0
+  if curAcct >= maxAcct then return 'LOCKED' end
+  if hasChal then
+    local curChal = tonumber(redis.call('GET', chalKey)) or 0
+    if curChal >= maxChal then return 'LOCKED' end
+  end
   local acct = redis.call('INCR', acctKey)
   if acct == 1 or redis.call('TTL', acctKey) < 0 then
     redis.call('EXPIRE', acctKey, acctTtl)
@@ -3909,23 +3921,73 @@ elseif op == 'record_failure' then
     end
   end
   if acct >= maxAcct or (hasChal and chal >= maxChal) then
-    return 'LOCKED'
+    return 'RESERVED_LAST'
   end
-  return 'FAILED'
-elseif op == 'reset' then
-  redis.call('DEL', acctKey)
-  if hasChal then redis.call('DEL', chalKey) end
+  return 'RESERVED'
+elseif op == 'release' then
+  local curAcct = tonumber(redis.call('GET', acctKey)) or 0
+  if curAcct <= 1 then
+    redis.call('DEL', acctKey)
+  else
+    redis.call('DECR', acctKey)
+  end
+  if hasChal then
+    local curChal = tonumber(redis.call('GET', chalKey)) or 0
+    if curChal <= 1 then
+      redis.call('DEL', chalKey)
+    else
+      redis.call('DECR', chalKey)
+    end
+  end
   return 'OK'
 end
 return 'OK'
+\`
+
+const STAFF_OTP_SEND_LUA = \`
+local cdKey = KEYS[1]
+local budgetKey = KEYS[2]
+local cdSec = tonumber(ARGV[1]) or 30
+local maxBudget = tonumber(ARGV[2]) or 5
+local budgetTtl = tonumber(ARGV[3]) or 900
+
+if redis.call('EXISTS', cdKey) == 1 then
+  return 'COOLDOWN'
+end
+local used = tonumber(redis.call('GET', budgetKey)) or 0
+if used >= maxBudget then
+  return 'BUDGET'
+end
+redis.call('SET', cdKey, '1', 'EX', cdSec)
+local nextUsed = redis.call('INCR', budgetKey)
+if nextUsed == 1 or redis.call('TTL', budgetKey) < 0 then
+  redis.call('EXPIRE', budgetKey, budgetTtl)
+end
+return 'OK'
+\`
+
+const STAFF_MFA_CONSUME_CHALLENGE_LUA = \`
+local consumedKey = KEYS[1]
+local ttlSec = tonumber(ARGV[1]) or 360
+if redis.call('SET', consumedKey, '1', 'EX', ttlSec, 'NX') then
+  return 'CONSUMED'
+end
+return 'REPLAY'
 \`
 
 const MFA_MAX_ACCOUNT_FAILURES = 5
 const MFA_ACCOUNT_WINDOW_SEC = 900
 const MFA_MAX_CHALLENGE_FAILURES = 3
 const MFA_CHALLENGE_WINDOW_SEC = 300
+const OTP_SEND_COOLDOWN_SEC = 30
+const OTP_SEND_MAX_BUDGET = 5
+const OTP_SEND_WINDOW_SEC = 900
+const MFA_CHALLENGE_CONSUMED_TTL_SEC = 360
 const mfaAccountFailures = new Map<string, { count: number; resetAtMs: number }>()
 const mfaChallengeFailures = new Map<string, { count: number; resetAtMs: number }>()
+const otpSendCooldowns = new Map<string, number>()
+const otpSendBudgets = new Map<string, { count: number; resetAtMs: number }>()
+const consumedMfaChallenges = new Map<string, number>()
 
 let staffMutationChain: Promise<void> = Promise.resolve()
 
@@ -4202,10 +4264,44 @@ function generateTempStaffPassword(length = 24): string {
   return out
 }
 
+const TOTP_BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+
+function encodeBytesToTotpBase32(bytes: Uint8Array): string {
+  let bits = 0
+  let value = 0
+  let out = ''
+  for (const byte of bytes) {
+    value = (value << 8) | byte
+    bits += 8
+    while (bits >= 5) {
+      out += TOTP_BASE32_ALPHABET[(value >>> (bits - 5)) & 31]!
+      bits -= 5
+    }
+  }
+  if (bits > 0) {
+    out += TOTP_BASE32_ALPHABET[(value << (5 - bits)) & 31]!
+  }
+  return out
+}
+
+export function deriveStaffTotpBase32Secret(rawSecret: string): string {
+  const clean = String(rawSecret ?? '').trim().replace(/[\\s=-]+/g, '')
+  if (!clean) {
+    return encodeBytesToTotpBase32(Buffer.from('eggy-backoffice-totp-fallback', 'utf8'))
+  }
+  if (/^[0-9a-f]+$/i.test(clean) && clean.length % 2 === 0 && clean.length >= 20) {
+    return encodeBytesToTotpBase32(Buffer.from(clean, 'hex'))
+  }
+  if (/^[A-Z2-7]+$/i.test(clean)) {
+    return clean.toUpperCase()
+  }
+  return encodeBytesToTotpBase32(Buffer.from(clean, 'utf8'))
+}
+
 export function buildBackofficeTotpUri(account = staffAccounts[0]!): string {
   const issuer = account.totpIssuer || BACKOFFICE_TOTP_ISSUER
   const label = \`\${encodeURIComponent(issuer)}:\${encodeURIComponent(account.email)}\`
-  const secret = account.totpSecretHex.slice(0, 32).toUpperCase()
+  const secret = deriveStaffTotpBase32Secret(account.totpSecretHex)
   const query = [
     \`secret=\${encodeURIComponent(secret)}\`,
     \`issuer=\${encodeURIComponent(issuer)}\`,
@@ -5079,7 +5175,9 @@ export async function enableStaffTotp(
     await ensureStaffStateHydrated()
     const liveAccount = staffAccounts.find((s) => s.id === requestedId)
     if (!liveAccount || removedStaffIds.has(liveAccount.id)) return null
-    if (!verifyTotpCode(liveAccount.totpSecretHex, code)) return null
+    if (!verifyTotpCode({ secret: deriveStaffTotpBase32Secret(liveAccount.totpSecretHex), code }).valid) {
+      return null
+    }
     const prevEnabled = liveAccount.totpEnabled
     const prevHashes = liveAccount.recoveryCodeHashes
     const codes = generateRecoveryCodes(10)
@@ -5118,6 +5216,49 @@ export async function enableStaffTotp(
   })
 }
 
+export async function disableStaffTotp(account?: StaffAccountRecord): Promise<boolean> {
+  const requestedId = (account ?? staffAccounts[0])?.id
+  if (!requestedId) return false
+  return runSerializedStaffMutation(async () => {
+    await ensureStaffStateHydrated()
+    const liveAccount = staffAccounts.find((s) => s.id === requestedId)
+    if (!liveAccount || removedStaffIds.has(liveAccount.id)) return false
+    const prevEnabled = liveAccount.totpEnabled
+    const prevHashes = liveAccount.recoveryCodeHashes
+    const nextRecord: StaffAccountRecord = {
+      ...liveAccount,
+      totpEnabled: false,
+      recoveryCodeHashes: [],
+    }
+    try {
+      await commitDurableStaffMutation(
+        ['upsert_account', liveAccount.id, JSON.stringify(nextRecord), '', ''],
+        () => {
+          const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
+          if (liveIdx >= 0) {
+            staffAccounts[liveIdx] = {
+              ...staffAccounts[liveIdx]!,
+              totpEnabled: false,
+              recoveryCodeHashes: [],
+            }
+          }
+        },
+        { strict: true }
+      )
+    } catch (err) {
+      if (!hasUpstashStaffStore()) {
+        const live = staffAccounts.find((s) => s.id === liveAccount.id)
+        if (live) {
+          live.totpEnabled = prevEnabled
+          live.recoveryCodeHashes = prevHashes
+        }
+      }
+      throw err
+    }
+    return true
+  })
+}
+
 function computePhoneOtpChallengeTag(staffId: string, otpCode: string): string {
   return createHmac('sha256', resolveBackofficeSecret())
     .update(\`bo_phone_otp:\${staffId}:\${otpCode.trim()}\`)
@@ -5153,11 +5294,24 @@ function bumpLocalFailureCount(
   return existing.count
 }
 
+function decrementLocalFailureCount(
+  map: Map<string, { count: number; resetAtMs: number }>,
+  key: string,
+  nowMs: number
+): void {
+  const existing = map.get(key)
+  if (!existing || existing.resetAtMs <= nowMs || existing.count <= 1) {
+    map.delete(key)
+    return
+  }
+  existing.count -= 1
+}
+
 async function runMfaAttemptOp(
-  op: 'check' | 'record_failure' | 'reset',
+  op: 'check' | 'reserve' | 'release',
   staffId: string,
   challengeId = ''
-): Promise<'OK' | 'FAILED' | 'LOCKED'> {
+): Promise<'OK' | 'RESERVED' | 'RESERVED_LAST' | 'LOCKED'> {
   if (hasUpstashStaffStore()) {
     const acctKey = \`bo:staff:mfa_acct_fails:\${staffId}\`
     const chalKey = challengeId ? \`bo:staff:mfa_chal_fails:\${challengeId}\` : acctKey
@@ -5177,25 +5331,26 @@ async function runMfaAttemptOp(
     }
     const raw = String(res.result ?? 'OK')
     if (raw === 'LOCKED') return 'LOCKED'
-    if (raw === 'FAILED') return 'FAILED'
+    if (raw === 'RESERVED_LAST') return 'RESERVED_LAST'
+    if (raw === 'RESERVED') return 'RESERVED'
     return 'OK'
   }
   const nowMs = Date.now()
-  if (op === 'reset') {
-    mfaAccountFailures.delete(staffId)
-    if (challengeId) mfaChallengeFailures.delete(challengeId)
+  if (op === 'release') {
+    decrementLocalFailureCount(mfaAccountFailures, staffId, nowMs)
+    if (challengeId) decrementLocalFailureCount(mfaChallengeFailures, challengeId, nowMs)
     return 'OK'
   }
+  if (getLocalFailureCount(mfaAccountFailures, staffId, nowMs) >= MFA_MAX_ACCOUNT_FAILURES) {
+    return 'LOCKED'
+  }
+  if (
+    challengeId &&
+    getLocalFailureCount(mfaChallengeFailures, challengeId, nowMs) >= MFA_MAX_CHALLENGE_FAILURES
+  ) {
+    return 'LOCKED'
+  }
   if (op === 'check') {
-    if (getLocalFailureCount(mfaAccountFailures, staffId, nowMs) >= MFA_MAX_ACCOUNT_FAILURES) {
-      return 'LOCKED'
-    }
-    if (
-      challengeId &&
-      getLocalFailureCount(mfaChallengeFailures, challengeId, nowMs) >= MFA_MAX_CHALLENGE_FAILURES
-    ) {
-      return 'LOCKED'
-    }
     return 'OK'
   }
   const acct = bumpLocalFailureCount(mfaAccountFailures, staffId, MFA_ACCOUNT_WINDOW_SEC, nowMs)
@@ -5203,9 +5358,61 @@ async function runMfaAttemptOp(
     ? bumpLocalFailureCount(mfaChallengeFailures, challengeId, MFA_CHALLENGE_WINDOW_SEC, nowMs)
     : 0
   if (acct >= MFA_MAX_ACCOUNT_FAILURES || (challengeId && chal >= MFA_MAX_CHALLENGE_FAILURES)) {
-    return 'LOCKED'
+    return 'RESERVED_LAST'
   }
-  return 'FAILED'
+  return 'RESERVED'
+}
+
+async function reservePhoneOtpSendSlot(
+  staffId: string,
+  channel: PhoneOtpChannel
+): Promise<'OK' | 'COOLDOWN' | 'BUDGET'> {
+  if (hasUpstashStaffStore()) {
+    const cdKey = \`bo:staff:otp_cd:\${staffId}:\${channel}\`
+    const budgetKey = \`bo:staff:otp_budget:\${staffId}\`
+    const res = await runUpstashEval(
+      [String(OTP_SEND_COOLDOWN_SEC), String(OTP_SEND_MAX_BUDGET), String(OTP_SEND_WINDOW_SEC)],
+      { script: STAFF_OTP_SEND_LUA, keys: [cdKey, budgetKey] }
+    )
+    if (!res.ok) {
+      throw new Error(\`Unable to verify Backoffice OTP send budget in Upstash Redis (\${res.error || 'unknown'}).\`)
+    }
+    const raw = String(res.result ?? 'OK')
+    if (raw === 'COOLDOWN') return 'COOLDOWN'
+    if (raw === 'BUDGET') return 'BUDGET'
+    return 'OK'
+  }
+  const nowMs = Date.now()
+  const cdKey = \`\${staffId}:\${channel}\`
+  const cdUntil = otpSendCooldowns.get(cdKey) ?? 0
+  if (cdUntil > nowMs) return 'COOLDOWN'
+  if (getLocalFailureCount(otpSendBudgets, staffId, nowMs) >= OTP_SEND_MAX_BUDGET) {
+    return 'BUDGET'
+  }
+  otpSendCooldowns.set(cdKey, nowMs + OTP_SEND_COOLDOWN_SEC * 1000)
+  bumpLocalFailureCount(otpSendBudgets, staffId, OTP_SEND_WINDOW_SEC, nowMs)
+  return 'OK'
+}
+
+async function consumeMfaChallengeOnce(challengeId: string): Promise<'CONSUMED' | 'REPLAY'> {
+  if (hasUpstashStaffStore()) {
+    const consumedKey = \`bo:staff:mfa_consumed:\${challengeId}\`
+    const res = await runUpstashEval([String(MFA_CHALLENGE_CONSUMED_TTL_SEC)], {
+      script: STAFF_MFA_CONSUME_CHALLENGE_LUA,
+      keys: [consumedKey],
+    })
+    if (!res.ok) {
+      throw new Error(\`Unable to record consumed MFA challenge in Upstash Redis (\${res.error || 'unknown'}).\`)
+    }
+    return String(res.result ?? '') === 'CONSUMED' ? 'CONSUMED' : 'REPLAY'
+  }
+  const nowMs = Date.now()
+  for (const [key, exp] of consumedMfaChallenges.entries()) {
+    if (exp <= nowMs) consumedMfaChallenges.delete(key)
+  }
+  if (consumedMfaChallenges.has(challengeId)) return 'REPLAY'
+  consumedMfaChallenges.set(challengeId, nowMs + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000)
+  return 'CONSUMED'
 }
 
 export async function isStaffMfaAccountLocked(staffId: string): Promise<boolean> {
@@ -5285,6 +5492,22 @@ export async function deliverBackofficePhoneOtp(
     }
   }
 
+  const sendSlot = await reservePhoneOtpSendSlot(account.id, channel).catch(() => null)
+  if (sendSlot === null) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Unable to verify OTP send rate limit. Try again shortly.',
+    }
+  }
+  if (sendSlot !== 'OK') {
+    return {
+      ok: false,
+      status: 429,
+      error: 'Too many OTP requests. Please wait before requesting another verification code.',
+    }
+  }
+
   const msgBody = \`\${SITE_NAME} Backoffice verification code: \${code}. Expires in 5 minutes.\`
 
   if (channel === 'sms' || channel === 'whatsapp') {
@@ -5293,7 +5516,7 @@ export async function deliverBackofficePhoneOtp(
     const rawFrom =
       channel === 'whatsapp'
         ? process.env.TWILIO_WHATSAPP_FROM?.trim() || ''
-        : process.env.TWILIO_SMS_FROM?.trim() || ''
+        : process.env.TWILIO_FROM_NUMBER?.trim() || process.env.TWILIO_SMS_FROM?.trim() || ''
     if (sid && /^AC[a-f0-9]{32}$/i.test(sid) && authToken && rawFrom) {
       const from =
         channel === 'whatsapp' && !rawFrom.startsWith('whatsapp:') ? \`whatsapp:\${rawFrom}\` : rawFrom
@@ -5345,29 +5568,6 @@ export async function deliverBackofficePhoneOtp(
         return { ok: false, status: 503, error: 'Unable to reach Telegram Gateway API.' }
       }
     }
-    const tgBotToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || ''
-    const tgChatId = process.env.TELEGRAM_STAFF_CHAT_ID?.trim() || ''
-    if (tgBotToken && tgChatId) {
-      try {
-        const res = await fetch(
-          \`https://api.telegram.org/bot\${encodeURIComponent(tgBotToken)}/sendMessage\`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chat_id: tgChatId, text: msgBody }),
-            redirect: 'error',
-            signal: AbortSignal.timeout(8_000),
-          }
-        )
-        const parsed = (await res.json().catch(() => null)) as { ok?: boolean } | null
-        if (!res.ok || !parsed?.ok) {
-          return { ok: false, status: 503, error: 'Failed to deliver Telegram Bot OTP.' }
-        }
-        return { ok: true, status: 200 }
-      } catch {
-        return { ok: false, status: 503, error: 'Unable to reach Telegram Bot API.' }
-      }
-    }
   }
 
   if (process.env.NODE_ENV === 'production') {
@@ -5394,13 +5594,13 @@ export async function verifyAndCompleteStaffMfaChallenge(
     const liveAccount = staffAccounts.find((s) => s.id === pending.staffId)
     if (!liveAccount || removedStaffIds.has(liveAccount.id)) return { status: 'invalid' }
 
-    const preCheck = await runMfaAttemptOp('check', liveAccount.id, pending.challengeId)
-    if (preCheck === 'LOCKED') {
+    const reservation = await runMfaAttemptOp('reserve', liveAccount.id, pending.challengeId)
+    if (reservation === 'LOCKED') {
       return { status: 'locked' }
     }
 
-    if (verifyTotpCode(liveAccount.totpSecretHex, cleanCode)) {
-      await runMfaAttemptOp('reset', liveAccount.id, pending.challengeId).catch(() => undefined)
+    if (verifyTotpCode({ secret: deriveStaffTotpBase32Secret(liveAccount.totpSecretHex), code: cleanCode }).valid) {
+      await runMfaAttemptOp('release', liveAccount.id, pending.challengeId).catch(() => undefined)
       return { status: 'ok', staffId: liveAccount.id }
     }
 
@@ -5408,8 +5608,12 @@ export async function verifyAndCompleteStaffMfaChallenge(
       const expectedBuf = Buffer.from(pending.otpTag, 'hex')
       const actualBuf = Buffer.from(computePhoneOtpChallengeTag(liveAccount.id, cleanCode), 'hex')
       if (expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf)) {
-        await runMfaAttemptOp('reset', liveAccount.id, pending.challengeId).catch(() => undefined)
-        return { status: 'ok', staffId: liveAccount.id }
+        const consumed = await consumeMfaChallengeOnce(pending.challengeId)
+        if (consumed === 'CONSUMED') {
+          await runMfaAttemptOp('release', liveAccount.id, pending.challengeId).catch(() => undefined)
+          return { status: 'ok', staffId: liveAccount.id }
+        }
+        return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
       }
     }
 
@@ -5424,8 +5628,7 @@ export async function verifyAndCompleteStaffMfaChallenge(
       }
     }
     if (matchedIdx < 0) {
-      const failState = await runMfaAttemptOp('record_failure', liveAccount.id, pending.challengeId)
-      return failState === 'LOCKED' ? { status: 'locked' } : { status: 'invalid' }
+      return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
     }
 
     const prevHashes = liveAccount.recoveryCodeHashes
@@ -5457,12 +5660,11 @@ export async function verifyAndCompleteStaffMfaChallenge(
         if (live) live.recoveryCodeHashes = prevHashes
       }
       if (err instanceof Error && err.message.includes('ERR_RECOVERY_CODE_INVALID')) {
-        const failState = await runMfaAttemptOp('record_failure', liveAccount.id, pending.challengeId)
-        return failState === 'LOCKED' ? { status: 'locked' } : { status: 'invalid' }
+        return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
       }
       throw err
     }
-    await runMfaAttemptOp('reset', liveAccount.id, pending.challengeId).catch(() => undefined)
+    await runMfaAttemptOp('release', liveAccount.id, pending.challengeId).catch(() => undefined)
     return { status: 'ok', staffId: liveAccount.id }
   })
 }
@@ -8008,6 +8210,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
   )
   const [currentPassword, setCurrentPassword] = React.useState('')
   const [newPassword, setNewPassword] = React.useState('')
+  const [totpCode, setTotpCode] = React.useState('')
   const [recoveryCodes, setRecoveryCodes] = React.useState<string[]>([])
   const [hasSavedRecoveryCodes, setHasSavedRecoveryCodes] = React.useState(false)
   const [notice, setNotice] = React.useState<string | null>(null)
@@ -8269,27 +8472,64 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 {viewer.user?.totpOtpAuthUri}
               </p>
             </div>
+            {!totpEnabled ? (
+              <div className="grid max-w-xs gap-1.5">
+                <Label htmlFor="backoffice-totp-code">6-digit Authenticator Code</Label>
+                <Input
+                  id="backoffice-totp-code"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  placeholder="123456"
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value)}
+                />
+              </div>
+            ) : null}
             <Button
               type="button"
               variant={totpEnabled ? 'outline' : 'default'}
               className="w-fit"
-              onClick={() => {
+              onClick={async () => {
                 if (totpEnabled) {
-                  setTotpEnabled(false)
-                  setRecoveryCodes([])
-                  setHasSavedRecoveryCodes(false)
-                  setNotice('Disabled Backoffice 2FA TOTP.')
+                  const res = await fetch('/api/auth/disable-totp', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({}),
+                  })
+                  if (res.ok) {
+                    setTotpEnabled(false)
+                    setRecoveryCodes([])
+                    setHasSavedRecoveryCodes(false)
+                    setNotice('Disabled Backoffice 2FA TOTP.')
+                  } else {
+                    const errData = (await res.json().catch(() => ({}))) as { error?: string }
+                    setNotice(errData.error || 'Unable to disable Backoffice 2FA.')
+                  }
                   return
                 }
-                const nextCodes = Array.from({ length: 10 }, (_, idx) => {
-                  const seed = ((idx + 1) * 7919 + Date.now()).toString(36).toUpperCase().slice(-8).padStart(8, 'A')
-                  return \`\${seed.slice(0, 4)}-\${seed.slice(4, 8)}\`
+                const res = await fetch('/api/auth/enable-totp', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ code: totpCode.trim() }),
                 })
+                const data = (await res.json().catch(() => ({}))) as {
+                  ok?: boolean
+                  recoveryCodes?: string[]
+                  error?: string
+                }
+                if (!res.ok || !data.ok || !Array.isArray(data.recoveryCodes)) {
+                  setNotice(
+                    data.error ||
+                      'Enter a valid 6-digit code from your authenticator app to activate 2FA.'
+                  )
+                  return
+                }
                 setTotpEnabled(true)
-                setRecoveryCodes(nextCodes)
+                setTotpCode('')
+                setRecoveryCodes(data.recoveryCodes)
                 setHasSavedRecoveryCodes(false)
                 setNotice(
-                  \`Step 3 complete: Enabled \${totpIssuer} 2FA TOTP with 10 recovery codes.\`
+                  \`Step 3 complete: Enabled \${totpIssuer} 2FA TOTP with 10 server-persisted recovery codes.\`
                 )
               }}
             >
@@ -10265,6 +10505,8 @@ import {
   clearBackofficeMfaChallengeCookie,
   createStaffSessionId,
   deliverBackofficePhoneOtp,
+  disableStaffTotp,
+  enableStaffTotp,
   ensureStaffStateHydrated,
   getServerBackofficeViewer,
   getStaffAccountRecord,
@@ -10539,6 +10781,62 @@ export async function POST(
       )
     }
     return NextResponse.json({ ok: true, mustChangePassword: false })
+  }
+
+  if (action === 'enable-totp') {
+    const viewer = await getServerBackofficeViewer()
+    if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
+      return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+    }
+    const targetStaff = getStaffAccountRecord(viewer.user.id)
+    if (!targetStaff) {
+      return NextResponse.json({ ok: false, error: 'Staff account not found.' }, { status: 404 })
+    }
+    const code = String(body.code ?? '').trim()
+    if (!code) {
+      return NextResponse.json(
+        { ok: false, error: 'Enter a 6-digit authenticator code to enable 2FA.' },
+        { status: 400 }
+      )
+    }
+    try {
+      const recoveryCodes = await enableStaffTotp(code, targetStaff)
+      if (!recoveryCodes) {
+        return NextResponse.json(
+          { ok: false, error: 'Invalid 6-digit authenticator code.' },
+          { status: 400 }
+        )
+      }
+      return NextResponse.json({ ok: true, totpEnabled: true, recoveryCodes })
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'Unable to enable 2FA.' },
+        { status: 503 }
+      )
+    }
+  }
+
+  if (action === 'disable-totp') {
+    const viewer = await getServerBackofficeViewer()
+    if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
+      return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+    }
+    const targetStaff = getStaffAccountRecord(viewer.user.id)
+    if (!targetStaff) {
+      return NextResponse.json({ ok: false, error: 'Staff account not found.' }, { status: 404 })
+    }
+    try {
+      const ok = await disableStaffTotp(targetStaff)
+      if (!ok) {
+        return NextResponse.json({ ok: false, error: 'Staff account not found.' }, { status: 404 })
+      }
+      return NextResponse.json({ ok: true, totpEnabled: false })
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'Unable to disable 2FA.' },
+        { status: 503 }
+      )
+    }
   }
 
   if (action === 'logout') {
