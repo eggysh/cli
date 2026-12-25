@@ -1255,32 +1255,38 @@ function collectCoolifyConfiguredStaffStoreDockerignoreRelPaths(
   const realRoot = resolveCoolifyRealWithTail(cwd)
   const normSep = (p: string) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p)
   const rels = new Set<string>()
-  const addCandidate = (rawVal: string | undefined): void => {
-    const cleaned = parseCoolifyEnvScalarValue(rawVal)
+  const addLiteralCandidate = (literalVal: string | undefined): void => {
+    const cleaned = String(literalVal || '').trim()
     if (!cleaned) return
-    const absReal = resolveCoolifyRealWithTail(resolve(cwd, cleaned))
-    const rel = normSep(relative(realRoot, absReal))
-    if (rel === '' || rel === '.') {
-      throw new CliError(
-        'BACKOFFICE_STAFF_STORE_PATH must not resolve to the Docker build context root.'
-      )
-    }
-    if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return
-    if (
-      /[\r\n*?[\]\\]/.test(rel) ||
-      rel.startsWith('!') ||
-      rel.startsWith('#') ||
-      rel.trim() !== rel
-    ) {
-      throw new CliError(
-        `BACKOFFICE_STAFF_STORE_PATH ('${rel}') contains characters that cannot be safely represented in .dockerignore.`
-      )
-    }
-    if (rel !== '.eggy-backoffice-staff.json') {
-      rels.add(rel)
+    const absLex = resolve(cwd, cleaned)
+    const candidates = [
+      join(resolveCoolifyRealWithTail(dirname(absLex)), basename(absLex)),
+      resolveCoolifyRealWithTail(absLex)
+    ]
+    for (const cand of candidates) {
+      const rel = normSep(relative(realRoot, cand))
+      if (rel === '' || rel === '.') {
+        throw new CliError(
+          'BACKOFFICE_STAFF_STORE_PATH must not resolve to the Docker build context root.'
+        )
+      }
+      if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) continue
+      if (
+        /[\r\n*?[\]\\]/.test(rel) ||
+        rel.startsWith('!') ||
+        rel.startsWith('#') ||
+        rel.trim() !== rel
+      ) {
+        throw new CliError(
+          `BACKOFFICE_STAFF_STORE_PATH ('${rel}') contains characters that cannot be safely represented in .dockerignore.`
+        )
+      }
+      if (rel !== '.eggy-backoffice-staff.json') {
+        rels.add(rel)
+      }
     }
   }
-  addCandidate(env.BACKOFFICE_STAFF_STORE_PATH)
+  addLiteralCandidate(env.BACKOFFICE_STAFF_STORE_PATH)
   for (const envFile of [
     join(cwd, '.env'),
     join(cwd, '.env.local'),
@@ -1300,7 +1306,7 @@ function collectCoolifyConfiguredStaffStoreDockerignoreRelPaths(
       const trimmed = line.trim()
       if (!trimmed || trimmed.startsWith('#')) continue
       const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(trimmed)
-      if (m && m[1] !== undefined) addCandidate(m[1])
+      if (m && m[1] !== undefined) addLiteralCandidate(parseCoolifyEnvScalarValue(m[1]))
     }
   }
   return [...rels]

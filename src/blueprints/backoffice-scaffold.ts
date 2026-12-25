@@ -488,7 +488,7 @@ export function buildBackofficeOwnerBootstrapScriptMjs(params: {
   const backofficeOrigin = params.backofficeOrigin?.trim() || 'http://localhost:3005'
   const totpIssuer = `${brandName} Backoffice`
   return `import { createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
@@ -648,7 +648,12 @@ function parseEnvScalarValue(raw) {
     }
     return trimmed.replace(/^['"]|['"]$/g, '').trim()
   }
-  return trimmed.replace(/\\s+#.*$/, '').trim()
+  for (let i = 1; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '#' && /\\s/.test(trimmed[i - 1])) {
+      return trimmed.slice(0, i - 1).trim()
+    }
+  }
+  return trimmed
 }
 
 function resolveRealWithTail(targetPath) {
@@ -664,18 +669,52 @@ function resolveRealWithTail(targetPath) {
   return tail.length > 0 ? join(realBase, ...tail) : realBase
 }
 
+function hasInRepoSymlinkComponent(rootDir, targetPath) {
+  const absRoot = resolve(rootDir)
+  const absTarget = resolve(targetPath)
+  const normSep = (p) => (process.platform === 'win32' ? p.replace(/\\\\/g, '/') : p)
+  const lexRel = normSep(relative(absRoot, absTarget))
+  if (!lexRel || lexRel === '.' || lexRel === '..' || lexRel.startsWith('../') || isAbsolute(lexRel)) {
+    return false
+  }
+  let cur = absRoot
+  for (const seg of lexRel.split('/')) {
+    if (!seg || seg === '.') continue
+    cur = join(cur, seg)
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true
+    } catch {
+      break
+    }
+  }
+  return false
+}
+
 function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
   const dockerfilePath = join(rootDir, 'Dockerfile')
   const dockerignorePath = join(rootDir, '.dockerignore')
   if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return
   const realRoot = resolveRealWithTail(rootDir)
-  const realStore = resolveRealWithTail(storePath)
+  const realParent = resolveRealWithTail(dirname(storePath))
+  const writeDest = join(realParent, basename(storePath))
   const normSep = (p) => (process.platform === 'win32' ? p.replace(/\\\\/g, '/') : p)
-  const rel = normSep(relative(realRoot, realStore))
+  const rel = normSep(relative(realRoot, writeDest))
   if (rel === '' || rel === '.') {
     throw new Error('BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.')
   }
-  if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return
+  let leafIsSymlink = false
+  try {
+    leafIsSymlink = lstatSync(storePath).isSymbolicLink()
+  } catch {
+    leafIsSymlink = false
+  }
+  const isInsideContext = rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)
+  if ((isInsideContext && leafIsSymlink) || hasInRepoSymlinkComponent(rootDir, storePath)) {
+    throw new Error(
+      'BACKOFFICE_STAFF_STORE_PATH must not traverse or target a symbolic link inside the Docker build context; configure the real path directly.'
+    )
+  }
+  if (!isInsideContext) return
   if (!existsSync(dockerignorePath)) {
     throw new Error(
       \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') without a .dockerignore excluding '\${rel}' and '\${rel}.*'.\`
@@ -713,9 +752,25 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
   }
 }
 
-function readDotEnv() {
+function readDotEnv(isProdMode = false) {
   const out = {}
-  for (const envPath of [join(ROOT, '.env'), join(ROOT, '.env.local')]) {
+  const activeMode = isProdMode || process.env.NODE_ENV === 'production' ? 'production' : 'development'
+  const inactiveMode = activeMode === 'production' ? 'development' : 'production'
+  const envPaths = [
+    join(ROOT, \`.env.\${inactiveMode}\`),
+    join(ROOT, 'apps', 'backoffice', \`.env.\${inactiveMode}\`),
+    join(ROOT, \`.env.\${inactiveMode}.local\`),
+    join(ROOT, 'apps', 'backoffice', \`.env.\${inactiveMode}.local\`),
+    join(ROOT, '.env'),
+    join(ROOT, 'apps', 'backoffice', '.env'),
+    join(ROOT, \`.env.\${activeMode}\`),
+    join(ROOT, 'apps', 'backoffice', \`.env.\${activeMode}\`),
+    join(ROOT, '.env.local'),
+    join(ROOT, 'apps', 'backoffice', '.env.local'),
+    join(ROOT, \`.env.\${activeMode}.local\`),
+    join(ROOT, 'apps', 'backoffice', \`.env.\${activeMode}.local\`),
+  ]
+  for (const envPath of envPaths) {
     if (!existsSync(envPath)) continue
     for (const line of readFileSync(envPath, 'utf8').split(/\\r?\\n/)) {
       const trimmed = line.trim()
@@ -739,15 +794,12 @@ async function main() {
   }
   const isProduction = args.includes('--production') || args.includes('--prod')
   const shouldReset = args.includes('--reset')
-  const dotEnv = readDotEnv()
-  const STAFF_STORE_PATH = resolve(
-    ROOT,
-    parseEnvScalarValue(
-      process.env.BACKOFFICE_STAFF_STORE_PATH ||
-        dotEnv.BACKOFFICE_STAFF_STORE_PATH ||
-        '.eggy-backoffice-staff.json'
-    ) || '.eggy-backoffice-staff.json'
-  )
+  const dotEnv = readDotEnv(isProduction)
+  const rawConfiguredStorePath =
+    (process.env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
+    (dotEnv.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
+    '.eggy-backoffice-staff.json'
+  const STAFF_STORE_PATH = resolve(ROOT, rawConfiguredStorePath)
   assertStaffStoreExcludedFromDockerContext(ROOT, STAFF_STORE_PATH)
   const configuredEmails = String(
     process.env.BACKOFFICE_OWNER_EMAIL ||
@@ -1955,7 +2007,12 @@ function parseEnvScalarValue(raw) {
     }
     return trimmed.replace(/^['"]|['"]$/g, '').trim()
   }
-  return trimmed.replace(/\\s+#.*$/, '').trim()
+  for (let i = 1; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '#' && /\\s/.test(trimmed[i - 1])) {
+      return trimmed.slice(0, i - 1).trim()
+    }
+  }
+  return trimmed
 }
 
 function readEnvFile(path) {
@@ -2149,8 +2206,10 @@ async function main() {
 
   const dotEnv = readEnvFile(ENV_PATH)
   const localEnv = readEnvFile(join(ROOT, '.env.local'))
+  const boEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env'))
+  const boLocalEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.local'))
   const pick = (...keys) => {
-    for (const source of [process.env, localEnv, dotEnv]) {
+    for (const source of [process.env, boLocalEnv, localEnv, boEnv, dotEnv]) {
       for (const k of keys) {
         const raw = source instanceof Map ? source.get(k) : source[k]
         const val = String(raw || '').trim()
@@ -4518,6 +4577,7 @@ import { resolveMx as dnsResolveMx } from 'node:dns/promises'
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readFileSync,
   realpathSync,
@@ -4575,33 +4635,6 @@ function resolveBackofficeWorkspaceRoot(startDir: string): string {
   return norm
 }
 
-function parseBackofficeEnvPathValue(raw: string | undefined): string {
-  const trimmed = String(raw || '').trim()
-  if (!trimmed) return ''
-  const quote = trimmed[0]
-  if (quote === '"' || quote === "'") {
-    let end = -1
-    for (let i = 1; i < trimmed.length; i += 1) {
-      if (quote === '"' && trimmed[i] === '\\\\') {
-        i += 1
-        continue
-      }
-      if (trimmed[i] === quote) {
-        end = i
-        break
-      }
-    }
-    if (end > 0) {
-      const rest = trimmed.slice(end + 1).trim()
-      if (!rest || rest.startsWith('#')) {
-        return trimmed.slice(1, end).trim()
-      }
-    }
-    return trimmed.replace(/^['"]|['"]$/g, '').trim()
-  }
-  return trimmed.replace(/\\s+#.*$/, '').trim()
-}
-
 function resolveBackofficeRealWithTail(targetPath: string): string {
   let cur = resolve(targetPath)
   const tail: string[] = []
@@ -4615,18 +4648,52 @@ function resolveBackofficeRealWithTail(targetPath: string): string {
   return tail.length > 0 ? join(realBase, ...tail) : realBase
 }
 
+function hasInRepoSymlinkComponent(rootDir: string, targetPath: string): boolean {
+  const absRoot = resolve(rootDir)
+  const absTarget = resolve(targetPath)
+  const normSep = (p: string) => (process.platform === 'win32' ? p.replace(/\\\\/g, '/') : p)
+  const lexRel = normSep(relative(absRoot, absTarget))
+  if (!lexRel || lexRel === '.' || lexRel === '..' || lexRel.startsWith('../') || isAbsolute(lexRel)) {
+    return false
+  }
+  let cur = absRoot
+  for (const seg of lexRel.split('/')) {
+    if (!seg || seg === '.') continue
+    cur = join(cur, seg)
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true
+    } catch {
+      break
+    }
+  }
+  return false
+}
+
 function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: string): void {
   const dockerfilePath = join(rootDir, 'Dockerfile')
   const dockerignorePath = join(rootDir, '.dockerignore')
   if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return
   const realRoot = resolveBackofficeRealWithTail(rootDir)
-  const realStore = resolveBackofficeRealWithTail(storePath)
+  const realParent = resolveBackofficeRealWithTail(dirname(storePath))
+  const writeDest = join(realParent, basename(storePath))
   const normSep = (p: string) => (process.platform === 'win32' ? p.replace(/\\\\/g, '/') : p)
-  const rel = normSep(relative(realRoot, realStore))
+  const rel = normSep(relative(realRoot, writeDest))
   if (rel === '' || rel === '.') {
     throw new Error('BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.')
   }
-  if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return
+  let leafIsSymlink = false
+  try {
+    leafIsSymlink = lstatSync(storePath).isSymbolicLink()
+  } catch {
+    leafIsSymlink = false
+  }
+  const isInsideContext = rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)
+  if ((isInsideContext && leafIsSymlink) || hasInRepoSymlinkComponent(rootDir, storePath)) {
+    throw new Error(
+      'BACKOFFICE_STAFF_STORE_PATH must not traverse or target a symbolic link inside the Docker build context; configure the real path directly.'
+    )
+  }
+  if (!isInsideContext) return
   if (!existsSync(dockerignorePath)) {
     throw new Error(
       \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') without a .dockerignore excluding '\${rel}' and '\${rel}.*'.\`
@@ -4667,7 +4734,7 @@ function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: s
 const WORKSPACE_ROOT = resolveBackofficeWorkspaceRoot(process.cwd())
 const STAFF_STORE_PATH = resolve(
   WORKSPACE_ROOT,
-  parseBackofficeEnvPathValue(process.env.BACKOFFICE_STAFF_STORE_PATH) || '.eggy-backoffice-staff.json'
+  (process.env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() || '.eggy-backoffice-staff.json'
 )
 const WEBAUTHN_STORE_PATH = \`\${STAFF_STORE_PATH}.webauthn.json\`
 const MFA_STATE_STORE_PATH = \`\${STAFF_STORE_PATH}.mfa.json\`
@@ -6681,6 +6748,7 @@ async function commitDurableStaffMutation(
     prevMfaRaw: string | null
     nextStaffContent: string
     nextMfaContent: string
+    hasMfaEntries: boolean
     prevWebauthnRaw?: string | null
     nextWebauthnContent?: string | null
   }): void => {
@@ -6688,6 +6756,8 @@ async function commitDurableStaffMutation(
     const staffTmp = \`\${STAFF_STORE_PATH}.tmp.\${suffix}\`
     const mfaTmp = \`\${MFA_STATE_STORE_PATH}.tmp.\${suffix}\`
     const waTmp = \`\${WEBAUTHN_STORE_PATH}.tmp.\${suffix}\`
+    const shouldWriteMfa =
+      params.prevMfaRaw === null ? params.hasMfaEntries : params.prevMfaRaw !== params.nextMfaContent
     let staffTmpReady = false
     let mfaTmpReady = false
     let waTmpReady = false
@@ -6696,23 +6766,28 @@ async function commitDurableStaffMutation(
       // Phase 1: stage all temp files before any target renameSync so ENOSPC/EACCES/EROFS leaves disk untouched
       writeFileSync(staffTmp, params.nextStaffContent, { mode: 0o600 })
       staffTmpReady = true
-      writeFileSync(mfaTmp, params.nextMfaContent, { mode: 0o600 })
-      mfaTmpReady = true
+      if (shouldWriteMfa) {
+        writeFileSync(mfaTmp, params.nextMfaContent, { mode: 0o600 })
+        mfaTmpReady = true
+      }
       if (params.nextWebauthnContent !== undefined && params.nextWebauthnContent !== null) {
         writeFileSync(waTmp, params.nextWebauthnContent, { mode: 0o600 })
         waTmpReady = true
       }
 
       // Phase 2: commit authoritative STAFF_STORE_PATH first (atomically committing staff, recoveryCodeHashes,
-      // removedStaffIds, and receipts together), then update sidecars; roll back on sidecar error and throw.
+      // removedStaffIds, and receipts together), then update changed sidecars; roll back on sidecar error and throw.
       params.assertHeld()
       renameSync(staffTmp, STAFF_STORE_PATH)
       staffTmpReady = false
+      if (!mfaTmpReady && !waTmpReady) return
       try {
-        params.assertHeld()
-        renameSync(mfaTmp, MFA_STATE_STORE_PATH)
-        mfaTmpReady = false
-        mfaRenamed = true
+        if (mfaTmpReady) {
+          params.assertHeld()
+          renameSync(mfaTmp, MFA_STATE_STORE_PATH)
+          mfaTmpReady = false
+          mfaRenamed = true
+        }
         if (waTmpReady) {
           params.assertHeld()
           renameSync(waTmp, WEBAUTHN_STORE_PATH)
@@ -6735,10 +6810,12 @@ async function commitDurableStaffMutation(
             writeFileAtomicSync(STAFF_STORE_PATH, params.prevStaffRaw)
           }
         } catch (rollbackErr) {
-          throw new AggregateError(
+          const aggErr = new AggregateError(
             [sidecarErr, rollbackErr],
             'Unable to roll back Backoffice staff and sidecar stores.'
           )
+          Object.assign(aggErr, { staffStoreCommitted: true })
+          throw aggErr
         }
         throw sidecarErr
       }
@@ -6792,12 +6869,17 @@ async function commitDurableStaffMutation(
       nextWebauthnContent = serializeWebauthnPasskeys()
     }
     try {
+      const nextMfaContent = serializeMfaReplayState()
       commitLocalStaffAndSidecarsSync({
         assertHeld: assertLocksHeld,
         prevStaffRaw,
         prevMfaRaw,
         nextStaffContent: serializeStaffState(),
-        nextMfaContent: serializeMfaReplayState(),
+        nextMfaContent,
+        hasMfaEntries:
+          consumedMfaChallenges.size > 0 ||
+          consumedRecoveryReceipts.size > 0 ||
+          usedPasswordResetJtis.size > 0,
         prevWebauthnRaw,
         nextWebauthnContent,
       })
@@ -7447,7 +7529,11 @@ export async function inviteStaffMember(
         { strict: true }
       )
     } catch (err) {
-      if (!hasUpstashStaffStore() && didMutateInvite) {
+      const staffCommitted = Boolean(
+        err instanceof AggregateError &&
+          (err as AggregateError & { staffStoreCommitted?: boolean }).staffStoreCommitted
+      )
+      if (!hasUpstashStaffStore() && didMutateInvite && !staffCommitted) {
         const rIdx = staffAccounts.findIndex((s) => s.id === nextRecord.id)
         if (rIdx >= 0) staffAccounts.splice(rIdx, 1)
       }
@@ -7677,7 +7763,27 @@ export async function removeStaffMember(
       throw new Error('You cannot remove your own Backoffice account.')
     }
     const idx = staffAccounts.findIndex((s) => s.id === staffId)
-    if (idx < 0 || removedStaffIds.has(staffId)) throw new Error('Staff account not found.')
+    if (idx < 0 || removedStaffIds.has(staffId)) {
+      if (!hasUpstashStaffStore() && removedStaffIds.has(staffId) && existsSync(WEBAUTHN_STORE_PATH)) {
+        assertStaffStoreExcludedFromDockerContext(WORKSPACE_ROOT, STAFF_STORE_PATH)
+        const pruned = withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertStaffHeld) =>
+          withExclusiveFileLockSync(\`\${WEBAUTHN_STORE_PATH}.lock\`, (assertWebauthnHeld) => {
+            if (!existsSync(WEBAUTHN_STORE_PATH)) return false
+            const parsedWa = JSON.parse(readFileSync(WEBAUTHN_STORE_PATH, 'utf8')) as unknown
+            if (!parsedWa || typeof parsedWa !== 'object' || Array.isArray(parsedWa)) return false
+            if (!Object.prototype.hasOwnProperty.call(parsedWa, staffId)) return false
+            delete (parsedWa as Record<string, unknown>)[staffId]
+            staffWebauthnPasskeys.delete(staffId)
+            assertStaffHeld()
+            assertWebauthnHeld()
+            writeFileAtomicSync(WEBAUTHN_STORE_PATH, \`\${JSON.stringify(parsedWa, null, 2)}\\n\`)
+            return true
+          })
+        )
+        if (pruned) return staffId
+      }
+      throw new Error('Staff account not found.')
+    }
     const target = staffAccounts[idx]!
     if (effectiveActorRole !== 'superadmin' && target.role === 'superadmin') {
       throw new Error('ERR_SUPERADMIN_REQUIRED')
@@ -7763,7 +7869,11 @@ export async function removeStaffMember(
         }
       )
     } catch (err) {
-      if (!hasUpstashStaffStore() && didMutateRemove) {
+      const staffCommitted = Boolean(
+        err instanceof AggregateError &&
+          (err as AggregateError & { staffStoreCommitted?: boolean }).staffStoreCommitted
+      )
+      if (!hasUpstashStaffStore() && didMutateRemove && !staffCommitted) {
         if (!staffAccounts.some((s) => s.id === staffId)) {
           staffAccounts.splice(Math.min(prevIdx, staffAccounts.length), 0, prevTarget)
         }

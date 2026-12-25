@@ -1844,10 +1844,39 @@ export async function runVercelWorkflow(
           return ''
         }
       }
+      const isProductionEnv = env.NODE_ENV === 'production'
+      const dotEnvFiles = isProductionEnv
+        ? [
+            join(backofficeRoot, 'apps', 'backoffice', '.env.production.local'),
+            join(backofficeRoot, '.env.production.local'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env.local'),
+            join(backofficeRoot, '.env.local'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env.production'),
+            join(backofficeRoot, '.env.production'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env'),
+            join(backofficeRoot, '.env')
+          ]
+        : [
+            join(backofficeRoot, 'apps', 'backoffice', '.env.development.local'),
+            join(backofficeRoot, '.env.development.local'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env.local'),
+            join(backofficeRoot, '.env.local'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env.development'),
+            join(backofficeRoot, '.env.development'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env'),
+            join(backofficeRoot, '.env')
+          ]
+      let dotEnvStaffStorePath = ''
+      for (const candidateEnvFile of dotEnvFiles) {
+        const val = readDotEnvKey(candidateEnvFile, 'BACKOFFICE_STAFF_STORE_PATH')
+        if (val) {
+          dotEnvStaffStorePath = val
+          break
+        }
+      }
       const configuredStaffStorePath =
-        parseEnvScalarValue(env.BACKOFFICE_STAFF_STORE_PATH) ||
-        readDotEnvKey(join(backofficeRoot, '.env.local'), 'BACKOFFICE_STAFF_STORE_PATH') ||
-        readDotEnvKey(join(backofficeRoot, '.env'), 'BACKOFFICE_STAFF_STORE_PATH') ||
+        (env.BACKOFFICE_STAFF_STORE_PATH || '').trim() ||
+        dotEnvStaffStorePath ||
         '.eggy-backoffice-staff.json'
       const ownerEnvPath = join(backofficeRoot, '.env.backoffice-owner.local')
       const rawExplicitEnvHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
@@ -1885,18 +1914,51 @@ export async function runVercelWorkflow(
         const realBase = existsSync(cur) ? realpathSync(cur) : cur
         return tail.length > 0 ? join(realBase, ...tail) : realBase
       }
+      const hasInRepoSymlinkComponent = (rootDir: string, targetPath: string): boolean => {
+        const absRoot = resolve(rootDir)
+        const absTarget = resolve(targetPath)
+        const normSep = (p: string) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p)
+        const lexRel = normSep(relative(absRoot, absTarget))
+        if (!lexRel || lexRel === '.' || lexRel === '..' || lexRel.startsWith('../') || isAbsolute(lexRel)) {
+          return false
+        }
+        let cur = absRoot
+        for (const seg of lexRel.split('/')) {
+          if (!seg || seg === '.') continue
+          cur = join(cur, seg)
+          try {
+            if (lstatSync(cur).isSymbolicLink()) return true
+          } catch {
+            break
+          }
+        }
+        return false
+      }
       const assertStaffStoreExcludedFromDockerContext = (rootDir: string, storePath: string): void => {
         const dockerfilePath = join(rootDir, 'Dockerfile')
         const dockerignorePath = join(rootDir, '.dockerignore')
         if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return
         const realRoot = resolveRealWithTail(rootDir)
-        const realStore = resolveRealWithTail(storePath)
+        const realParent = resolveRealWithTail(dirname(storePath))
+        const writeDest = join(realParent, basename(storePath))
         const normSep = (p: string) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p)
-        const rel = normSep(relative(realRoot, realStore))
+        const rel = normSep(relative(realRoot, writeDest))
         if (rel === '' || rel === '.') {
           throw new CliError('BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.')
         }
-        if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return
+        let leafIsSymlink = false
+        try {
+          leafIsSymlink = lstatSync(storePath).isSymbolicLink()
+        } catch {
+          leafIsSymlink = false
+        }
+        const isInsideContext = rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)
+        if ((isInsideContext && leafIsSymlink) || hasInRepoSymlinkComponent(rootDir, storePath)) {
+          throw new CliError(
+            'BACKOFFICE_STAFF_STORE_PATH must not traverse or target a symbolic link inside the Docker build context; configure the real path directly.'
+          )
+        }
+        if (!isInsideContext) return
         if (!existsSync(dockerignorePath)) {
           throw new CliError(
             `Refusing to write Backoffice staff store inside Docker build context ('${rel}') without a .dockerignore excluding '${rel}' and '${rel}.*'.`

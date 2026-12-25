@@ -76,7 +76,7 @@ export const EGGY_MANDATORY_TASK_RULES: readonly EggyMandatoryTaskRule[] = [
 export function buildVerifySecurityScriptMjs(repoName = 'repository'): string {
   const safeName = String(repoName || 'repository').replace(/[`$\\]/g, '')
   return `import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -165,36 +165,83 @@ function parseEnvScalarValue(raw) {
     }
     return trimmed.replace(/^['"]|['"]$/g, "").trim();
   }
-  return trimmed.replace(/\\s+#.*$/, "").trim();
+  for (let i = 1; i < trimmed.length; i += 1) {
+    if (trimmed[i] === "#" && /\\s/.test(trimmed[i - 1])) {
+      return trimmed.slice(0, i - 1).trim();
+    }
+  }
+  return trimmed;
 }
 
 function normSep(p) {
   return process.platform === "win32" ? p.replace(/\\\\/g, "/") : p;
 }
 
-function collectConfiguredStaffStoreRelPaths() {
+function hasInRepoSymlinkComponent(rootDir, targetPath) {
+  const absRoot = resolve(rootDir);
+  const absTarget = resolve(targetPath);
+  const lexRel = normSep(relative(absRoot, absTarget));
+  if (!lexRel || lexRel === "." || lexRel === ".." || lexRel.startsWith("../") || isAbsolute(lexRel)) {
+    return false;
+  }
+  let cur = absRoot;
+  for (const seg of lexRel.split("/")) {
+    if (!seg || seg === ".") continue;
+    cur = join(cur, seg);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      break;
+    }
+  }
+  return false;
+}
+
+function collectConfiguredStaffStorePaths() {
   const relPaths = new Set();
+  const dockerCheckPaths = new Set();
+  const symlinkedStorePaths = new Set();
   const realRoot = resolveRealWithTail(ROOT_DIR);
-  const addCandidate = (rawVal) => {
-    const trimmed = parseEnvScalarValue(rawVal);
+  const addLiteralCandidate = (rawLiteral) => {
+    const trimmed = String(rawLiteral || "").trim();
     if (!trimmed) return;
+    const absLex = resolve(ROOT_DIR, trimmed);
+    let absParentWrite;
     let absReal;
     try {
-      absReal = resolveRealWithTail(resolve(ROOT_DIR, trimmed));
+      absParentWrite = join(resolveRealWithTail(dirname(absLex)), basename(absLex));
+      absReal = resolveRealWithTail(absLex);
     } catch {
       fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${trimmed}') could not be safely resolved.\`);
       return;
     }
-    const rel = normSep(relative(realRoot, absReal));
-    if (rel === "" || rel === ".") {
+    const relWrite = normSep(relative(realRoot, absParentWrite));
+    const relReal = normSep(relative(realRoot, absReal));
+    if (relWrite === "" || relWrite === "." || relReal === "" || relReal === ".") {
       fail("BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.");
       return;
     }
-    if (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) {
-      relPaths.add(rel);
+    const writeInRepo = relWrite !== ".." && !relWrite.startsWith("../") && !isAbsolute(relWrite);
+    const realInRepo = relReal !== ".." && !relReal.startsWith("../") && !isAbsolute(relReal);
+    let leafIsSymlink = false;
+    try {
+      leafIsSymlink = lstatSync(absLex).isSymbolicLink();
+    } catch {
+      leafIsSymlink = false;
+    }
+    if ((writeInRepo && leafIsSymlink) || hasInRepoSymlinkComponent(ROOT_DIR, absLex)) {
+      symlinkedStorePaths.add(trimmed);
+    }
+    if (writeInRepo) {
+      relPaths.add(relWrite);
+      dockerCheckPaths.add(relWrite);
+    }
+    if (realInRepo) {
+      relPaths.add(relReal);
+      dockerCheckPaths.add(relReal);
     }
   };
-  addCandidate(process.env.BACKOFFICE_STAFF_STORE_PATH);
+  addLiteralCandidate(process.env.BACKOFFICE_STAFF_STORE_PATH);
   for (const envFile of [
     join(ROOT_DIR, ".env"),
     join(ROOT_DIR, ".env.local"),
@@ -216,21 +263,28 @@ function collectConfiguredStaffStoreRelPaths() {
         if (!trimmed || trimmed.startsWith("#")) continue;
         const m = /^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(trimmed);
         if (m && m[1] !== undefined) {
-          addCandidate(m[1]);
+          addLiteralCandidate(parseEnvScalarValue(m[1]));
         }
       }
     } catch {
       fail(\`\${normSep(relative(ROOT_DIR, envFile))}: unable to read environment file while verifying BACKOFFICE_STAFF_STORE_PATH.\`);
     }
   }
-  return [...relPaths];
+  return {
+    relPaths: [...relPaths],
+    dockerCheckPaths: [...dockerCheckPaths],
+    symlinkedStorePaths: [...symlinkedStorePaths],
+  };
 }
 
-function verifyDockerignoreCoversConfiguredStores(configuredRelPaths) {
-  if (configuredRelPaths.length === 0) return;
+function verifyDockerignoreCoversConfiguredStores(configured) {
+  if (configured.dockerCheckPaths.length === 0 && configured.symlinkedStorePaths.length === 0) return;
   const dockerfilePath = join(ROOT_DIR, "Dockerfile");
   const dockerignorePath = join(ROOT_DIR, ".dockerignore");
   if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return;
+  for (const sym of configured.symlinkedStorePaths) {
+    fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${sym}') must not traverse or target a symbolic link inside the Docker build context; configure the real target path directly.\`);
+  }
   if (!existsSync(dockerignorePath)) {
     fail("Dockerfile exists without .dockerignore excluding configured BACKOFFICE_STAFF_STORE_PATH files.");
     return;
@@ -255,7 +309,7 @@ function verifyDockerignoreCoversConfiguredStores(configuredRelPaths) {
     }
     return true;
   };
-  for (const rel of configuredRelPaths) {
+  for (const rel of configured.dockerCheckPaths) {
     if (/[\\r\\n*?[\\]\\\\]/.test(rel) || rel.startsWith("!") || rel.startsWith("#") || rel.trim() !== rel) {
       fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${rel}') cannot be safely excluded in .dockerignore.\`);
       continue;
@@ -309,8 +363,9 @@ function isTestOrVerifierPath(rel) {
 }
 
 // 1. Check tracked files via git ls-files for committed sensitive files
-const configuredStaffStoreRelPaths = collectConfiguredStaffStoreRelPaths();
-verifyDockerignoreCoversConfiguredStores(configuredStaffStoreRelPaths);
+const configuredStaffStores = collectConfiguredStaffStorePaths();
+const configuredStaffStoreRelPaths = configuredStaffStores.relPaths;
+verifyDockerignoreCoversConfiguredStores(configuredStaffStores);
 try {
   const trackedRaw = execFileSync("git", ["ls-files", "-z"], {
     cwd: ROOT_DIR,

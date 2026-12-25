@@ -126,29 +126,35 @@ function collectConfiguredStaffStoreRelPaths(
       `Security check failed: unable to canonicalize repository root '${repoRoot}'${detail}.`
     )
   }
-  const addCandidate = (rawVal: string | undefined): void => {
-    const trimmed = parseEnvScalarValue(rawVal)
+  const addLiteralCandidate = (literalVal: string | undefined): void => {
+    const trimmed = String(literalVal || '').trim()
     if (!trimmed) return
-    let absReal: string
+    const absLex = resolve(repoRoot, trimmed)
+    let candidates: string[]
     try {
-      absReal = resolveRealWithTail(resolve(repoRoot, trimmed))
+      candidates = [
+        join(resolveRealWithTail(dirname(absLex)), basename(absLex)),
+        resolveRealWithTail(absLex)
+      ]
     } catch (err) {
       const detail = err instanceof Error ? ` (${err.message})` : ''
       throw new CliError(
         `Security check failed: BACKOFFICE_STAFF_STORE_PATH ('${trimmed}') could not be safely resolved${detail}.`
       )
     }
-    const rel = normPathSep(relative(realRoot, absReal))
-    if (rel === '' || rel === '.') {
-      throw new CliError(
-        'Security check failed: BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.'
-      )
-    }
-    if (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
-      relPaths.add(rel)
+    for (const cand of candidates) {
+      const rel = normPathSep(relative(realRoot, cand))
+      if (rel === '' || rel === '.') {
+        throw new CliError(
+          'Security check failed: BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.'
+        )
+      }
+      if (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
+        relPaths.add(rel)
+      }
     }
   }
-  addCandidate(env.BACKOFFICE_STAFF_STORE_PATH)
+  addLiteralCandidate(env.BACKOFFICE_STAFF_STORE_PATH)
   for (const envFile of [
     join(repoRoot, '.env'),
     join(repoRoot, '.env.local'),
@@ -170,7 +176,7 @@ function collectConfiguredStaffStoreRelPaths(
         if (!trimmed || trimmed.startsWith('#')) continue
         const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(trimmed)
         if (m && m[1] !== undefined) {
-          addCandidate(m[1])
+          addLiteralCandidate(parseEnvScalarValue(m[1]))
         }
       }
     } catch (err) {
