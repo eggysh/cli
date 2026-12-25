@@ -707,10 +707,6 @@ async function main() {
       preserveOwnerIdentity && Array.isArray(existingOwner?.passkeys)
         ? existingOwner.passkeys
         : [],
-    webauthnPasskeys:
-      preserveOwnerIdentity && Array.isArray(existingOwner?.webauthnPasskeys)
-        ? existingOwner.webauthnPasskeys
-        : [],
     phoneE164: (preserveOwnerIdentity && existingOwner?.phoneE164) || '',
     verifiedPhoneChannels:
       preserveOwnerIdentity && Array.isArray(existingOwner?.verifiedPhoneChannels)
@@ -724,6 +720,20 @@ async function main() {
     existingRevokedStaffBefore = {
       ...existingRevokedStaffBefore,
       [record.id]: Date.now(),
+    }
+  }
+  if (!preserveOwnerIdentity) {
+    const webauthnPath = \`\${STAFF_STORE_PATH}.webauthn.json\`
+    if (existsSync(webauthnPath)) {
+      try {
+        const parsedWa = JSON.parse(readFileSync(webauthnPath, 'utf8'))
+        if (parsedWa && typeof parsedWa === 'object' && !Array.isArray(parsedWa) && record.id in parsedWa) {
+          delete parsedWa[record.id]
+          writeFileSync(webauthnPath, \`\${JSON.stringify(parsedWa, null, 2)}\\n\`, { mode: 0o600 })
+        }
+      } catch {
+        // Ignore malformed sidecar webauthn file during owner reset
+      }
     }
   }
 
@@ -1303,7 +1313,9 @@ async function main() {
         ? explicitProcessStrict
         : strictExactIp === '1'
           ? '1'
-          : ''
+          : vercelAllowCgnat === '1' && strictExactIp === '0'
+            ? '0'
+            : ''
   const vercelEnvToSync = {
     ...envToSync,
   }
@@ -3512,6 +3524,7 @@ const WORKSPACE_ROOT = join(process.cwd(), '..', '..')
 const STAFF_STORE_PATH =
   process.env.BACKOFFICE_STAFF_STORE_PATH?.trim() ||
   join(WORKSPACE_ROOT, '.eggy-backoffice-staff.json')
+const WEBAUTHN_STORE_PATH = \`\${STAFF_STORE_PATH}.webauthn.json\`
 const TELEMETRY_STORE_PATH = join(WORKSPACE_ROOT, '.eggy-platform-telemetry.json')
 
 export function resolveBackofficeSecret(): string {
@@ -3521,6 +3534,15 @@ export function resolveBackofficeSecret(): string {
     throw new Error('AUTH_SECRET (>= 32 chars) must be set in production.')
   }
   return EPHEMERAL_SECRET
+}
+
+interface StaffWebAuthnPasskeyRecord {
+  id: string
+  label: string
+  createdAt: string
+  credentialId: string
+  publicKeySpkiBase64: string
+  signCount: number
 }
 
 interface StaffAccountRecord {
@@ -3540,14 +3562,6 @@ interface StaffAccountRecord {
     credentialId?: string
     publicKeySpkiBase64?: string
     signCount?: number
-  }>
-  webauthnPasskeys: Array<{
-    id: string
-    label: string
-    createdAt: string
-    credentialId: string
-    publicKeySpkiBase64: string
-    signCount: number
   }>
   totpEnabled: boolean
   totpSecretHex: string
@@ -3615,14 +3629,6 @@ function normalizeStaffRecord(
     mustChangePassword: parsed.mustChangePassword !== false,
     totpIssuer: parsed.totpIssuer || BACKOFFICE_TOTP_ISSUER,
     passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
-    webauthnPasskeys: Array.isArray(parsed.webauthnPasskeys)
-      ? parsed.webauthnPasskeys.filter(
-          (
-            pk
-          ): pk is StaffAccountRecord['webauthnPasskeys'][number] =>
-            Boolean(pk && typeof pk.credentialId === 'string' && pk.credentialId && typeof pk.publicKeySpkiBase64 === 'string' && pk.publicKeySpkiBase64)
-        )
-      : [],
     totpEnabled: Boolean(parsed.totpEnabled),
     totpSecretHex: parsed.totpSecretHex || generateTotpSecretHex(),
     recoveryCodeHashes: Array.isArray(parsed.recoveryCodeHashes)
@@ -3742,33 +3748,6 @@ function applySerializedStaffSnapshot(parsed: unknown): void {
       if (typeof sid === 'string' && sid) revokedSessionIds.add(sid)
     }
   }
-  const rawUnack = (
-    obj as {
-      unacknowledgedRecoverySessions?: Record<
-        string,
-        { codeHash?: unknown; sid?: unknown; expiresAtMs?: unknown }
-      >
-    }
-  ).unacknowledgedRecoverySessions
-  if (rawUnack && typeof rawUnack === 'object') {
-    const nowMs = Date.now()
-    for (const [staffId, rec] of Object.entries(rawUnack)) {
-      if (
-        staffId &&
-        rec &&
-        typeof rec.codeHash === 'string' &&
-        typeof rec.sid === 'string' &&
-        typeof rec.expiresAtMs === 'number' &&
-        rec.expiresAtMs > nowMs
-      ) {
-        unacknowledgedRecoverySessions.set(staffId, {
-          codeHash: rec.codeHash,
-          sid: rec.sid,
-          expiresAtMs: rec.expiresAtMs,
-        })
-      }
-    }
-  }
   evictRevokedLocalSessions()
 }
 
@@ -3779,7 +3758,12 @@ function hasUpstashStaffStore(): boolean {
 }
 
 function hasDurableStaffStore(): boolean {
-  return hasUpstashStaffStore() || staffStoreWritable || existsSync(STAFF_STORE_PATH)
+  return (
+    hasUpstashStaffStore() ||
+    staffStoreWritable ||
+    existsSync(STAFF_STORE_PATH) ||
+    existsSync(WEBAUTHN_STORE_PATH)
+  )
 }
 
 function computeStaffCredTag(account: StaffAccountRecord): string {
@@ -3853,7 +3837,7 @@ local function checkType(k, expected)
 end
 
 local function encodeCleanStaffRecord(rec, emptySentinel)
-  for _, arrField in ipairs({ 'passkeys', 'webauthnPasskeys', 'recoveryCodeHashes', 'verifiedPhoneChannels' }) do
+  for _, arrField in ipairs({ 'passkeys', 'recoveryCodeHashes', 'verifiedPhoneChannels' }) do
     if type(rec[arrField]) ~= 'table' or next(rec[arrField]) == nil then
       rec[arrField] = { emptySentinel }
     end
@@ -3862,6 +3846,13 @@ local function encodeCleanStaffRecord(rec, emptySentinel)
   local sentinelJson = cjson.encode({ emptySentinel })
   local escapedPattern = string.gsub(sentinelJson, '([%^%$%(%)%%%.%[%]%*%+%-%?])', '%%%1')
   return string.gsub(encoded, escapedPattern, '[]')
+end
+
+local function encodeCleanArray(arr, emptySentinel)
+  if type(arr) ~= 'table' or next(arr) == nil then
+    return '[]'
+  end
+  return cjson.encode(arr)
 end
 
 local function releaseMfaAttemptKeys(acctKey, chalKey)
@@ -3923,9 +3914,6 @@ elseif op == 'upsert_account' then
         liveRec['totpEnabled'] = incomingRec['totpEnabled']
         liveRec['totpSecretHex'] = incomingRec['totpSecretHex']
         liveRec['recoveryCodeHashes'] = incomingRec['recoveryCodeHashes']
-        if KEYS[5] and KEYS[5] ~= '' then
-          redis.call('DEL', KEYS[5])
-        end
       elseif patchMode == 'replace_password' then
         liveRec['passwordHash'] = incomingRec['passwordHash']
         liveRec['mustChangePassword'] = incomingRec['mustChangePassword']
@@ -3958,81 +3946,78 @@ elseif op == 'append_passkey' then
   if redis.call('SISMEMBER', removedKey, staffId) == 1 then
     return redis.error_reply('ERR_STAFF_NOT_FOUND')
   end
+  local webauthnKey = KEYS[5]
+  if not webauthnKey or webauthnKey == '' or not checkType(webauthnKey, 'hash') then
+    return redis.error_reply('ERR_STAFF_STORE_KEY_TYPE_MISMATCH')
+  end
   local okEntry, newEntry = pcall(cjson.decode, ARGV[5] or '')
   if not okEntry or type(newEntry) ~= 'table' or type(newEntry['credentialId']) ~= 'string' or newEntry['credentialId'] == '' then
     return redis.error_reply('ERR_INVALID_PASSKEY_PAYLOAD')
   end
+  if redis.call('HEXISTS', accountsKey, staffId) == 0 and (not payload or payload == '') then
+    return redis.error_reply('ERR_STAFF_NOT_FOUND')
+  end
   local targetCredId = newEntry['credentialId']
+  local waAll = redis.call('HGETALL', webauthnKey)
+  for i = 1, #waAll, 2 do
+    local ownerId = waAll[i]
+    local rawList = waAll[i + 1]
+    if ownerId and redis.call('SISMEMBER', removedKey, ownerId) == 0 then
+      local okList, list = pcall(cjson.decode, rawList)
+      if okList and type(list) == 'table' then
+        for _, pk in ipairs(list) do
+          if type(pk) == 'table' and pk['credentialId'] == targetCredId then
+            return redis.error_reply('ERR_DUPLICATE_PASSKEY')
+          end
+        end
+      end
+    end
+  end
   local existingAll = redis.call('HVALS', accountsKey)
   for _, rawAll in ipairs(existingAll) do
     local okAll, recAll = pcall(cjson.decode, rawAll)
     if okAll and type(recAll) == 'table' then
       local recId = type(recAll['id']) == 'string' and recAll['id'] or ''
       if recId == '' or redis.call('SISMEMBER', removedKey, recId) == 0 then
-        for _, fieldName in ipairs({ 'webauthnPasskeys', 'passkeys' }) do
-          local pks = recAll[fieldName]
-          if type(pks) == 'table' then
-            for _, pk in ipairs(pks) do
-              if type(pk) == 'table' and pk['credentialId'] == targetCredId then
-                return redis.error_reply('ERR_DUPLICATE_PASSKEY')
-              end
+        local pks = recAll['passkeys']
+        if type(pks) == 'table' then
+          for _, pk in ipairs(pks) do
+            if type(pk) == 'table' and pk['credentialId'] == targetCredId then
+              return redis.error_reply('ERR_DUPLICATE_PASSKEY')
             end
           end
         end
       end
     end
   end
-  local raw = redis.call('HGET', accountsKey, staffId)
-  if (not raw or raw == '') and payload and payload ~= '' then
-    raw = payload
-  end
-  if not raw or raw == '' then
-    return redis.error_reply('ERR_STAFF_NOT_FOUND')
-  end
-  local okLive, liveRec = pcall(cjson.decode, raw)
-  if not okLive or type(liveRec) ~= 'table' then
-    return redis.error_reply('ERR_STAFF_RECORD_CORRUPT')
-  end
-  local liveWebauthn = type(liveRec['webauthnPasskeys']) == 'table' and liveRec['webauthnPasskeys'] or {}
-  for _, fieldName in ipairs({ 'webauthnPasskeys', 'passkeys' }) do
-    local pks = liveRec[fieldName]
-    if type(pks) == 'table' then
-      for _, pk in ipairs(pks) do
-        if type(pk) == 'table' and pk['credentialId'] == targetCredId then
-          return redis.error_reply('ERR_DUPLICATE_PASSKEY')
-        end
-      end
+  local rawWa = redis.call('HGET', webauthnKey, staffId)
+  local liveWebauthn = {}
+  if rawWa and rawWa ~= '' then
+    local okWa, parsedWa = pcall(cjson.decode, rawWa)
+    if okWa and type(parsedWa) == 'table' then
+      liveWebauthn = parsedWa
     end
   end
   table.insert(liveWebauthn, newEntry)
-  liveRec['webauthnPasskeys'] = liveWebauthn
-  local finalPayload = encodeCleanStaffRecord(liveRec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
-  redis.call('HSET', accountsKey, staffId, finalPayload)
-  return finalPayload
+  local encodedWa = encodeCleanArray(liveWebauthn, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
+  redis.call('HSET', webauthnKey, staffId, encodedWa)
+  return encodedWa
 elseif op == 'update_passkey_sign_count' then
   if redis.call('SISMEMBER', removedKey, staffId) == 1 then
     return redis.error_reply('ERR_STAFF_NOT_FOUND')
   end
+  local webauthnKey = KEYS[5]
+  if not webauthnKey or webauthnKey == '' or not checkType(webauthnKey, 'hash') then
+    return redis.error_reply('ERR_STAFF_STORE_KEY_TYPE_MISMATCH')
+  end
   local targetCredId = ARGV[5] or ''
   local nextCount = tonumber(ARGV[6]) or 0
-  local raw = redis.call('HGET', accountsKey, staffId)
-  if (not raw or raw == '') and payload and payload ~= '' then
-    raw = payload
-  end
-  if not raw or raw == '' then
-    return redis.error_reply('ERR_STAFF_NOT_FOUND')
-  end
-  local okLive, liveRec = pcall(cjson.decode, raw)
-  if not okLive or type(liveRec) ~= 'table' then
-    return redis.error_reply('ERR_STAFF_RECORD_CORRUPT')
-  end
-  local found = false
-  for _, fieldName in ipairs({ 'webauthnPasskeys', 'passkeys' }) do
-    local list = liveRec[fieldName]
-    if not found and type(list) == 'table' then
+  local rawWa = redis.call('HGET', webauthnKey, staffId)
+  if rawWa and rawWa ~= '' then
+    local okWa, list = pcall(cjson.decode, rawWa)
+    if okWa and type(list) == 'table' then
       for _, pk in ipairs(list) do
         if type(pk) == 'table' and pk['credentialId'] == targetCredId then
-          found = true
           local curCount = tonumber(pk['signCount']) or 0
           if curCount > 0 and nextCount <= curCount then
             return redis.error_reply('ERR_PASSKEY_SIGN_COUNT_STALE')
@@ -4040,12 +4025,40 @@ elseif op == 'update_passkey_sign_count' then
           if nextCount > curCount then
             pk['signCount'] = nextCount
           end
-          break
+          local encodedWa = encodeCleanArray(list, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
+          redis.call('HSET', webauthnKey, staffId, encodedWa)
+          return encodedWa
         end
       end
     end
   end
-  if not found then
+  local raw = redis.call('HGET', accountsKey, staffId)
+  if (not raw or raw == '') and payload and payload ~= '' then
+    raw = payload
+  end
+  if not raw or raw == '' then
+    return redis.error_reply('ERR_PASSKEY_NOT_FOUND')
+  end
+  local okLive, liveRec = pcall(cjson.decode, raw)
+  if not okLive or type(liveRec) ~= 'table' then
+    return redis.error_reply('ERR_STAFF_RECORD_CORRUPT')
+  end
+  local legacyList = type(liveRec['passkeys']) == 'table' and liveRec['passkeys'] or {}
+  local foundLegacy = false
+  for _, pk in ipairs(legacyList) do
+    if type(pk) == 'table' and pk['credentialId'] == targetCredId then
+      foundLegacy = true
+      local curCount = tonumber(pk['signCount']) or 0
+      if curCount > 0 and nextCount <= curCount then
+        return redis.error_reply('ERR_PASSKEY_SIGN_COUNT_STALE')
+      end
+      if nextCount > curCount then
+        pk['signCount'] = nextCount
+      end
+      break
+    end
+  end
+  if not foundLegacy then
     return redis.error_reply('ERR_PASSKEY_NOT_FOUND')
   end
   local finalPayload = encodeCleanStaffRecord(liveRec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
@@ -4057,6 +4070,12 @@ elseif op == 'enroll_phone_channel' then
   end
   local targetPhone = ARGV[5] or ''
   local targetChannel = ARGV[6] or ''
+  local expectedHash = ARGV[7] or ''
+  local expectedRole = ARGV[8] or ''
+  local consumedTtl = tonumber(ARGV[9]) or 360
+  local consumedKey = KEYS[5]
+  local acctFailKey = KEYS[6]
+  local chalFailKey = KEYS[7]
   local raw = redis.call('HGET', accountsKey, staffId)
   if (not raw or raw == '') and payload and payload ~= '' then
     raw = payload
@@ -4067,6 +4086,14 @@ elseif op == 'enroll_phone_channel' then
   local okLive, liveRec = pcall(cjson.decode, raw)
   if not okLive or type(liveRec) ~= 'table' then
     return redis.error_reply('ERR_STAFF_RECORD_CORRUPT')
+  end
+  if expectedHash ~= '' and (liveRec['passwordHash'] ~= expectedHash or liveRec['role'] ~= expectedRole) then
+    return redis.error_reply('ERR_ENROLL_AUTH_STALE')
+  end
+  if consumedKey and consumedKey ~= '' then
+    if not redis.call('SET', consumedKey, '1', 'EX', consumedTtl, 'NX') then
+      return redis.error_reply('ERR_CHALLENGE_REPLAY')
+    end
   end
   local livePhone = type(liveRec['phoneE164']) == 'string' and liveRec['phoneE164'] or ''
   if livePhone == targetPhone then
@@ -4088,6 +4115,7 @@ elseif op == 'enroll_phone_channel' then
   end
   local finalPayload = encodeCleanStaffRecord(liveRec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
   redis.call('HSET', accountsKey, staffId, finalPayload)
+  releaseMfaAttemptKeys(acctFailKey, chalFailKey)
   return finalPayload
 elseif op == 'remove_phone_channel' then
   if redis.call('SISMEMBER', removedKey, staffId) == 1 then
@@ -4180,6 +4208,9 @@ elseif op == 'remove_account' then
     return redis.error_reply('ERR_CANNOT_REMOVE_LAST_STAFF')
   end
   redis.call('HDEL', accountsKey, staffId)
+  if KEYS[5] and KEYS[5] ~= '' then
+    redis.call('HDEL', KEYS[5], staffId)
+  end
   redis.call('SADD', removedKey, staffId)
   if cutoffMs and cutoffMs ~= '' then
     redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
@@ -4194,7 +4225,6 @@ elseif op == 'consume_phone_otp_challenge' then
   local consumedKey = KEYS[5]
   local acctFailKey = KEYS[6]
   local chalFailKey = KEYS[7]
-  local unackKey = KEYS[8]
   local raw = redis.call('HGET', accountsKey, staffId)
   if (not raw or raw == '') and payload and payload ~= '' then
     raw = payload
@@ -4222,9 +4252,6 @@ elseif op == 'consume_phone_otp_challenge' then
     return redis.error_reply('ERR_CHALLENGE_REPLAY')
   end
   releaseMfaAttemptKeys(acctFailKey, chalFailKey)
-  if unackKey and unackKey ~= '' then
-    redis.call('DEL', unackKey)
-  end
   return 'OK'
 elseif op == 'consume_recovery_code' then
   if redis.call('SISMEMBER', removedKey, staffId) == 1 then
@@ -4235,13 +4262,11 @@ elseif op == 'consume_recovery_code' then
   local fallbackJson = ARGV[5]
   local receiptKey = KEYS[5]
   local consumedKey = KEYS[6]
-  local unackKey = KEYS[7]
-  local acctFailKey = KEYS[8]
-  local chalFailKey = KEYS[9]
-  local receiptTtl = tonumber(ARGV[6]) or 300
+  local acctFailKey = KEYS[7]
+  local chalFailKey = KEYS[8]
+  local receiptTtl = tonumber(ARGV[6]) or 3600
   local candidateSid = ARGV[7] or ''
-  local consumedTtl = tonumber(ARGV[8]) or 360
-  local unackTtl = tonumber(ARGV[9]) or 86400
+  local consumedTtl = tonumber(ARGV[8]) or 3600
   local prefix = staffId .. ':' .. targetHash .. ':'
   local raw = redis.call('HGET', accountsKey, staffId)
   if (not raw or raw == '') and fallbackJson and fallbackJson ~= '' then
@@ -4292,9 +4317,6 @@ elseif op == 'consume_recovery_code' then
   redis.call('HSET', accountsKey, staffId, cleanJson)
   if receiptKey and receiptKey ~= '' and candidateSid ~= '' then
     redis.call('SET', receiptKey, prefix .. candidateSid, 'EX', receiptTtl)
-  end
-  if unackKey and unackKey ~= '' and candidateSid ~= '' then
-    redis.call('SET', unackKey, targetHash .. ':' .. candidateSid, 'EX', unackTtl)
   end
   if consumedKey and consumedKey ~= '' then
     redis.call('SET', consumedKey, '1', 'EX', consumedTtl)
@@ -4464,67 +4486,37 @@ return 'REPLAY'
 const STAFF_CHECK_RECOVERY_RECEIPT_LUA = \`
 local receiptKey = KEYS[1]
 local revokedSidsKey = KEYS[2]
-local unackKey = KEYS[3]
-local consumedKey = KEYS[4]
+local consumedKey = KEYS[3]
 local staffId = ARGV[1] or ''
 local targetHash = ARGV[2] or ''
-local consumedTtl = tonumber(ARGV[3]) or 360
-local chalReceiptTtl = tonumber(ARGV[4]) or 300
+local consumedTtl = tonumber(ARGV[3]) or 3600
 local prefix = staffId .. ':' .. targetHash .. ':'
 local raw = redis.call('GET', receiptKey)
-if raw and string.sub(raw, 1, #prefix) == prefix then
-  local recSid = string.sub(raw, #prefix + 1)
-  if recSid == '' or redis.call('SISMEMBER', revokedSidsKey, recSid) == 1 then
-    return 'REVOKED'
-  end
-  if consumedKey and consumedKey ~= '' then
-    redis.call('SET', consumedKey, '1', 'EX', consumedTtl)
-  end
-  return recSid
+if not raw or raw == '' then
+  return ''
 end
-if unackKey and unackKey ~= '' then
-  local unackRaw = redis.call('GET', unackKey)
-  local unackPrefix = targetHash .. ':'
-  if unackRaw and string.sub(unackRaw, 1, #unackPrefix) == unackPrefix then
-    local recSid = string.sub(unackRaw, #unackPrefix + 1)
-    if recSid == '' or redis.call('SISMEMBER', revokedSidsKey, recSid) == 1 then
-      redis.call('DEL', unackKey)
-      return 'REVOKED'
-    end
-    if not consumedKey or consumedKey == '' or not redis.call('SET', consumedKey, '1', 'EX', consumedTtl, 'NX') then
-      return 'REVOKED'
-    end
-    redis.call('SET', receiptKey, prefix .. recSid, 'EX', chalReceiptTtl)
-    return recSid
-  end
+if string.sub(raw, 1, #prefix) ~= prefix then
+  return 'MISMATCH'
 end
-return ''
-\`
-
-const STAFF_ACK_RECOVERY_RECEIPT_LUA = \`
-local unackKey = KEYS[1]
-local expectedSid = ARGV[1] or ''
-if expectedSid == '' then
-  redis.call('DEL', unackKey)
-  return 'OK'
+local recSid = string.sub(raw, #prefix + 1)
+if recSid == '' or redis.call('SISMEMBER', revokedSidsKey, recSid) == 1 then
+  return 'REVOKED'
 end
-local val = redis.call('GET', unackKey)
-local suffix = ':' .. expectedSid
-if val and #val >= #suffix and string.sub(val, -#suffix) == suffix then
-  redis.call('DEL', unackKey)
+if consumedKey and consumedKey ~= '' then
+  redis.call('SET', consumedKey, '1', 'EX', consumedTtl)
 end
-return 'OK'
+return recSid
 \`
 
 const MFA_MAX_ACCOUNT_FAILURES = 5
 const MFA_ACCOUNT_WINDOW_SEC = 900
 const MFA_MAX_CHALLENGE_FAILURES = 3
 const MFA_CHALLENGE_WINDOW_SEC = 300
+const MFA_RECOVERY_RECEIPT_TTL_SEC = 3600
 const OTP_SEND_COOLDOWN_SEC = 30
 const OTP_SEND_MAX_BUDGET = 5
 const OTP_SEND_WINDOW_SEC = 900
-const MFA_CHALLENGE_CONSUMED_TTL_SEC = 360
-const UNACK_RECOVERY_WINDOW_SEC = 86_400
+const MFA_CHALLENGE_CONSUMED_TTL_SEC = 3600
 const PW_RESET_TOKEN_USED_TTL_SEC = 960
 const mfaAccountFailures = new Map<string, { count: number; resetAtMs: number }>()
 const mfaChallengeFailures = new Map<string, { count: number; resetAtMs: number }>()
@@ -4538,10 +4530,7 @@ const consumedRecoveryReceipts = new Map<
   string,
   { staffId: string; codeHash: string; sid: string; expiresAtMs: number }
 >()
-const unacknowledgedRecoverySessions = new Map<
-  string,
-  { codeHash: string; sid: string; expiresAtMs: number }
->()
+const staffWebauthnPasskeys = new Map<string, StaffWebAuthnPasskeyRecord[]>()
 
 let staffMutationChain: Promise<void> = Promise.resolve()
 
@@ -4597,6 +4586,56 @@ async function runUpstashEval(
   }
 }
 
+function normalizeWebauthnPasskeyList(raw: unknown): StaffWebAuthnPasskeyRecord[] {
+  if (!Array.isArray(raw)) return []
+  const out: StaffWebAuthnPasskeyRecord[] = []
+  for (const item of raw) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      typeof (item as Partial<StaffWebAuthnPasskeyRecord>).credentialId === 'string' &&
+      (item as Partial<StaffWebAuthnPasskeyRecord>).credentialId &&
+      typeof (item as Partial<StaffWebAuthnPasskeyRecord>).publicKeySpkiBase64 === 'string' &&
+      (item as Partial<StaffWebAuthnPasskeyRecord>).publicKeySpkiBase64
+    ) {
+      const rec = item as Partial<StaffWebAuthnPasskeyRecord>
+      out.push({
+        id: typeof rec.id === 'string' && rec.id ? rec.id : \`pk_\${randomUUID().slice(0, 10)}\`,
+        label: typeof rec.label === 'string' && rec.label ? rec.label : 'Backoffice Passkey',
+        createdAt:
+          typeof rec.createdAt === 'string' && rec.createdAt ? rec.createdAt : new Date().toISOString(),
+        credentialId: rec.credentialId!,
+        publicKeySpkiBase64: rec.publicKeySpkiBase64!,
+        signCount: typeof rec.signCount === 'number' && Number.isFinite(rec.signCount) ? rec.signCount : 0,
+      })
+    }
+  }
+  return out
+}
+
+function loadLocalWebauthnPasskeysFromDisk(): void {
+  if (!existsSync(WEBAUTHN_STORE_PATH)) {
+    staffWebauthnPasskeys.clear()
+    return
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(WEBAUTHN_STORE_PATH, 'utf8')) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    staffWebauthnPasskeys.clear()
+    for (const [staffId, rawList] of Object.entries(parsed)) {
+      if (!staffId || removedStaffIds.has(staffId)) continue
+      const normalized = normalizeWebauthnPasskeyList(rawList)
+      if (normalized.length > 0) staffWebauthnPasskeys.set(staffId, normalized)
+    }
+  } catch {
+    // Ignore malformed local webauthn sidecar file
+  }
+}
+
+function serializeWebauthnPasskeys(): string {
+  return \`\${JSON.stringify(Object.fromEntries(staffWebauthnPasskeys.entries()), null, 2)}\\n\`
+}
+
 export async function ensureStaffStateHydrated(): Promise<void> {
   if (!hasUpstashStaffStore()) {
     if (existsSync(STAFF_STORE_PATH)) {
@@ -4607,6 +4646,7 @@ export async function ensureStaffStateHydrated(): Promise<void> {
         // Ignore unreadable local store snapshot
       }
     }
+    loadLocalWebauthnPasskeysFromDisk()
     return
   }
 
@@ -4616,6 +4656,7 @@ export async function ensureStaffStateHydrated(): Promise<void> {
     ['HGETALL', 'bo:staff:revoked_before'],
     ['SMEMBERS', 'bo:staff:revoked_sids'],
     ['GET', 'bo:staff_state'],
+    ['HGETALL', 'bo:staff:webauthn_passkeys'],
   ])
   if (!pipe.ok) {
     throw new Error('Unable to read Backoffice staff state from Upstash Redis.')
@@ -4630,6 +4671,7 @@ export async function ensureStaffStateHydrated(): Promise<void> {
     ? (pipe.results[3]!.result as unknown[]).map((v) => String(v || '')).filter(Boolean)
     : []
   const legacyRaw = typeof pipe.results[4]?.result === 'string' ? pipe.results[4]!.result : null
+  let webauthnMap = parseRedisHashPairs(pipe.results[5]?.result)
 
   // Atomic Redis-side migration of legacy whole-state 'bo:staff_state' snapshot into per-key structures
   if (legacyRaw) {
@@ -4683,6 +4725,7 @@ export async function ensureStaffStateHydrated(): Promise<void> {
           ['SMEMBERS', 'bo:staff:removed_ids'],
           ['HGETALL', 'bo:staff:revoked_before'],
           ['SMEMBERS', 'bo:staff:revoked_sids'],
+          ['HGETALL', 'bo:staff:webauthn_passkeys'],
         ])
         if (refreshed.ok) {
           accountsMap = parseRedisHashPairs(refreshed.results[0]?.result)
@@ -4693,6 +4736,7 @@ export async function ensureStaffStateHydrated(): Promise<void> {
           revokedSidList = Array.isArray(refreshed.results[3]?.result)
             ? (refreshed.results[3]!.result as unknown[]).map((v) => String(v || '')).filter(Boolean)
             : []
+          webauthnMap = parseRedisHashPairs(refreshed.results[4]?.result)
         }
       }
     } catch {
@@ -4731,21 +4775,26 @@ export async function ensureStaffStateHydrated(): Promise<void> {
   for (const sid of revokedSidList) {
     revokedSessionIds.add(sid)
   }
+  staffWebauthnPasskeys.clear()
+  for (const [staffId, rawWaJson] of Object.entries(webauthnMap)) {
+    if (!staffId || removedStaffIds.has(staffId)) continue
+    try {
+      const normalized = normalizeWebauthnPasskeyList(JSON.parse(rawWaJson))
+      if (normalized.length > 0) staffWebauthnPasskeys.set(staffId, normalized)
+    } catch {
+      // Ignore malformed Redis webauthn entry
+    }
+  }
   evictRevokedLocalSessions()
 }
 
 function serializeStaffState(): string {
-  const nowMs = Date.now()
-  for (const [staffId, rec] of unacknowledgedRecoverySessions.entries()) {
-    if (rec.expiresAtMs <= nowMs) unacknowledgedRecoverySessions.delete(staffId)
-  }
   return \`\${JSON.stringify(
     {
       staff: staffAccounts,
       removedStaffIds: [...removedStaffIds],
       revokedStaffBefore: Object.fromEntries(revokedStaffBeforeMs.entries()),
       revokedSessionIds: [...revokedSessionIds],
-      unacknowledgedRecoverySessions: Object.fromEntries(unacknowledgedRecoverySessions.entries()),
     },
     null,
     2
@@ -4755,7 +4804,12 @@ function serializeStaffState(): string {
 async function commitDurableStaffMutation(
   evalArgv: string[],
   applyLocalMutation: () => void,
-  options?: { strict?: boolean; extraKeys?: string[]; onRedisResult?: (rawResult: unknown) => void }
+  options?: {
+    strict?: boolean
+    extraKeys?: string[]
+    onRedisResult?: (rawResult: unknown) => void
+    localStore?: 'staff' | 'webauthn'
+  }
 ): Promise<boolean> {
   const hasRedis = hasUpstashStaffStore()
   if (hasRedis) {
@@ -4807,6 +4861,9 @@ async function commitDurableStaffMutation(
       if (res.error?.includes('ERR_PHONE_OTP_RETIRED')) {
         throw new Error('ERR_PHONE_OTP_RETIRED')
       }
+      if (res.error?.includes('ERR_ENROLL_AUTH_STALE')) {
+        throw new Error('ERR_ENROLL_AUTH_STALE')
+      }
       if (res.error?.includes('ERR_CHALLENGE_REPLAY')) {
         throw new Error('ERR_CHALLENGE_REPLAY')
       }
@@ -4819,7 +4876,11 @@ async function commitDurableStaffMutation(
   applyLocalMutation()
   let fileOk = false
   try {
-    writeFileSync(STAFF_STORE_PATH, serializeStaffState(), { mode: 0o600 })
+    if (options?.localStore === 'webauthn') {
+      writeFileSync(WEBAUTHN_STORE_PATH, serializeWebauthnPasskeys(), { mode: 0o600 })
+    } else {
+      writeFileSync(STAFF_STORE_PATH, serializeStaffState(), { mode: 0o600 })
+    }
     fileOk = true
     staffStoreWritable = true
   } catch {
@@ -4847,6 +4908,7 @@ if (existsSync(STAFF_STORE_PATH)) {
     // Ignore malformed revocation metadata
   }
 }
+loadLocalWebauthnPasskeysFromDisk()
 
 function generateTempStaffPassword(length = 24): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
@@ -5223,10 +5285,10 @@ async function fetchLiveResendMailboxAndAlerts(): Promise<{
 
 function listVerifiedStaffWebAuthnPasskeys(
   account: StaffAccountRecord
-): StaffAccountRecord['webauthnPasskeys'] {
+): StaffWebAuthnPasskeyRecord[] {
   const seen = new Set<string>()
-  const out: StaffAccountRecord['webauthnPasskeys'] = []
-  for (const pk of account.webauthnPasskeys) {
+  const out: StaffWebAuthnPasskeyRecord[] = []
+  for (const pk of staffWebauthnPasskeys.get(account.id) ?? []) {
     if (!pk.credentialId || !pk.publicKeySpkiBase64 || seen.has(pk.credentialId)) continue
     seen.add(pk.credentialId)
     out.push(pk)
@@ -5244,30 +5306,6 @@ function listVerifiedStaffWebAuthnPasskeys(
     })
   }
   return out
-}
-
-async function acknowledgeStaffRecoveryReceipt(
-  staffId: string,
-  expectedSid?: string
-): Promise<void> {
-  if (!staffId) return
-  if (hasUpstashStaffStore()) {
-    await runUpstashEval([expectedSid ?? ''], {
-      script: STAFF_ACK_RECOVERY_RECEIPT_LUA,
-      keys: [\`bo:staff:mfa_rc_unack:\${staffId}\`],
-    }).catch(() => undefined)
-    return
-  }
-  const existing = unacknowledgedRecoverySessions.get(staffId)
-  if (!existing) return
-  if (expectedSid && existing.sid !== expectedSid) return
-  unacknowledgedRecoverySessions.delete(staffId)
-  try {
-    writeFileSync(STAFF_STORE_PATH, serializeStaffState(), { mode: 0o600 })
-    staffStoreWritable = true
-  } catch {
-    // Best-effort local persistence
-  }
 }
 
 export function listStaffRoster(): BackofficeStaffRow[] {
@@ -5321,7 +5359,6 @@ export async function inviteStaffMember(
       mustChangePassword: true,
       totpIssuer: BACKOFFICE_TOTP_ISSUER,
       passkeys: [],
-      webauthnPasskeys: [],
       totpEnabled: false,
       totpSecretHex: generateTotpSecretHex(),
       recoveryCodeHashes: [],
@@ -5468,6 +5505,7 @@ export async function removeStaffMember(staffId: string, actorEmail: string): Pr
       throw new Error('Cannot remove the last remaining Backoffice staff account.')
     }
     const target = staffAccounts[idx]!
+    const prevWebauthn = staffWebauthnPasskeys.get(staffId)
     const cutoffMs = Date.now()
     const prevCutoff = revokedStaffBeforeMs.get(staffId)
     const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
@@ -5489,6 +5527,7 @@ export async function removeStaffMember(staffId: string, actorEmail: string): Pr
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === staffId)
           if (liveIdx >= 0) staffAccounts.splice(liveIdx, 1)
+          staffWebauthnPasskeys.delete(staffId)
           removedStaffIds.add(staffId)
           revokedStaffBeforeMs.set(staffId, cutoffMs)
           for (const [sid] of revokedLocal) {
@@ -5496,13 +5535,21 @@ export async function removeStaffMember(staffId: string, actorEmail: string): Pr
             revokedSessionIds.add(sid)
           }
         },
-        { strict: true }
+        { strict: true, extraKeys: ['bo:staff:webauthn_passkeys'] }
       )
+      if (!hasUpstashStaffStore() && existsSync(WEBAUTHN_STORE_PATH)) {
+        try {
+          writeFileSync(WEBAUTHN_STORE_PATH, serializeWebauthnPasskeys(), { mode: 0o600 })
+        } catch {
+          // Best-effort sidecar cleanup
+        }
+      }
     } catch (err) {
       if (!hasUpstashStaffStore()) {
         if (!staffAccounts.some((s) => s.id === staffId)) {
           staffAccounts.splice(Math.min(idx, staffAccounts.length), 0, target)
         }
+        if (prevWebauthn) staffWebauthnPasskeys.set(staffId, prevWebauthn)
         removedStaffIds.delete(staffId)
         if (prevCutoff === undefined) revokedStaffBeforeMs.delete(staffId)
         else revokedStaffBeforeMs.set(staffId, prevCutoff)
@@ -5841,7 +5888,6 @@ export async function enableStaffTotp(
     await runMfaAttemptOp('release', liveAccount.id).catch(() => undefined)
     const prevEnabled = liveAccount.totpEnabled
     const prevHashes = liveAccount.recoveryCodeHashes
-    const prevUnack = unacknowledgedRecoverySessions.get(liveAccount.id)
     const codes = generateRecoveryCodes(10)
     const nextHashes = codes.map((c) => hashRecoveryCode(c, resolveBackofficeSecret()))
     const nextRecord: StaffAccountRecord = {
@@ -5861,9 +5907,8 @@ export async function enableStaffTotp(
               recoveryCodeHashes: nextHashes,
             }
           }
-          unacknowledgedRecoverySessions.delete(liveAccount.id)
         },
-        { strict: true, extraKeys: [\`bo:staff:mfa_rc_unack:\${liveAccount.id}\`] }
+        { strict: true }
       )
     } catch (err) {
       if (!hasUpstashStaffStore()) {
@@ -5872,7 +5917,6 @@ export async function enableStaffTotp(
           live.totpEnabled = prevEnabled
           live.recoveryCodeHashes = prevHashes
         }
-        if (prevUnack) unacknowledgedRecoverySessions.set(liveAccount.id, prevUnack)
       }
       throw err
     }
@@ -5903,7 +5947,6 @@ export async function disableStaffTotp(
     }
     const prevEnabled = liveAccount.totpEnabled
     const prevHashes = liveAccount.recoveryCodeHashes
-    const prevUnack = unacknowledgedRecoverySessions.get(liveAccount.id)
     const nextRecord: StaffAccountRecord = {
       ...liveAccount,
       totpEnabled: false,
@@ -5921,9 +5964,8 @@ export async function disableStaffTotp(
               recoveryCodeHashes: [],
             }
           }
-          unacknowledgedRecoverySessions.delete(liveAccount.id)
         },
-        { strict: true, extraKeys: [\`bo:staff:mfa_rc_unack:\${liveAccount.id}\`] }
+        { strict: true }
       )
     } catch (err) {
       if (!hasUpstashStaffStore()) {
@@ -5932,7 +5974,6 @@ export async function disableStaffTotp(
           live.totpEnabled = prevEnabled
           live.recoveryCodeHashes = prevHashes
         }
-        if (prevUnack) unacknowledgedRecoverySessions.set(liveAccount.id, prevUnack)
       }
       throw err
     }
@@ -6134,7 +6175,8 @@ export function setBackofficeMfaChallengeCookie(
   account: StaffAccountRecord,
   otpCode?: string,
   existingChallengeId?: string,
-  otpChannel?: PhoneOtpChannel
+  otpChannel?: PhoneOtpChannel,
+  existingIssuedAtMs?: number
 ): void {
   const credTag = computeStaffCredTag(account)
   const activePhone = account.phoneE164.trim()
@@ -6146,14 +6188,24 @@ export function setBackofficeMfaChallengeCookie(
     existingChallengeId && /^[a-z0-9_-]{6,32}$/i.test(existingChallengeId)
       ? existingChallengeId
       : randomUUID().replace(/-/g, '').slice(0, 12)
-  const payload = \`mfa|\${encodeURIComponent(account.id)}|\${credTag}|\${otpField}|\${challengeId}\`
-  const token = signHmacSessionToken(payload, resolveBackofficeSecret(), Date.now() + 5 * 60_000)
+  const nowMs = Date.now()
+  const issuedAtMs =
+    typeof existingIssuedAtMs === 'number' &&
+    Number.isFinite(existingIssuedAtMs) &&
+    existingIssuedAtMs > 0 &&
+    existingIssuedAtMs <= nowMs
+      ? existingIssuedAtMs
+      : nowMs
+  const expiresAtMs = issuedAtMs + MFA_RECOVERY_RECEIPT_TTL_SEC * 1000
+  const maxAge = Math.max(1, Math.ceil((expiresAtMs - nowMs) / 1000))
+  const payload = \`mfa|\${encodeURIComponent(account.id)}|\${credTag}|\${otpField}|\${challengeId}|\${issuedAtMs.toString(36)}\`
+  const token = signHmacSessionToken(payload, resolveBackofficeSecret(), expiresAtMs)
   res.cookies.set(BACKOFFICE_MFA_COOKIE, token, {
     httpOnly: true,
     sameSite: 'lax',
     secure: process.env.NODE_ENV === 'production',
     path: '/api/auth',
-    maxAge: 300,
+    maxAge,
   })
 }
 
@@ -6168,22 +6220,33 @@ export function clearBackofficeMfaChallengeCookie(res: NextResponse): void {
 }
 
 function parsePendingMfaChallengePayload(
-  rawCookie: string | undefined
+  rawCookie: string | undefined,
+  options?: { maxAgeMs?: number }
 ): {
   staffId: string
   credTag: string
   otpChannel: PhoneOtpChannel | ''
   otpTag: string
   challengeId: string
+  issuedAtMs?: number
 } | null {
   if (!rawCookie) return null
   const payload = verifyHmacSessionToken(rawCookie, resolveBackofficeSecret())
   if (!payload || !payload.startsWith('mfa|')) return null
   const parts = payload.split('|')
-  if (parts.length !== 5) return null
-  const [, encStaffId = '', credTag = '', rawOtpField = '', challengeId = ''] = parts
+  if (parts.length !== 5 && parts.length !== 6) return null
+  const [, encStaffId = '', credTag = '', rawOtpField = '', challengeId = '', rawIssuedAt = ''] = parts
   if (!encStaffId || !/^[a-f0-9]{16}$/i.test(credTag) || !/^[a-z0-9_-]{6,32}$/i.test(challengeId)) {
     return null
+  }
+  let issuedAtMs: number | undefined
+  if (parts.length === 6) {
+    const parsedIssued = Number.parseInt(rawIssuedAt, 36)
+    const maxAgeMs = options?.maxAgeMs ?? MFA_CHALLENGE_WINDOW_SEC * 1000
+    if (!Number.isFinite(parsedIssued) || parsedIssued <= 0 || Date.now() - parsedIssued > maxAgeMs) {
+      return null
+    }
+    issuedAtMs = parsedIssued
   }
   let otpChannel: PhoneOtpChannel | '' = ''
   let otpTag = ''
@@ -6205,19 +6268,21 @@ function parsePendingMfaChallengePayload(
     return null
   }
   if (!staffId) return null
-  return { staffId, credTag, otpChannel, otpTag, challengeId }
+  return { staffId, credTag, otpChannel, otpTag, challengeId, ...(issuedAtMs ? { issuedAtMs } : {}) }
 }
 
 export function resolvePendingMfaChallenge(
-  rawCookie: string | undefined
+  rawCookie: string | undefined,
+  options?: { maxAgeMs?: number }
 ): {
   staffId: string
   credTag: string
   otpChannel: PhoneOtpChannel | ''
   otpTag: string
   challengeId: string
+  issuedAtMs?: number
 } | null {
-  const parsed = parsePendingMfaChallengePayload(rawCookie)
+  const parsed = parsePendingMfaChallengePayload(rawCookie, options)
   if (!parsed || removedStaffIds.has(parsed.staffId)) return null
   const account = staffAccounts.find((s) => s.id === parsed.staffId)
   if (!account || computeStaffCredTag(account) !== parsed.credTag) return null
@@ -6724,8 +6789,7 @@ export async function confirmBackofficePhoneEnrollment(
     if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
       return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
     }
-    const consumed = await consumeMfaChallengeOnce(parsed.challengeId)
-    if (consumed !== 'CONSUMED') {
+    if (!hasUpstashStaffStore() && (await isMfaChallengeConsumed(parsed.challengeId))) {
       return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
     }
 
@@ -6738,7 +6802,17 @@ export async function confirmBackofficePhoneEnrollment(
         : [parsed.channel]
     try {
       await commitDurableStaffMutation(
-        ['enroll_phone_channel', liveAccount.id, JSON.stringify(liveAccount), '', parsed.phoneE164, parsed.channel],
+        [
+          'enroll_phone_channel',
+          liveAccount.id,
+          JSON.stringify(liveAccount),
+          '',
+          parsed.phoneE164,
+          parsed.channel,
+          liveAccount.passwordHash,
+          liveAccount.role,
+          String(MFA_CHALLENGE_CONSUMED_TTL_SEC),
+        ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
           if (liveIdx >= 0) {
@@ -6751,6 +6825,11 @@ export async function confirmBackofficePhoneEnrollment(
         },
         {
           strict: true,
+          extraKeys: [
+            \`bo:staff:mfa_consumed:\${parsed.challengeId}\`,
+            \`bo:staff:mfa_acct_fails:\${liveAccount.id}\`,
+            \`bo:staff:mfa_chal_fails:\${parsed.challengeId}\`,
+          ],
           onRedisResult: (raw) => {
             if (typeof raw !== 'string') return
             try {
@@ -6763,6 +6842,15 @@ export async function confirmBackofficePhoneEnrollment(
           },
         }
       )
+      if (!hasUpstashStaffStore()) {
+        const nowMs = Date.now()
+        consumedMfaChallenges.set(
+          parsed.challengeId,
+          nowMs + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000
+        )
+        decrementLocalFailureCount(mfaAccountFailures, liveAccount.id, nowMs)
+        decrementLocalFailureCount(mfaChallengeFailures, parsed.challengeId, nowMs)
+      }
     } catch (err) {
       if (!hasUpstashStaffStore()) {
         const live = staffAccounts.find((s) => s.id === liveAccount.id)
@@ -6771,9 +6859,15 @@ export async function confirmBackofficePhoneEnrollment(
           live.verifiedPhoneChannels = prevChannels
         }
       }
+      if (
+        err instanceof Error &&
+        (err.message.includes('ERR_ENROLL_AUTH_STALE') ||
+          err.message.includes('ERR_CHALLENGE_REPLAY'))
+      ) {
+        return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
+      }
       throw err
     }
-    await runMfaAttemptOp('release', liveAccount.id, parsed.challengeId).catch(() => undefined)
     return { status: 'ok', phoneE164: finalPhone, verifiedPhoneChannels: finalChannels }
   })
 }
@@ -6851,21 +6945,15 @@ async function lookupRecordedRecoveryReceipt(
   challengeId: string,
   liveAccount: StaffAccountRecord,
   candidateHash: string
-): Promise<{ found: false } | { found: true; sid: string | null }> {
+): Promise<{ found: false; mismatch?: boolean } | { found: true; sid: string | null }> {
   if (hasUpstashStaffStore()) {
     const res = await runUpstashEval(
-      [
-        liveAccount.id,
-        candidateHash,
-        String(MFA_CHALLENGE_CONSUMED_TTL_SEC),
-        String(MFA_CHALLENGE_WINDOW_SEC),
-      ],
+      [liveAccount.id, candidateHash, String(MFA_CHALLENGE_CONSUMED_TTL_SEC)],
       {
         script: STAFF_CHECK_RECOVERY_RECEIPT_LUA,
         keys: [
           \`bo:staff:mfa_rc_chal:\${challengeId}\`,
           'bo:staff:revoked_sids',
-          \`bo:staff:mfa_rc_unack:\${liveAccount.id}\`,
           \`bo:staff:mfa_consumed:\${challengeId}\`,
         ],
       }
@@ -6877,6 +6965,7 @@ async function lookupRecordedRecoveryReceipt(
     }
     const raw = String(res.result ?? '').trim()
     if (!raw) return { found: false }
+    if (raw === 'MISMATCH') return { found: false, mismatch: true }
     if (raw === 'REVOKED' || !isRecordedStaffSessionStillValid(raw, liveAccount)) {
       return { found: true, sid: null }
     }
@@ -6888,41 +6977,19 @@ async function lookupRecordedRecoveryReceipt(
   }
   const candBuf = Buffer.from(candidateHash, 'utf8')
   const existingReceipt = consumedRecoveryReceipts.get(challengeId)
-  if (existingReceipt && existingReceipt.staffId === liveAccount.id) {
+  if (existingReceipt) {
+    if (existingReceipt.staffId !== liveAccount.id) {
+      return { found: false, mismatch: true }
+    }
     const storedBuf = Buffer.from(existingReceipt.codeHash, 'utf8')
-    if (storedBuf.length === candBuf.length && timingSafeEqual(storedBuf, candBuf)) {
-      if (!isRecordedStaffSessionStillValid(existingReceipt.sid, liveAccount)) {
-        return { found: true, sid: null }
-      }
-      consumedMfaChallenges.set(challengeId, nowMs + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000)
-      return { found: true, sid: existingReceipt.sid }
+    if (storedBuf.length !== candBuf.length || !timingSafeEqual(storedBuf, candBuf)) {
+      return { found: false, mismatch: true }
     }
-  }
-  const unack = unacknowledgedRecoverySessions.get(liveAccount.id)
-  if (unack && unack.expiresAtMs > nowMs) {
-    const storedBuf = Buffer.from(unack.codeHash, 'utf8')
-    if (storedBuf.length === candBuf.length && timingSafeEqual(storedBuf, candBuf)) {
-      if (!isRecordedStaffSessionStillValid(unack.sid, liveAccount)) {
-        unacknowledgedRecoverySessions.delete(liveAccount.id)
-        try {
-          writeFileSync(STAFF_STORE_PATH, serializeStaffState(), { mode: 0o600 })
-        } catch {
-          // Best-effort local eviction persistence
-        }
-        return { found: true, sid: null }
-      }
-      const consumed = await consumeMfaChallengeOnce(challengeId)
-      if (consumed !== 'CONSUMED') {
-        return { found: true, sid: null }
-      }
-      consumedRecoveryReceipts.set(challengeId, {
-        staffId: liveAccount.id,
-        codeHash: candidateHash,
-        sid: unack.sid,
-        expiresAtMs: nowMs + MFA_CHALLENGE_WINDOW_SEC * 1000,
-      })
-      return { found: true, sid: unack.sid }
+    if (!isRecordedStaffSessionStillValid(existingReceipt.sid, liveAccount)) {
+      return { found: true, sid: null }
     }
+    consumedMfaChallenges.set(challengeId, nowMs + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000)
+    return { found: true, sid: existingReceipt.sid }
   }
   return { found: false }
 }
@@ -6934,21 +7001,28 @@ export async function verifyAndCompleteStaffMfaChallenge(
   { status: 'ok'; staffId: string; sessionId?: string } | { status: 'invalid' } | { status: 'locked' }
 > {
   const cleanCode = code.trim()
-  if (!cleanCode || !parsePendingMfaChallengePayload(rawCookie)) return { status: 'invalid' }
+  if (
+    !cleanCode ||
+    !parsePendingMfaChallengePayload(rawCookie, { maxAgeMs: MFA_RECOVERY_RECEIPT_TTL_SEC * 1000 })
+  ) {
+    return { status: 'invalid' }
+  }
   return runSerializedStaffMutation(async () => {
     await ensureStaffStateHydrated()
-    const pending = resolvePendingMfaChallenge(rawCookie)
-    if (!pending) return { status: 'invalid' }
-    const liveAccount = staffAccounts.find((s) => s.id === pending.staffId)
+    const receiptPending = resolvePendingMfaChallenge(rawCookie, {
+      maxAgeMs: MFA_RECOVERY_RECEIPT_TTL_SEC * 1000,
+    })
+    if (!receiptPending) return { status: 'invalid' }
+    const liveAccount = staffAccounts.find((s) => s.id === receiptPending.staffId)
     if (!liveAccount || removedStaffIds.has(liveAccount.id)) return { status: 'invalid' }
 
-    if ((await runMfaAttemptOp('check', liveAccount.id, pending.challengeId)) === 'LOCKED') {
+    if ((await runMfaAttemptOp('check', liveAccount.id, receiptPending.challengeId)) === 'LOCKED') {
       return { status: 'locked' }
     }
 
     const candidateHash = hashRecoveryCode(cleanCode, resolveBackofficeSecret())
     const existingReceipt = await lookupRecordedRecoveryReceipt(
-      pending.challengeId,
+      receiptPending.challengeId,
       liveAccount,
       candidateHash
     )
@@ -6960,6 +7034,18 @@ export async function verifyAndCompleteStaffMfaChallenge(
       return { status: 'ok', staffId: liveAccount.id, sessionId: existingReceipt.sid }
     }
 
+    // Strict 5-minute active MFA window for all fresh factor verifications
+    const pending = resolvePendingMfaChallenge(rawCookie)
+    if (!pending) {
+      if (existingReceipt.mismatch) {
+        const probeResv = await runMfaAttemptOp('reserve', liveAccount.id, receiptPending.challengeId)
+        return probeResv === 'LOCKED' || probeResv === 'RESERVED_LAST'
+          ? { status: 'locked' }
+          : { status: 'invalid' }
+      }
+      return { status: 'invalid' }
+    }
+
     const reservation = await runMfaAttemptOp('reserve', liveAccount.id, pending.challengeId)
     if (reservation === 'LOCKED') {
       return { status: 'locked' }
@@ -6969,7 +7055,6 @@ export async function verifyAndCompleteStaffMfaChallenge(
       const consumed = await consumeMfaChallengeOnce(pending.challengeId)
       if (consumed === 'CONSUMED') {
         await runMfaAttemptOp('release', liveAccount.id, pending.challengeId).catch(() => undefined)
-        await acknowledgeStaffRecoveryReceipt(liveAccount.id).catch(() => undefined)
         return { status: 'ok', staffId: liveAccount.id }
       }
       return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
@@ -7002,7 +7087,7 @@ export async function verifyAndCompleteStaffMfaChallenge(
                 String(MFA_CHALLENGE_CONSUMED_TTL_SEC),
               ],
               () => {
-                // Redis atomically verified live phone + channel, consumed challenge, released attempt, and cleared unack
+                // Redis atomically verified live phone + channel, consumed challenge, and released attempt
               },
               {
                 strict: true,
@@ -7010,7 +7095,6 @@ export async function verifyAndCompleteStaffMfaChallenge(
                   \`bo:staff:mfa_consumed:\${pending.challengeId}\`,
                   \`bo:staff:mfa_acct_fails:\${liveAccount.id}\`,
                   \`bo:staff:mfa_chal_fails:\${pending.challengeId}\`,
-                  \`bo:staff:mfa_rc_unack:\${liveAccount.id}\`,
                 ],
               }
             )
@@ -7029,7 +7113,6 @@ export async function verifyAndCompleteStaffMfaChallenge(
         const consumed = await consumeMfaChallengeOnce(pending.challengeId)
         if (consumed === 'CONSUMED') {
           await runMfaAttemptOp('release', liveAccount.id, pending.challengeId).catch(() => undefined)
-          await acknowledgeStaffRecoveryReceipt(liveAccount.id).catch(() => undefined)
           return { status: 'ok', staffId: liveAccount.id }
         }
         return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
@@ -7054,7 +7137,6 @@ export async function verifyAndCompleteStaffMfaChallenge(
     }
 
     const prevHashes = liveAccount.recoveryCodeHashes
-    const prevUnack = unacknowledgedRecoverySessions.get(liveAccount.id)
     const nextHashes =
       matchedIdx >= 0 ? prevHashes.filter((_, idx) => idx !== matchedIdx) : prevHashes
     const emptySentinel = \`__EMPTY_ARR_\${randomUUID()}__\`
@@ -7068,10 +7150,9 @@ export async function verifyAndCompleteStaffMfaChallenge(
           candidateHash,
           emptySentinel,
           JSON.stringify(liveAccount),
-          String(MFA_CHALLENGE_WINDOW_SEC),
+          String(MFA_RECOVERY_RECEIPT_TTL_SEC),
           candidateSid,
           String(MFA_CHALLENGE_CONSUMED_TTL_SEC),
-          String(UNACK_RECOVERY_WINDOW_SEC),
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -7081,20 +7162,12 @@ export async function verifyAndCompleteStaffMfaChallenge(
               recoveryCodeHashes: nextHashes,
             }
           }
-          if (!hasUpstashStaffStore()) {
-            unacknowledgedRecoverySessions.set(liveAccount.id, {
-              codeHash: candidateHash,
-              sid: resolvedSid,
-              expiresAtMs: Date.now() + UNACK_RECOVERY_WINDOW_SEC * 1000,
-            })
-          }
         },
         {
           strict: true,
           extraKeys: [
             \`bo:staff:mfa_rc_chal:\${pending.challengeId}\`,
             \`bo:staff:mfa_consumed:\${pending.challengeId}\`,
-            \`bo:staff:mfa_rc_unack:\${liveAccount.id}\`,
             \`bo:staff:mfa_acct_fails:\${liveAccount.id}\`,
             \`bo:staff:mfa_chal_fails:\${pending.challengeId}\`,
           ],
@@ -7118,7 +7191,7 @@ export async function verifyAndCompleteStaffMfaChallenge(
           staffId: liveAccount.id,
           codeHash: candidateHash,
           sid: resolvedSid,
-          expiresAtMs: nowMs + MFA_CHALLENGE_WINDOW_SEC * 1000,
+          expiresAtMs: nowMs + MFA_RECOVERY_RECEIPT_TTL_SEC * 1000,
         })
         consumedMfaChallenges.set(
           pending.challengeId,
@@ -7131,8 +7204,6 @@ export async function verifyAndCompleteStaffMfaChallenge(
       if (!hasUpstashStaffStore()) {
         const live = staffAccounts.find((s) => s.id === liveAccount.id)
         if (live) live.recoveryCodeHashes = prevHashes
-        if (prevUnack) unacknowledgedRecoverySessions.set(liveAccount.id, prevUnack)
-        else unacknowledgedRecoverySessions.delete(liveAccount.id)
       }
       if (err instanceof Error && err.message.includes('ERR_RECOVERY_CODE_INVALID')) {
         return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
@@ -7276,8 +7347,8 @@ export async function registerStaffPasskey(params: {
         listVerifiedStaffWebAuthnPasskeys(s).some((pk) => pk.credentialId === cleanCredId)
     )
     if (duplicateExists) return null
-    const prevWebauthn = liveAccount.webauthnPasskeys
-    const entry = {
+    const prevWebauthn = staffWebauthnPasskeys.get(liveAccount.id) ?? []
+    const entry: StaffWebAuthnPasskeyRecord = {
       id: \`pk_\${randomUUID().slice(0, 10)}\`,
       label:
         (params.label || '').trim() ||
@@ -7292,21 +7363,16 @@ export async function registerStaffPasskey(params: {
       await commitDurableStaffMutation(
         ['append_passkey', liveAccount.id, JSON.stringify(liveAccount), '', JSON.stringify(entry)],
         () => {
-          const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
-          if (liveIdx >= 0) {
-            staffAccounts[liveIdx] = {
-              ...staffAccounts[liveIdx]!,
-              webauthnPasskeys: finalWebauthn,
-            }
-          }
+          staffWebauthnPasskeys.set(liveAccount.id, finalWebauthn)
         },
         {
           strict: true,
+          extraKeys: ['bo:staff:webauthn_passkeys'],
+          localStore: 'webauthn',
           onRedisResult: (raw) => {
             if (typeof raw !== 'string') return
             try {
-              const updated = normalizeStaffRecord(JSON.parse(raw) as Partial<StaffAccountRecord>)
-              finalWebauthn = updated.webauthnPasskeys
+              finalWebauthn = normalizeWebauthnPasskeyList(JSON.parse(raw))
             } catch {
               // Keep computed fallback
             }
@@ -7315,8 +7381,8 @@ export async function registerStaffPasskey(params: {
       )
     } catch (err) {
       if (!hasUpstashStaffStore()) {
-        const live = staffAccounts.find((s) => s.id === liveAccount.id)
-        if (live) live.webauthnPasskeys = prevWebauthn
+        if (prevWebauthn.length > 0) staffWebauthnPasskeys.set(liveAccount.id, prevWebauthn)
+        else staffWebauthnPasskeys.delete(liveAccount.id)
       }
       if (err instanceof Error && err.message.includes('ERR_DUPLICATE_PASSKEY')) {
         return null
@@ -7379,7 +7445,7 @@ export async function verifyStaffPasskeyAssertion(params: {
         })()
       : staffAccounts.filter((s) => !removedStaffIds.has(s.id))
     let matchedStaff: StaffAccountRecord | null = null
-    let matchedPk: StaffAccountRecord['webauthnPasskeys'][number] | null = null
+    let matchedPk: StaffWebAuthnPasskeyRecord | null = null
     for (const candidate of candidates) {
       const found = listVerifiedStaffWebAuthnPasskeys(candidate).find(
         (pk) => pk.credentialId === cleanCredId
@@ -7408,7 +7474,8 @@ export async function verifyStaffPasskeyAssertion(params: {
       return null
     }
     if (nextSignCount > (pk.signCount ?? 0)) {
-      const prevWebauthn = matchedStaff.webauthnPasskeys
+      const prevWebauthn = staffWebauthnPasskeys.get(matchedStaff.id) ?? []
+      const inWebauthnMap = prevWebauthn.some((item) => item.credentialId === cleanCredId)
       const prevLegacy = matchedStaff.passkeys
       let finalWebauthn = prevWebauthn.map((item) =>
         item.credentialId === cleanCredId ? { ...item, signCount: nextSignCount } : item
@@ -7427,23 +7494,32 @@ export async function verifyStaffPasskeyAssertion(params: {
             String(nextSignCount),
           ],
           () => {
-            const liveIdx = staffAccounts.findIndex((s) => s.id === matchedStaff!.id)
-            if (liveIdx >= 0) {
-              staffAccounts[liveIdx] = {
-                ...staffAccounts[liveIdx]!,
-                webauthnPasskeys: finalWebauthn,
-                passkeys: finalLegacy,
+            if (inWebauthnMap) {
+              staffWebauthnPasskeys.set(matchedStaff!.id, finalWebauthn)
+            } else {
+              const liveIdx = staffAccounts.findIndex((s) => s.id === matchedStaff!.id)
+              if (liveIdx >= 0) {
+                staffAccounts[liveIdx] = {
+                  ...staffAccounts[liveIdx]!,
+                  passkeys: finalLegacy,
+                }
               }
             }
           },
           {
             strict: true,
+            extraKeys: ['bo:staff:webauthn_passkeys'],
+            localStore: inWebauthnMap ? 'webauthn' : 'staff',
             onRedisResult: (raw) => {
               if (typeof raw !== 'string') return
               try {
-                const updated = normalizeStaffRecord(JSON.parse(raw) as Partial<StaffAccountRecord>)
-                finalWebauthn = updated.webauthnPasskeys
-                finalLegacy = updated.passkeys
+                const parsed = JSON.parse(raw) as unknown
+                if (Array.isArray(parsed)) {
+                  finalWebauthn = normalizeWebauthnPasskeyList(parsed)
+                } else if (parsed && typeof parsed === 'object') {
+                  const updated = normalizeStaffRecord(parsed as Partial<StaffAccountRecord>)
+                  finalLegacy = updated.passkeys
+                }
               } catch {
                 // Keep computed fallback
               }
@@ -7452,22 +7528,25 @@ export async function verifyStaffPasskeyAssertion(params: {
         )
       } catch (err) {
         if (!hasUpstashStaffStore()) {
-          const live = staffAccounts.find((s) => s.id === matchedStaff!.id)
-          if (live) {
-            live.webauthnPasskeys = prevWebauthn
-            live.passkeys = prevLegacy
+          if (inWebauthnMap) {
+            if (prevWebauthn.length > 0) staffWebauthnPasskeys.set(matchedStaff.id, prevWebauthn)
+            else staffWebauthnPasskeys.delete(matchedStaff.id)
+          } else {
+            const live = staffAccounts.find((s) => s.id === matchedStaff!.id)
+            if (live) live.passkeys = prevLegacy
           }
         }
         if (
           err instanceof Error &&
           (err.message.includes('ERR_PASSKEY_SIGN_COUNT_STALE') ||
-            err.message.includes('ERR_PASSKEY_NOT_FOUND'))
+            err.message.includes('ERR_PASSKEY_NOT_FOUND') ||
+            err.message.includes('not found'))
         ) {
           return null
         }
+        throw err
       }
     }
-    await acknowledgeStaffRecoveryReceipt(matchedStaff.id).catch(() => undefined)
     return matchedStaff
   })
 }
@@ -7504,7 +7583,6 @@ export function createStaffSessionId(staffId: string): string {
 export async function revokeStaffSessionId(sid: string): Promise<void> {
   await runSerializedStaffMutation(async () => {
     const prevMeta = activeSessions.get(sid)
-    const parsedSid = parseStatelessStaffSessionId(sid)
     try {
       await commitDurableStaffMutation(
         ['revoke_sid', '', '', '', '', sid],
@@ -7514,9 +7592,6 @@ export async function revokeStaffSessionId(sid: string): Promise<void> {
         },
         { strict: true }
       )
-      if (parsedSid?.staffId) {
-        await acknowledgeStaffRecoveryReceipt(parsedSid.staffId, sid).catch(() => undefined)
-      }
     } catch (err) {
       if (!hasUpstashStaffStore()) {
         if (prevMeta) activeSessions.set(sid, prevMeta)
@@ -7643,7 +7718,6 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
     : staffAccount.role
   const authorized =
     effectiveRole === 'support' || effectiveRole === 'admin' || effectiveRole === 'superadmin'
-  await acknowledgeStaffRecoveryReceipt(staffAccount.id, sid).catch(() => undefined)
   const liveSnap = getBackofficeSnapshot()
   return {
     authenticated: true,
@@ -8652,7 +8726,9 @@ export function BackofficeLoginShell({
         })) as PublicKeyCredential | null
         const assertion = credential?.response as AuthenticatorAssertionResponse | undefined
         if (!credential || !assertion) {
-          setErrorMessage('Passkey prompt was cancelled.')
+          setErrorMessage(
+            'Passkey prompt was cancelled. For legacy non-discoverable security keys, sign in with Password and verify your Passkey at MFA step-up, then enroll a discoverable Passkey in Account Security.'
+          )
           return
         }
         payload = {
@@ -8676,7 +8752,9 @@ export function BackofficeLoginShell({
       router.replace(nextPath)
       router.refresh()
     } catch {
-      setErrorMessage('Passkey authentication could not be completed.')
+      setErrorMessage(
+        'Passkey authentication could not be completed. For legacy non-discoverable security keys, sign in with Password and verify your Passkey at MFA step-up, then enroll a discoverable Passkey in Account Security.'
+      )
     } finally {
       setPasskeySubmitting(false)
     }
@@ -10605,7 +10683,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
           <CardHeader>
             <CardTitle>Step 4 · Setup Passkey (WebAuthn / FIDO2)</CardTitle>
             <CardDescription>
-              Register a hardware or device Passkey for 1-tap primary default Backoffice sign-in.
+              Register a discoverable hardware or device Passkey for 1-tap primary default Backoffice sign-in (legacy non-discoverable security keys remain supported during Password + Passkey MFA step-up).
             </CardDescription>
             <CardAction>
               <Badge variant={passkeys.length > 0 ? 'secondary' : 'outline'}>
@@ -10689,7 +10767,11 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                             type: 'public-key' as const,
                           }))
                         : [],
-                      authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' },
+                      authenticatorSelection: {
+                        userVerification: 'required',
+                        residentKey: 'required',
+                        requireResidentKey: true,
+                      },
                       timeout: 60_000,
                     },
                   })) as PublicKeyCredential | null
@@ -12970,7 +13052,14 @@ export async function POST(
       ok: true,
       ...(delivery.devPreview && process.env.NODE_ENV !== 'production' ? { devCode: code } : {}),
     })
-    setBackofficeMfaChallengeCookie(res, pendingStaff, code, pending.challengeId, channel)
+    setBackofficeMfaChallengeCookie(
+      res,
+      pendingStaff,
+      code,
+      pending.challengeId,
+      channel,
+      pending.issuedAtMs
+    )
     return res
   }
 
