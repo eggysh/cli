@@ -1243,6 +1243,7 @@ async function main() {
   }
 
   const vercelEnvToSync = {
+    ...(strictExactIp === '1' ? { BACKOFFICE_TAILSCALE_STRICT_EXACT_IP: '1' } : {}),
     ...envToSync,
     ...(allowCgnatAsnFlag ? { BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: '1' } : {}),
   }
@@ -5269,13 +5270,22 @@ export async function enableStaffTotp(
   })
 }
 
-export async function disableStaffTotp(account?: StaffAccountRecord): Promise<boolean> {
+export async function disableStaffTotp(
+  code: string,
+  account?: StaffAccountRecord
+): Promise<boolean> {
   const requestedId = (account ?? staffAccounts[0])?.id
   if (!requestedId) return false
   return runSerializedStaffMutation(async () => {
     await ensureStaffStateHydrated()
     const liveAccount = staffAccounts.find((s) => s.id === requestedId)
     if (!liveAccount || removedStaffIds.has(liveAccount.id)) return false
+    if (
+      liveAccount.totpEnabled &&
+      !verifyTotpCode({ secret: deriveStaffTotpBase32Secret(liveAccount.totpSecretHex), code }).valid
+    ) {
+      return false
+    }
     const prevEnabled = liveAccount.totpEnabled
     const prevHashes = liveAccount.recoveryCodeHashes
     const nextRecord: StaffAccountRecord = {
@@ -5506,7 +5516,7 @@ export function clearBackofficeMfaChallengeCookie(res: NextResponse): void {
   })
 }
 
-export function resolvePendingMfaChallenge(
+function parsePendingMfaChallengePayload(
   rawCookie: string | undefined
 ): { staffId: string; credTag: string; otpTag: string; challengeId: string } | null {
   if (!rawCookie) return null
@@ -5524,10 +5534,18 @@ export function resolvePendingMfaChallenge(
   } catch {
     return null
   }
-  if (!staffId || removedStaffIds.has(staffId)) return null
-  const account = staffAccounts.find((s) => s.id === staffId)
-  if (!account || computeStaffCredTag(account) !== credTag) return null
+  if (!staffId) return null
   return { staffId, credTag, otpTag, challengeId }
+}
+
+export function resolvePendingMfaChallenge(
+  rawCookie: string | undefined
+): { staffId: string; credTag: string; otpTag: string; challengeId: string } | null {
+  const parsed = parsePendingMfaChallengePayload(rawCookie)
+  if (!parsed || removedStaffIds.has(parsed.staffId)) return null
+  const account = staffAccounts.find((s) => s.id === parsed.staffId)
+  if (!account || computeStaffCredTag(account) !== parsed.credTag) return null
+  return parsed
 }
 
 export async function deliverBackofficePhoneOtp(
@@ -5639,7 +5657,7 @@ export async function verifyAndCompleteStaffMfaChallenge(
   code: string
 ): Promise<{ status: 'ok'; staffId: string } | { status: 'invalid' } | { status: 'locked' }> {
   const cleanCode = code.trim()
-  if (!cleanCode) return { status: 'invalid' }
+  if (!cleanCode || !parsePendingMfaChallengePayload(rawCookie)) return { status: 'invalid' }
   return runSerializedStaffMutation(async () => {
     await ensureStaffStateHydrated()
     const pending = resolvePendingMfaChallenge(rawCookie)
@@ -8525,19 +8543,19 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 {viewer.user?.totpOtpAuthUri}
               </p>
             </div>
-            {!totpEnabled ? (
-              <div className="grid max-w-xs gap-1.5">
-                <Label htmlFor="backoffice-totp-code">6-digit Authenticator Code</Label>
-                <Input
-                  id="backoffice-totp-code"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  placeholder="123456"
-                  value={totpCode}
-                  onChange={(e) => setTotpCode(e.target.value)}
-                />
-              </div>
-            ) : null}
+            <div className="grid max-w-xs gap-1.5">
+              <Label htmlFor="backoffice-totp-code">
+                6-digit Authenticator Code ({totpEnabled ? 'required to disable 2FA' : 'required to enable 2FA'})
+              </Label>
+              <Input
+                id="backoffice-totp-code"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                placeholder="123456"
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+              />
+            </div>
             <Button
               type="button"
               variant={totpEnabled ? 'outline' : 'default'}
@@ -8547,16 +8565,20 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                   const res = await fetch('/api/auth/disable-totp', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({}),
+                    body: JSON.stringify({ code: totpCode.trim() }),
                   })
                   if (res.ok) {
                     setTotpEnabled(false)
+                    setTotpCode('')
                     setRecoveryCodes([])
                     setHasSavedRecoveryCodes(false)
                     setNotice('Disabled Backoffice 2FA TOTP.')
                   } else {
                     const errData = (await res.json().catch(() => ({}))) as { error?: string }
-                    setNotice(errData.error || 'Unable to disable Backoffice 2FA.')
+                    setNotice(
+                      errData.error ||
+                        'Enter a valid 6-digit authenticator code to disable Backoffice 2FA.'
+                    )
                   }
                   return
                 }
@@ -10883,10 +10905,20 @@ export async function POST(
     if (!targetStaff) {
       return NextResponse.json({ ok: false, error: 'Staff account not found.' }, { status: 404 })
     }
+    const code = String(body.code ?? '').trim()
+    if (!code) {
+      return NextResponse.json(
+        { ok: false, error: 'Enter a fresh 6-digit authenticator code to disable 2FA.' },
+        { status: 400 }
+      )
+    }
     try {
-      const ok = await disableStaffTotp(targetStaff)
+      const ok = await disableStaffTotp(code, targetStaff)
       if (!ok) {
-        return NextResponse.json({ ok: false, error: 'Staff account not found.' }, { status: 404 })
+        return NextResponse.json(
+          { ok: false, error: 'Invalid 6-digit authenticator code.' },
+          { status: 400 }
+        )
       }
       return NextResponse.json({ ok: true, totpEnabled: false })
     } catch (err) {
