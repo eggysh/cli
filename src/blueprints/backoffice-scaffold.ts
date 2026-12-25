@@ -2566,6 +2566,10 @@ export function BackofficeDefaultLoginButtons({
   React.useEffect(() => {
     const resetRedirect = () => setOauthRedirecting(false)
     window.addEventListener('pageshow', resetRedirect)
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('mfa') === '1') {
+      setMfaRequired(true)
+    }
     return () => window.removeEventListener('pageshow', resetRedirect)
   }, [])
 
@@ -3432,6 +3436,7 @@ import { resolveBackofficeOrigin, SITE_NAME } from './site-config'
 
 export const BACKOFFICE_SESSION_COOKIE = 'bo_session'
 export const BACKOFFICE_MFA_COOKIE = 'bo_mfa_pending'
+export const BACKOFFICE_OAUTH_PKCE_COOKIE = 'bo_oauth_pkce'
 export const BACKOFFICE_TOTP_ISSUER = SITE_NAME
 const EPHEMERAL_SECRET = randomBytes(32).toString('hex')
 const WORKSPACE_ROOT = join(process.cwd(), '..', '..')
@@ -3833,6 +3838,9 @@ elseif op == 'consume_recovery_code' then
   local targetHash = ARGV[3]
   local emptySentinel = ARGV[4]
   local fallbackJson = ARGV[5]
+  local receiptKey = KEYS[5]
+  local receiptTtl = tonumber(ARGV[6]) or 300
+  local expectedReceipt = staffId .. ':' .. targetHash
   local raw = redis.call('HGET', accountsKey, staffId)
   if (not raw or raw == '') and fallbackJson and fallbackJson ~= '' then
     raw = fallbackJson
@@ -3843,6 +3851,9 @@ elseif op == 'consume_recovery_code' then
   local ok, decoded = pcall(cjson.decode, raw)
   if not ok or type(decoded) ~= 'table' then
     return redis.error_reply('ERR_STAFF_RECORD_CORRUPT')
+  end
+  if receiptKey and receiptKey ~= '' and redis.call('GET', receiptKey) == expectedReceipt then
+    return 'OK_IDEMPOTENT'
   end
   local hashes = decoded['recoveryCodeHashes']
   if type(hashes) ~= 'table' then
@@ -3871,6 +3882,10 @@ elseif op == 'consume_recovery_code' then
   local escapedPattern = string.gsub(sentinelJson, '([%^%$%(%)%%%.%[%]%*%+%-%?])', '%%%1')
   local cleanJson = string.gsub(encoded, escapedPattern, '[]')
   redis.call('HSET', accountsKey, staffId, cleanJson)
+  if receiptKey and receiptKey ~= '' then
+    redis.call('SET', receiptKey, expectedReceipt, 'EX', receiptTtl)
+  end
+  return 'OK'
 elseif op == 'revoke_staff' then
   if cutoffMs and cutoffMs ~= '' then
     redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
@@ -4042,6 +4057,7 @@ const mfaChallengeFailures = new Map<string, { count: number; resetAtMs: number 
 const otpSendCooldowns = new Map<string, number>()
 const otpSendBudgets = new Map<string, { count: number; resetAtMs: number }>()
 const consumedMfaChallenges = new Map<string, number>()
+const consumedRecoveryReceipts = new Map<string, { value: string; expiresAtMs: number }>()
 
 let staffMutationChain: Promise<void> = Promise.resolve()
 
@@ -4250,11 +4266,24 @@ function serializeStaffState(): string {
 async function commitDurableStaffMutation(
   evalArgv: string[],
   applyLocalMutation: () => void,
-  options?: { strict?: boolean }
+  options?: { strict?: boolean; extraKeys?: string[] }
 ): Promise<boolean> {
   const hasRedis = hasUpstashStaffStore()
   if (hasRedis) {
-    const res = await runUpstashEval(evalArgv)
+    const res = await runUpstashEval(
+      evalArgv,
+      options?.extraKeys?.length
+        ? {
+            keys: [
+              'bo:staff:accounts',
+              'bo:staff:removed_ids',
+              'bo:staff:revoked_before',
+              'bo:staff:revoked_sids',
+              ...options.extraKeys,
+            ],
+          }
+        : undefined
+    )
     if (!res.ok) {
       if (res.uncertain) {
         await ensureStaffStateHydrated().catch(() => undefined)
@@ -5141,6 +5170,15 @@ export function getStaffAccountRecord(identifier?: string): StaffAccountRecord |
   return staffAccounts[0] ?? null
 }
 
+export function getStaffAccountByEmail(email: string): StaffAccountRecord | null {
+  const clean = String(email ?? '').trim().toLowerCase()
+  if (!clean || !clean.includes('@')) return null
+  return (
+    staffAccounts.find((s) => s.email.toLowerCase() === clean && !removedStaffIds.has(s.id)) ??
+    null
+  )
+}
+
 export function verifyStaffPassword(password: string, account = staffAccounts[0]!): boolean {
   return verifyPasswordScrypt(password, account.passwordHash)
 }
@@ -5689,6 +5727,19 @@ export async function verifyAndCompleteStaffMfaChallenge(
     }
 
     const candidateHash = hashRecoveryCode(cleanCode, resolveBackofficeSecret())
+    const expectedReceipt = \`\${liveAccount.id}:\${candidateHash}\`
+    const nowMs = Date.now()
+    for (const [k, rec] of consumedRecoveryReceipts.entries()) {
+      if (rec.expiresAtMs <= nowMs) consumedRecoveryReceipts.delete(k)
+    }
+    if (!hasUpstashStaffStore()) {
+      const existingReceipt = consumedRecoveryReceipts.get(pending.challengeId)
+      if (existingReceipt && existingReceipt.value === expectedReceipt) {
+        await runMfaAttemptOp('release', liveAccount.id, pending.challengeId).catch(() => undefined)
+        return { status: 'ok', staffId: liveAccount.id }
+      }
+    }
+
     const candBuf = Buffer.from(candidateHash, 'utf8')
     let matchedIdx = -1
     for (let i = 0; i < liveAccount.recoveryCodeHashes.length; i += 1) {
@@ -5698,12 +5749,13 @@ export async function verifyAndCompleteStaffMfaChallenge(
         break
       }
     }
-    if (matchedIdx < 0) {
+    if (!hasUpstashStaffStore() && matchedIdx < 0) {
       return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
     }
 
     const prevHashes = liveAccount.recoveryCodeHashes
-    const nextHashes = prevHashes.filter((_, idx) => idx !== matchedIdx)
+    const nextHashes =
+      matchedIdx >= 0 ? prevHashes.filter((_, idx) => idx !== matchedIdx) : prevHashes
     const emptySentinel = \`__EMPTY_ARR_\${randomUUID()}__\`
     try {
       await commitDurableStaffMutation(
@@ -5713,6 +5765,7 @@ export async function verifyAndCompleteStaffMfaChallenge(
           candidateHash,
           emptySentinel,
           JSON.stringify(liveAccount),
+          String(MFA_CHALLENGE_WINDOW_SEC),
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -5722,8 +5775,12 @@ export async function verifyAndCompleteStaffMfaChallenge(
               recoveryCodeHashes: nextHashes,
             }
           }
+          consumedRecoveryReceipts.set(pending.challengeId, {
+            value: expectedReceipt,
+            expiresAtMs: Date.now() + MFA_CHALLENGE_WINDOW_SEC * 1000,
+          })
         },
-        { strict: true }
+        { strict: true, extraKeys: [\`bo:staff:mfa_rc_chal:\${pending.challengeId}\`] }
       )
     } catch (err) {
       if (!hasUpstashStaffStore()) {
@@ -6782,6 +6839,10 @@ export function BackofficeLoginShell({
   React.useEffect(() => {
     const resetRedirect = () => setOauthRedirecting(false)
     window.addEventListener('pageshow', resetRedirect)
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('mfa') === '1') {
+      setMfaRequired(true)
+    }
     return () => window.removeEventListener('pageshow', resetRedirect)
   }, [])
 
@@ -10576,6 +10637,7 @@ import { buildLiveOAuthPkceRedirect, generateNumericOtpCode, verifyHmacSessionTo
 import {
   assertSameOriginMutation,
   BACKOFFICE_MFA_COOKIE,
+  BACKOFFICE_OAUTH_PKCE_COOKIE,
   BACKOFFICE_SESSION_COOKIE,
   clearBackofficeMfaChallengeCookie,
   createStaffSessionId,
@@ -10613,13 +10675,26 @@ export async function GET(
   if (action !== 'google') {
     return NextResponse.json({ ok: false, error: 'Unsupported auth action.' }, { status: 404 })
   }
-  const livePkce = buildLiveOAuthPkceRedirect({
-    provider: 'google',
-    origin: reqUrl.origin,
-    secret: resolveBackofficeSecret(),
-  })
+  const googleSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() ?? ''
+  const hasRealGoogleSecret =
+    Boolean(googleSecret) && !/^(?:your[-_]|replace[-_]|changeme|example)/i.test(googleSecret)
+  const livePkce = hasRealGoogleSecret
+    ? buildLiveOAuthPkceRedirect({
+        provider: 'google',
+        origin: reqUrl.origin,
+        secret: resolveBackofficeSecret(),
+      })
+    : null
   if (livePkce) {
-    return NextResponse.redirect(livePkce.authorizationUrl, 302)
+    const redirectRes = NextResponse.redirect(livePkce.authorizationUrl, 302)
+    redirectRes.cookies.set(BACKOFFICE_OAUTH_PKCE_COOKIE, livePkce.signedCookiePayload, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production',
+      path: '/api/auth',
+      maxAge: 10 * 60,
+    })
+    return redirectRes
   }
   if (process.env.NODE_ENV === 'production') {
     return NextResponse.redirect(
@@ -10954,16 +11029,38 @@ export async function POST(
     ],
     [
       'apps/backoffice/app/api/auth/callback/google/route.ts',
-      `import { NextResponse } from 'next/server'
+      `import { cookies } from 'next/headers'
+import { NextResponse } from 'next/server'
+import { decryptJsonEnvelope } from '@workspace/core'
 import {
+  BACKOFFICE_OAUTH_PKCE_COOKIE,
   createStaffSessionId,
   ensureStaffStateHydrated,
+  getStaffAccountByEmail,
   getStaffAccountRecord,
+  isStaffMfaAccountLocked,
+  resolveBackofficeSecret,
+  setBackofficeMfaChallengeCookie,
   setBackofficeSessionCookie,
 } from '@/lib/backoffice-session-server'
 import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
 
 export const runtime = 'nodejs'
+
+function isRealOAuthEnvValue(raw: string | undefined): boolean {
+  const val = String(raw ?? '').trim()
+  return Boolean(val) && !/^(?:your[-_]|replace[-_]|changeme|example)/i.test(val)
+}
+
+function clearPkceCookie(res: NextResponse): void {
+  res.cookies.set(BACKOFFICE_OAUTH_PKCE_COOKIE, '', {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    path: '/api/auth',
+    maxAge: 0,
+  })
+}
 
 export async function GET(request: Request) {
   const url = new URL(request.url)
@@ -10972,18 +11069,139 @@ export async function GET(request: Request) {
     return NextResponse.redirect(new URL('/vpn-required', url.origin), 302)
   }
   await ensureStaffStateHydrated()
-  if (process.env.NODE_ENV === 'production') {
-    return NextResponse.redirect(
-      new URL('/login?error=google_oauth_not_configured', url.origin),
+
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim() ?? ''
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() ?? ''
+  const configured = isRealOAuthEnvValue(clientId) && isRealOAuthEnvValue(clientSecret)
+
+  const redirectError = (errorCode: string) => {
+    const res = NextResponse.redirect(
+      new URL(\`/login?error=\${encodeURIComponent(errorCode)}\`, url.origin),
       302
     )
+    clearPkceCookie(res)
+    return res
   }
-  const devStaff = getStaffAccountRecord()
-  if (!devStaff) {
-    return NextResponse.redirect(new URL('/login?error=no_staff_account', url.origin), 302)
+
+  if (!configured) {
+    if (
+      process.env.NODE_ENV === 'production' ||
+      url.searchParams.has('code') ||
+      url.searchParams.has('state') ||
+      url.searchParams.has('error')
+    ) {
+      return redirectError('google_oauth_not_configured')
+    }
+    const devStaff = getStaffAccountRecord()
+    if (!devStaff) {
+      return redirectError('no_staff_account')
+    }
+    const sid = createStaffSessionId(devStaff.id)
+    const res = NextResponse.redirect(new URL('/', url.origin), 302)
+    setBackofficeSessionCookie(res, sid)
+    return res
   }
-  const sid = createStaffSessionId(devStaff.id)
+
+  if (url.searchParams.get('error')) {
+    return redirectError('google_oauth_denied')
+  }
+
+  const code = url.searchParams.get('code')?.trim() ?? ''
+  const state = url.searchParams.get('state')?.trim() ?? ''
+  const jar = await cookies()
+  const rawPkce = jar.get(BACKOFFICE_OAUTH_PKCE_COOKIE)?.value ?? ''
+  const pkce = rawPkce
+    ? decryptJsonEnvelope<{
+        provider: string
+        state: string
+        codeVerifier: string
+        redirectUri: string
+        expiresAtMs: number
+      }>(rawPkce, resolveBackofficeSecret())
+    : null
+
+  if (
+    !code ||
+    !state ||
+    !pkce ||
+    pkce.provider !== 'google' ||
+    pkce.state !== state ||
+    pkce.expiresAtMs <= Date.now()
+  ) {
+    return redirectError('google_oauth_state_invalid')
+  }
+
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(8_000),
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      code,
+      redirect_uri: pkce.redirectUri,
+      grant_type: 'authorization_code',
+      code_verifier: pkce.codeVerifier,
+    }).toString(),
+  }).catch(() => null)
+
+  const tokenBody = (await tokenRes?.json().catch(() => null)) as {
+    access_token?: unknown
+  } | null
+  const accessToken =
+    typeof tokenBody?.access_token === 'string' ? tokenBody.access_token.trim() : ''
+  if (!tokenRes?.ok || !accessToken) {
+    return redirectError('google_oauth_exchange_failed')
+  }
+
+  const userRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+    method: 'GET',
+    redirect: 'error',
+    signal: AbortSignal.timeout(8_000),
+    headers: {
+      Authorization: \`Bearer \${accessToken}\`,
+      Accept: 'application/json',
+    },
+  }).catch(() => null)
+
+  const profile = (await userRes?.json().catch(() => null)) as {
+    email?: unknown
+    email_verified?: unknown
+  } | null
+  const verifiedEmail =
+    profile?.email_verified === true && typeof profile.email === 'string'
+      ? profile.email.trim().toLowerCase()
+      : ''
+  if (!userRes?.ok || !verifiedEmail) {
+    return redirectError('google_email_unverified')
+  }
+
+  const staff = getStaffAccountByEmail(verifiedEmail)
+  if (!staff) {
+    return redirectError('staff_not_authorized')
+  }
+
+  if (staff.totpEnabled) {
+    try {
+      if (await isStaffMfaAccountLocked(staff.id)) {
+        return redirectError('mfa_locked')
+      }
+    } catch {
+      return redirectError('mfa_unavailable')
+    }
+    const mfaRes = NextResponse.redirect(new URL('/login?mfa=1', url.origin), 302)
+    clearPkceCookie(mfaRes)
+    setBackofficeMfaChallengeCookie(mfaRes, staff)
+    return mfaRes
+  }
+
+  const sid = createStaffSessionId(staff.id)
   const res = NextResponse.redirect(new URL('/', url.origin), 302)
+  clearPkceCookie(res)
   setBackofficeSessionCookie(res, sid)
   return res
 }
