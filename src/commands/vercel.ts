@@ -13,6 +13,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { isIP } from 'node:net'
@@ -1744,19 +1745,11 @@ export async function runVercelWorkflow(
           env.BACKOFFICE_TAILSCALE_ALLOWED_TAGS.trim()
         )
       }
-      const allowCgnatAsn = (
-        env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ||
-        env.EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ||
-        ''
-      ).trim()
+      const allowCgnatAsn = (env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN || '').trim()
       if (allowCgnatAsn) {
         runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', allowCgnatAsn)
       }
-      const strictExactIp = (
-        env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP ||
-        env.EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP ||
-        ''
-      ).trim()
+      const strictExactIp = (env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP || '').trim()
       if (strictExactIp) {
         runtimeEnv.set('BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', strictExactIp)
       }
@@ -1802,6 +1795,82 @@ export async function runVercelWorkflow(
         }
       }
 
+      const staffStorePath = join(cwd, '.eggy-backoffice-staff.json')
+      let existingStaff: Array<Record<string, unknown>> = []
+      let existingRemovedIds: string[] = []
+      let existingRevokedBefore: Record<string, number> = {}
+      let existingRevokedSids: string[] = []
+      const usedStaffIds = new Set<string>()
+      if (existsSync(staffStorePath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(staffStorePath, 'utf8')) as
+            | Record<string, unknown>
+            | Array<Record<string, unknown>>
+          let rawStaff: Array<Record<string, unknown>> = []
+          if (Array.isArray(parsed)) {
+            rawStaff = parsed.filter((item) => Boolean(item && typeof item === 'object'))
+          } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.staff)) {
+            rawStaff = (parsed.staff as Array<Record<string, unknown>>).filter((item) =>
+              Boolean(item && typeof item === 'object')
+            )
+            if (Array.isArray(parsed.removedStaffIds)) {
+              existingRemovedIds = parsed.removedStaffIds.filter(
+                (id): id is string => typeof id === 'string' && id.length > 0
+              )
+            }
+            if (parsed.revokedStaffBefore && typeof parsed.revokedStaffBefore === 'object') {
+              existingRevokedBefore = parsed.revokedStaffBefore as Record<string, number>
+            }
+            if (Array.isArray(parsed.revokedSessionIds)) {
+              existingRevokedSids = parsed.revokedSessionIds.filter(
+                (sid): sid is string => typeof sid === 'string' && sid.length > 0
+              )
+            }
+          } else if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
+            rawStaff = [parsed]
+          }
+          for (const item of rawStaff) {
+            if (typeof item.id === 'string' && item.id.trim().length > 0) {
+              usedStaffIds.add(String(item.id).trim())
+            }
+          }
+          for (const id of existingRemovedIds) {
+            if (id.trim()) usedStaffIds.add(id.trim())
+          }
+          let nextGeneratedStaffNum = 1
+          existingStaff = rawStaff.map((item) => {
+            if (typeof item.id === 'string' && item.id.trim().length > 0) return item
+            let id = `bo_staff_${nextGeneratedStaffNum}`
+            while (usedStaffIds.has(id)) {
+              nextGeneratedStaffNum += 1
+              id = `bo_staff_${nextGeneratedStaffNum}`
+            }
+            nextGeneratedStaffNum += 1
+            usedStaffIds.add(id)
+            return { ...item, id }
+          })
+        } catch {
+          throw new Error(
+            'Existing staff store is unreadable. Repair or move .eggy-backoffice-staff.json before provisioning.'
+          )
+        }
+      }
+      const emailIdx = existingStaff.findIndex(
+        (item) => String(item.email || '').trim().toLowerCase() === ownerEmail
+      )
+      if (!existingHash && emailIdx >= 0) {
+        const storedHash =
+          typeof existingStaff[emailIdx]?.passwordHash === 'string'
+            ? String(existingStaff[emailIdx]!.passwordHash).trim()
+            : ''
+        if (storedHash.startsWith('scrypt$')) {
+          existingHash = storedHash
+          if (!existingTotpHex && typeof existingStaff[emailIdx]?.totpSecretHex === 'string') {
+            existingTotpHex = String(existingStaff[emailIdx]!.totpSecretHex).trim()
+          }
+        }
+      }
+
       if (!existingHash) {
         const tempPassword = generateBackofficeBootstrapPassword(24)
         const saltBuf = randomBytes(16)
@@ -1815,106 +1884,92 @@ export async function runVercelWorkflow(
         existingTotpHex = existingTotpHex || randomBytes(20).toString('hex')
         const totpIssuer = `${projectName} Backoffice`
 
-        const staffStorePath = join(cwd, '.eggy-backoffice-staff.json')
-        let existingStaff: Array<Record<string, unknown>> = []
-        let existingRemovedIds: string[] = []
-        let existingRevokedBefore: Record<string, number> = {}
-        let existingRevokedSids: string[] = []
-        if (existsSync(staffStorePath)) {
-          try {
-            const parsed = JSON.parse(readFileSync(staffStorePath, 'utf8')) as
-              | Record<string, unknown>
-              | Array<Record<string, unknown>>
-            let rawStaff: Array<Record<string, unknown>> = []
-            if (Array.isArray(parsed)) {
-              rawStaff = parsed.filter((item) => Boolean(item && typeof item === 'object'))
-            } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.staff)) {
-              rawStaff = (parsed.staff as Array<Record<string, unknown>>).filter((item) =>
-                Boolean(item && typeof item === 'object')
-              )
-              if (Array.isArray(parsed.removedStaffIds)) {
-                existingRemovedIds = parsed.removedStaffIds.filter(
-                  (id): id is string => typeof id === 'string' && id.length > 0
-                )
-              }
-              if (parsed.revokedStaffBefore && typeof parsed.revokedStaffBefore === 'object') {
-                existingRevokedBefore = parsed.revokedStaffBefore as Record<string, number>
-              }
-              if (Array.isArray(parsed.revokedSessionIds)) {
-                existingRevokedSids = parsed.revokedSessionIds.filter(
-                  (sid): sid is string => typeof sid === 'string' && sid.length > 0
-                )
-              }
-            } else if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
-              rawStaff = [parsed]
-            }
-            const usedStaffIds = new Set([
-              ...rawStaff
-                .filter((item) => typeof item.id === 'string' && item.id.trim().length > 0)
-                .map((item) => String(item.id).trim()),
-              ...existingRemovedIds.map((id) => id.trim()).filter(Boolean),
-            ])
-            let nextGeneratedStaffNum = 1
-            existingStaff = rawStaff.map((item) => {
-              if (typeof item.id === 'string' && item.id.trim().length > 0) return item
-              let id = `bo_staff_${nextGeneratedStaffNum}`
-              while (usedStaffIds.has(id)) {
-                nextGeneratedStaffNum += 1
-                id = `bo_staff_${nextGeneratedStaffNum}`
-              }
-              nextGeneratedStaffNum += 1
-              usedStaffIds.add(id)
-              return { ...item, id }
-            })
-          } catch {
-            throw new Error(
-              'Existing staff store is unreadable. Repair or move .eggy-backoffice-staff.json before provisioning.'
-            )
-          }
-        }
-        const emailIdx = existingStaff.findIndex(
-          (item) => String(item.email || '').toLowerCase() === ownerEmail
-        )
         const ownerIdx =
           emailIdx >= 0
             ? emailIdx
             : existingStaff.findIndex((item) => item.id === 'bo_owner_01')
-        const resolvedOwnerId =
+        let resolvedOwnerId: string
+        if (
           ownerIdx >= 0 &&
           typeof existingStaff[ownerIdx]?.id === 'string' &&
           String(existingStaff[ownerIdx]!.id).trim()
-            ? String(existingStaff[ownerIdx]!.id)
-            : 'bo_owner_01'
+        ) {
+          resolvedOwnerId = String(existingStaff[ownerIdx]!.id).trim()
+        } else if (!usedStaffIds.has('bo_owner_01')) {
+          resolvedOwnerId = 'bo_owner_01'
+        } else {
+          let nextOwnerNum = 2
+          resolvedOwnerId = `bo_owner_${String(nextOwnerNum).padStart(2, '0')}`
+          while (usedStaffIds.has(resolvedOwnerId)) {
+            nextOwnerNum += 1
+            resolvedOwnerId = `bo_owner_${String(nextOwnerNum).padStart(2, '0')}`
+          }
+        }
+        const prevOwnerRec = ownerIdx >= 0 ? existingStaff[ownerIdx] : undefined
+        const prevOwnerEmail = String(prevOwnerRec?.email || '').trim().toLowerCase()
+        const preserveSameOwnerSecurity = Boolean(prevOwnerRec && prevOwnerEmail === ownerEmail)
+        if (preserveSameOwnerSecurity && typeof prevOwnerRec?.totpSecretHex === 'string' && prevOwnerRec.totpSecretHex.trim()) {
+          existingTotpHex = prevOwnerRec.totpSecretHex.trim()
+        }
         const staffRecord = {
           id: resolvedOwnerId,
-          name: 'Project Owner',
-          username: 'owner',
+          name:
+            preserveSameOwnerSecurity && typeof prevOwnerRec?.name === 'string' && prevOwnerRec.name.trim()
+              ? prevOwnerRec.name.trim()
+              : 'Project Owner',
+          username:
+            preserveSameOwnerSecurity &&
+            typeof prevOwnerRec?.username === 'string' &&
+            prevOwnerRec.username.trim()
+              ? prevOwnerRec.username.trim()
+              : 'owner',
           email: ownerEmail,
           role: 'superadmin',
           passwordHash: existingHash,
           mustChangePassword: true,
-          totpEnabled: false,
+          totpEnabled: preserveSameOwnerSecurity ? Boolean(prevOwnerRec?.totpEnabled) : false,
           totpIssuer,
           totpSecretHex: existingTotpHex,
-          recoveryCodeHashes: [],
-          passkeys: [],
-          phoneE164: '',
-          verifiedPhoneChannels: [],
-          createdAt: new Date().toISOString(),
+          recoveryCodeHashes:
+            preserveSameOwnerSecurity && Array.isArray(prevOwnerRec?.recoveryCodeHashes)
+              ? prevOwnerRec.recoveryCodeHashes
+              : [],
+          passkeys:
+            preserveSameOwnerSecurity && Array.isArray(prevOwnerRec?.passkeys)
+              ? prevOwnerRec.passkeys
+              : [],
+          phoneE164:
+            preserveSameOwnerSecurity && typeof prevOwnerRec?.phoneE164 === 'string'
+              ? prevOwnerRec.phoneE164
+              : '',
+          verifiedPhoneChannels:
+            preserveSameOwnerSecurity && Array.isArray(prevOwnerRec?.verifiedPhoneChannels)
+              ? prevOwnerRec.verifiedPhoneChannels
+              : [],
+          createdAt:
+            preserveSameOwnerSecurity && typeof prevOwnerRec?.createdAt === 'string' && prevOwnerRec.createdAt.trim()
+              ? prevOwnerRec.createdAt
+              : new Date().toISOString(),
           updatedAt: new Date().toISOString()
         }
         const nextStaff = [...existingStaff]
-        if (ownerIdx >= 0) nextStaff[ownerIdx] = staffRecord
-        else nextStaff.unshift(staffRecord)
+        if (ownerIdx >= 0) {
+          if (prevOwnerEmail && prevOwnerEmail !== ownerEmail) {
+            existingRevokedBefore = {
+              ...existingRevokedBefore,
+              [staffRecord.id]: Date.now()
+            }
+          }
+          nextStaff[ownerIdx] = staffRecord
+        } else {
+          nextStaff.unshift(staffRecord)
+        }
         const nextSnapshot = {
           staff: nextStaff,
           removedStaffIds: existingRemovedIds.filter((id) => id !== staffRecord.id),
           revokedStaffBefore: existingRevokedBefore,
           revokedSessionIds: existingRevokedSids
         }
-        writeFileSync(staffStorePath, `${JSON.stringify(nextSnapshot, null, 2)}\n`, { mode: 0o600 })
-        chmodSync(staffStorePath, 0o600)
-
         const ownerPayload = [
           '# Generated by Eggy CLI Backoffice Provisioner (chmod 0600, gitignored)',
           '# Delete this file after completing your 4-step Backoffice security onboarding.',
@@ -1927,8 +1982,40 @@ export async function runVercelWorkflow(
           `BACKOFFICE_VPN_HEADER_SECRET=${vpnHeaderSecret}`,
           ''
         ].join('\n')
-        writeFileSync(ownerEnvPath, ownerPayload, { mode: 0o600 })
-        chmodSync(ownerEnvPath, 0o600)
+
+        const writeAtomic0600 = (targetPath: string, data: string): void => {
+          const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+          try {
+            writeFileSync(tmpPath, data, { mode: 0o600 })
+            chmodSync(tmpPath, 0o600)
+            renameSync(tmpPath, targetPath)
+          } catch (err) {
+            try {
+              unlinkSync(tmpPath)
+            } catch {
+              // ignore cleanup errors
+            }
+            throw err
+          }
+        }
+        const prevOwnerEnvContent = existsSync(ownerEnvPath)
+          ? readFileSync(ownerEnvPath, 'utf8')
+          : null
+        writeAtomic0600(ownerEnvPath, ownerPayload)
+        try {
+          writeAtomic0600(staffStorePath, `${JSON.stringify(nextSnapshot, null, 2)}\n`)
+        } catch (err) {
+          try {
+            if (prevOwnerEnvContent !== null) {
+              writeAtomic0600(ownerEnvPath, prevOwnerEnvContent)
+            } else {
+              unlinkSync(ownerEnvPath)
+            }
+          } catch {
+            // best-effort rollback
+          }
+          throw err
+        }
         readiness.backofficeOwnerBootstrapped = true
 
         const resendApiKeyForOwner = (env.RESEND_API_KEY || '').trim()

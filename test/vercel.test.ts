@@ -1017,6 +1017,62 @@ test('eggy vercel validates .eggy-backoffice-staff.json before writing owner env
     assert.ok(ids.includes('bo_owner_01'))
     assert.ok(ids.includes('bo_staff_1'))
     assert.ok(ids.includes('bo_staff_2'))
+
+    // Re-running after owner env file deletion must reuse existing staff store scrypt$ hash without wiping MFA/Passkey/Phone
+    rmSync(ownerEnvPath, { force: true })
+    const hydratedSnap = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      staff: Array<Record<string, unknown>>
+      removedStaffIds: string[]
+      revokedStaffBefore: Record<string, number>
+      revokedSessionIds: string[]
+    }
+    const existingOwner = hydratedSnap.staff.find((s) => s.email === 'owner@acme.dev')!
+    existingOwner.totpEnabled = true
+    existingOwner.passkeys = [{ id: 'cred_1', publicKeySpkiB64: 'abc', counter: 1 }]
+    existingOwner.phoneE164 = '+6281234567890'
+    existingOwner.verifiedPhoneChannels = ['whatsapp']
+    const preservedHash = String(existingOwner.passwordHash)
+    writeFileSync(storePath, JSON.stringify(hydratedSnap, null, 2), 'utf8')
+
+    const rerunUpserted: Array<{ key: string; value: string }> = []
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: async (input, init) => {
+        const url = String(input)
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (url.includes('/env?upsert=true') && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
+          rerunUpserted.push({ key: parsed.key, value: parsed.value })
+        }
+        return mockFetch(input, init)
+      },
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'owner@acme.dev',
+        EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: '1',
+        BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: '0',
+        BACKOFFICE_TAILSCALE_STRICT_EXACT_IP: '0'
+      }
+    })
+    assert.equal(existsSync(ownerEnvPath), false, 'must reuse store hash without regenerating owner env file')
+    const afterRerun = JSON.parse(readFileSync(storePath, 'utf8')) as { staff: Array<Record<string, unknown>> }
+    const ownerAfter = afterRerun.staff.find((s) => s.email === 'owner@acme.dev')!
+    assert.equal(ownerAfter.passwordHash, preservedHash)
+    assert.equal(ownerAfter.totpEnabled, true)
+    assert.deepEqual(ownerAfter.verifiedPhoneChannels, ['whatsapp'])
+    assert.ok(
+      rerunUpserted.some((e) => e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH' && e.value === preservedHash)
+    )
+    assert.ok(
+      !rerunUpserted.some((e) => e.key === 'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN' && e.value === '1'),
+      'must not leak host EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN=1 into user project'
+    )
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

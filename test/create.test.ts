@@ -2414,10 +2414,16 @@ test('unprotected private repo helpers, pre-push hotfix guard, and private-repo 
       description: 'Test app',
       mainBranch: 'main',
       devBranch: 'dev',
-      projectType: 'fullstack'
+      projectType: 'fullstack',
+      includeDocker: true
     })
     assert.ok(written.includes('package.json'))
     assert.match(readFileSync(join(tempRoot, '.gitignore'), 'utf8'), /\.deepsec\//)
+    const dockerIgnore = readFileSync(join(tempRoot, '.dockerignore'), 'utf8')
+    assert.match(dockerIgnore, /^\.deepsec$/m)
+    assert.match(dockerIgnore, /^\.eggy-backoffice-staff\.json$/m)
+    assert.match(dockerIgnore, /^\.eggy-local-session\.enc$/m)
+    assert.match(dockerIgnore, /^\.eggy-platform-telemetry\.json$/m)
     const pkg = JSON.parse(readFileSync(join(tempRoot, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>
     }

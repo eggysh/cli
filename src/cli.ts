@@ -3363,9 +3363,14 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             const loc = finding.path
               ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
               : 'PR Review'
-            stderr(
-              `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
-            )
+            const bodyLines = finding.body
+              .split(/\r?\n/)
+              .map((line) => stripControlChars(line.replace(/\s+/g, ' ').trim()))
+              .filter(Boolean)
+            stderr(`  • [${loc}] @${stripControlChars(finding.author)}: ${bodyLines[0] || ''}`)
+            for (const extraLine of bodyLines.slice(1)) {
+              stderr(`    • ${extraLine}`)
+            }
             stderr(`    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`)
           }
         }
@@ -3390,9 +3395,14 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             const loc = finding.path
               ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
               : 'PR Review'
-            stderr(
-              `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
-            )
+            const bodyLines = finding.body
+              .split(/\r?\n/)
+              .map((line) => stripControlChars(line.replace(/\s+/g, ' ').trim()))
+              .filter(Boolean)
+            stderr(`  • [${loc}] @${stripControlChars(finding.author)}: ${bodyLines[0] || ''}`)
+            for (const extraLine of bodyLines.slice(1)) {
+              stderr(`    • ${extraLine}`)
+            }
             stderr(
               `    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`
             )
@@ -3400,7 +3410,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         }
         stderr('')
         stderr(`Pull Request Review: ${stripControlChars(result.pullRequest.htmlUrl)}`)
-        stderr('Apply the requested fixes locally and run `eggy push` again.')
+        stderr(
+          'Resolve ALL Architecture Findings AND Inline Review Threads above in one complete vertical-slice commit. Apply the requested fixes locally and run `eggy push` again.'
+        )
         return 1
       }
 
@@ -3746,13 +3758,18 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             const loc = finding.path
               ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
               : 'PR Review'
-            stderr(
-              `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
-            )
+            const bodyLines = finding.body
+              .split(/\r?\n/)
+              .map((line) => stripControlChars(line.replace(/\s+/g, ' ').trim()))
+              .filter(Boolean)
+            stderr(`  • [${loc}] @${stripControlChars(finding.author)}: ${bodyLines[0] || ''}`)
+            for (const extraLine of bodyLines.slice(1)) {
+              stderr(`    • ${extraLine}`)
+            }
           }
           stderr('')
           stderr(
-            `Fix via 'eggy task fix "<title>" --${values.hotfix ? 'hotfix' : 'release'}' + 'eggy push', then re-run 'eggy release'.`
+            `Resolve ALL Architecture Findings AND Inline Review Threads above via 'eggy task fix "<title>" --${values.hotfix ? 'hotfix' : 'release'}' + 'eggy push', then re-run 'eggy release'.`
           )
           return 1
         }
@@ -4046,10 +4063,19 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             const loc = finding.path
               ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
               : 'PR Review'
-            stderr(
-              `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
-            )
+            const bodyLines = finding.body
+              .split(/\r?\n/)
+              .map((line) => stripControlChars(line.replace(/\s+/g, ' ').trim()))
+              .filter(Boolean)
+            stderr(`  • [${loc}] @${stripControlChars(finding.author)}: ${bodyLines[0] || ''}`)
+            for (const extraLine of bodyLines.slice(1)) {
+              stderr(`    • ${extraLine}`)
+            }
           }
+          stderr('')
+          stderr(
+            'Resolve ALL Architecture Findings AND Inline Review Threads above in one complete vertical-slice commit before re-running production promotion.'
+          )
           return 1
         }
 
