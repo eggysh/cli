@@ -1744,6 +1744,14 @@ export async function runVercelWorkflow(
           env.BACKOFFICE_TAILSCALE_ALLOWED_TAGS.trim()
         )
       }
+      const allowCgnatAsn = (
+        env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ||
+        env.EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ||
+        ''
+      ).trim()
+      if (allowCgnatAsn) {
+        runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', allowCgnatAsn)
+      }
       if (env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP?.trim()) {
         runtimeEnv.set(
           'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',

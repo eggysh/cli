@@ -558,19 +558,18 @@ export function buildCodeRabbitYamlContent(options: {
 }): string {
   const { reviewer, mainBranch, devBranch, releaseBranch, hotfixBranch } = options
   const isProCapable = reviewer.plan === 'pro' || options.isPublic !== false
-  const cleanReleaseStem =
-    (releaseBranch ?? 'release/v*')
-      .trim()
-      .replace(/\/v\*$/, '')
-      .replace(/\/\*$/, '')
-      .replace(/\/+$/, '') || 'release'
+  const stripStem = (val: string): string => {
+    let s = val.trim()
+    if (s.endsWith('/v*')) s = s.slice(0, -3)
+    else if (s.endsWith('/*')) s = s.slice(0, -2)
+    let end = s.length
+    while (end > 0 && s.charCodeAt(end - 1) === 47) end -= 1
+    return s.slice(0, end)
+  }
+  const cleanReleaseStem = stripStem(releaseBranch ?? 'release/v*') || 'release'
   const cleanHotfixStem =
     hotfixBranch && hotfixBranch.trim().toLowerCase() !== 'none'
-      ? hotfixBranch
-          .trim()
-          .replace(/\/v\*$/, '')
-          .replace(/\/\*$/, '')
-          .replace(/\/+$/, '') || 'hotfix'
+      ? stripStem(hotfixBranch) || 'hotfix'
       : null
   const regexEntries = [
     `^${escapeRegexBranch(mainBranch)}$`,
@@ -587,19 +586,43 @@ export function buildCodeRabbitYamlContent(options: {
 language: "en-US"
 early_access: false
 reviews:
-  profile: "chill"
-  request_changes_workflow: ${isProCapable ? 'true' : 'false'}
+  profile: "quiet"
+  auto_approvals:
+    enabled: ${isProCapable ? 'true' : 'false'}${
+      isProCapable
+        ? '\n    min_blocking_severity: "major"\n    approve_on_skipped_review: true'
+        : ''
+    }
   high_level_summary: true
   poem: false
   review_status: true
-  collapse_walkthrough: false
+  collapse_walkthrough: true
+  abort_on_close: true
+  path_filters:
+    - "!**/dist/**"
+    - "!**/.next/**"
+    - "!**/coverage/**"
+    - "!**/pnpm-lock.yaml"
+    - "!**/package-lock.json"
+    - "!**/yarn.lock"
   auto_review:
     enabled: true
     drafts: ${reviewer.reviewDrafts ? 'true' : 'false'}
     base_branches:
 ${uniqueBranchPatterns.join('\n')}
+  tools:
+    dotenvLint:
+      enabled: false
+    languagetool:
+      enabled: false
 chat:
   auto_reply: true
+knowledge_base:
+  code_guidelines:
+    enabled: true
+  learnings:
+    scope: "global"
+  automatic_linking_mode: "auto"
 `
 }
 

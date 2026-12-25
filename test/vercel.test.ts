@@ -881,6 +881,7 @@ test('eggy vercel automates Backoffice $0 Serverless Tailscale OAuth verificatio
       env: {
         VERCEL_TOKEN: 'vtok_bo_test',
         TAILSCALE_OAUTH_CLIENT_SECRET: fakeTsSecret,
+        BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: '1',
         BACKOFFICE_OWNER_EMAIL: 'owner@acme.dev',
         RESEND_API_KEY: 're_mock_key_123456',
         RESEND_FROM_EMAIL: 'Acme <noreply@acme.dev>'
@@ -894,6 +895,15 @@ test('eggy vercel automates Backoffice $0 Serverless Tailscale OAuth verificatio
     assert.equal(res.thirdPartyReadiness.backofficeOwnerEmailDelivered, true)
     assert.equal(resendOwnerSentTo, 'owner@acme.dev')
     assert.ok(attachedDomains.includes('backoffice.acme.dev'))
+
+    assert.ok(
+      upsertedEnvs.some(
+        (e) =>
+          e.key === 'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN' &&
+          e.type === 'plain' &&
+          e.value === '1'
+      )
+    )
 
     assert.ok(
       upsertedEnvs.some(
