@@ -1093,13 +1093,42 @@ test('eggy vercel validates .eggy-backoffice-staff.json before writing owner env
   }
 })
 
-test('eggy vercel hydrates Upstash Redis staff state and atomically retires prior owner/staff IDs on promotion rotation', async () => {
-  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-bo-upstash-'))
+test('eggy vercel never mutates hosted Upstash Redis staff state while atomically retiring prior local owner IDs/passkeys and honoring BACKOFFICE_STAFF_STORE_PATH', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-bo-local-atomic-'))
   try {
     mkdirSync(join(workDir, 'apps', 'backoffice'), { recursive: true })
     const storePath = join(workDir, '.eggy-backoffice-staff.json')
-    let evalPayload: unknown[] | null = null
-    let sawPipeline = false
+    const webauthnPath = `${storePath}.webauthn.json`
+    writeFileSync(
+      storePath,
+      JSON.stringify({
+        staff: [
+          {
+            id: 'bo_owner_01',
+            email: 'old-owner@acme.dev',
+            role: 'superadmin',
+            passwordHash: 'scrypt$16384$8$1$aa$bb'
+          },
+          {
+            id: 'bo_staff_9',
+            email: 'promoted@acme.dev',
+            role: 'support',
+            passwordHash: 'scrypt$16384$8$1$cc$dd'
+          }
+        ],
+        removedStaffIds: ['bo_owner_02']
+      }),
+      'utf8'
+    )
+    writeFileSync(
+      webauthnPath,
+      JSON.stringify({
+        bo_owner_01: [{ id: 'cred_old_owner', credentialId: 'cred_old_owner', counter: 1 }],
+        bo_staff_9: [{ id: 'cred_staff_9', credentialId: 'cred_staff_9', counter: 2 }]
+      }),
+      'utf8'
+    )
+    let sawUpstashStaffMutation = false
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input)
@@ -1116,37 +1145,8 @@ test('eggy vercel hydrates Upstash Redis staff state and atomically retires prio
       if (url === 'https://fast.upstash.io/ping') {
         return new Response(JSON.stringify({ result: 'PONG' }), { status: 200 })
       }
-      if (url === 'https://fast.upstash.io/pipeline' && method === 'POST') {
-        sawPipeline = true
-        return new Response(
-          JSON.stringify([
-            {
-              result: [
-                'bo_owner_01',
-                JSON.stringify({
-                  id: 'bo_owner_01',
-                  email: 'old-owner@acme.dev',
-                  role: 'superadmin',
-                  passwordHash: 'scrypt$16384$8$1$aa$bb'
-                }),
-                'bo_staff_9',
-                JSON.stringify({
-                  id: 'bo_staff_9',
-                  email: 'promoted@acme.dev',
-                  role: 'support',
-                  passwordHash: 'scrypt$16384$8$1$cc$dd'
-                })
-              ]
-            },
-            {
-              result: ['bo_owner_02']
-            }
-          ]),
-          { status: 200 }
-        )
-      }
-      if (url === 'https://fast.upstash.io' && method === 'POST') {
-        evalPayload = JSON.parse(String(init?.body || '[]')) as unknown[]
+      if (url.startsWith('https://fast.upstash.io') && method === 'POST') {
+        sawUpstashStaffMutation = true
         return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
       }
       return new Response(JSON.stringify({ ok: true }), { status: 200 })
@@ -1169,29 +1169,56 @@ test('eggy vercel hydrates Upstash Redis staff state and atomically retires prio
       }
     })
 
-    assert.equal(sawPipeline, true)
-    assert.ok(Array.isArray(evalPayload), 'must execute atomic Upstash Redis EVAL on owner rotation')
-    assert.equal(evalPayload![0], 'EVAL')
-    assert.equal(evalPayload![8], 'bo_owner_03', 'must avoid active bo_owner_01 and retired bo_owner_02 from Redis')
-    assert.equal(evalPayload![10], '0', 'staff promotion must NOT preserve old identity epoch')
-    assert.equal(evalPayload![12], 'promoted@acme.dev')
+    assert.equal(
+      sawUpstashStaffMutation,
+      false,
+      'eggy vercel must never mutate hosted Upstash Redis staff records directly'
+    )
     const snap = JSON.parse(readFileSync(storePath, 'utf8')) as {
       staff: Array<{ id: string; email: string; role: string; username: string }>
       removedStaffIds: string[]
+      revokedStaffBefore: Record<string, number>
     }
     assert.equal(snap.staff.length, 1)
-    assert.equal(snap.staff[0]?.id, 'bo_owner_03')
+    assert.equal(snap.staff[0]?.id, 'bo_owner_03', 'must avoid active bo_owner_01 and retired bo_owner_02')
     assert.equal(snap.staff[0]?.email, 'promoted@acme.dev')
     assert.equal(snap.staff[0]?.role, 'superadmin')
     assert.equal(snap.staff[0]?.username, 'owner')
     assert.ok(snap.removedStaffIds.includes('bo_owner_01'))
     assert.ok(snap.removedStaffIds.includes('bo_owner_02'))
     assert.ok(snap.removedStaffIds.includes('bo_staff_9'))
+    assert.ok(Number(snap.revokedStaffBefore.bo_owner_01) > 0)
+    const prunedWa = JSON.parse(readFileSync(webauthnPath, 'utf8')) as Record<string, unknown>
+    assert.equal(Object.prototype.hasOwnProperty.call(prunedWa, 'bo_owner_01'), false)
+    assert.equal(Object.prototype.hasOwnProperty.call(prunedWa, 'bo_staff_9'), false)
 
-    // Idempotent re-run with an invited bo_<uuid> superadmin colleague, rotated permanent password, and stale .env.backoffice-owner.local must preserve owner permanent password AND invited superadmin
+    // Idempotent re-run with permanent local owner password & invited superadmin colleague preserves permanent passwordHash
     const permanentHash = 'scrypt$16384$8$1$permanent$hashvalue'
+    writeFileSync(
+      storePath,
+      JSON.stringify({
+        staff: [
+          {
+            id: 'bo_owner_03',
+            email: 'promoted@acme.dev',
+            role: 'superadmin',
+            passwordHash: permanentHash,
+            mustChangePassword: false,
+            totpEnabled: true,
+            totpSecretHex: 'f'.repeat(40)
+          },
+          {
+            id: 'bo_cto_777',
+            email: 'cto@acme.dev',
+            role: 'superadmin',
+            passwordHash: 'scrypt$16384$8$1$ee$ff'
+          }
+        ],
+        removedStaffIds: ['bo_owner_01', 'bo_owner_02', 'bo_staff_9']
+      }),
+      'utf8'
+    )
     const upsertedOnRerun: Array<{ key: string; value: string }> = []
-    let evalCalledOnIdempotentRerun = false
     const rerunMockFetch: typeof fetch = async (input, init) => {
       const url = String(input)
       const method = (init?.method ?? 'GET').toUpperCase()
@@ -1199,39 +1226,6 @@ test('eggy vercel hydrates Upstash Redis staff state and atomically retires prio
         const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
         upsertedOnRerun.push({ key: parsed.key, value: parsed.value })
         return new Response(JSON.stringify({ created: true }), { status: 200 })
-      }
-      if (url === 'https://fast.upstash.io/pipeline' && method === 'POST') {
-        return new Response(
-          JSON.stringify([
-            {
-              result: [
-                'bo_owner_03',
-                JSON.stringify({
-                  id: 'bo_owner_03',
-                  email: 'promoted@acme.dev',
-                  role: 'superadmin',
-                  passwordHash: permanentHash,
-                  mustChangePassword: false,
-                  totpEnabled: true,
-                  totpSecretHex: 'f'.repeat(40)
-                }),
-                'bo_cto_777',
-                JSON.stringify({
-                  id: 'bo_cto_777',
-                  email: 'cto@acme.dev',
-                  role: 'superadmin',
-                  passwordHash: 'scrypt$16384$8$1$ee$ff'
-                })
-              ]
-            },
-            { result: ['bo_owner_01', 'bo_owner_02', 'bo_staff_9'] }
-          ]),
-          { status: 200 }
-        )
-      }
-      if (url === 'https://fast.upstash.io' && method === 'POST') {
-        evalCalledOnIdempotentRerun = true
-        return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
       }
       return mockFetch(input, init)
     }
@@ -1253,201 +1247,14 @@ test('eggy vercel hydrates Upstash Redis staff state and atomically retires prio
         BACKOFFICE_OWNER_PASSWORD_HASH: 'not-a-valid-scrypt-placeholder'
       }
     })
-    assert.equal(evalCalledOnIdempotentRerun, false, 'must NOT trigger destructive rotation when invited superadmin colleague exists')
     assert.ok(
       upsertedOnRerun.some(
         (e) => e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH' && e.value === permanentHash
       ),
-      'live permanent passwordHash from Redis must override stale .env.backoffice-owner.local temp hash and invalid non-scrypt$ env placeholder'
+      'permanent passwordHash from local store must override stale .env.backoffice-owner.local temp hash and invalid non-scrypt$ env placeholder'
     )
 
-    // Pending owner journal reconciliation: if a prior Redis EVAL committed before local publish/Vercel sync completed, retry must reconcile the exact staged password without minting a second password or calling EVAL again
-    const pendingJournalPath = `${storePath}.pending-owner.json`
-    const stagedTempPw = 'StagedReconcilePass2026Ab'
-    const stagedHash = 'scrypt$16384$8$1$stagedsalt$stagedhashvalue'
-    writeFileSync(
-      pendingJournalPath,
-      JSON.stringify(
-        {
-          version: 1,
-          operationId: 'op_reconcile_1',
-          ownerEmail: 'successor@acme.dev',
-          ownerId: 'bo_owner_04',
-          tempPassword: stagedTempPw,
-          passwordHash: stagedHash,
-          totpSecretHex: 'c'.repeat(40),
-          totpIssuer: 'acme-saas Backoffice',
-          preserveSameOwnerSecurity: false,
-          retiredOwnerIds: ['bo_owner_03'],
-          createdAtMs: Date.now()
-        },
-        null,
-        2
-      ),
-      'utf8'
-    )
-    let evalCalledOnReconcile = false
-    const reconcileUpserts: Array<{ key: string; value: string }> = []
-    const reconcileMockFetch: typeof fetch = async (input, init) => {
-      const url = String(input)
-      const method = (init?.method ?? 'GET').toUpperCase()
-      if (url.includes('/env?upsert=true') && method === 'POST') {
-        const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
-        reconcileUpserts.push({ key: parsed.key, value: parsed.value })
-        return new Response(JSON.stringify({ created: true }), { status: 200 })
-      }
-      if (url === 'https://fast.upstash.io/pipeline' && method === 'POST') {
-        return new Response(
-          JSON.stringify([
-            {
-              result: [
-                'bo_owner_04',
-                JSON.stringify({
-                  id: 'bo_owner_04',
-                  email: 'successor@acme.dev',
-                  role: 'superadmin',
-                  passwordHash: stagedHash,
-                  mustChangePassword: true,
-                  totpSecretHex: 'c'.repeat(40)
-                })
-              ]
-            },
-            { result: ['bo_owner_01', 'bo_owner_02', 'bo_owner_03', 'bo_staff_9'] }
-          ]),
-          { status: 200 }
-        )
-      }
-      if (url === 'https://fast.upstash.io' && method === 'POST') {
-        evalCalledOnReconcile = true
-        return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
-      }
-      return mockFetch(input, init)
-    }
-
-    await runVercelWorkflow({
-      cwd: workDir,
-      repo: 'acme/acme-saas',
-      projectName: 'acme-saas',
-      dbProvider: 'none',
-      yes: true,
-      openBrowser: false,
-      fetchFn: reconcileMockFetch,
-      exec: (() => '') as ExecRunner,
-      env: {
-        VERCEL_TOKEN: 'vtok_bo_test',
-        UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
-        UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
-        BACKOFFICE_OWNER_EMAIL: 'successor@acme.dev'
-      }
-    })
-    assert.equal(evalCalledOnReconcile, false, 'reconciliation must not re-run Redis EVAL when staged owner already committed')
-    assert.equal(existsSync(pendingJournalPath), false, 'pending journal must be removed after local publish and Vercel env sync succeed')
-    assert.ok(
-      readFileSync(join(workDir, '.env.backoffice-owner.local'), 'utf8').includes(
-        `BACKOFFICE_OWNER_TEMP_PASSWORD=${stagedTempPw}`
-      ),
-      'local owner env file must publish the exact reconciled temporary password'
-    )
-    assert.ok(
-      reconcileUpserts.some(
-        (e) => e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH' && e.value === stagedHash
-      ),
-      'Vercel env sync must receive the exact reconciled password hash'
-    )
-    const reconciledLocalStore = JSON.parse(readFileSync(storePath, 'utf8')) as {
-      revokedStaffBefore?: Record<string, number>
-    }
-    assert.ok(
-      Number(reconciledLocalStore.revokedStaffBefore?.bo_owner_03) > 0,
-      'reconciliation must populate revokedStaffBefore for retiredOwnerIds'
-    )
-
-    // Superseded pending-owner.json (owner already changed password to permanent hash in live Redis) must NOT resurrect stale temp password and must be cleaned up after Vercel sync
-    const permanentSuccessorHash = 'scrypt$16384$8$1$permsuccsalt$permsucchash'
-    writeFileSync(
-      pendingJournalPath,
-      JSON.stringify({
-        version: 1,
-        operationId: 'op_stale_superseded',
-        ownerEmail: 'successor@acme.dev',
-        ownerId: 'bo_owner_04',
-        tempPassword: stagedTempPw,
-        passwordHash: stagedHash,
-        totpSecretHex: 'c'.repeat(40),
-        preserveSameOwnerSecurity: false,
-        retiredOwnerIds: ['bo_owner_03'],
-        createdAtMs: Date.now()
-      }),
-      'utf8'
-    )
-    const supersededUpserts: Array<{ key: string; value: string }> = []
-    let evalCalledOnSuperseded = false
-    const supersededFetch: typeof fetch = async (input, init) => {
-      const url = String(input)
-      const method = (init?.method ?? 'GET').toUpperCase()
-      if (url.includes('/env?upsert=true') && method === 'POST') {
-        const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
-        supersededUpserts.push({ key: parsed.key, value: parsed.value })
-        return new Response(JSON.stringify({ created: true }), { status: 200 })
-      }
-      if (url === 'https://fast.upstash.io/pipeline' && method === 'POST') {
-        return new Response(
-          JSON.stringify([
-            {
-              result: [
-                'bo_owner_04',
-                JSON.stringify({
-                  id: 'bo_owner_04',
-                  email: 'successor@acme.dev',
-                  role: 'superadmin',
-                  passwordHash: permanentSuccessorHash,
-                  mustChangePassword: false,
-                  totpSecretHex: 'c'.repeat(40)
-                })
-              ]
-            },
-            { result: ['bo_owner_01', 'bo_owner_02', 'bo_owner_03', 'bo_staff_9'] }
-          ]),
-          { status: 200 }
-        )
-      }
-      if (url === 'https://fast.upstash.io' && method === 'POST') {
-        evalCalledOnSuperseded = true
-        return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
-      }
-      return mockFetch(input, init)
-    }
-
-    await runVercelWorkflow({
-      cwd: workDir,
-      repo: 'acme/acme-saas',
-      projectName: 'acme-saas',
-      dbProvider: 'none',
-      yes: true,
-      openBrowser: false,
-      fetchFn: supersededFetch,
-      exec: (() => '') as ExecRunner,
-      env: {
-        VERCEL_TOKEN: 'vtok_bo_test',
-        UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
-        UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
-        BACKOFFICE_OWNER_EMAIL: 'successor@acme.dev'
-      }
-    })
-    assert.equal(evalCalledOnSuperseded, false)
-    assert.equal(
-      existsSync(pendingJournalPath),
-      false,
-      'obsolete pending-owner.json must be removed once live permanent credentials sync to Vercel'
-    )
-    assert.ok(
-      supersededUpserts.some(
-        (e) => e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH' && e.value === permanentSuccessorHash
-      ),
-      'must keep live permanent passwordHash instead of resurrecting superseded pending-owner.json hash'
-    )
-
-    // Custom BACKOFFICE_STAFF_STORE_PATH and <repo>/apps/backoffice cwd normalization parity with bootstrap-backoffice-owner.mjs
+    // Custom BACKOFFICE_STAFF_STORE_PATH and <repo>/apps/backoffice cwd normalization + inline # comment stripping in .env
     rmSync(join(workDir, '.env.backoffice-owner.local'), { force: true })
     const customStoreRelPath = 'custom-backoffice-staff.json'
     const customStoreAbsPath = join(workDir, customStoreRelPath)
@@ -1502,149 +1309,12 @@ test('eggy vercel hydrates Upstash Redis staff state and atomically retires prio
       'runVercelWorkflow invoked from apps/backoffice must normalize workspace root and honor BACKOFFICE_STAFF_STORE_PATH'
     )
 
-    // Deferred pending-owner.json cleanup must NOT delete a newer operation's journal written while Vercel env sync was in flight
-    const concurrentOpId = 'op_concurrent_newer_bootstrap'
-    writeFileSync(
-      pendingJournalPath,
-      JSON.stringify({
-        version: 1,
-        operationId: 'op_earlier_run',
-        ownerEmail: 'successor@acme.dev',
-        ownerId: 'bo_owner_04',
-        tempPassword: stagedTempPw,
-        passwordHash: stagedHash,
-        totpSecretHex: 'c'.repeat(40),
-        preserveSameOwnerSecurity: false,
-        retiredOwnerIds: ['bo_owner_03'],
-        createdAtMs: Date.now()
-      }),
-      'utf8'
-    )
-    let swappedJournalDuringSync = false
-    const concurrentJournalFetch: typeof fetch = async (input, init) => {
-      const url = String(input)
-      const method = (init?.method ?? 'GET').toUpperCase()
-      if (url.includes('/env?upsert=true') && method === 'POST') {
-        if (!swappedJournalDuringSync) {
-          swappedJournalDuringSync = true
-          writeFileSync(
-            pendingJournalPath,
-            JSON.stringify({
-              version: 1,
-              operationId: concurrentOpId,
-              ownerEmail: 'successor@acme.dev',
-              ownerId: 'bo_owner_05',
-              tempPassword: 'NewerBootstrapPassword2026',
-              passwordHash: 'scrypt$16384$8$1$newersalt$newerhash',
-              totpSecretHex: 'e'.repeat(40),
-              preserveSameOwnerSecurity: false,
-              retiredOwnerIds: ['bo_owner_04'],
-              createdAtMs: Date.now()
-            }),
-            'utf8'
-          )
-        }
-        return new Response(JSON.stringify({ created: true }), { status: 200 })
-      }
-      return reconcileMockFetch(input, init)
-    }
-    await runVercelWorkflow({
-      cwd: workDir,
-      repo: 'acme/acme-saas',
-      projectName: 'acme-saas',
-      dbProvider: 'none',
-      yes: true,
-      openBrowser: false,
-      fetchFn: concurrentJournalFetch,
-      exec: (() => '') as ExecRunner,
-      env: {
-        VERCEL_TOKEN: 'vtok_bo_test',
-        UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
-        UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
-        BACKOFFICE_OWNER_EMAIL: 'successor@acme.dev'
-      }
-    })
-    assert.equal(
-      existsSync(pendingJournalPath),
-      true,
-      'earlier run cleanup must preserve pending-owner.json when a newer operationId replaced it'
-    )
-    const preservedJournal = JSON.parse(readFileSync(pendingJournalPath, 'utf8')) as {
-      operationId?: string
-    }
-    assert.equal(preservedJournal.operationId, concurrentOpId)
-
-    // Custom BACKOFFICE_STAFF_STORE_PATH must anchor its recovery journal under root .eggy-backoffice-staff.json.* (excluded from Coolify/Docker images) rather than inside custom subdirectories
-    const { createHash } = await import('node:crypto')
     const customSubStoreRel = join('data', 'isolated-staff.json')
     const customSubStoreAbs = join(workDir, customSubStoreRel)
     mkdirSync(join(workDir, 'data'), { recursive: true })
-    const expectedRootJournalPath = join(
-      workDir,
-      `.eggy-backoffice-staff.json.pending-owner.${createHash('sha256').update(customSubStoreAbs).digest('hex').slice(0, 12)}.json`
-    )
-    const customJournalFailFetch: typeof fetch = async (input, init) => {
-      const url = String(input)
-      const method = (init?.method ?? 'GET').toUpperCase()
-      if (url === 'https://fast.upstash.io/pipeline' && method === 'POST') {
-        return new Response(JSON.stringify([{ result: [] }, { result: [] }]), { status: 200 })
-      }
-      if (url === 'https://fast.upstash.io' && method === 'POST') {
-        return new Response(JSON.stringify({ error: '' }), { status: 503 })
-      }
-      return mockFetch(input, init)
-    }
-    await assert.rejects(
-      () =>
-        runVercelWorkflow({
-          cwd: workDir,
-          repo: 'acme/acme-saas',
-          projectName: 'acme-saas',
-          dbProvider: 'none',
-          yes: true,
-          openBrowser: false,
-          fetchFn: customJournalFailFetch,
-          exec: (() => '') as ExecRunner,
-          env: {
-            VERCEL_TOKEN: 'vtok_bo_test',
-            UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
-            UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
-            BACKOFFICE_OWNER_EMAIL: 'custom-journal@acme.dev',
-            BACKOFFICE_STAFF_STORE_PATH: customSubStoreRel
-          }
-        }),
-      /Upstash Redis owner bootstrap sync failed/
-    )
-    assert.equal(
-      existsSync(`${customSubStoreAbs}.pending-owner.json`),
-      false,
-      'must NOT write plaintext pending-owner journal inside custom subdirectory'
-    )
-    assert.equal(
-      existsSync(expectedRootJournalPath),
-      true,
-      'must anchor custom-store pending-owner journal at root under .eggy-backoffice-staff.json.*'
-    )
-
-    // Inline # comment in .env + legacy ad05d8e <customStore>.pending-owner.json must migrate and clean up without leaving plaintext in custom subdirectory
-    rmSync(expectedRootJournalPath, { force: true })
-    const legacyCustomJournalPath = `${customSubStoreAbs}.pending-owner.json`
-    const legacyHash =
-      'scrypt$16384$8$1$00112233445566778899aabbccddeeff$11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff'
     writeFileSync(
       join(workDir, '.env'),
       `BACKOFFICE_STAFF_STORE_PATH=${customSubStoreRel} # inline comment\n`,
-      'utf8'
-    )
-    writeFileSync(
-      legacyCustomJournalPath,
-      JSON.stringify({
-        operationId: 'legacy-cli-op-1',
-        ownerEmail: 'custom-journal@acme.dev',
-        tempPassword: 'LegacyCliPassword123',
-        passwordHash: legacyHash,
-        totpSecretHex: '0123456789abcdef0123456789abcdef01234567'
-      }),
       'utf8'
     )
     await runVercelWorkflow({
@@ -1661,11 +1331,6 @@ test('eggy vercel hydrates Upstash Redis staff state and atomically retires prio
         BACKOFFICE_OWNER_EMAIL: 'custom-journal@acme.dev'
       }
     })
-    assert.equal(
-      existsSync(legacyCustomJournalPath),
-      false,
-      'must remove legacy ad05d8e pending-owner journal from custom subdirectory'
-    )
     assert.equal(
       existsSync(`${customSubStoreAbs} # inline comment`),
       false,
