@@ -788,8 +788,12 @@ async function main() {
       : ''
   }
   const isProduction = args.includes('--production') || args.includes('--prod')
+  const isLocalOnly = args.includes('--local-only') || !isProduction
+  const deferJournalCleanup = args.includes('--defer-journal-cleanup')
+  const completeJournalOpId = readFlag('--complete-journal')
+  const completeJournalHash = readFlag('--complete-journal-hash')
   const shouldReset = args.includes('--reset')
-  const dotEnv = readDotEnv(isProduction)
+  const dotEnv = readDotEnv(!isLocalOnly)
   const rawConfiguredStorePath =
     (process.env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
     (dotEnv.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
@@ -814,7 +818,7 @@ async function main() {
   let tempPassword = generateSecurePassword(24)
   let passwordHash = hashPasswordScrypt(tempPassword)
   const fallbackTotpSecretHex = randomBytes(20).toString('hex')
-  const vpnSecret =
+  let vpnSecret =
     String(process.env.BACKOFFICE_VPN_HEADER_SECRET || dotEnv.BACKOFFICE_VPN_HEADER_SECRET || '').trim() ||
     randomBytes(32).toString('hex')
   const backofficeUrl =
@@ -850,6 +854,44 @@ async function main() {
     writeAtomic0600(targetPath, prevRaw)
   }
 
+  if (completeJournalOpId || completeJournalHash) {
+    let completeLock = null
+    let completed = false
+    try {
+      completeLock = acquireExclusiveLockSync(\`\${STAFF_STORE_PATH}.lock\`)
+      if (existsSync(pendingJournalPath)) {
+        const cur = JSON.parse(readFileSync(pendingJournalPath, 'utf8'))
+        const matchesTarget = completeJournalOpId
+          ? cur?.operationId === completeJournalOpId
+          : Boolean(completeJournalHash && cur?.passwordHash === completeJournalHash)
+        if (cur && typeof cur === 'object' && matchesTarget && cur.readyForJournalCleanup !== false) {
+          completeLock.assertHeld()
+          unlinkSync(pendingJournalPath)
+          if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+            try {
+              const leg = JSON.parse(readFileSync(legacyPendingJournalPath, 'utf8'))
+              const legacyMatches = completeJournalOpId
+                ? !leg?.operationId || leg.operationId === completeJournalOpId
+                : leg?.passwordHash === completeJournalHash
+              if (legacyMatches) unlinkSync(legacyPendingJournalPath)
+            } catch {}
+          }
+          completed = true
+        }
+      }
+    } finally {
+      try { if (completeLock) completeLock.release() } catch {}
+    }
+    console.log(
+      JSON.stringify({
+        ok: true,
+        journalCompleted: completed,
+        operationId: completeJournalOpId || '',
+      })
+    )
+    return
+  }
+
   const staffLock = acquireExclusiveLockSync(\`\${STAFF_STORE_PATH}.lock\`)
   let webauthnLock = null
   const staffTmpPath = \`\${STAFF_STORE_PATH}.tmp.\${process.pid}.\${randomUUID().slice(0, 8)}\`
@@ -862,47 +904,57 @@ async function main() {
   let keepPendingJournalAfterCommit = false
   let activeJournalOperationId = ''
   let activeJournalPasswordHash = ''
+  let reconciledEmailAlreadyDelivered = false
+  let redisCommittedOuter = false
   try {
     webauthnLock = acquireExclusiveLockSync(\`\${webauthnPath}.lock\`)
     const assertLocksHeld = () => {
       staffLock.assertHeld()
       webauthnLock.assertHeld()
     }
-    const upstashUrl = String(process.env.UPSTASH_REDIS_REST_URL || dotEnv.UPSTASH_REDIS_REST_URL || '').trim().replace(/\\/+$/, '')
-    const upstashToken = String(process.env.UPSTASH_REDIS_REST_TOKEN || dotEnv.UPSTASH_REDIS_REST_TOKEN || '').trim()
+    const upstashUrl = isLocalOnly
+      ? ''
+      : String(process.env.UPSTASH_REDIS_REST_URL || dotEnv.UPSTASH_REDIS_REST_URL || '')
+          .trim()
+          .replace(/\\/+$/, '')
+    const upstashToken = isLocalOnly
+      ? ''
+      : String(process.env.UPSTASH_REDIS_REST_TOKEN || dotEnv.UPSTASH_REDIS_REST_TOKEN || '').trim()
 
     let pendingJournal = null
     let loadedFromLegacyJournal = false
-    if (existsSync(pendingJournalPath)) {
-      try {
-        const parsedPending = JSON.parse(readFileSync(pendingJournalPath, 'utf8'))
-        if (parsedPending && typeof parsedPending === 'object' && !Array.isArray(parsedPending)) {
-          pendingJournal = parsedPending
+    if (!isLocalOnly) {
+      if (existsSync(pendingJournalPath)) {
+        try {
+          const parsedPending = JSON.parse(readFileSync(pendingJournalPath, 'utf8'))
+          if (parsedPending && typeof parsedPending === 'object' && !Array.isArray(parsedPending)) {
+            pendingJournal = parsedPending
+          }
+        } catch {
+          throw new Error(
+            \`Pending owner bootstrap journal (\${pendingJournalPath}) is unreadable. Inspect or remove it before retrying.\`
+          )
         }
-      } catch {
-        throw new Error(
-          \`Pending owner bootstrap journal (\${pendingJournalPath}) is unreadable. Inspect or remove it before retrying.\`
-        )
-      }
-      if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
-        assertLocksHeld()
-        unlinkSync(legacyPendingJournalPath)
-      }
-    } else if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
-      try {
-        const parsedLegacy = JSON.parse(readFileSync(legacyPendingJournalPath, 'utf8'))
-        if (parsedLegacy && typeof parsedLegacy === 'object' && !Array.isArray(parsedLegacy)) {
-          pendingJournal = parsedLegacy
-          loadedFromLegacyJournal = true
+        if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+          assertLocksHeld()
+          unlinkSync(legacyPendingJournalPath)
         }
-      } catch {
-        throw new Error(
-          \`Pending owner bootstrap journal (\${legacyPendingJournalPath}) is unreadable. Inspect or remove it before retrying.\`
-        )
-      }
-      if (!pendingJournal) {
-        assertLocksHeld()
-        unlinkSync(legacyPendingJournalPath)
+      } else if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+        try {
+          const parsedLegacy = JSON.parse(readFileSync(legacyPendingJournalPath, 'utf8'))
+          if (parsedLegacy && typeof parsedLegacy === 'object' && !Array.isArray(parsedLegacy)) {
+            pendingJournal = parsedLegacy
+            loadedFromLegacyJournal = true
+          }
+        } catch {
+          throw new Error(
+            \`Pending owner bootstrap journal (\${legacyPendingJournalPath}) is unreadable. Inspect or remove it before retrying.\`
+          )
+        }
+        if (!pendingJournal) {
+          assertLocksHeld()
+          unlinkSync(legacyPendingJournalPath)
+        }
       }
     }
 
@@ -1270,17 +1322,31 @@ async function main() {
                 )
               : null
           if (liveCommittedRec) {
-            if (loadedFromLegacyJournal && legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+            const resolvedJournalOpId =
+              (typeof pendingJournal.operationId === 'string' && pendingJournal.operationId.trim()) ||
+              randomUUID()
+            if (
+              loadedFromLegacyJournal ||
+              pendingJournal.operationId !== resolvedJournalOpId
+            ) {
               assertLocksHeld()
-              writeAtomic0600(pendingJournalPath, \`\${JSON.stringify(pendingJournal, null, 2)}\\n\`)
-              unlinkSync(legacyPendingJournalPath)
-              loadedFromLegacyJournal = false
+              writeAtomic0600(
+                pendingJournalPath,
+                \`\${JSON.stringify({ ...pendingJournal, operationId: resolvedJournalOpId }, null, 2)}\\n\`
+              )
+              if (loadedFromLegacyJournal && legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+                unlinkSync(legacyPendingJournalPath)
+                loadedFromLegacyJournal = false
+              }
             }
-            activeJournalOperationId =
-              typeof pendingJournal.operationId === 'string' ? pendingJournal.operationId.trim() : ''
+            activeJournalOperationId = resolvedJournalOpId
             activeJournalPasswordHash = pendingJournal.passwordHash
             tempPassword = pendingJournal.tempPassword
             passwordHash = pendingJournal.passwordHash
+            if (typeof pendingJournal.vpnSecret === 'string' && pendingJournal.vpnSecret.trim().length >= 32) {
+              vpnSecret = pendingJournal.vpnSecret.trim()
+            }
+            reconciledEmailAlreadyDelivered = pendingJournal.emailDelivered === true
             totpSecretHex =
               (typeof liveCommittedRec.totpSecretHex === 'string' && liveCommittedRec.totpSecretHex) ||
               (typeof pendingJournal.totpSecretHex === 'string' && pendingJournal.totpSecretHex) ||
@@ -1345,6 +1411,7 @@ async function main() {
               '',
             ].join('\\n')
             redisCommitted = true
+            redisCommittedOuter = true
             break
           }
           // hydrateState() succeeded against live Redis (or Upstash is disabled); journal is uncommitted or superseded
@@ -1491,6 +1558,9 @@ async function main() {
                 passwordHash,
                 totpSecretHex,
                 totpIssuer: TOTP_ISSUER,
+                vpnSecret,
+                emailDelivered: false,
+                readyForJournalCleanup: false,
                 preserveOwnerIdentity,
                 retiredOwnerIds,
                 createdAtMs: nowCutoff,
@@ -1562,6 +1632,7 @@ async function main() {
             )
           }
           redisCommitted = true
+          redisCommittedOuter = true
           if (typeof rBody?.result === 'string' && rBody.result.trim().startsWith('{')) {
             try {
               const committedParsed = JSON.parse(rBody.result)
@@ -1659,11 +1730,11 @@ async function main() {
         preparedWebauthnTmp = false
         wroteWebauthn = true
       }
-      if (!(upstashUrl && upstashToken) && existsSync(pendingJournalPath)) {
+      if (!isLocalOnly && !(upstashUrl && upstashToken) && existsSync(pendingJournalPath)) {
         assertLocksHeld()
         unlinkSync(pendingJournalPath)
       }
-      keepPendingJournalAfterCommit = Boolean(upstashUrl && upstashToken)
+      keepPendingJournalAfterCommit = Boolean(!isLocalOnly && upstashUrl && upstashToken)
     } catch (commitErr) {
       if (!redisCommitted && !redisOutcomeUncertain) {
         let canRollbackSafely = false
@@ -1820,7 +1891,9 @@ async function main() {
 </html>\`
   }
 
-  if (resendKey && resendFrom && ownerEmail.includes('@') && !ownerEmail.endsWith('.example')) {
+  if (reconciledEmailAlreadyDelivered) {
+    emailSent = true
+  } else if (resendKey && resendFrom && ownerEmail.includes('@') && !ownerEmail.endsWith('.example')) {
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       redirect: 'error',
@@ -1876,9 +1949,10 @@ async function main() {
   const emailDeliveryRequired = Boolean(
     resendKey && resendFrom && ownerEmail.includes('@') && !ownerEmail.endsWith('.example')
   )
+  const readyForJournalCleanup = Boolean(!emailDeliveryRequired || emailSent)
   let journalDeletedByThisRun = false
   if (
-    (!emailDeliveryRequired || emailSent) &&
+    !isLocalOnly &&
     (activeJournalOperationId || activeJournalPasswordHash) &&
     existsSync(pendingJournalPath)
   ) {
@@ -1892,11 +1966,35 @@ async function main() {
           : !currentJournal?.operationId && currentJournal?.passwordHash === activeJournalPasswordHash
         if (matchesThisRun) {
           cleanupLock.assertHeld()
-          unlinkSync(pendingJournalPath)
-          if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
-            unlinkSync(legacyPendingJournalPath)
+          if (!deferJournalCleanup && readyForJournalCleanup) {
+            unlinkSync(pendingJournalPath)
+            if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+              unlinkSync(legacyPendingJournalPath)
+            }
+            journalDeletedByThisRun = true
+          } else {
+            const updatedOpId = activeJournalOperationId || randomUUID()
+            activeJournalOperationId = updatedOpId
+            writeAtomic0600(
+              pendingJournalPath,
+              \`\${JSON.stringify(
+                {
+                  ...currentJournal,
+                  operationId: updatedOpId,
+                  vpnSecret,
+                  emailDelivered: Boolean(currentJournal?.emailDelivered || emailSent),
+                  readyForJournalCleanup: Boolean(
+                    currentJournal?.readyForJournalCleanup || readyForJournalCleanup
+                  ),
+                },
+                null,
+                2
+              )}\\n\`
+            )
+            if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+              unlinkSync(legacyPendingJournalPath)
+            }
           }
-          journalDeletedByThisRun = true
         }
       }
     } catch {
@@ -1909,12 +2007,14 @@ async function main() {
   console.log(
     JSON.stringify({
       ok: true,
-      mode: isProduction ? 'production' : 'local',
+      mode: !isLocalOnly ? 'production' : 'local',
       totpIssuer: TOTP_ISSUER,
       isolatedStore: '.eggy-backoffice-staff.json (chmod 0600)',
       credentialsFile: '.env.backoffice-owner.local (chmod 0600, gitignored)',
       mustChangePassword: true,
       emailDelivered: emailSent,
+      journalOperationId: !isLocalOnly && redisCommittedOuter ? activeJournalOperationId : '',
+      readyForJournalCleanup,
       pendingJournalRetained: Boolean(
         keepPendingJournalAfterCommit && !journalDeletedByThisRun && existsSync(pendingJournalPath)
       ),
@@ -2241,9 +2341,13 @@ async function main() {
   const oauthClientId = explicitClientId || derivedClientId
   const apiKey = pick('BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY')
   const vpnHeaderName = (pick('BACKOFFICE_VPN_HEADER_NAME') || 'x-backoffice-vpn-token').toLowerCase()
-  const existingVpnSecret = pick('BACKOFFICE_VPN_HEADER_SECRET')
-  const vpnHeaderSecret =
+  const preOwnerEnv = readEnvFile(OWNER_ENV_PATH)
+  const existingVpnSecret =
+    pick('BACKOFFICE_VPN_HEADER_SECRET') ||
+    (preOwnerEnv.get('BACKOFFICE_VPN_HEADER_SECRET') || '').trim()
+  let vpnHeaderSecret =
     existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
+  const willSyncVercel = !dryRun && syncVercel && Boolean(vercelToken)
 
   let tailscaleStatus = null
   if (!dryRun && (oauthSecret || apiKey)) {
@@ -2257,9 +2361,15 @@ async function main() {
 
   let ownerBootstrapped = false
   let ownerEmailDelivered = false
+  let pendingBootstrapJournalOpId = ''
+  let pendingBootstrapJournalReadyToClear = false
   if (!dryRun && bootstrapOwner && existsSync(BOOTSTRAP_SCRIPT)) {
     const bootArgs = [BOOTSTRAP_SCRIPT, '--email', ownerEmail, '--backoffice-url', backofficeUrl]
-    if (syncVercel) bootArgs.push('--production')
+    if (willSyncVercel) {
+      bootArgs.push('--production', '--defer-journal-cleanup')
+    } else {
+      bootArgs.push('--local-only')
+    }
     if (resetOwner) bootArgs.push('--reset')
     const out = execFileSync(process.execPath, bootArgs, {
       cwd: ROOT,
@@ -2270,6 +2380,9 @@ async function main() {
     try {
       const parsed = JSON.parse(out.trim().split(/\\r?\\n/).pop() || '{}')
       ownerEmailDelivered = Boolean(parsed?.emailDelivered)
+      pendingBootstrapJournalOpId =
+        typeof parsed?.journalOperationId === 'string' ? parsed.journalOperationId.trim() : ''
+      pendingBootstrapJournalReadyToClear = parsed?.readyForJournalCleanup !== false
     } catch {
       ownerEmailDelivered = false
     }
@@ -2298,6 +2411,10 @@ async function main() {
       ? '1'
       : pick('BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', 'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP')
   const ownerEnv = readEnvFile(OWNER_ENV_PATH)
+  if (ownerBootstrapped) {
+    const postBootVpn = (ownerEnv.get('BACKOFFICE_VPN_HEADER_SECRET') || '').trim()
+    if (postBootVpn.length >= 32) vpnHeaderSecret = postBootVpn
+  }
   const ownerEnvEmail = (ownerEnv.get('BACKOFFICE_OWNER_EMAIL') || '').trim().toLowerCase()
   const ownerEnvMatchesEmail = !ownerEnvEmail || ownerEnvEmail === ownerEmail
   const rawOwnerEnvHash = ownerEnvMatchesEmail
@@ -2359,7 +2476,9 @@ async function main() {
       ? pickedOwnerHash && pickedOwnerHash !== ownerEnvHash
         ? pickedOwnerHash
         : storedOwnerHash
-      : pickedOwnerHash || storedOwnerHash || ownerEnvHash
+      : ownerEnvMatchesEmail && ownerEnvHash && storedOwnerHash === ownerEnvHash
+        ? ownerEnvHash
+        : pickedOwnerHash || storedOwnerHash || ownerEnvHash
   const resolvedOwnerTotp = ownerBootstrapped
     ? ownerEnvTotp || storedOwnerTotp
     : storedOwnerTotpEnabled && storedOwnerTotp
@@ -2422,11 +2541,26 @@ async function main() {
   const syncedVercelKeys = []
   const projectRef = readFlag('--project') || pick('VERCEL_BACKOFFICE_PROJECT_ID', 'VERCEL_PROJECT_ID') || DEFAULT_PROJECT
   const teamId = readFlag('--team') || pick('VERCEL_ORG_ID', 'VERCEL_TEAM_ID')
-  if (!dryRun && syncVercel && vercelToken) {
+  if (willSyncVercel) {
     for (const [key, value] of Object.entries(vercelEnvToSync)) {
       if (!value) continue
       await upsertVercelSensitiveEnv({ token: vercelToken, projectRef, teamId, key, value })
       syncedVercelKeys.push(key)
+    }
+    if (existsSync(BOOTSTRAP_SCRIPT)) {
+      if (pendingBootstrapJournalOpId && pendingBootstrapJournalReadyToClear) {
+        execFileSync(
+          process.execPath,
+          [BOOTSTRAP_SCRIPT, '--production', '--complete-journal', pendingBootstrapJournalOpId],
+          { cwd: ROOT, env: process.env, stdio: 'ignore' }
+        )
+      } else if (!ownerBootstrapped && resolvedOwnerHash) {
+        execFileSync(
+          process.execPath,
+          [BOOTSTRAP_SCRIPT, '--production', '--complete-journal-hash', resolvedOwnerHash],
+          { cwd: ROOT, env: process.env, stdio: 'ignore' }
+        )
+      }
     }
   }
 
