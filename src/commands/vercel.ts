@@ -2123,6 +2123,7 @@ export async function runVercelWorkflow(
             mfaRaw: string
             ownerEnvRaw: string
             webauthnRaw: string | null
+            prunedStaffIds: string[]
             prevStaffRaw: string | null
             prevMfaRaw: string | null
             prevOwnerEnvRaw: string | null
@@ -2154,6 +2155,11 @@ export async function runVercelWorkflow(
                 mfaRaw: parsedMarker.mfaRaw,
                 ownerEnvRaw: parsedMarker.ownerEnvRaw,
                 webauthnRaw: parsedMarker.webauthnRaw,
+                prunedStaffIds: Array.isArray(parsedMarker.prunedStaffIds)
+                  ? parsedMarker.prunedStaffIds.filter(
+                      (id): id is string => typeof id === 'string' && id.length > 0
+                    )
+                  : [],
                 prevStaffRaw: parsedMarker.prevStaffRaw,
                 prevMfaRaw: parsedMarker.prevMfaRaw,
                 prevOwnerEnvRaw: parsedMarker.prevOwnerEnvRaw,
@@ -2168,18 +2174,115 @@ export async function runVercelWorkflow(
               `Incomplete owner bootstrap commit marker (${commitMarkerPath}) is unreadable; reconcile ${staffStorePath} and sidecars before retrying.`
             )
           }
+          const parsePlainObjectOrThrow = (
+            raw: string,
+            label: string
+          ): Record<string, unknown> => {
+            let parsed: unknown
+            try {
+              parsed = JSON.parse(raw)
+            } catch (parseErr) {
+              throw new Error(
+                `Sidecar file (${label}) is unreadable during bootstrap commit recovery; reconcile manually before retrying.`,
+                { cause: parseErr }
+              )
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new Error(
+                `Sidecar file (${label}) has invalid JSON structure during bootstrap commit recovery; reconcile manually before retrying.`
+              )
+            }
+            return parsed as Record<string, unknown>
+          }
+          const mergeNumericMapsMax = (
+            baseObj: unknown,
+            liveObj: unknown
+          ): Record<string, number> => {
+            const out: Record<string, number> = {}
+            for (const src of [baseObj, liveObj]) {
+              if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+              for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+                if (typeof v === 'number' && v > (Number(out[k]) || 0)) out[k] = v
+              }
+            }
+            return out
+          }
+          const prunedSet = new Set(marker.prunedStaffIds)
           const diskStaffRaw = existsSync(staffStorePath)
             ? readFileSync(staffStorePath, 'utf8')
             : null
+          const diskMfaRaw = existsSync(mfaSidecarPath)
+            ? readFileSync(mfaSidecarPath, 'utf8')
+            : null
+          const diskWebauthnRaw = existsSync(webauthnSidecarPath)
+            ? readFileSync(webauthnSidecarPath, 'utf8')
+            : null
+          const diskOwnerEnvRaw = existsSync(ownerEnvPath)
+            ? readFileSync(ownerEnvPath, 'utf8')
+            : null
           if (diskStaffRaw === marker.staffRaw) {
-            assertLocksHeld()
-            writeAtomic0600(mfaSidecarPath, marker.mfaRaw)
-            if (marker.webauthnRaw !== null) {
+            if (diskMfaRaw === marker.mfaRaw) {
+              // Already committed and unchanged
+            } else if (diskMfaRaw === marker.prevMfaRaw) {
               assertLocksHeld()
-              writeAtomic0600(webauthnSidecarPath, marker.webauthnRaw)
+              writeAtomic0600(mfaSidecarPath, marker.mfaRaw)
+            } else {
+              const targetMfa = parsePlainObjectOrThrow(marker.mfaRaw, mfaSidecarPath)
+              const liveMfa =
+                diskMfaRaw !== null ? parsePlainObjectOrThrow(diskMfaRaw, mfaSidecarPath) : {}
+              const mergedReceipts: Record<string, unknown> = {}
+              for (const src of [
+                targetMfa.consumedRecoveryReceipts,
+                liveMfa.consumedRecoveryReceipts
+              ]) {
+                if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+                for (const [chalId, rec] of Object.entries(src as Record<string, unknown>)) {
+                  if (!rec || typeof rec !== 'object') continue
+                  if (prunedSet.has(String((rec as { staffId?: unknown }).staffId || ''))) continue
+                  mergedReceipts[chalId] = rec
+                }
+              }
+              const mergedMfa = {
+                consumedMfaChallenges: mergeNumericMapsMax(
+                  targetMfa.consumedMfaChallenges,
+                  liveMfa.consumedMfaChallenges
+                ),
+                consumedRecoveryReceipts: mergedReceipts,
+                usedPasswordResetJtis: mergeNumericMapsMax(
+                  targetMfa.usedPasswordResetJtis,
+                  liveMfa.usedPasswordResetJtis
+                )
+              }
+              assertLocksHeld()
+              writeAtomic0600(mfaSidecarPath, `${JSON.stringify(mergedMfa, null, 2)}\n`)
             }
-            assertLocksHeld()
-            writeAtomic0600(ownerEnvPath, marker.ownerEnvRaw)
+            const expectedPostWa =
+              marker.webauthnRaw !== null ? marker.webauthnRaw : marker.prevWebauthnRaw
+            if (diskWebauthnRaw === expectedPostWa) {
+              // Already committed and unchanged
+            } else if (diskWebauthnRaw === marker.prevWebauthnRaw) {
+              if (marker.webauthnRaw !== null) {
+                assertLocksHeld()
+                writeAtomic0600(webauthnSidecarPath, marker.webauthnRaw)
+              }
+            } else if (diskWebauthnRaw !== null) {
+              const liveWa = parsePlainObjectOrThrow(diskWebauthnRaw, webauthnSidecarPath)
+              let waChanged = false
+              for (const id of marker.prunedStaffIds) {
+                if (id in liveWa) {
+                  delete liveWa[id]
+                  waChanged = true
+                }
+              }
+              if (waChanged) {
+                assertLocksHeld()
+                writeAtomic0600(webauthnSidecarPath, `${JSON.stringify(liveWa, null, 2)}\n`)
+              }
+            }
+            if (diskOwnerEnvRaw !== marker.ownerEnvRaw) {
+              assertLocksHeld()
+              writeAtomic0600(ownerEnvPath, marker.ownerEnvRaw)
+            }
             assertLocksHeld()
             unlinkSync(commitMarkerPath)
             if (existsSync(ownerEnvPath)) {
@@ -2200,12 +2303,72 @@ export async function runVercelWorkflow(
               }
             }
           } else if (diskStaffRaw === marker.prevStaffRaw) {
-            assertLocksHeld()
-            restoreAtomic0600(ownerEnvPath, marker.prevOwnerEnvRaw)
-            assertLocksHeld()
-            restoreAtomic0600(webauthnSidecarPath, marker.prevWebauthnRaw)
-            assertLocksHeld()
-            restoreAtomic0600(mfaSidecarPath, marker.prevMfaRaw)
+            if (diskOwnerEnvRaw !== marker.prevOwnerEnvRaw) {
+              assertLocksHeld()
+              restoreAtomic0600(ownerEnvPath, marker.prevOwnerEnvRaw)
+            }
+            if (diskWebauthnRaw === marker.prevWebauthnRaw) {
+              // Untouched pre-commit sidecar
+            } else if (marker.webauthnRaw !== null && diskWebauthnRaw === marker.webauthnRaw) {
+              assertLocksHeld()
+              restoreAtomic0600(webauthnSidecarPath, marker.prevWebauthnRaw)
+            } else if (diskWebauthnRaw === null) {
+              if (marker.prevWebauthnRaw !== null) {
+                throw new Error(
+                  `Sidecar file (${webauthnSidecarPath}) is missing during bootstrap commit rollback; reconcile manually before retrying.`
+                )
+              }
+            } else {
+              const liveWa = parsePlainObjectOrThrow(diskWebauthnRaw, webauthnSidecarPath)
+              if (marker.prevWebauthnRaw !== null && marker.prunedStaffIds.length > 0) {
+                const prevWa = parsePlainObjectOrThrow(marker.prevWebauthnRaw, webauthnSidecarPath)
+                let restored = false
+                for (const id of marker.prunedStaffIds) {
+                  if (id in prevWa && !(id in liveWa)) {
+                    liveWa[id] = prevWa[id]
+                    restored = true
+                  }
+                }
+                if (restored) {
+                  assertLocksHeld()
+                  writeAtomic0600(webauthnSidecarPath, `${JSON.stringify(liveWa, null, 2)}\n`)
+                }
+              }
+            }
+            if (diskMfaRaw === marker.prevMfaRaw) {
+              // Untouched pre-commit MFA sidecar
+            } else if (diskMfaRaw === marker.mfaRaw) {
+              assertLocksHeld()
+              restoreAtomic0600(mfaSidecarPath, marker.prevMfaRaw)
+            } else {
+              const liveMfa = parsePlainObjectOrThrow(diskMfaRaw ?? '', mfaSidecarPath)
+              if (marker.prevMfaRaw !== null) {
+                const prevMfa = parsePlainObjectOrThrow(marker.prevMfaRaw, mfaSidecarPath)
+                const mergedReceipts: Record<string, unknown> = {}
+                for (const src of [
+                  prevMfa.consumedRecoveryReceipts,
+                  liveMfa.consumedRecoveryReceipts
+                ]) {
+                  if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+                  for (const [chalId, rec] of Object.entries(src as Record<string, unknown>)) {
+                    if (rec && typeof rec === 'object') mergedReceipts[chalId] = rec
+                  }
+                }
+                const mergedMfa = {
+                  consumedMfaChallenges: mergeNumericMapsMax(
+                    prevMfa.consumedMfaChallenges,
+                    liveMfa.consumedMfaChallenges
+                  ),
+                  consumedRecoveryReceipts: mergedReceipts,
+                  usedPasswordResetJtis: mergeNumericMapsMax(
+                    prevMfa.usedPasswordResetJtis,
+                    liveMfa.usedPasswordResetJtis
+                  )
+                }
+                assertLocksHeld()
+                writeAtomic0600(mfaSidecarPath, `${JSON.stringify(mergedMfa, null, 2)}\n`)
+              }
+            }
             assertLocksHeld()
             unlinkSync(commitMarkerPath)
             ownerEnvFileEmail = ''
@@ -2708,6 +2871,9 @@ export async function runVercelWorkflow(
                   mfaRaw: mfaJsonPayload,
                   ownerEnvRaw: ownerPayload,
                   webauthnRaw: nextWebauthnPayload,
+                  prunedStaffIds: !preserveSameOwnerSecurity
+                    ? Array.from(new Set([String(staffRecord.id), ...retiredOwnerIds]))
+                    : [],
                   prevStaffRaw: prevStaffContent,
                   prevMfaRaw: prevMfaContent,
                   prevOwnerEnvRaw: prevOwnerEnvContent,

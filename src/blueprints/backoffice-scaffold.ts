@@ -903,25 +903,148 @@ async function main() {
           \`Incomplete owner bootstrap commit marker (\${commitMarkerPath}) is unreadable; reconcile \${STAFF_STORE_PATH} and sidecars before retrying.\`
         )
       }
-      const diskStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
-      if (diskStaffRaw === marker.staffRaw) {
-        assertLocksHeld()
-        writeAtomic0600(mfaStatePath, marker.mfaRaw)
-        if (marker.webauthnRaw !== null) {
-          assertLocksHeld()
-          writeAtomic0600(webauthnPath, marker.webauthnRaw)
+      const parsePlainObjectOrThrow = (raw, label) => {
+        let parsed
+        try {
+          parsed = JSON.parse(raw)
+        } catch {
+          throw new Error(\`Sidecar file (\${label}) is unreadable during bootstrap commit recovery; reconcile manually before retrying.\`)
         }
-        assertLocksHeld()
-        writeAtomic0600(OWNER_ENV_PATH, marker.ownerEnvRaw)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error(\`Sidecar file (\${label}) has invalid JSON structure during bootstrap commit recovery; reconcile manually before retrying.\`)
+        }
+        return parsed
+      }
+      const mergeNumericMapsMax = (baseObj, liveObj) => {
+        const out = {}
+        for (const src of [baseObj, liveObj]) {
+          if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+          for (const [k, v] of Object.entries(src)) {
+            if (typeof v === 'number' && v > (Number(out[k]) || 0)) out[k] = v
+          }
+        }
+        return out
+      }
+      const prunedIds = Array.isArray(marker.prunedStaffIds)
+        ? marker.prunedStaffIds.filter((id) => typeof id === 'string' && id)
+        : []
+      const prunedSet = new Set(prunedIds)
+      const diskStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
+      const diskMfaRaw = existsSync(mfaStatePath) ? readFileSync(mfaStatePath, 'utf8') : null
+      const diskWebauthnRaw = existsSync(webauthnPath) ? readFileSync(webauthnPath, 'utf8') : null
+      const diskOwnerEnvRaw = existsSync(OWNER_ENV_PATH) ? readFileSync(OWNER_ENV_PATH, 'utf8') : null
+      if (diskStaffRaw === marker.staffRaw) {
+        if (diskMfaRaw === marker.mfaRaw) {
+          // Already committed and unchanged
+        } else if (diskMfaRaw === marker.prevMfaRaw) {
+          assertLocksHeld()
+          writeAtomic0600(mfaStatePath, marker.mfaRaw)
+        } else {
+          const targetMfa = parsePlainObjectOrThrow(marker.mfaRaw, mfaStatePath)
+          const liveMfa = diskMfaRaw !== null ? parsePlainObjectOrThrow(diskMfaRaw, mfaStatePath) : {}
+          const mergedReceipts = {}
+          for (const src of [targetMfa.consumedRecoveryReceipts, liveMfa.consumedRecoveryReceipts]) {
+            if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+            for (const [chalId, rec] of Object.entries(src)) {
+              if (!rec || typeof rec !== 'object') continue
+              if (prunedSet.has(String(rec.staffId || ''))) continue
+              mergedReceipts[chalId] = rec
+            }
+          }
+          const mergedMfa = {
+            consumedMfaChallenges: mergeNumericMapsMax(targetMfa.consumedMfaChallenges, liveMfa.consumedMfaChallenges),
+            consumedRecoveryReceipts: mergedReceipts,
+            usedPasswordResetJtis: mergeNumericMapsMax(targetMfa.usedPasswordResetJtis, liveMfa.usedPasswordResetJtis),
+          }
+          assertLocksHeld()
+          writeAtomic0600(mfaStatePath, \`\${JSON.stringify(mergedMfa, null, 2)}\\n\`)
+        }
+        const expectedPostWa = marker.webauthnRaw !== null ? marker.webauthnRaw : marker.prevWebauthnRaw
+        if (diskWebauthnRaw === expectedPostWa) {
+          // Already committed and unchanged
+        } else if (diskWebauthnRaw === marker.prevWebauthnRaw) {
+          if (marker.webauthnRaw !== null) {
+            assertLocksHeld()
+            writeAtomic0600(webauthnPath, marker.webauthnRaw)
+          }
+        } else if (diskWebauthnRaw !== null) {
+          const liveWa = parsePlainObjectOrThrow(diskWebauthnRaw, webauthnPath)
+          let waChanged = false
+          for (const id of prunedIds) {
+            if (id in liveWa) {
+              delete liveWa[id]
+              waChanged = true
+            }
+          }
+          if (waChanged) {
+            assertLocksHeld()
+            writeAtomic0600(webauthnPath, \`\${JSON.stringify(liveWa, null, 2)}\\n\`)
+          }
+        }
+        if (diskOwnerEnvRaw !== marker.ownerEnvRaw) {
+          assertLocksHeld()
+          writeAtomic0600(OWNER_ENV_PATH, marker.ownerEnvRaw)
+        }
         assertLocksHeld()
         unlinkSync(commitMarkerPath)
       } else if (diskStaffRaw === marker.prevStaffRaw) {
-        assertLocksHeld()
-        restoreAtomic0600(OWNER_ENV_PATH, marker.prevOwnerEnvRaw)
-        assertLocksHeld()
-        restoreAtomic0600(webauthnPath, marker.prevWebauthnRaw)
-        assertLocksHeld()
-        restoreAtomic0600(mfaStatePath, marker.prevMfaRaw)
+        if (diskOwnerEnvRaw !== marker.prevOwnerEnvRaw) {
+          assertLocksHeld()
+          restoreAtomic0600(OWNER_ENV_PATH, marker.prevOwnerEnvRaw)
+        }
+        if (diskWebauthnRaw === marker.prevWebauthnRaw) {
+          // Untouched pre-commit sidecar
+        } else if (marker.webauthnRaw !== null && diskWebauthnRaw === marker.webauthnRaw) {
+          assertLocksHeld()
+          restoreAtomic0600(webauthnPath, marker.prevWebauthnRaw)
+        } else if (diskWebauthnRaw === null) {
+          if (marker.prevWebauthnRaw !== null) {
+            throw new Error(
+              \`Sidecar file (\${webauthnPath}) is missing during bootstrap commit rollback; reconcile manually before retrying.\`
+            )
+          }
+        } else {
+          const liveWa = parsePlainObjectOrThrow(diskWebauthnRaw, webauthnPath)
+          if (marker.prevWebauthnRaw !== null && prunedIds.length > 0) {
+            const prevWa = parsePlainObjectOrThrow(marker.prevWebauthnRaw, webauthnPath)
+            let restored = false
+            for (const id of prunedIds) {
+              if (id in prevWa && !(id in liveWa)) {
+                liveWa[id] = prevWa[id]
+                restored = true
+              }
+            }
+            if (restored) {
+              assertLocksHeld()
+              writeAtomic0600(webauthnPath, \`\${JSON.stringify(liveWa, null, 2)}\\n\`)
+            }
+          }
+        }
+        if (diskMfaRaw === marker.prevMfaRaw) {
+          // Untouched pre-commit MFA sidecar
+        } else if (diskMfaRaw === marker.mfaRaw) {
+          assertLocksHeld()
+          restoreAtomic0600(mfaStatePath, marker.prevMfaRaw)
+        } else {
+          const liveMfa = parsePlainObjectOrThrow(diskMfaRaw ?? '', mfaStatePath)
+          if (marker.prevMfaRaw !== null) {
+            const prevMfa = parsePlainObjectOrThrow(marker.prevMfaRaw, mfaStatePath)
+            const mergedReceipts = {}
+            for (const src of [prevMfa.consumedRecoveryReceipts, liveMfa.consumedRecoveryReceipts]) {
+              if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+              for (const [chalId, rec] of Object.entries(src)) {
+                if (rec && typeof rec === 'object') mergedReceipts[chalId] = rec
+              }
+            }
+            const mergedMfa = {
+              consumedMfaChallenges: mergeNumericMapsMax(prevMfa.consumedMfaChallenges, liveMfa.consumedMfaChallenges),
+              consumedRecoveryReceipts: mergedReceipts,
+              usedPasswordResetJtis: mergeNumericMapsMax(prevMfa.usedPasswordResetJtis, liveMfa.usedPasswordResetJtis),
+            }
+            assertLocksHeld()
+            writeAtomic0600(mfaStatePath, \`\${JSON.stringify(mergedMfa, null, 2)}\\n\`)
+          }
+        }
         assertLocksHeld()
         unlinkSync(commitMarkerPath)
       } else {
@@ -1232,6 +1355,7 @@ async function main() {
             mfaRaw: mfaJsonPayload,
             ownerEnvRaw: envPayload,
             webauthnRaw: nextWebauthnPayload,
+            prunedStaffIds: !preserveOwnerIdentity ? Array.from(new Set([record.id, ...retiredOwnerIds])) : [],
             prevStaffRaw,
             prevMfaRaw,
             prevOwnerEnvRaw: prevOwnerEnv,
@@ -1865,10 +1989,22 @@ async function main() {
   const rawOwnerEnvHash = ownerEnvMatchesEmail
     ? (ownerEnv.get('BACKOFFICE_OWNER_PASSWORD_HASH') || '').trim()
     : ''
-  const resolvedOwnerHash = rawOwnerEnvHash.startsWith('scrypt$') ? rawOwnerEnvHash : ''
-  const resolvedOwnerTotp = ownerEnvMatchesEmail
+  const ownerEnvHash = rawOwnerEnvHash.startsWith('scrypt$') ? rawOwnerEnvHash : ''
+  const ownerEnvTotp = ownerEnvMatchesEmail
     ? (ownerEnv.get('BACKOFFICE_OWNER_TOTP_SECRET_HEX') || '').trim()
     : ''
+  const rawPickedOwnerHash = pick('BACKOFFICE_OWNER_PASSWORD_HASH')
+  if (!ownerBootstrapped && rawPickedOwnerHash && !rawPickedOwnerHash.startsWith('scrypt$')) {
+    throw new Error('Invalid BACKOFFICE_OWNER_PASSWORD_HASH: expected an scrypt$ password verifier.')
+  }
+  const pickedOwnerHash = rawPickedOwnerHash.startsWith('scrypt$') ? rawPickedOwnerHash : ''
+  const pickedOwnerTotp = pick('BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+  const resolvedOwnerHash = ownerBootstrapped
+    ? ownerEnvHash || pickedOwnerHash
+    : pickedOwnerHash || ownerEnvHash
+  const resolvedOwnerTotp = ownerBootstrapped
+    ? ownerEnvTotp || pickedOwnerTotp
+    : pickedOwnerTotp || ownerEnvTotp
   const envToSync = {
     NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl,
     BACKOFFICE_OWNER_EMAIL: ownerEmail,
