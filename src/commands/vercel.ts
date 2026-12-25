@@ -1996,6 +1996,7 @@ export async function runVercelWorkflow(
       assertStaffStoreExcludedFromDockerContext(backofficeRoot, staffStorePath)
       const webauthnSidecarPath = `${staffStorePath}.webauthn.json`
       const mfaSidecarPath = `${staffStorePath}.mfa.json`
+      const commitMarkerPath = `${staffStorePath}.commit.json`
       const writeAtomic0600 = (targetPath: string, data: string): void => {
         const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
         try {
@@ -2010,6 +2011,13 @@ export async function runVercelWorkflow(
             // ignore cleanup errors
           }
           throw err
+        }
+      }
+      const restoreAtomic0600 = (targetPath: string, prevContent: string | null): void => {
+        if (prevContent !== null) {
+          writeAtomic0600(targetPath, prevContent)
+        } else if (existsSync(targetPath)) {
+          unlinkSync(targetPath)
         }
       }
       const acquireStaffLockSync = (
@@ -2107,6 +2115,116 @@ export async function runVercelWorkflow(
         const assertLocksHeld = (): void => {
           staffLock.assertHeld()
           webauthnLock!.assertHeld()
+        }
+
+        if (existsSync(commitMarkerPath)) {
+          type CommitMarkerPayload = {
+            staffRaw: string
+            mfaRaw: string
+            ownerEnvRaw: string
+            webauthnRaw: string | null
+            prevStaffRaw: string | null
+            prevMfaRaw: string | null
+            prevOwnerEnvRaw: string | null
+            prevWebauthnRaw: string | null
+          }
+          let marker: CommitMarkerPayload | null = null
+          try {
+            const parsedMarker = JSON.parse(readFileSync(commitMarkerPath, 'utf8')) as Record<
+              string,
+              unknown
+            >
+            if (
+              parsedMarker &&
+              typeof parsedMarker === 'object' &&
+              !Array.isArray(parsedMarker) &&
+              typeof parsedMarker.staffRaw === 'string' &&
+              typeof parsedMarker.mfaRaw === 'string' &&
+              typeof parsedMarker.ownerEnvRaw === 'string' &&
+              (parsedMarker.webauthnRaw === null || typeof parsedMarker.webauthnRaw === 'string') &&
+              (parsedMarker.prevStaffRaw === null || typeof parsedMarker.prevStaffRaw === 'string') &&
+              (parsedMarker.prevMfaRaw === null || typeof parsedMarker.prevMfaRaw === 'string') &&
+              (parsedMarker.prevOwnerEnvRaw === null ||
+                typeof parsedMarker.prevOwnerEnvRaw === 'string') &&
+              (parsedMarker.prevWebauthnRaw === null ||
+                typeof parsedMarker.prevWebauthnRaw === 'string')
+            ) {
+              marker = {
+                staffRaw: parsedMarker.staffRaw,
+                mfaRaw: parsedMarker.mfaRaw,
+                ownerEnvRaw: parsedMarker.ownerEnvRaw,
+                webauthnRaw: parsedMarker.webauthnRaw,
+                prevStaffRaw: parsedMarker.prevStaffRaw,
+                prevMfaRaw: parsedMarker.prevMfaRaw,
+                prevOwnerEnvRaw: parsedMarker.prevOwnerEnvRaw,
+                prevWebauthnRaw: parsedMarker.prevWebauthnRaw
+              }
+            }
+          } catch {
+            marker = null
+          }
+          if (!marker) {
+            throw new Error(
+              `Incomplete owner bootstrap commit marker (${commitMarkerPath}) is unreadable; reconcile ${staffStorePath} and sidecars before retrying.`
+            )
+          }
+          const diskStaffRaw = existsSync(staffStorePath)
+            ? readFileSync(staffStorePath, 'utf8')
+            : null
+          if (diskStaffRaw === marker.staffRaw) {
+            assertLocksHeld()
+            writeAtomic0600(mfaSidecarPath, marker.mfaRaw)
+            if (marker.webauthnRaw !== null) {
+              assertLocksHeld()
+              writeAtomic0600(webauthnSidecarPath, marker.webauthnRaw)
+            }
+            assertLocksHeld()
+            writeAtomic0600(ownerEnvPath, marker.ownerEnvRaw)
+            assertLocksHeld()
+            unlinkSync(commitMarkerPath)
+            if (existsSync(ownerEnvPath)) {
+              ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
+              ownerEnvFileHash = ''
+              ownerEnvFileTotpHex = ''
+              if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
+                const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
+                const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+                const tp = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TEMP_PASSWORD')
+                if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
+                if (tm) ownerEnvFileTotpHex = tm
+                if (tp) {
+                  tempPassword = tp
+                  ownerBootstrappedNow = true
+                  readiness.backofficeOwnerBootstrapped = true
+                }
+              }
+            }
+          } else if (diskStaffRaw === marker.prevStaffRaw) {
+            assertLocksHeld()
+            restoreAtomic0600(ownerEnvPath, marker.prevOwnerEnvRaw)
+            assertLocksHeld()
+            restoreAtomic0600(webauthnSidecarPath, marker.prevWebauthnRaw)
+            assertLocksHeld()
+            restoreAtomic0600(mfaSidecarPath, marker.prevMfaRaw)
+            assertLocksHeld()
+            unlinkSync(commitMarkerPath)
+            ownerEnvFileEmail = ''
+            ownerEnvFileHash = ''
+            ownerEnvFileTotpHex = ''
+            if (existsSync(ownerEnvPath)) {
+              ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
+              if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
+                const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
+                const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+                if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
+                if (tm) ownerEnvFileTotpHex = tm
+              }
+            }
+          } else {
+            throw new Error(
+              `Detected incomplete owner bootstrap commit marker (${commitMarkerPath}) whose staff store no longer matches pre-commit or post-commit state; reconcile files manually before retrying.`
+            )
+          }
         }
 
         let existingStaff: Array<Record<string, unknown>> = []
@@ -2490,6 +2608,7 @@ export async function runVercelWorkflow(
           const prevWebauthnContent = existsSync(webauthnSidecarPath)
             ? readFileSync(webauthnSidecarPath, 'utf8')
             : null
+          let wroteCommitMarker = false
           let wroteOwnerEnv = false
           let wroteStaff = false
           let wroteMfa = false
@@ -2534,6 +2653,9 @@ export async function runVercelWorkflow(
               consumedRecoveryReceipts: nextReceipts,
               usedPasswordResetJtis: existingUsedPasswordResetJtis
             }
+            const staffJsonPayload = `${JSON.stringify(nextSnapshot, null, 2)}\n`
+            const mfaJsonPayload = `${JSON.stringify(nextMfaSnapshot, null, 2)}\n`
+            let nextWebauthnPayload: string | null = null
 
             if (!preserveSameOwnerSecurity && existsSync(webauthnSidecarPath)) {
               const parsedWa = JSON.parse(readFileSync(webauthnSidecarPath, 'utf8')) as Record<
@@ -2555,49 +2677,77 @@ export async function runVercelWorkflow(
                 }
               }
               if (waChanged) {
-                writeFileSync(webauthnTmpPath, `${JSON.stringify(parsedWa, null, 2)}\n`, {
+                nextWebauthnPayload = `${JSON.stringify(parsedWa, null, 2)}\n`
+                writeFileSync(webauthnTmpPath, nextWebauthnPayload, {
                   mode: 0o600
                 })
                 chmodSync(webauthnTmpPath, 0o600)
                 preparedWebauthnTmp = true
               }
             }
-            writeFileSync(ownerEnvTmpPath, ownerPayload, { mode: 0o600 })
-            chmodSync(ownerEnvTmpPath, 0o600)
-            preparedOwnerEnvTmp = true
-            writeFileSync(staffTmpPath, `${JSON.stringify(nextSnapshot, null, 2)}\n`, {
+            writeFileSync(staffTmpPath, staffJsonPayload, {
               mode: 0o600
             })
             chmodSync(staffTmpPath, 0o600)
             preparedStaffTmp = true
-            writeFileSync(mfaTmpPath, `${JSON.stringify(nextMfaSnapshot, null, 2)}\n`, {
+            writeFileSync(mfaTmpPath, mfaJsonPayload, {
               mode: 0o600
             })
             chmodSync(mfaTmpPath, 0o600)
             preparedMfaTmp = true
+            writeFileSync(ownerEnvTmpPath, ownerPayload, { mode: 0o600 })
+            chmodSync(ownerEnvTmpPath, 0o600)
+            preparedOwnerEnvTmp = true
 
             assertLocksHeld()
-            renameSync(ownerEnvTmpPath, ownerEnvPath)
-            preparedOwnerEnvTmp = false
-            chmodSync(ownerEnvPath, 0o600)
-            wroteOwnerEnv = true
+            writeAtomic0600(
+              commitMarkerPath,
+              `${JSON.stringify(
+                {
+                  staffRaw: staffJsonPayload,
+                  mfaRaw: mfaJsonPayload,
+                  ownerEnvRaw: ownerPayload,
+                  webauthnRaw: nextWebauthnPayload,
+                  prevStaffRaw: prevStaffContent,
+                  prevMfaRaw: prevMfaContent,
+                  prevOwnerEnvRaw: prevOwnerEnvContent,
+                  prevWebauthnRaw: prevWebauthnContent
+                },
+                null,
+                2
+              )}\n`
+            )
+            wroteCommitMarker = true
+
             assertLocksHeld()
             renameSync(staffTmpPath, staffStorePath)
             preparedStaffTmp = false
-            chmodSync(staffStorePath, 0o600)
             wroteStaff = true
+            chmodSync(staffStorePath, 0o600)
+
             assertLocksHeld()
             renameSync(mfaTmpPath, mfaSidecarPath)
             preparedMfaTmp = false
-            chmodSync(mfaSidecarPath, 0o600)
             wroteMfa = true
+            chmodSync(mfaSidecarPath, 0o600)
+
             if (preparedWebauthnTmp) {
               assertLocksHeld()
               renameSync(webauthnTmpPath, webauthnSidecarPath)
               preparedWebauthnTmp = false
-              chmodSync(webauthnSidecarPath, 0o600)
               wroteWebauthn = true
+              chmodSync(webauthnSidecarPath, 0o600)
             }
+
+            assertLocksHeld()
+            renameSync(ownerEnvTmpPath, ownerEnvPath)
+            preparedOwnerEnvTmp = false
+            wroteOwnerEnv = true
+            chmodSync(ownerEnvPath, 0o600)
+
+            assertLocksHeld()
+            if (existsSync(commitMarkerPath)) unlinkSync(commitMarkerPath)
+            wroteCommitMarker = false
           } catch (err) {
             cleanupStagedTmps()
             let canRollbackSafely = false
@@ -2608,52 +2758,45 @@ export async function runVercelWorkflow(
               canRollbackSafely = false
             }
             if (canRollbackSafely) {
+              let rollbackComplete = true
+              if (wroteOwnerEnv) {
+                try {
+                  assertLocksHeld()
+                  restoreAtomic0600(ownerEnvPath, prevOwnerEnvContent)
+                } catch {
+                  rollbackComplete = false
+                }
+              }
               if (wroteWebauthn) {
                 try {
                   assertLocksHeld()
-                  if (prevWebauthnContent !== null) {
-                    writeAtomic0600(webauthnSidecarPath, prevWebauthnContent)
-                  } else if (existsSync(webauthnSidecarPath)) {
-                    unlinkSync(webauthnSidecarPath)
-                  }
+                  restoreAtomic0600(webauthnSidecarPath, prevWebauthnContent)
                 } catch {
-                  // best-effort rollback
+                  rollbackComplete = false
                 }
               }
               if (wroteMfa) {
                 try {
                   assertLocksHeld()
-                  if (prevMfaContent !== null) {
-                    writeAtomic0600(mfaSidecarPath, prevMfaContent)
-                  } else if (existsSync(mfaSidecarPath)) {
-                    unlinkSync(mfaSidecarPath)
-                  }
+                  restoreAtomic0600(mfaSidecarPath, prevMfaContent)
                 } catch {
-                  // best-effort rollback
+                  rollbackComplete = false
                 }
               }
               if (wroteStaff) {
                 try {
                   assertLocksHeld()
-                  if (prevStaffContent !== null) {
-                    writeAtomic0600(staffStorePath, prevStaffContent)
-                  } else if (existsSync(staffStorePath)) {
-                    unlinkSync(staffStorePath)
-                  }
+                  restoreAtomic0600(staffStorePath, prevStaffContent)
                 } catch {
-                  // best-effort rollback
+                  rollbackComplete = false
                 }
               }
-              if (wroteOwnerEnv) {
+              if (rollbackComplete && wroteCommitMarker) {
                 try {
                   assertLocksHeld()
-                  if (prevOwnerEnvContent !== null) {
-                    writeAtomic0600(ownerEnvPath, prevOwnerEnvContent)
-                  } else if (existsSync(ownerEnvPath)) {
-                    unlinkSync(ownerEnvPath)
-                  }
+                  if (existsSync(commitMarkerPath)) unlinkSync(commitMarkerPath)
                 } catch {
-                  // best-effort rollback
+                  // best-effort marker cleanup
                 }
               }
             }

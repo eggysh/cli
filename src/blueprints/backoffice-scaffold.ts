@@ -799,12 +799,11 @@ async function main() {
       ? process.env.UPSTASH_REDIS_REST_TOKEN
       : dotEnv.UPSTASH_REDIS_REST_TOKEN
   if (
-    !isProduction &&
     String(rawEnvUpstashUrl ?? '').trim() &&
     String(rawEnvUpstashToken ?? '').trim()
   ) {
     throw new Error(
-      'Cannot bootstrap local file-backed Backoffice owner while UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are configured, because the runtime selects Upstash Redis over the local staff store. Unset UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for local file-store bootstrap (or pass --no-bootstrap-owner to update VPN/Tailscale env only).'
+      'Cannot run file-backed Backoffice owner bootstrap while UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are configured, because the runtime selects Upstash Redis over the local staff store. Unset UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to manage the file-backed staff store.'
     )
   }
   const rawConfiguredStorePath =
@@ -841,6 +840,7 @@ async function main() {
 
   const webauthnPath = \`\${STAFF_STORE_PATH}.webauthn.json\`
   const mfaStatePath = \`\${STAFF_STORE_PATH}.mfa.json\`
+  const commitMarkerPath = \`\${STAFF_STORE_PATH}.commit.json\`
   const writeAtomic0600 = (targetPath, data) => {
     const tmp = \`\${targetPath}.tmp.\${process.pid}.\${randomUUID().slice(0, 8)}\`
     try {
@@ -874,6 +874,61 @@ async function main() {
     const assertLocksHeld = () => {
       staffLock.assertHeld()
       webauthnLock.assertHeld()
+    }
+
+    if (existsSync(commitMarkerPath)) {
+      let marker = null
+      try {
+        const parsedMarker = JSON.parse(readFileSync(commitMarkerPath, 'utf8'))
+        if (
+          parsedMarker &&
+          typeof parsedMarker === 'object' &&
+          !Array.isArray(parsedMarker) &&
+          typeof parsedMarker.staffRaw === 'string' &&
+          typeof parsedMarker.mfaRaw === 'string' &&
+          typeof parsedMarker.ownerEnvRaw === 'string' &&
+          (parsedMarker.webauthnRaw === null || typeof parsedMarker.webauthnRaw === 'string') &&
+          (parsedMarker.prevStaffRaw === null || typeof parsedMarker.prevStaffRaw === 'string') &&
+          (parsedMarker.prevMfaRaw === null || typeof parsedMarker.prevMfaRaw === 'string') &&
+          (parsedMarker.prevOwnerEnvRaw === null || typeof parsedMarker.prevOwnerEnvRaw === 'string') &&
+          (parsedMarker.prevWebauthnRaw === null || typeof parsedMarker.prevWebauthnRaw === 'string')
+        ) {
+          marker = parsedMarker
+        }
+      } catch {
+        marker = null
+      }
+      if (!marker) {
+        throw new Error(
+          \`Incomplete owner bootstrap commit marker (\${commitMarkerPath}) is unreadable; reconcile \${STAFF_STORE_PATH} and sidecars before retrying.\`
+        )
+      }
+      const diskStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
+      if (diskStaffRaw === marker.staffRaw) {
+        assertLocksHeld()
+        writeAtomic0600(mfaStatePath, marker.mfaRaw)
+        if (marker.webauthnRaw !== null) {
+          assertLocksHeld()
+          writeAtomic0600(webauthnPath, marker.webauthnRaw)
+        }
+        assertLocksHeld()
+        writeAtomic0600(OWNER_ENV_PATH, marker.ownerEnvRaw)
+        assertLocksHeld()
+        unlinkSync(commitMarkerPath)
+      } else if (diskStaffRaw === marker.prevStaffRaw) {
+        assertLocksHeld()
+        restoreAtomic0600(OWNER_ENV_PATH, marker.prevOwnerEnvRaw)
+        assertLocksHeld()
+        restoreAtomic0600(webauthnPath, marker.prevWebauthnRaw)
+        assertLocksHeld()
+        restoreAtomic0600(mfaStatePath, marker.prevMfaRaw)
+        assertLocksHeld()
+        unlinkSync(commitMarkerPath)
+      } else {
+        throw new Error(
+          \`Detected incomplete owner bootstrap commit marker (\${commitMarkerPath}) whose staff store no longer matches pre-commit or post-commit state; reconcile files manually before retrying.\`
+        )
+      }
     }
 
     let existingStaff = []
@@ -978,6 +1033,7 @@ async function main() {
     const prevWebauthnRaw = existsSync(webauthnPath) ? readFileSync(webauthnPath, 'utf8') : null
 
     const ownerEnvTmpPath = \`\${OWNER_ENV_PATH}.tmp.\${process.pid}.\${randomUUID().slice(0, 8)}\`
+    let wroteCommitMarker = false
     let wroteStaff = false
     let wroteMfa = false
     let wroteOwnerEnv = false
@@ -1134,6 +1190,9 @@ async function main() {
         usedPasswordResetJtis: existingUsedPasswordResetJtis,
       }
 
+      const staffJsonPayload = \`\${JSON.stringify(finalSnapshot, null, 2)}\\n\`
+      const mfaJsonPayload = \`\${JSON.stringify(finalMfaState, null, 2)}\\n\`
+      let nextWebauthnPayload = null
       if (!preserveOwnerIdentity && existsSync(webauthnPath)) {
         const parsedWa = JSON.parse(readFileSync(webauthnPath, 'utf8'))
         if (!parsedWa || typeof parsedWa !== 'object' || Array.isArray(parsedWa)) {
@@ -1151,37 +1210,65 @@ async function main() {
           }
         }
         if (changed) {
-          writeFileSync(webauthnTmpPath, \`\${JSON.stringify(parsedWa, null, 2)}\\n\`, { mode: 0o600 })
+          nextWebauthnPayload = \`\${JSON.stringify(parsedWa, null, 2)}\\n\`
+          writeFileSync(webauthnTmpPath, nextWebauthnPayload, { mode: 0o600 })
           chmodSync(webauthnTmpPath, 0o600)
           preparedWebauthnTmp = true
         }
       }
+      writeFileSync(staffTmpPath, staffJsonPayload, { mode: 0o600 })
+      chmodSync(staffTmpPath, 0o600)
+      writeFileSync(mfaTmpPath, mfaJsonPayload, { mode: 0o600 })
+      chmodSync(mfaTmpPath, 0o600)
       writeFileSync(ownerEnvTmpPath, envPayload, { mode: 0o600 })
       chmodSync(ownerEnvTmpPath, 0o600)
-      writeFileSync(staffTmpPath, \`\${JSON.stringify(finalSnapshot, null, 2)}\\n\`, { mode: 0o600 })
-      chmodSync(staffTmpPath, 0o600)
-      writeFileSync(mfaTmpPath, \`\${JSON.stringify(finalMfaState, null, 2)}\\n\`, { mode: 0o600 })
-      chmodSync(mfaTmpPath, 0o600)
 
       assertLocksHeld()
-      renameSync(ownerEnvTmpPath, OWNER_ENV_PATH)
-      chmodSync(OWNER_ENV_PATH, 0o600)
-      wroteOwnerEnv = true
+      writeAtomic0600(
+        commitMarkerPath,
+        \`\${JSON.stringify(
+          {
+            staffRaw: staffJsonPayload,
+            mfaRaw: mfaJsonPayload,
+            ownerEnvRaw: envPayload,
+            webauthnRaw: nextWebauthnPayload,
+            prevStaffRaw,
+            prevMfaRaw,
+            prevOwnerEnvRaw: prevOwnerEnv,
+            prevWebauthnRaw,
+          },
+          null,
+          2
+        )}\\n\`
+      )
+      wroteCommitMarker = true
+
       assertLocksHeld()
       renameSync(staffTmpPath, STAFF_STORE_PATH)
-      chmodSync(STAFF_STORE_PATH, 0o600)
       wroteStaff = true
+      chmodSync(STAFF_STORE_PATH, 0o600)
+
       assertLocksHeld()
       renameSync(mfaTmpPath, mfaStatePath)
-      chmodSync(mfaStatePath, 0o600)
       wroteMfa = true
+      chmodSync(mfaStatePath, 0o600)
+
       if (preparedWebauthnTmp) {
         assertLocksHeld()
         renameSync(webauthnTmpPath, webauthnPath)
-        chmodSync(webauthnPath, 0o600)
         preparedWebauthnTmp = false
         wroteWebauthn = true
+        chmodSync(webauthnPath, 0o600)
       }
+
+      assertLocksHeld()
+      renameSync(ownerEnvTmpPath, OWNER_ENV_PATH)
+      wroteOwnerEnv = true
+      chmodSync(OWNER_ENV_PATH, 0o600)
+
+      assertLocksHeld()
+      if (existsSync(commitMarkerPath)) unlinkSync(commitMarkerPath)
+      wroteCommitMarker = false
     } catch (commitErr) {
       let canRollbackSafely = false
       try {
@@ -1189,17 +1276,24 @@ async function main() {
         canRollbackSafely = true
       } catch {}
       if (canRollbackSafely) {
+        let rollbackComplete = true
+        if (wroteOwnerEnv) {
+          try { assertLocksHeld(); restoreAtomic0600(OWNER_ENV_PATH, prevOwnerEnv) } catch { rollbackComplete = false }
+        }
         if (wroteWebauthn) {
-          try { assertLocksHeld(); restoreAtomic0600(webauthnPath, prevWebauthnRaw) } catch {}
+          try { assertLocksHeld(); restoreAtomic0600(webauthnPath, prevWebauthnRaw) } catch { rollbackComplete = false }
         }
         if (wroteMfa) {
-          try { assertLocksHeld(); restoreAtomic0600(mfaStatePath, prevMfaRaw) } catch {}
+          try { assertLocksHeld(); restoreAtomic0600(mfaStatePath, prevMfaRaw) } catch { rollbackComplete = false }
         }
         if (wroteStaff) {
-          try { assertLocksHeld(); restoreAtomic0600(STAFF_STORE_PATH, prevStaffRaw) } catch {}
+          try { assertLocksHeld(); restoreAtomic0600(STAFF_STORE_PATH, prevStaffRaw) } catch { rollbackComplete = false }
         }
-        if (wroteOwnerEnv) {
-          try { assertLocksHeld(); restoreAtomic0600(OWNER_ENV_PATH, prevOwnerEnv) } catch {}
+        if (rollbackComplete && wroteCommitMarker) {
+          try {
+            assertLocksHeld()
+            if (existsSync(commitMarkerPath)) unlinkSync(commitMarkerPath)
+          } catch {}
         }
       }
       throw commitErr
@@ -1771,73 +1865,10 @@ async function main() {
   const rawOwnerEnvHash = ownerEnvMatchesEmail
     ? (ownerEnv.get('BACKOFFICE_OWNER_PASSWORD_HASH') || '').trim()
     : ''
-  const ownerEnvHash = rawOwnerEnvHash.startsWith('scrypt$') ? rawOwnerEnvHash : ''
-  const ownerEnvTotp = ownerEnvMatchesEmail
+  const resolvedOwnerHash = rawOwnerEnvHash.startsWith('scrypt$') ? rawOwnerEnvHash : ''
+  const resolvedOwnerTotp = ownerEnvMatchesEmail
     ? (ownerEnv.get('BACKOFFICE_OWNER_TOTP_SECRET_HEX') || '').trim()
     : ''
-  let storedOwnerHash = ''
-  let storedOwnerMustChange = true
-  let storedOwnerTotp = ''
-  let storedOwnerTotpEnabled = false
-  if (!ownerBootstrapped) {
-    const staffStorePath = resolve(
-      ROOT,
-      pick('BACKOFFICE_STAFF_STORE_PATH') || '.eggy-backoffice-staff.json'
-    )
-    if (existsSync(staffStorePath)) {
-      try {
-        const parsedStore = JSON.parse(readFileSync(staffStorePath, 'utf8'))
-        const removedSet = new Set(
-          Array.isArray(parsedStore?.removedStaffIds)
-            ? parsedStore.removedStaffIds.filter((id) => typeof id === 'string')
-            : []
-        )
-        const list = Array.isArray(parsedStore)
-          ? parsedStore
-          : Array.isArray(parsedStore?.staff)
-            ? parsedStore.staff
-            : []
-        const liveOwnerRec = list.find(
-          (item) =>
-            item &&
-            typeof item === 'object' &&
-            !removedSet.has(String(item.id || '')) &&
-            String(item.email || '').trim().toLowerCase() === ownerEmail
-        )
-        if (liveOwnerRec) {
-          const candidateHash =
-            typeof liveOwnerRec.passwordHash === 'string' ? liveOwnerRec.passwordHash.trim() : ''
-          if (candidateHash.startsWith('scrypt$')) storedOwnerHash = candidateHash
-          storedOwnerMustChange = liveOwnerRec.mustChangePassword !== false
-          if (typeof liveOwnerRec.totpSecretHex === 'string') {
-            storedOwnerTotp = liveOwnerRec.totpSecretHex.trim()
-          }
-          storedOwnerTotpEnabled = liveOwnerRec.totpEnabled === true
-        }
-      } catch {
-        // Ignore unreadable optional local staff store when resolving fallback credentials
-      }
-    }
-  }
-  const rawExplicitProcessHash = String(process.env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
-  const explicitProcessOwnerHash = rawExplicitProcessHash.startsWith('scrypt$')
-    ? rawExplicitProcessHash
-    : ''
-  const rawPickedOwnerHash = pick('BACKOFFICE_OWNER_PASSWORD_HASH')
-  const pickedOwnerHash = rawPickedOwnerHash.startsWith('scrypt$') ? rawPickedOwnerHash : ''
-  const resolvedOwnerHash = ownerBootstrapped
-    ? ownerEnvHash || storedOwnerHash || pickedOwnerHash
-    : explicitProcessOwnerHash ||
-      (!storedOwnerMustChange && storedOwnerHash
-        ? pickedOwnerHash && pickedOwnerHash !== ownerEnvHash
-          ? pickedOwnerHash
-          : storedOwnerHash
-        : pickedOwnerHash || storedOwnerHash || ownerEnvHash)
-  const resolvedOwnerTotp = ownerBootstrapped
-    ? ownerEnvTotp || storedOwnerTotp
-    : storedOwnerTotpEnabled && storedOwnerTotp
-      ? storedOwnerTotp
-      : pick('BACKOFFICE_OWNER_TOTP_SECRET_HEX') || storedOwnerTotp || ownerEnvTotp
   const envToSync = {
     NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl,
     BACKOFFICE_OWNER_EMAIL: ownerEmail,
