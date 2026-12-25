@@ -76,8 +76,8 @@ export const EGGY_MANDATORY_TASK_RULES: readonly EggyMandatoryTaskRule[] = [
 export function buildVerifySecurityScriptMjs(repoName = 'repository'): string {
   const safeName = String(repoName || 'repository').replace(/[`$\\]/g, '')
   return `import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -128,14 +128,38 @@ const FORBIDDEN_TRACKED_RUNTIME_STORE_RE =
   /(?:^|\\/)(\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(?:\\.[^/]+)?|\\.eggy-platform-telemetry\\.json)$/i;
 const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\\/)(\\.env|[^/]+\\.env)\\.(?:example|sample|template|test)$/i;
 
+function resolveRealWithTail(targetPath) {
+  let cur = resolve(targetPath);
+  const tail = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  const realBase = existsSync(cur) ? realpathSync(cur) : cur;
+  return tail.length > 0 ? join(realBase, ...tail) : realBase;
+}
+
 function collectConfiguredStaffStoreRelPaths() {
   const relPaths = new Set();
+  const realRoot = resolveRealWithTail(ROOT_DIR);
   const addCandidate = (rawVal) => {
     const trimmed = String(rawVal || "").trim().replace(/^['"]|['"]$/g, "").trim();
     if (!trimmed) return;
-    const abs = resolve(ROOT_DIR, trimmed);
-    const rel = relative(ROOT_DIR, abs).replace(/\\\\/g, "/");
-    if (rel && rel !== "." && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) {
+    let absReal;
+    try {
+      absReal = resolveRealWithTail(resolve(ROOT_DIR, trimmed));
+    } catch {
+      fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${trimmed}') could not be safely resolved.\`);
+      return;
+    }
+    const rel = relative(realRoot, absReal).replace(/\\\\/g, "/");
+    if (rel === "" || rel === ".") {
+      fail("BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.");
+      return;
+    }
+    if (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) {
       relPaths.add(rel);
     }
   };
@@ -143,8 +167,16 @@ function collectConfiguredStaffStoreRelPaths() {
   for (const envFile of [
     join(ROOT_DIR, ".env"),
     join(ROOT_DIR, ".env.local"),
+    join(ROOT_DIR, ".env.development"),
+    join(ROOT_DIR, ".env.development.local"),
+    join(ROOT_DIR, ".env.production"),
+    join(ROOT_DIR, ".env.production.local"),
     join(ROOT_DIR, "apps", "backoffice", ".env"),
     join(ROOT_DIR, "apps", "backoffice", ".env.local"),
+    join(ROOT_DIR, "apps", "backoffice", ".env.development"),
+    join(ROOT_DIR, "apps", "backoffice", ".env.development.local"),
+    join(ROOT_DIR, "apps", "backoffice", ".env.production"),
+    join(ROOT_DIR, "apps", "backoffice", ".env.production.local"),
   ]) {
     if (!existsSync(envFile)) continue;
     try {
@@ -163,7 +195,7 @@ function collectConfiguredStaffStoreRelPaths() {
         }
       }
     } catch {
-      // Ignore unreadable env file
+      fail(\`\${relative(ROOT_DIR, envFile).replace(/\\\\/g, "/")}: unable to read environment file while verifying BACKOFFICE_STAFF_STORE_PATH.\`);
     }
   }
   return [...relPaths];

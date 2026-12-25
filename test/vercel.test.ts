@@ -1573,6 +1573,58 @@ test('eggy vercel hydrates Upstash Redis staff state and atomically retires prio
       operationId?: string
     }
     assert.equal(preservedJournal.operationId, concurrentOpId)
+
+    // Custom BACKOFFICE_STAFF_STORE_PATH must anchor its recovery journal under root .eggy-backoffice-staff.json.* (excluded from Coolify/Docker images) rather than inside custom subdirectories
+    const { createHash } = await import('node:crypto')
+    const customSubStoreRel = join('data', 'isolated-staff.json')
+    const customSubStoreAbs = join(workDir, customSubStoreRel)
+    mkdirSync(join(workDir, 'data'), { recursive: true })
+    const expectedRootJournalPath = join(
+      workDir,
+      `.eggy-backoffice-staff.json.pending-owner.${createHash('sha256').update(customSubStoreAbs).digest('hex').slice(0, 12)}.json`
+    )
+    const customJournalFailFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === 'https://fast.upstash.io/pipeline' && method === 'POST') {
+        return new Response(JSON.stringify([{ result: [] }, { result: [] }]), { status: 200 })
+      }
+      if (url === 'https://fast.upstash.io' && method === 'POST') {
+        return new Response(JSON.stringify({ error: '' }), { status: 503 })
+      }
+      return mockFetch(input, init)
+    }
+    await assert.rejects(
+      () =>
+        runVercelWorkflow({
+          cwd: workDir,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: customJournalFailFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
+            UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
+            BACKOFFICE_OWNER_EMAIL: 'custom-journal@acme.dev',
+            BACKOFFICE_STAFF_STORE_PATH: customSubStoreRel
+          }
+        }),
+      /Upstash Redis owner bootstrap sync failed/
+    )
+    assert.equal(
+      existsSync(`${customSubStoreAbs}.pending-owner.json`),
+      false,
+      'must NOT write plaintext pending-owner journal inside custom subdirectory'
+    )
+    assert.equal(
+      existsSync(expectedRootJournalPath),
+      true,
+      'must anchor custom-store pending-owner journal at root under .eggy-backoffice-staff.json.*'
+    )
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

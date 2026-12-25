@@ -483,11 +483,123 @@ if [ -n "$added_lines" ] && command -v node >/dev/null 2>&1; then
   fi
 fi
 
-sensitive_files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT | grep -Ei '(^|/)(\\.env(\\..+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(\\..+)?|\\.eggy-platform-telemetry\\.json|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$' | grep -Eiv '(^|/)(\\.env|[^/]+\\.env)\\.(example|sample|template)$' || true)
+sensitive_files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT | grep -Ei '(^|/)(\\.env(\\..+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(\\.[^/]+)?|\\.eggy-platform-telemetry\\.json|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$' | grep -Eiv '(^|/)(\\.env|[^/]+\\.env)\\.(example|sample|template)$' || true)
 if [ -n "$sensitive_files" ]; then
   echo "eggy: refusing to commit sensitive files:" >&2
   echo "$sensitive_files" >&2
   exit 1
+fi
+
+staged_files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT || true)
+if [ -n "$staged_files" ]; then
+  custom_store_hits=""
+  if command -v node >/dev/null 2>&1; then
+    custom_store_hits=$(EGGY_STAGED_FILES="$staged_files" node -e 'const fs=require("node:fs"),path=require("node:path");const resolveReal=(p)=>{let cur=path.resolve(p);const tail=[];while(!fs.existsSync(cur)){const parent=path.dirname(cur);if(parent===cur)break;tail.unshift(path.basename(cur));cur=parent;}const realBase=fs.existsSync(cur)?fs.realpathSync(cur):cur;return tail.length?path.join(realBase,...tail):realBase;};const root=process.cwd(),realRoot=resolveReal(root),rels=new Set();const add=(v)=>{const t=String(v||"").trim().replace(/^["\\x27]|["\\x27]$/g,"").trim();if(!t)return;const r=path.relative(realRoot,resolveReal(path.resolve(root,t))).replace(/\\\\/g,"/");if(r===""||r==="."){console.error("eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH resolves to repository root.");process.exit(1);}if(r!==".."&&!r.startsWith("../")&&!path.isAbsolute(r))rels.add(r);};add(process.env.BACKOFFICE_STAFF_STORE_PATH);for(const f of [".env",".env.local",".env.development",".env.development.local",".env.production",".env.production.local","apps/backoffice/.env","apps/backoffice/.env.local","apps/backoffice/.env.development","apps/backoffice/.env.development.local","apps/backoffice/.env.production","apps/backoffice/.env.production.local"]){const p=path.join(root,f);if(!fs.existsSync(p))continue;for(const line of fs.readFileSync(p,"utf8").split(/\\r?\\n/)){const s=line.trim();if(!s||s.startsWith("#"))continue;const m=/^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(s);if(m){const v=m[1].trim();add((v.startsWith("\\"")&&v.endsWith("\\""))||(v.startsWith("\\x27")&&v.endsWith("\\x27"))?v.slice(1,-1):v.replace(/\\s+#.*$/,""));}}}if(rels.size===0)process.exit(0);const hits=String(process.env.EGGY_STAGED_FILES||"").split(/\\r?\\n/).filter(Boolean).filter((f)=>{const n=f.replace(/\\\\/g,"/");for(const c of rels){if(n===c||(n.startsWith(c+".")&&!n.slice(c.length+1).includes("/")))return true;}return false;});if(hits.length)process.stdout.write(hits.join("\\n"));')
+  else
+    repo_logical=$(pwd -L 2>/dev/null || pwd)
+    repo_physical=$(pwd -P 2>/dev/null || pwd)
+    git_top=$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$repo_physical")
+    if [ -z "$repo_physical" ]; then
+      echo "eggy: unable to resolve repository root while checking BACKOFFICE_STAFF_STORE_PATH." >&2
+      exit 1
+    fi
+    cfg_paths="\${BACKOFFICE_STAFF_STORE_PATH:-}"
+    for envf in .env .env.local .env.development .env.development.local .env.production .env.production.local apps/backoffice/.env apps/backoffice/.env.local apps/backoffice/.env.development apps/backoffice/.env.development.local apps/backoffice/.env.production apps/backoffice/.env.production.local; do
+      if [ -e "$envf" ] && [ ! -r "$envf" ]; then
+        echo "eggy: unable to read '$envf' while verifying BACKOFFICE_STAFF_STORE_PATH." >&2
+        exit 1
+      fi
+      if [ -f "$envf" ]; then
+        val=$(grep -E '^[[:space:]]*(export[[:space:]]+)?BACKOFFICE_STAFF_STORE_PATH[[:space:]]*=' "$envf" | tail -n 1 | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+#.*$//; s/^["'"'"']//; s/["'"'"']$//' || true)
+        [ -n "$val" ] && cfg_paths="$cfg_paths
+$val"
+      fi
+    done
+    while IFS= read -r cfg_p; do
+      cfg_p=$(printf '%s' "$cfg_p" | tr '\\\\' '/' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+      [ -z "$cfg_p" ] && continue
+      case "$cfg_p" in
+        "$repo_logical"/*) abs_p="$repo_physical/\${cfg_p#"$repo_logical/"}" ;;
+        "$git_top"/*) abs_p="$repo_physical/\${cfg_p#"$git_top/"}" ;;
+        /*) abs_p="$cfg_p" ;;
+        *) abs_p="$repo_physical/$cfg_p" ;;
+      esac
+      norm_abs=""
+      old_ifs="$IFS"
+      IFS='/'
+      set -f
+      for seg in $abs_p; do
+        case "$seg" in
+          ""|".") continue ;;
+          "..")
+            case "$norm_abs" in
+              ""|"/") norm_abs="" ;;
+              */*) norm_abs="\${norm_abs%/*}" ;;
+              *) norm_abs="" ;;
+            esac
+            ;;
+          *) norm_abs="$norm_abs/$seg" ;;
+        esac
+      done
+      set +f
+      IFS="$old_ifs"
+      [ -z "$norm_abs" ] && norm_abs="/"
+      probe_dir="$norm_abs"
+      suffix_tail=""
+      while [ -n "$probe_dir" ] && [ "$probe_dir" != "/" ] && [ ! -d "$probe_dir" ]; do
+        base_seg="\${probe_dir##*/}"
+        if [ -n "$suffix_tail" ]; then
+          suffix_tail="$base_seg/$suffix_tail"
+        else
+          suffix_tail="$base_seg"
+        fi
+        probe_dir="\${probe_dir%/*}"
+        [ -z "$probe_dir" ] && probe_dir="/"
+      done
+      if [ -d "$probe_dir" ]; then
+        phys_probe=$(cd "$probe_dir" 2>/dev/null && pwd -P || echo "")
+        if [ -z "$phys_probe" ]; then
+          echo "eggy: unable to resolve configured BACKOFFICE_STAFF_STORE_PATH '$cfg_p' safely." >&2
+          exit 1
+        fi
+        if [ -n "$suffix_tail" ]; then
+          norm_abs="\${phys_probe%/}/$suffix_tail"
+        else
+          norm_abs="$phys_probe"
+        fi
+      fi
+      if [ "$norm_abs" = "$repo_physical" ]; then
+        echo "eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH resolves to repository root." >&2
+        exit 1
+      fi
+      case "$norm_abs" in
+        "$repo_physical"/*)
+          rel_cfg="\${norm_abs#"$repo_physical/"}"
+          while IFS= read -r sf; do
+            [ -z "$sf" ] && continue
+            case "$sf" in
+              "$rel_cfg"|"$rel_cfg".*)
+                suffix="\${sf#"$rel_cfg".}"
+                if [ "$sf" = "$rel_cfg" ] || [ "\${suffix#*/}" = "$suffix" ]; then
+                  custom_store_hits="$custom_store_hits
+$sf"
+                fi
+                ;;
+            esac
+          done <<EOF
+$staged_files
+EOF
+          ;;
+      esac
+    done <<EOF
+$cfg_paths
+EOF
+  fi
+  if [ -n "$custom_store_hits" ]; then
+    echo "eggy: refusing to commit configured BACKOFFICE_STAFF_STORE_PATH or sidecar files:" >&2
+    printf '%s\\n' "$custom_store_hits" >&2
+    exit 1
+  fi
 fi
 
 if [ "\${EGGY_VERIFIERS_ALREADY_RAN:-0}" != "1" ]; then
@@ -1077,6 +1189,9 @@ yarn-error.log*
 .eggy-local-session.enc
 .eggy-backoffice-staff.json
 .eggy-backoffice-staff.json.*
+**/.eggy-backoffice-staff.json
+**/.eggy-backoffice-staff.json.*
+**/*.pending-owner.json
 .eggy-platform-telemetry.json
 
 # Editor & IDE Directories

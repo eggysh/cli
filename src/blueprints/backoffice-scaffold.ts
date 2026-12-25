@@ -487,7 +487,7 @@ export function buildBackofficeOwnerBootstrapScriptMjs(params: {
   const brandName = params.brandName.trim() || 'Starter App'
   const backofficeOrigin = params.backofficeOrigin?.trim() || 'http://localhost:3005'
   const totpIssuer = `${brandName} Backoffice`
-  return `import { randomBytes, randomUUID, scryptSync } from 'node:crypto'
+  return `import { createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import { chmodSync, closeSync, existsSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -686,7 +686,11 @@ async function main() {
 
   const webauthnPath = \`\${STAFF_STORE_PATH}.webauthn.json\`
   const mfaStatePath = \`\${STAFF_STORE_PATH}.mfa.json\`
-  const pendingJournalPath = \`\${STAFF_STORE_PATH}.pending-owner.json\`
+  const defaultStaffStorePath = join(ROOT, '.eggy-backoffice-staff.json')
+  const pendingJournalPath =
+    STAFF_STORE_PATH === defaultStaffStorePath
+      ? \`\${defaultStaffStorePath}.pending-owner.json\`
+      : \`\${defaultStaffStorePath}.pending-owner.\${createHash('sha256').update(STAFF_STORE_PATH).digest('hex').slice(0, 12)}.json\`
   const writeAtomic0600 = (targetPath, data) => {
     const tmp = \`\${targetPath}.tmp.\${process.pid}.\${randomUUID().slice(0, 8)}\`
     try {
@@ -6417,7 +6421,6 @@ async function commitDurableStaffMutation(
     options?.localStore === 'webauthn' || Boolean(options?.localCleanupWebauthnStaffId)
   const commitLocalStaffAndSidecarsSync = (params: {
     assertHeld: () => void
-    prevStaffRaw: string | null
     prevMfaRaw: string | null
     nextStaffContent: string
     nextMfaContent: string
@@ -6431,7 +6434,7 @@ async function commitDurableStaffMutation(
     let staffTmpReady = false
     let mfaTmpReady = false
     let waTmpReady = false
-    let mfaRenamed = false
+    let waRenamed = false
     try {
       // Phase 1: stage all temp files before any target renameSync so ENOSPC/EACCES/EROFS leaves disk untouched
       writeFileSync(staffTmp, params.nextStaffContent, { mode: 0o600 })
@@ -6443,46 +6446,44 @@ async function commitDurableStaffMutation(
         waTmpReady = true
       }
 
-      // Phase 2: atomic renameSync under active lock fencing
+      // Phase 2: rename sidecars first, then authoritative STAFF_STORE_PATH last (zero post-commit failure window)
       params.assertHeld()
-      renameSync(staffTmp, STAFF_STORE_PATH)
-      staffTmpReady = false
+      renameSync(mfaTmp, MFA_STATE_STORE_PATH)
+      mfaTmpReady = false
       try {
-        params.assertHeld()
-        renameSync(mfaTmp, MFA_STATE_STORE_PATH)
-        mfaTmpReady = false
-        mfaRenamed = true
         if (waTmpReady) {
           params.assertHeld()
           renameSync(waTmp, WEBAUTHN_STORE_PATH)
           waTmpReady = false
+          waRenamed = true
         }
-      } catch (sidecarErr) {
-        // Attempt fenced disk rollback so disk and caller never disagree
-        let rolledBackAll = false
+        params.assertHeld()
+        renameSync(staffTmp, STAFF_STORE_PATH)
+        staffTmpReady = false
+      } catch (commitErr) {
+        // STAFF_STORE_PATH was NOT renamed; roll back sidecars under active lock and unconditionally fail closed
         try {
-          params.assertHeld()
-          if (mfaRenamed) {
-            if (params.prevMfaRaw === null) {
-              if (existsSync(MFA_STATE_STORE_PATH)) unlinkSync(MFA_STATE_STORE_PATH)
+          if (waRenamed) {
+            params.assertHeld()
+            if (params.prevWebauthnRaw === undefined || params.prevWebauthnRaw === null) {
+              if (existsSync(WEBAUTHN_STORE_PATH)) unlinkSync(WEBAUTHN_STORE_PATH)
             } else {
-              writeFileAtomicSync(MFA_STATE_STORE_PATH, params.prevMfaRaw)
+              writeFileAtomicSync(WEBAUTHN_STORE_PATH, params.prevWebauthnRaw)
             }
           }
           params.assertHeld()
-          if (params.prevStaffRaw === null) {
-            if (existsSync(STAFF_STORE_PATH)) unlinkSync(STAFF_STORE_PATH)
+          if (params.prevMfaRaw === null) {
+            if (existsSync(MFA_STATE_STORE_PATH)) unlinkSync(MFA_STATE_STORE_PATH)
           } else {
-            writeFileAtomicSync(STAFF_STORE_PATH, params.prevStaffRaw)
+            writeFileAtomicSync(MFA_STATE_STORE_PATH, params.prevMfaRaw)
           }
-          rolledBackAll = true
-        } catch {
-          rolledBackAll = false
+        } catch (rollbackErr) {
+          throw new AggregateError(
+            [commitErr, rollbackErr],
+            'Unable to roll back Backoffice sidecar stores.'
+          )
         }
-        if (rolledBackAll) {
-          throw sidecarErr
-        }
-        // If rollback could not run after STAFF_STORE_PATH already renamed, STAFF_STORE_PATH (which embeds all replay metadata) is authoritative on disk — do not misreport failure or roll back only memory
+        throw commitErr
       }
     } finally {
       if (staffTmpReady) {
@@ -6498,10 +6499,9 @@ async function commitDurableStaffMutation(
   }
 
   const runLockedLocalStore = (assertLocksHeld: () => void) => {
-    const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
-    if (prevStaffRaw !== null) {
+    if (existsSync(STAFF_STORE_PATH)) {
       try {
-        applySerializedStaffSnapshot(JSON.parse(prevStaffRaw))
+        applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
       } catch (parseErr) {
         if (isStrictDurable) throw parseErr
       }
@@ -6536,7 +6536,6 @@ async function commitDurableStaffMutation(
     try {
       commitLocalStaffAndSidecarsSync({
         assertHeld: assertLocksHeld,
-        prevStaffRaw,
         prevMfaRaw,
         nextStaffContent: serializeStaffState(),
         nextMfaContent: serializeMfaReplayState(),
@@ -8158,10 +8157,9 @@ async function consumeMfaChallengeOnce(challengeId: string): Promise<'CONSUMED' 
   let prevExp: number | undefined
   try {
     return withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertHeld) => {
-      const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
-      if (prevStaffRaw !== null) {
+      if (existsSync(STAFF_STORE_PATH)) {
         try {
-          applySerializedStaffSnapshot(JSON.parse(prevStaffRaw))
+          applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
         } catch (parseErr) {
           if (isStrictDurable) throw parseErr
         }
@@ -8187,29 +8185,27 @@ async function consumeMfaChallengeOnce(challengeId: string): Promise<'CONSUMED' 
         writeFileSync(mfaTmp, serializeMfaReplayState(), { mode: 0o600 })
         mfaTmpReady = true
         assertHeld()
-        renameSync(staffTmp, STAFF_STORE_PATH)
-        staffTmpReady = false
+        renameSync(mfaTmp, MFA_STATE_STORE_PATH)
+        mfaTmpReady = false
         try {
           assertHeld()
-          renameSync(mfaTmp, MFA_STATE_STORE_PATH)
-          mfaTmpReady = false
-        } catch (sidecarErr) {
-          let rolledBack = false
+          renameSync(staffTmp, STAFF_STORE_PATH)
+          staffTmpReady = false
+        } catch (staffErr) {
           try {
             assertHeld()
-            if (prevStaffRaw === null) {
-              if (existsSync(STAFF_STORE_PATH)) unlinkSync(STAFF_STORE_PATH)
+            if (prevMfaRaw === null) {
+              if (existsSync(MFA_STATE_STORE_PATH)) unlinkSync(MFA_STATE_STORE_PATH)
             } else {
-              writeFileAtomicSync(STAFF_STORE_PATH, prevStaffRaw)
-            }
-            if (prevMfaRaw !== null && existsSync(MFA_STATE_STORE_PATH)) {
               writeFileAtomicSync(MFA_STATE_STORE_PATH, prevMfaRaw)
             }
-            rolledBack = true
-          } catch {
-            rolledBack = false
+          } catch (rollbackErr) {
+            throw new AggregateError(
+              [staffErr, rollbackErr],
+              'Unable to roll back Backoffice MFA replay store.'
+            )
           }
-          if (rolledBack) throw sidecarErr
+          throw staffErr
         }
       } finally {
         if (staffTmpReady) {
@@ -8488,10 +8484,9 @@ export async function markBackofficePasswordResetTokenUsed(jti: string): Promise
   let didMutateJti = false
   try {
     withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertHeld) => {
-      const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
-      if (prevStaffRaw !== null) {
+      if (existsSync(STAFF_STORE_PATH)) {
         try {
-          applySerializedStaffSnapshot(JSON.parse(prevStaffRaw))
+          applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
         } catch (parseErr) {
           if (isStrictDurable) throw parseErr
         }
@@ -8512,29 +8507,27 @@ export async function markBackofficePasswordResetTokenUsed(jti: string): Promise
         writeFileSync(mfaTmp, serializeMfaReplayState(), { mode: 0o600 })
         mfaTmpReady = true
         assertHeld()
-        renameSync(staffTmp, STAFF_STORE_PATH)
-        staffTmpReady = false
+        renameSync(mfaTmp, MFA_STATE_STORE_PATH)
+        mfaTmpReady = false
         try {
           assertHeld()
-          renameSync(mfaTmp, MFA_STATE_STORE_PATH)
-          mfaTmpReady = false
-        } catch (sidecarErr) {
-          let rolledBack = false
+          renameSync(staffTmp, STAFF_STORE_PATH)
+          staffTmpReady = false
+        } catch (staffErr) {
           try {
             assertHeld()
-            if (prevStaffRaw === null) {
-              if (existsSync(STAFF_STORE_PATH)) unlinkSync(STAFF_STORE_PATH)
+            if (prevMfaRaw === null) {
+              if (existsSync(MFA_STATE_STORE_PATH)) unlinkSync(MFA_STATE_STORE_PATH)
             } else {
-              writeFileAtomicSync(STAFF_STORE_PATH, prevStaffRaw)
-            }
-            if (prevMfaRaw !== null && existsSync(MFA_STATE_STORE_PATH)) {
               writeFileAtomicSync(MFA_STATE_STORE_PATH, prevMfaRaw)
             }
-            rolledBack = true
-          } catch {
-            rolledBack = false
+          } catch (rollbackErr) {
+            throw new AggregateError(
+              [staffErr, rollbackErr],
+              'Unable to roll back Backoffice MFA replay store.'
+            )
           }
-          if (rolledBack) throw sidecarErr
+          throw staffErr
         }
       } finally {
         if (staffTmpReady) {

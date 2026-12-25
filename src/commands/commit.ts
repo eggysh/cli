@@ -63,20 +63,55 @@ const FORBIDDEN_SECRET_BASENAME_RE =
 const ALLOWED_ENV_TEMPLATE_BASENAME_RE =
   /^(?:\.env|[^/]+\.env)\.(?:example|sample|template)$/i
 
+function resolveRealWithTail(targetPath: string): string {
+  let cur = resolve(targetPath)
+  const tail: string[] = []
+  while (!existsSync(cur)) {
+    const parent = dirname(cur)
+    if (parent === cur) break
+    tail.unshift(basename(cur))
+    cur = parent
+  }
+  const realBase = existsSync(cur) ? realpathSync(cur) : cur
+  return tail.length > 0 ? join(realBase, ...tail) : realBase
+}
+
 function collectConfiguredStaffStoreRelPaths(
   repoRoot: string,
   env: Record<string, string | undefined> = process.env
 ): string[] {
   const relPaths = new Set<string>()
+  let realRoot: string
+  try {
+    realRoot = resolveRealWithTail(repoRoot)
+  } catch (err) {
+    const detail = err instanceof Error ? ` (${err.message})` : ''
+    throw new CliError(
+      `Security check failed: unable to canonicalize repository root '${repoRoot}'${detail}.`
+    )
+  }
   const addCandidate = (rawVal: string | undefined): void => {
     const trimmed = String(rawVal || '')
       .trim()
       .replace(/^['"]|['"]$/g, '')
       .trim()
     if (!trimmed) return
-    const abs = resolve(repoRoot, trimmed)
-    const rel = relative(repoRoot, abs).replace(/\\/g, '/')
-    if (rel && rel !== '.' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
+    let absReal: string
+    try {
+      absReal = resolveRealWithTail(resolve(repoRoot, trimmed))
+    } catch (err) {
+      const detail = err instanceof Error ? ` (${err.message})` : ''
+      throw new CliError(
+        `Security check failed: BACKOFFICE_STAFF_STORE_PATH ('${trimmed}') could not be safely resolved${detail}.`
+      )
+    }
+    const rel = relative(realRoot, absReal).replace(/\\/g, '/')
+    if (rel === '' || rel === '.') {
+      throw new CliError(
+        'Security check failed: BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.'
+      )
+    }
+    if (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
       relPaths.add(rel)
     }
   }
@@ -84,8 +119,16 @@ function collectConfiguredStaffStoreRelPaths(
   for (const envFile of [
     join(repoRoot, '.env'),
     join(repoRoot, '.env.local'),
+    join(repoRoot, '.env.development'),
+    join(repoRoot, '.env.development.local'),
+    join(repoRoot, '.env.production'),
+    join(repoRoot, '.env.production.local'),
     join(repoRoot, 'apps', 'backoffice', '.env'),
-    join(repoRoot, 'apps', 'backoffice', '.env.local')
+    join(repoRoot, 'apps', 'backoffice', '.env.local'),
+    join(repoRoot, 'apps', 'backoffice', '.env.development'),
+    join(repoRoot, 'apps', 'backoffice', '.env.development.local'),
+    join(repoRoot, 'apps', 'backoffice', '.env.production'),
+    join(repoRoot, 'apps', 'backoffice', '.env.production.local')
   ]) {
     if (!existsSync(envFile)) continue
     try {
@@ -103,8 +146,12 @@ function collectConfiguredStaffStoreRelPaths(
           addCandidate(unquoted)
         }
       }
-    } catch {
-      // ignore unreadable env file
+    } catch (err) {
+      if (err instanceof CliError) throw err
+      const detail = err instanceof Error ? ` (${err.message})` : ''
+      throw new CliError(
+        `Security check failed: unable to read '${envFile}' while verifying BACKOFFICE_STAFF_STORE_PATH${detail}.`
+      )
     }
   }
   return [...relPaths]
@@ -3243,7 +3290,7 @@ export async function runFastUncommittedFileChecks(options: {
 
     // Security scan on uncommitted files during `--check` (Trojan Source BiDi + sensitive paths)
     if (!stagedIndex) {
-      const configuredStaffStorePaths = collectConfiguredStaffStoreRelPaths(repoRoot)
+      const configuredStaffStorePaths = collectConfiguredStaffStoreRelPaths(repoRoot, env)
       for (const relPath of safeExistingFiles) {
         const normRel = relPath.replace(/\\/g, '/')
         if (

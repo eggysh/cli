@@ -5246,7 +5246,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5466,7 +5466,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
         ]
       )
       if (options.includeDocker) {
@@ -5589,7 +5589,7 @@ test('OCI container service exposes deterministic health payload', () => {
       ],
       [
         '.dockerignore',
-        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
       ],
       [
         '.github/workflows/docker-publish.yml',
@@ -5724,7 +5724,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5809,7 +5809,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -9184,7 +9184,7 @@ fn main() {
       ],
       [
         '.dockerignore',
-        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
       ],
       [
         '.github/workflows/docker-publish.yml',

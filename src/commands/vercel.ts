@@ -4,7 +4,7 @@
  * @license MIT
  */
 import { spawnSync } from 'node:child_process'
-import { randomBytes, randomUUID, scryptSync } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
@@ -1834,7 +1834,11 @@ export async function runVercelWorkflow(
       const staffStorePath = resolve(backofficeRoot, configuredStaffStorePath)
       const webauthnSidecarPath = `${staffStorePath}.webauthn.json`
       const mfaSidecarPath = `${staffStorePath}.mfa.json`
-      const pendingJournalPath = `${staffStorePath}.pending-owner.json`
+      const defaultStaffStorePath = join(backofficeRoot, '.eggy-backoffice-staff.json')
+      const pendingJournalPath =
+        staffStorePath === defaultStaffStorePath
+          ? `${defaultStaffStorePath}.pending-owner.json`
+          : `${defaultStaffStorePath}.pending-owner.${createHash('sha256').update(staffStorePath).digest('hex').slice(0, 12)}.json`
       const writeAtomic0600 = (targetPath: string, data: string): void => {
         const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
         try {
