@@ -302,11 +302,25 @@ interface CheckRunSummary {
 }
 
 export function isDraftSkippedCodeRabbitText(text: string): boolean {
-  const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
+  const flat = String(text ?? '').slice(0, 4096).replace(/\s+/g, ' ').trim()
   if (!flat) return false
-  return /(?:review\s+skipped|skipped\s+(?:auto[- ]?)?review|skipping\s+(?:auto[- ]?)?review|not\s+reviewed|disabled\s+for\s+drafts?).*\bdraft(?:s|\s+pr|\s+pull\s+requests?|\s+mode)?\b|\bdraft(?:\s+pr|\s+pull\s+requests?|\s+mode)\b.*(?:not\s+reviewed|review\s+skipped|skipped|disabled)/i.test(
-    flat
-  )
+  if (/\b(?:review\s+(?:completed|failed)|changes\s+requested|actionable\s+comments\s+posted)\b/i.test(flat)) {
+    return false
+  }
+  const preSkipRe =
+    /(?:review\s+skipped|skipped\s+(?:auto[- ]?)?review|skipping\s+(?:auto[- ]?)?review|not\s+reviewed|disabled\s+for\s+drafts?)/i
+  const draftRe = /\bdraft(?:s|\s+pr|\s+pull\s+requests?|\s+mode)?\b/i
+  const postSkipRe =
+    /(?:review\s+skipped|skipped\s+(?:auto[- ]?)?review|not\s+reviewed|auto[- ]?review\s+disabled|disabled\s+for\s+drafts?)/i
+  const preMatch = preSkipRe.exec(flat)
+  if (preMatch && draftRe.test(flat.slice(preMatch.index + preMatch[0].length))) {
+    return true
+  }
+  const draftMatch = draftRe.exec(flat)
+  if (draftMatch && postSkipRe.test(flat.slice(draftMatch.index + draftMatch[0].length))) {
+    return true
+  }
+  return false
 }
 
 function parseIsoTimestampMs(raw: unknown): number | null {
@@ -401,6 +415,136 @@ function toAsciiLowerCase(text: string): string {
   return out
 }
 
+export const EXCLUDED_TRIGGER_BOT_LOGINS = new Set([
+  'coderabbitai',
+  'coderabbitai[bot]',
+  'github-actions',
+  'github-actions[bot]',
+  'dependabot',
+  'dependabot[bot]',
+  'codecov',
+  'codecov[bot]',
+  'vercel',
+  'vercel[bot]',
+  'renovate',
+  'renovate[bot]'
+])
+
+export function isCodeRabbitReviewTriggerBodyForSha(rawBody: unknown, sha: string): boolean {
+  const cleanSha = sha.trim()
+  if (!cleanSha) return false
+  const body = typeof rawBody === 'string' ? rawBody.trim() : ''
+  if (!body) return false
+  const nonEmptyLines = body
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  if (nonEmptyLines.length === 0 || nonEmptyLines.length > 2) return false
+  const allowedMarkers = new Set([
+    `<!-- eggy-push-review:${cleanSha} -->`,
+    `<!-- eggy-release-review:${cleanSha} -->`,
+    `<!-- eggy-app:review:${cleanSha} -->`
+  ])
+  const hasMarkerLine = nonEmptyLines.some((l) => allowedMarkers.has(l))
+  const hasCommandLine = nonEmptyLines.some((l) => /^@coderabbitai\s+review$/i.test(l))
+  return hasMarkerLine && hasCommandLine
+}
+
+function stripHtmlCommentsLinear(input: string): string {
+  const findEndNormal = createForwardFinder(input, '-->')
+  const findEndBang = createForwardFinder(input, '--!>')
+  const out: string[] = []
+  let pos = 0
+  while (pos < input.length) {
+    const start = input.indexOf('<!--', pos)
+    if (start === -1) {
+      out.push(input.slice(pos))
+      break
+    }
+    out.push(input.slice(pos, start), ' ')
+    const searchFrom = start + 4
+    const endNormal = findEndNormal(searchFrom)
+    const endBang = findEndBang(searchFrom)
+    let endIdx = -1
+    let endLen = 0
+    if (endNormal !== -1 && (endBang === -1 || endNormal <= endBang)) {
+      endIdx = endNormal
+      endLen = 3
+    } else if (endBang !== -1) {
+      endIdx = endBang
+      endLen = 4
+    }
+    if (endIdx === -1) break
+    pos = endIdx + endLen
+  }
+  return out.join('')
+}
+
+function stripHtmlTagsLinear(
+  input: string,
+  options?: { preserveImgAlt?: boolean; blockNewlines?: boolean }
+): string {
+  const preserveImgAlt = Boolean(options?.preserveImgAlt)
+  const blockNewlines = Boolean(options?.blockNewlines)
+  const findGt = createForwardFinder(input, '>')
+  const out: string[] = []
+  let pos = 0
+  while (pos < input.length) {
+    const lt = input.indexOf('<', pos)
+    if (lt === -1) {
+      out.push(input.slice(pos))
+      break
+    }
+    const nextCh = input[lt + 1] ?? ''
+    if (!/^[A-Za-z/]$/.test(nextCh)) {
+      out.push(input.slice(pos, lt + 1))
+      pos = lt + 1
+      continue
+    }
+    const gt = findGt(lt + 1)
+    if (gt === -1) {
+      out.push(input.slice(pos))
+      break
+    }
+    const tagRaw = input.slice(lt + 1, gt)
+    if (tagRaw.includes('<')) {
+      out.push(input.slice(pos, lt + 1))
+      pos = lt + 1
+      continue
+    }
+    const isClosingTag = /^\/[a-z][a-z0-9-]*\s*$/i.test(tagRaw)
+    const isOpeningTag = !tagRaw.startsWith('/') && /^[a-z][a-z0-9-]*(?:[\s/]|$)/i.test(tagRaw)
+    if (!isClosingTag && !isOpeningTag) {
+      out.push(input.slice(pos, lt + 1))
+      pos = lt + 1
+      continue
+    }
+    const tagLower = tagRaw.trim().toLowerCase()
+    out.push(input.slice(pos, lt))
+    if (
+      preserveImgAlt &&
+      (tagLower === 'img' ||
+        tagLower.startsWith('img ') ||
+        tagLower.startsWith('img\t') ||
+        tagLower.startsWith('img\n') ||
+        tagLower.startsWith('img/'))
+    ) {
+      const altMatch = /\balt=(?:"([^"]*)"|'([^']*)')/i.exec(tagRaw)
+      const altVal = (altMatch?.[1] ?? altMatch?.[2] ?? '').trim()
+      out.push(altVal ? ` [${altVal}] ` : ' ')
+    } else if (
+      blockNewlines &&
+      /^(?:\/(?:summary|li|dd|p|div|h[1-6])$|br(?:[\s/]|$))/i.test(tagLower)
+    ) {
+      out.push('\n')
+    } else {
+      out.push(' ')
+    }
+    pos = gt + 1
+  }
+  return out.join('')
+}
+
 function stripNoiseDetailsBlocks(
   text: string,
   options?: { markers?: readonly string[]; anchoredReviewSummary?: boolean }
@@ -446,8 +590,7 @@ function stripNoiseDetailsBlocks(
     if (nestedOpen !== -1 && nestedOpen < summaryClose) continue
     const summaryText = lower.slice(summaryIdx, summaryClose)
     if (anchoredReviewSummary) {
-      const summaryPlain = summaryText
-        .replace(/<[^>]*>/g, ' ')
+      const summaryPlain = stripHtmlTagsLinear(summaryText)
         .replace(/&(?:nbsp|amp|lt|gt|quot|#39|apos);/gi, ' ')
         .replace(/[\r\n\t]+/g, ' ')
         .replace(/\s+/g, ' ')
@@ -493,15 +636,12 @@ function stripNoiseDetailsBlocks(
 }
 
 export function cleanGitHubMarkdownForTerminal(raw: unknown, maxLen = 500): string {
-  const input = String(raw ?? '')
+  const input = String(raw ?? '').slice(0, 65_536)
   if (!input.trim()) return ''
-  // Strip HTML comments (e.g. <!-- coderabbit-ai-generated:v1 -->), then CodeRabbit AI-agent prompt and
-  // tools collapsible blocks (scoped to each block's own summary).
-  let text = stripNoiseDetailsBlocks(input.replace(/<!--[\s\S]*?-->/g, ' '))
-    // Replace informative <img alt="..."> with [alt] before stripping HTML tags
-    .replace(/<img[^>]*alt=["']([^"']+)["'][^>]*>/gi, ' [$1] ')
-    // Strip remaining HTML tags
-    .replace(/<\/?(?:picture|source|img|details|summary|blockquote|sub|sup|br|p|div|span|table|thead|tbody|tr|td|th|a|hr|dl|dd|dt|strong|em|b|i|code|pre)\b[^>]*>/gi, ' ')
+  // Strip HTML comments linearly (O(n)), then CodeRabbit AI-agent prompt and tools collapsible blocks.
+  let text = stripHtmlTagsLinear(stripNoiseDetailsBlocks(stripHtmlCommentsLinear(input)), {
+    preserveImgAlt: true
+  })
     // Decode common HTML entities in a single pass (prevents double-unescaping)
     .replace(/&(nbsp|amp|lt|gt|quot|#39);/gi, (match, entity: string) => {
       switch (entity.toLowerCase()) {
@@ -531,19 +671,12 @@ export function cleanGitHubMarkdownForTerminal(raw: unknown, maxLen = 500): stri
  * Preserves one finding per newline so CLI output displays every blocking finding clearly.
  */
 export function extractActionableReviewBodyForTerminal(raw: unknown, maxLen = 4000): string {
-  const input = String(raw ?? '')
+  const input = String(raw ?? '').slice(0, 65_536)
   if (!input.trim()) return ''
-  const stripped = stripNoiseDetailsBlocks(
-    input.replace(/<!--[\s\S]*?-->/g, ' '),
-    { anchoredReviewSummary: true }
-  )
-    .replace(/<img[^>]*alt=["']([^"']+)["'][^>]*>/gi, ' [$1] ')
-    .replace(/<\/(?:summary|li|dd|p|div|h[1-6])>|<br\s*\/?>/gi, '\n')
-    .replace(
-      /<\/?(?:picture|source|img|details|summary|blockquote|sub|sup|br|p|div|span|table|thead|tbody|tr|td|th|a|hr|dl|dd|dt|ol|ul|li|h[1-6]|strong|em|b|i|code|pre)\b[^>]*>/gi,
-      ' '
-    )
-    .replace(/&(nbsp|amp|lt|gt|quot|#39|apos);/gi, (match, entity: string) => {
+  const stripped = stripHtmlTagsLinear(
+    stripNoiseDetailsBlocks(stripHtmlCommentsLinear(input), { anchoredReviewSummary: true }),
+    { preserveImgAlt: true, blockNewlines: true }
+  ).replace(/&(nbsp|amp|lt|gt|quot|#39|apos);/gi, (match, entity: string) => {
       switch (entity.toLowerCase()) {
         case 'nbsp':
           return ' '
@@ -1830,6 +1963,7 @@ export async function runPushWorkflow(
         const isStaleDraftCr =
           includeCodeRabbit &&
           check.status === 'completed' &&
+          !isFailingConclusion(check.conclusion) &&
           (isDraftSkippedCodeRabbitText(check.summary) ||
             (check.conclusion?.toLowerCase() === 'skipped' &&
               Boolean(check.summary) &&
@@ -1892,6 +2026,8 @@ export async function runPushWorkflow(
         const isStaleDraftStatus =
           includeCodeRabbit &&
           st.state !== 'pending' &&
+          st.state !== 'failure' &&
+          st.state !== 'error' &&
           (isDraftSkippedCodeRabbitText(st.description) ||
             (wasPromotedFromDraft &&
               st.updatedAtMs !== null &&
@@ -2159,6 +2295,9 @@ export async function runPushWorkflow(
   }): boolean {
     const login = typeof comment.user?.login === 'string' ? comment.user.login.trim().toLowerCase() : ''
     if (!login) return false
+    if (isVerifiedCodeRabbitBotUser(comment.user) || EXCLUDED_TRIGGER_BOT_LOGINS.has(login)) {
+      return false
+    }
     if (login === identity.login.toLowerCase()) return true
     if (typeof comment.user?.type === 'string' && comment.user.type.toLowerCase() === 'bot') {
       return true
@@ -2327,14 +2466,15 @@ export async function runPushWorkflow(
       }
     }
 
-    const triggerMarker = `<!-- eggy-push-review:${headSha} -->`
     const allComments = commentsRes.items
     let triggerIdx = -1
     for (let i = allComments.length - 1; i >= 0; i -= 1) {
       const commentItem = allComments[i]
-      const rawBody = commentItem?.body
-      const body = typeof rawBody === 'string' ? rawBody : ''
-      if (commentItem && body.includes(triggerMarker) && isTrustedTriggerCommentAuthor(commentItem)) {
+      if (
+        commentItem &&
+        isCodeRabbitReviewTriggerBodyForSha(commentItem.body, headSha) &&
+        isTrustedTriggerCommentAuthor(commentItem)
+      ) {
         triggerIdx = i
         break
       }
@@ -2470,8 +2610,7 @@ export async function runPushWorkflow(
       existingCommentsRes.ok &&
       existingCommentsRes.items.some(
         (c) =>
-          typeof c?.body === 'string' &&
-          c.body.includes(pushReviewMarker) &&
+          isCodeRabbitReviewTriggerBodyForSha(c?.body, headSha) &&
           isTrustedTriggerCommentAuthor(c)
       )
     let triggerPostedOk = false

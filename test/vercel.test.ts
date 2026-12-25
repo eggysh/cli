@@ -1077,3 +1077,175 @@ test('eggy vercel validates .eggy-backoffice-staff.json before writing owner env
     rmSync(workDir, { recursive: true, force: true })
   }
 })
+
+test('eggy vercel hydrates Upstash Redis staff state and atomically retires prior owner/staff IDs on promotion rotation', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-bo-upstash-'))
+  try {
+    mkdirSync(join(workDir, 'apps', 'backoffice'), { recursive: true })
+    const storePath = join(workDir, '.eggy-backoffice-staff.json')
+    let evalPayload: unknown[] | null = null
+    let sawPipeline = false
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === 'https://api.vercel.com/v2/user') {
+        return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
+      }
+      if (url.startsWith('https://api.vercel.com/v9/projects/')) {
+        return new Response(JSON.stringify({ id: 'prj_bo_3', accountId: 'team_bo_3' }), { status: 200 })
+      }
+      if (url.includes('/env?upsert=true') && method === 'POST') {
+        return new Response(JSON.stringify({ created: true }), { status: 200 })
+      }
+      if (url === 'https://fast.upstash.io/ping') {
+        return new Response(JSON.stringify({ result: 'PONG' }), { status: 200 })
+      }
+      if (url === 'https://fast.upstash.io/pipeline' && method === 'POST') {
+        sawPipeline = true
+        return new Response(
+          JSON.stringify([
+            {
+              result: [
+                'bo_owner_01',
+                JSON.stringify({
+                  id: 'bo_owner_01',
+                  email: 'old-owner@acme.dev',
+                  role: 'superadmin',
+                  passwordHash: 'scrypt$16384$8$1$aa$bb'
+                }),
+                'bo_staff_9',
+                JSON.stringify({
+                  id: 'bo_staff_9',
+                  email: 'promoted@acme.dev',
+                  role: 'support',
+                  passwordHash: 'scrypt$16384$8$1$cc$dd'
+                })
+              ]
+            },
+            {
+              result: ['bo_owner_02']
+            }
+          ]),
+          { status: 200 }
+        )
+      }
+      if (url === 'https://fast.upstash.io' && method === 'POST') {
+        evalPayload = JSON.parse(String(init?.body || '[]')) as unknown[]
+        return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: mockFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
+        UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
+        BACKOFFICE_OWNER_EMAIL: 'promoted@acme.dev'
+      }
+    })
+
+    assert.equal(sawPipeline, true)
+    assert.ok(Array.isArray(evalPayload), 'must execute atomic Upstash Redis EVAL on owner rotation')
+    assert.equal(evalPayload![0], 'EVAL')
+    assert.equal(evalPayload![8], 'bo_owner_03', 'must avoid active bo_owner_01 and retired bo_owner_02 from Redis')
+    assert.equal(evalPayload![10], '0', 'staff promotion must NOT preserve old identity epoch')
+    assert.equal(evalPayload![12], 'promoted@acme.dev')
+    const snap = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      staff: Array<{ id: string; email: string; role: string; username: string }>
+      removedStaffIds: string[]
+    }
+    assert.equal(snap.staff.length, 1)
+    assert.equal(snap.staff[0]?.id, 'bo_owner_03')
+    assert.equal(snap.staff[0]?.email, 'promoted@acme.dev')
+    assert.equal(snap.staff[0]?.role, 'superadmin')
+    assert.equal(snap.staff[0]?.username, 'owner')
+    assert.ok(snap.removedStaffIds.includes('bo_owner_01'))
+    assert.ok(snap.removedStaffIds.includes('bo_owner_02'))
+    assert.ok(snap.removedStaffIds.includes('bo_staff_9'))
+
+    // Idempotent re-run with an invited bo_<uuid> superadmin colleague, rotated permanent password, and stale .env.backoffice-owner.local must preserve owner permanent password AND invited superadmin
+    const permanentHash = 'scrypt$16384$8$1$permanent$hashvalue'
+    const upsertedOnRerun: Array<{ key: string; value: string }> = []
+    let evalCalledOnIdempotentRerun = false
+    const rerunMockFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.includes('/env?upsert=true') && method === 'POST') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
+        upsertedOnRerun.push({ key: parsed.key, value: parsed.value })
+        return new Response(JSON.stringify({ created: true }), { status: 200 })
+      }
+      if (url === 'https://fast.upstash.io/pipeline' && method === 'POST') {
+        return new Response(
+          JSON.stringify([
+            {
+              result: [
+                'bo_owner_03',
+                JSON.stringify({
+                  id: 'bo_owner_03',
+                  email: 'promoted@acme.dev',
+                  role: 'superadmin',
+                  passwordHash: permanentHash,
+                  mustChangePassword: false,
+                  totpEnabled: true,
+                  totpSecretHex: 'f'.repeat(40)
+                }),
+                'bo_cto_777',
+                JSON.stringify({
+                  id: 'bo_cto_777',
+                  email: 'cto@acme.dev',
+                  role: 'superadmin',
+                  passwordHash: 'scrypt$16384$8$1$ee$ff'
+                })
+              ]
+            },
+            { result: ['bo_owner_01', 'bo_owner_02', 'bo_staff_9'] }
+          ]),
+          { status: 200 }
+        )
+      }
+      if (url === 'https://fast.upstash.io' && method === 'POST') {
+        evalCalledOnIdempotentRerun = true
+        return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
+      }
+      return mockFetch(input, init)
+    }
+
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: rerunMockFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
+        UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
+        BACKOFFICE_OWNER_EMAIL: 'promoted@acme.dev',
+        BACKOFFICE_OWNER_PASSWORD_HASH: 'not-a-valid-scrypt-placeholder'
+      }
+    })
+    assert.equal(evalCalledOnIdempotentRerun, false, 'must NOT trigger destructive rotation when invited superadmin colleague exists')
+    assert.ok(
+      upsertedOnRerun.some(
+        (e) => e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH' && e.value === permanentHash
+      ),
+      'live permanent passwordHash from Redis must override stale .env.backoffice-owner.local temp hash and invalid non-scrypt$ env placeholder'
+    )
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})

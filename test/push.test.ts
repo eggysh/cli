@@ -34,7 +34,9 @@ import {
 import {
   buildStandardEggyPrDescription,
   cleanGitHubMarkdownForTerminal,
+  EXCLUDED_TRIGGER_BOT_LOGINS,
   extractActionableReviewBodyForTerminal,
+  isCodeRabbitReviewTriggerBodyForSha,
   isDraftSkippedCodeRabbitText
 } from '../src/commands/push.js'
 import { doesCommitTitleMatchBranchSlug } from '../src/commands/commit.js'
@@ -3129,4 +3131,36 @@ test('extractActionableReviewBodyForTerminal preserves all Architecture Findings
   assert.equal(isDraftSkippedCodeRabbitText('Review skipped\nDraft PR'), true)
   assert.equal(isDraftSkippedCodeRabbitText('Draft PR: auto-review disabled for drafts'), true)
   assert.equal(isDraftSkippedCodeRabbitText('Auto review completed: Reviewed draft handling.'), false)
+
+  const comparisonHtml =
+    '<div>Ensure authIssued < curCutoff rejects stale sessions before calling <code>HSET</code>.</div>'
+  const comparisonExtracted = extractActionableReviewBodyForTerminal(comparisonHtml)
+  assert.match(comparisonExtracted, /Ensure authIssued < curCutoff rejects stale sessions before calling HSET\s*\./)
+
+  const nestedLtHtml = '<div>Check a<b and c < d before <code>HSET</code>.</div>'
+  const nestedLtExtracted = extractActionableReviewBodyForTerminal(nestedLtHtml)
+  assert.match(nestedLtExtracted, /Check a<b and c < d before HSET\s*\./)
+
+  const sampleSha = 'a'.repeat(40)
+  assert.equal(
+    isCodeRabbitReviewTriggerBodyForSha(`<!-- eggy-app:review:${sampleSha} -->\n@coderabbitai review`, sampleSha),
+    true
+  )
+  assert.equal(
+    isCodeRabbitReviewTriggerBodyForSha(`@coderabbitai review\n<!-- eggy-push-review:${sampleSha} -->`, sampleSha),
+    true
+  )
+  assert.equal(
+    isCodeRabbitReviewTriggerBodyForSha(`@coderabbitai review\n<!-- eggy-release-review:${sampleSha} -->`, sampleSha),
+    true
+  )
+  assert.equal(
+    isCodeRabbitReviewTriggerBodyForSha(`<!-- eggy-push-review:${sampleSha} -->`, sampleSha),
+    false
+  )
+  assert.equal(
+    isCodeRabbitReviewTriggerBodyForSha(`> @coderabbitai review\n<!-- eggy-push-review:${sampleSha} -->\nExtra`, sampleSha),
+    false
+  )
+  assert.equal(EXCLUDED_TRIGGER_BOT_LOGINS.has('coderabbitai[bot]'), true)
 })

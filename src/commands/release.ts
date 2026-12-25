@@ -63,7 +63,9 @@ import {
   cleanGitHubMarkdownForTerminal,
   detectInProgressGitOperation,
   detectLocalConflicts,
+  EXCLUDED_TRIGGER_BOT_LOGINS,
   extractActionableReviewBodyForTerminal,
+  isCodeRabbitReviewTriggerBodyForSha,
   isDraftSkippedCodeRabbitText,
   isVerifiedCodeRabbitBotUser,
   loadRepoEggyPushConfig,
@@ -1675,31 +1677,6 @@ export function sanitizeStrictFqdn(raw: unknown): string {
  * - Wraps raw `@username` / `@org/team` mentions outside inline backticks as `` `@mention` ``
  *   to prevent mass notification spam when publishing Release Notes / Issues.
  */
-function stripReviewHtmlComments(raw: unknown): string {
-  let current = String(raw ?? '')
-  while (true) {
-    const start = current.indexOf('<!--')
-    if (start === -1) break
-    const endStd = current.indexOf('-->', start + 4)
-    const endBang = current.indexOf('--!>', start + 4)
-    let endIdx = -1
-    let endLen = 0
-    if (endStd !== -1 && (endBang === -1 || endStd < endBang)) {
-      endIdx = endStd
-      endLen = 3
-    } else if (endBang !== -1) {
-      endIdx = endBang
-      endLen = 4
-    }
-    if (endIdx === -1) {
-      current = current.slice(0, start)
-      break
-    }
-    current = current.slice(0, start) + current.slice(endIdx + endLen)
-  }
-  return current
-}
-
 export function sanitizeReleaseMarkdownLine(text: string): string {
   const flat = String(text ?? '')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, ' ')
@@ -2702,6 +2679,7 @@ export async function runReleaseWorkflow(
         const isStaleDraftCr =
           includeCodeRabbit &&
           check.status === 'completed' &&
+          !isFailingConclusion(check.conclusion) &&
           (isDraftSkippedCodeRabbitText(check.summary) ||
             (check.conclusion?.toLowerCase() === 'skipped' &&
               Boolean(check.summary) &&
@@ -2752,6 +2730,8 @@ export async function runReleaseWorkflow(
         const isStaleDraftStatus =
           includeCodeRabbit &&
           st.state !== 'pending' &&
+          st.state !== 'failure' &&
+          st.state !== 'error' &&
           (isDraftSkippedCodeRabbitText(st.description) ||
             (releasePromotedFromDraft &&
               st.updatedAtMs !== null &&
@@ -4181,6 +4161,9 @@ export async function runReleaseWorkflow(
     const login =
       typeof comment.user?.login === 'string' ? comment.user.login.trim().toLowerCase() : ''
     if (!login) return false
+    if (isVerifiedCodeRabbitBotUser(comment.user) || EXCLUDED_TRIGGER_BOT_LOGINS.has(login)) {
+      return false
+    }
     if (login === identity.login.toLowerCase()) return true
     if (typeof comment.user?.type === 'string' && comment.user.type.toLowerCase() === 'bot') {
       return true
@@ -4207,8 +4190,7 @@ export async function runReleaseWorkflow(
       existingCommentsRes.ok &&
       existingCommentsRes.items.some(
         (c) =>
-          typeof c?.body === 'string' &&
-          c.body.includes(triggerMarker) &&
+          isCodeRabbitReviewTriggerBodyForSha(c?.body, releaseHeadSha) &&
           isTrustedReleaseTriggerAuthor(c)
       )
     let triggerPostedOk = false
@@ -4364,8 +4346,7 @@ export async function runReleaseWorkflow(
           const item = allComments[i]
           if (
             item &&
-            typeof item.body === 'string' &&
-            item.body.includes(triggerMarker) &&
+            isCodeRabbitReviewTriggerBodyForSha(item.body, releaseHeadSha) &&
             isTrustedReleaseTriggerAuthor(item)
           ) {
             trigIdx = i
@@ -4406,10 +4387,7 @@ export async function runReleaseWorkflow(
         if (thread.isResolved || thread.isOutdated) continue
         const firstComment = thread.comments?.nodes?.[0]
         if (!firstComment) continue
-        const cleanedThreadBody = cleanGitHubMarkdownForTerminal(
-          stripReviewHtmlComments(firstComment.body),
-          1200
-        )
+        const cleanedThreadBody = cleanGitHubMarkdownForTerminal(firstComment.body, 1200)
         findings.push({
           author: firstComment.author?.login ?? 'reviewer',
           path: firstComment.path,
@@ -4603,10 +4581,7 @@ export async function runReleaseWorkflow(
       if (thread.isResolved || thread.isOutdated) continue
       const firstComment = thread.comments?.nodes?.[0]
       if (!firstComment) continue
-      const cleanedThreadBody = cleanGitHubMarkdownForTerminal(
-        stripReviewHtmlComments(firstComment.body),
-        1200
-      )
+      const cleanedThreadBody = cleanGitHubMarkdownForTerminal(firstComment.body, 1200)
       humanFindings.push({
         author: firstComment.author?.login ?? 'reviewer',
         path: firstComment.path,

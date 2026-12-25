@@ -689,11 +689,9 @@ export function verifyPasswordScrypt(password: string, storedHash: string): bool
   return actual.length === expected.length && timingSafeEqual(actual, expected)
 }
 
-function decodeTotpBase32OrHex(rawSecret: string): Buffer {
+function decodeTotpBase32(rawSecret: string): Buffer | null {
   const clean = String(rawSecret ?? '').trim().replace(/[\\s=-]+/g, '')
-  if (/^[0-9a-f]+$/i.test(clean) && clean.length % 2 === 0 && clean.length >= 20) {
-    return Buffer.from(clean, 'hex')
-  }
+  if (!clean) return null
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
   const upper = clean.toUpperCase()
   let bits = 0
@@ -701,7 +699,7 @@ function decodeTotpBase32OrHex(rawSecret: string): Buffer {
   const out: number[] = []
   for (let i = 0; i < upper.length; i += 1) {
     const idx = alphabet.indexOf(upper[i]!)
-    if (idx < 0) return Buffer.from(clean, 'utf8')
+    if (idx < 0) return null
     value = (value << 5) | idx
     bits += 5
     if (bits >= 8) {
@@ -709,14 +707,23 @@ function decodeTotpBase32OrHex(rawSecret: string): Buffer {
       bits -= 8
     }
   }
-  return Buffer.from(out)
+  return out.length > 0 ? Buffer.from(out) : null
 }
 
-export function generateTotpCode(secretHexOrBase32: string, timestampMs = Date.now()): string {
+function decodeTotpBase32OrHex(rawSecret: string): Buffer | null {
+  const clean = String(rawSecret ?? '').trim().replace(/[\\s=-]+/g, '')
+  if (!clean) return null
+  if (/^[0-9a-f]+$/.test(clean) && clean.length % 2 === 0 && clean.length >= 20) {
+    return Buffer.from(clean, 'hex')
+  }
+  return decodeTotpBase32(clean)
+}
+
+function generateTotpCodeFromBuffer(keyBuf: Buffer, timestampMs = Date.now()): string {
   const counter = Math.floor(timestampMs / 30_000)
   const buf = Buffer.alloc(8)
   buf.writeBigUInt64BE(BigInt(counter))
-  const digest = createHmac('sha1', decodeTotpBase32OrHex(secretHexOrBase32)).update(buf).digest()
+  const digest = createHmac('sha1', keyBuf).update(buf).digest()
   const offset = digest[digest.length - 1]! & 0x0f
   const binary =
     ((digest[offset]! & 0x7f) << 24) |
@@ -724,6 +731,14 @@ export function generateTotpCode(secretHexOrBase32: string, timestampMs = Date.n
     ((digest[offset + 2]! & 0xff) << 8) |
     (digest[offset + 3]! & 0xff)
   return String(binary % 1_000_000).padStart(6, '0')
+}
+
+export function generateTotpCode(secretHexOrBase32: string, timestampMs = Date.now()): string {
+  const keyBuf = decodeTotpBase32OrHex(secretHexOrBase32)
+  if (!keyBuf || keyBuf.length === 0) {
+    throw new Error('Invalid TOTP secret: expected non-empty Base32 or lowercase hex.')
+  }
+  return generateTotpCodeFromBuffer(keyBuf, timestampMs)
 }
 
 export function verifyTotpCode(params: {
@@ -744,9 +759,18 @@ export function verifyTotpCode(
   if (!/^\\d{6}$/.test(clean)) {
     return isObject ? { valid: false, matchedStep: null } : false
   }
+  const keyBuf = isObject ? decodeTotpBase32(secret) : decodeTotpBase32OrHex(secret)
+  if (!keyBuf || keyBuf.length === 0) {
+    return isObject ? { valid: false, matchedStep: null } : false
+  }
+  const cleanBuf = Buffer.from(clean, 'utf8')
   const baseStep = Math.floor(ts / 30_000)
   for (const drift of [-1, 0, 1]) {
-    if (generateTotpCode(secret, ts + drift * 30_000) === clean) {
+    const candidateBuf = Buffer.from(
+      generateTotpCodeFromBuffer(keyBuf, ts + drift * 30_000),
+      'utf8'
+    )
+    if (candidateBuf.length === cleanBuf.length && timingSafeEqual(candidateBuf, cleanBuf)) {
       return isObject ? { valid: true, matchedStep: baseStep + drift } : true
     }
   }
@@ -5218,7 +5242,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5438,7 +5462,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
         ]
       )
       if (options.includeDocker) {
@@ -5561,7 +5585,7 @@ test('OCI container service exposes deterministic health payload', () => {
       ],
       [
         '.dockerignore',
-        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
       ],
       [
         '.github/workflows/docker-publish.yml',
@@ -5696,7 +5720,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5781,7 +5805,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -9156,7 +9180,7 @@ fn main() {
       ],
       [
         '.dockerignore',
-        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
       ],
       [
         '.github/workflows/docker-publish.yml',
