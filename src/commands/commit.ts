@@ -87,7 +87,12 @@ function parseEnvScalarValue(raw: string | undefined): string {
     }
     return trimmed.replace(/^['"]|['"]$/g, '').trim()
   }
-  return trimmed.replace(/\s+#.*$/, '').trim()
+  for (let i = 1; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
+      return trimmed.slice(0, i - 1).trim()
+    }
+  }
+  return trimmed
 }
 
 function normPathSep(filePath: string): string {

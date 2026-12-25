@@ -3078,7 +3078,14 @@ ${ciPresetBlock}
           }
           if (!parsed) parsed = trimmed.replace(/^['"]|['"]$/g, '').trim()
         } else {
-          parsed = trimmed.replace(/\s+#.*$/, '').trim()
+          let commentIdx = -1
+          for (let i = 1; i < trimmed.length; i += 1) {
+            if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
+              commentIdx = i - 1
+              break
+            }
+          }
+          parsed = (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim()
         }
         if (parsed) backofficeStaffStorePaths.push(resolveRealWithTail(resolve(localPath, parsed)))
       }
