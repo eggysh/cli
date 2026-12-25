@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import {
+  buildCodeRabbitYamlContent,
   deriveCommitTitleFromBranch,
   isVerifiedCodeRabbitBotUser,
   parseGitHubRepoFromRemoteUrl,
@@ -43,12 +44,17 @@ function sendJson(
   body: unknown,
   headers: Record<string, string> = {}
 ): void {
-  const payload = body === null ? '' : JSON.stringify(body)
-  res.writeHead(status, {
-    ...(body === null ? {} : { 'Content-Type': 'application/json' }),
-    ...headers
-  })
-  res.end(payload)
+  for (const [key, val] of Object.entries(headers)) {
+    res.setHeader(key, val)
+  }
+  res.statusCode = status
+  if (body === null) {
+    res.end()
+    return
+  }
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.end(JSON.stringify(body))
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -2790,4 +2796,285 @@ test('doesCommitTitleMatchBranchSlug enforces 1:1 slug parity and 5-stage URL/Ap
   assert.equal(resolveEggyAppSlugForUrl('https://api-stg.eggy.sh'), 'eggysh-stg')
   assert.equal(resolveEggyAppSlugForUrl('https://api-hot.eggy.sh'), 'eggysh-hot')
   assert.equal(resolveEggyAppSlugForUrl('https://api.eggy.sh'), 'eggysh')
+})
+
+test('eggy push ignores stale Draft-phase CodeRabbit check runs after Ready transition until real review settles', async () => {
+  const workRoot = mkdtempSync(join(tmpdir(), 'eggy-push-draft-race-'))
+  const bareRemote = join(workRoot, 'remote.git')
+  const localRepo = join(workRoot, 'local')
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test Dev',
+    GIT_AUTHOR_EMAIL: 'dev@example.com',
+    GIT_COMMITTER_NAME: 'Test Dev',
+    GIT_COMMITTER_EMAIL: 'dev@example.com'
+  }
+
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', bareRemote], { env: gitEnv })
+  execFileSync('git', ['clone', bareRemote, localRepo], { env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['checkout', '-b', 'main'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  mkdirSync(join(localRepo, '.github'), { recursive: true })
+  writeFileSync(
+    join(localRepo, '.github/eggy.json'),
+    JSON.stringify({
+      mainBranch: 'main',
+      devBranch: 'dev',
+      accountType: 'personal',
+      gitopsMode: 'actions',
+      requiredChecks: ['test'],
+      reviewer: { provider: 'coderabbit', plan: 'free' }
+    }),
+    'utf8'
+  )
+  execFileSync('git', ['add', '-A'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', 'origin', 'main'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['checkout', '-b', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['push', 'origin', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['checkout', '-b', 'fix/guard-draft-race'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  writeFileSync(join(localRepo, 'feature.txt'), 'guard draft race\n', 'utf8')
+  execFileSync('git', ['add', 'feature.txt'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'fix: guard draft race'], { cwd: localRepo, env: gitEnv })
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: localRepo, env: gitEnv, encoding: 'utf8' }).trim()
+
+  let prDraft = true
+  let postReadyCheckPolls = 0
+  let mergeCalled = false
+  const comments: Array<{ id: number; body: string; user: { login: string; type: string } }> = []
+  const reviews: Array<{ id: number; state: string; body: string; commit_id: string; user: { login: string; type: string } }> = []
+
+  const server = createServer(async (req, res) => {
+    const url = req.url || '/'
+    const method = (req.method || 'GET').toUpperCase()
+    const body =
+      method === 'POST' || method === 'PUT' || method === 'PATCH'
+        ? ((await readJsonBody(req)) as Record<string, unknown> | null)
+        : null
+
+    if (url === '/rate_limit') return sendJson(res, 200, {})
+    if (url === '/status') return sendJson(res, 200, { status: { indicator: 'none' } })
+    if (url === '/user') {
+      return sendJson(
+        res,
+        200,
+        { id: 1, login: 'mnrendra', name: 'Rendra', email: 'dev@example.com', type: 'User' },
+        { 'x-oauth-scopes': 'repo, read:org, workflow' }
+      )
+    }
+    if (url === '/graphql') {
+      const q = String(body?.query || '')
+      if (q.includes('createLinkedBranch')) {
+        const devSha = execFileSync('git', ['rev-parse', 'refs/heads/dev'], {
+          cwd: bareRemote,
+          env: gitEnv,
+          encoding: 'utf8'
+        }).trim()
+        execFileSync('git', ['update-ref', 'refs/heads/fix/guard-draft-race', devSha], {
+          cwd: bareRemote,
+          env: gitEnv
+        })
+        return sendJson(res, 200, {
+          data: { createLinkedBranch: { linkedBranch: { ref: { name: 'fix/guard-draft-race' } } } }
+        })
+      }
+      if (q.includes('markPullRequestReadyForReview')) {
+        prDraft = false
+        return sendJson(res, 200, { data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } })
+      }
+      return sendJson(res, 200, {
+        data: {
+          viewer: { login: 'mnrendra' },
+          repository: {
+            id: 'R_RACE',
+            pullRequest: {
+              reviewDecision: reviews.some((r) => r.state === 'CHANGES_REQUESTED') ? 'CHANGES_REQUESTED' : null,
+              reviewThreads: {
+                pageInfo: { hasNextPage: false },
+                nodes: reviews.some((r) => r.state === 'CHANGES_REQUESTED')
+                  ? [
+                      {
+                        isResolved: false,
+                        isOutdated: false,
+                        comments: {
+                          nodes: [
+                            {
+                              body: 'Major security bug caught after Ready transition',
+                              path: 'feature.txt',
+                              line: 1,
+                              url: 'https://github.com/mnrendra/draft-race/pull/10#discussion_r1',
+                              author: { login: 'coderabbitai[bot]' }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  : []
+              }
+            }
+          }
+        }
+      })
+    }
+    const refMatch = url.match(/^\/repos\/mnrendra\/draft-race\/git\/ref\/heads\/(.+)$/)
+    if (refMatch && method === 'GET') {
+      const allowedRefs: Record<string, string> = {
+        main: 'main',
+        dev: 'dev',
+        'fix/guard-draft-race': 'fix/guard-draft-race'
+      }
+      const safeBranch = allowedRefs[decodeURIComponent(refMatch[1]!)]
+      if (!safeBranch) {
+        return sendJson(res, 404, { message: 'Not Found' })
+      }
+      try {
+        const sha = execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${safeBranch}^{commit}`], {
+          cwd: bareRemote,
+          env: gitEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe']
+        }).trim()
+        return sendJson(res, 200, { ref: `refs/heads/${safeBranch}`, object: { sha } })
+      } catch {
+        return sendJson(res, 404, { message: 'Not Found' })
+      }
+    }
+    if (url.startsWith('/repos/mnrendra/draft-race/issues?')) return sendJson(res, 200, [])
+    if (url === '/repos/mnrendra/draft-race/issues' && method === 'POST') {
+      return sendJson(res, 201, { number: 10, node_id: 'I_10', title: 'fix: guard draft race', html_url: 'https://github.com/mnrendra/draft-race/issues/10' })
+    }
+    if (url.startsWith('/repos/mnrendra/draft-race/pulls?')) return sendJson(res, 200, [])
+    if (url === '/repos/mnrendra/draft-race/pulls' && method === 'POST') {
+      prDraft = true
+      return sendJson(res, 201, { number: 10, node_id: 'PR_10', title: 'fix: guard draft race', draft: true, html_url: 'https://github.com/mnrendra/draft-race/pull/10' })
+    }
+    if (url === '/repos/mnrendra/draft-race/pulls/10' && method === 'GET') {
+      return sendJson(res, 200, { state: 'open', merged: false, merge_commit_sha: null, mergeable: true, mergeable_state: 'clean' })
+    }
+    if (url.endsWith('/assignees')) return sendJson(res, 201, {})
+    if (url.includes('/check-runs')) {
+      const staleDraftCr = {
+        id: 501,
+        name: 'CodeRabbit',
+        status: 'completed',
+        conclusion: 'neutral',
+        completed_at: new Date(Date.now() - 60_000).toISOString(),
+        app: { slug: 'coderabbitai' },
+        output: { title: 'Review skipped', summary: 'Draft PR not reviewed' }
+      }
+      if (prDraft) {
+        return sendJson(res, 200, {
+          check_runs: [
+            { id: 101, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+            staleDraftCr
+          ]
+        })
+      }
+      postReadyCheckPolls += 1
+      // Polls 1-2 after Ready still return ONLY stale Draft check 501; Poll 3 starts real review 502; Poll 4 finishes with CHANGES_REQUESTED
+      if (postReadyCheckPolls <= 2) {
+        return sendJson(res, 200, {
+          check_runs: [
+            { id: 101, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+            staleDraftCr
+          ]
+        })
+      }
+      if (postReadyCheckPolls === 3) {
+        return sendJson(res, 200, {
+          check_runs: [
+            { id: 101, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+            staleDraftCr,
+            { id: 502, name: 'CodeRabbit', status: 'in_progress', conclusion: null, app: { slug: 'coderabbitai' } }
+          ]
+        })
+      }
+      if (reviews.length === 0) {
+        reviews.push({
+          id: 9001,
+          state: 'CHANGES_REQUESTED',
+          body: 'Actionable comments posted: 1',
+          commit_id: headSha,
+          user: { login: 'coderabbitai[bot]', type: 'Bot' }
+        })
+      }
+      return sendJson(res, 200, {
+        check_runs: [
+          { id: 101, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+          staleDraftCr,
+          { id: 502, name: 'CodeRabbit', status: 'completed', conclusion: 'success', completed_at: new Date().toISOString(), app: { slug: 'coderabbitai' } }
+        ]
+      })
+    }
+    if (url.endsWith('/status')) return sendJson(res, 200, { state: 'success', statuses: [] })
+    if (url.startsWith('/repos/mnrendra/draft-race/issues/10/comments')) {
+      if (method === 'POST') {
+        const safeBody = String(body?.body || '').includes('@coderabbitai')
+          ? '@coderabbitai review'
+          : 'recorded-comment'
+        comments.push({ id: comments.length + 1, body: safeBody, user: { login: 'mnrendra', type: 'User' } })
+        return sendJson(res, 201, { id: comments.length, body: safeBody, user: { login: 'mnrendra', type: 'User' } })
+      }
+      return sendJson(res, 200, comments)
+    }
+    if (url.startsWith('/repos/mnrendra/draft-race/pulls/10/reviews')) {
+      return sendJson(res, 200, reviews)
+    }
+    if (url === '/repos/mnrendra/draft-race/pulls/10/merge' && method === 'PUT') {
+      mergeCalled = true
+      return sendJson(res, 200, { merged: true, sha: headSha })
+    }
+    return sendJson(res, 200, {})
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address() as { port: number }
+  const apiUrl = `http://127.0.0.1:${addr.port}`
+
+  try {
+    const result = await runPushWorkflow({
+      cwd: localRepo,
+      yes: true,
+      pollIntervalMs: 15,
+      waitTimeoutMs: 10_000,
+      repo: 'mnrendra/draft-race',
+      env: {
+        ...gitEnv,
+        GH_TOKEN: TOKEN,
+        GITHUB_API_URL: apiUrl,
+        GITHUB_GRAPHQL_URL: `${apiUrl}/graphql`,
+        GITHUB_STATUS_URL: `${apiUrl}/status`
+      },
+      log: () => {}
+    })
+    assert.equal(result.status, 'review-changes-requested', 'must wait for real post-Ready CodeRabbit review instead of merging on stale Draft check')
+    assert.equal(mergeCalled, false, 'must NOT merge before post-Ready CodeRabbit review completes')
+    assert.ok(postReadyCheckPolls >= 4, `expected >= 4 post-Ready polls, got ${postReadyCheckPolls}`)
+    assert.ok(result.reviewFindings.some((f) => f.body.includes('Major security bug caught after Ready transition')))
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    rmSync(workRoot, { recursive: true, force: true })
+  }
+})
+
+test('cli buildCodeRabbitYamlContent and .coderabbit.yaml use quiet major-blocking v2 auto-approvals without deprecated keys', () => {
+  const generated = buildCodeRabbitYamlContent({
+    reviewer: { provider: 'coderabbit', plan: 'free', reviewDrafts: false },
+    mainBranch: 'main',
+    devBranch: 'dev',
+    releaseBranch: 'release/v*',
+    hotfixBranch: 'hotfix/v*',
+    isPublic: true
+  })
+  assert.match(generated, /profile:\s*"quiet"/)
+  assert.match(generated, /min_blocking_severity:\s*"major"/)
+  assert.match(generated, /approve_on_skipped_review:\s*true/)
+  assert.doesNotMatch(generated, /request_changes_workflow/)
+
+  const repoCfg = readFileSync(join(process.cwd(), '.coderabbit.yaml'), 'utf8')
+  assert.match(repoCfg, /profile:\s*"quiet"/)
+  assert.match(repoCfg, /min_blocking_severity:\s*"major"/)
+  assert.match(repoCfg, /\^release\/v\.\+\$/)
+  assert.match(repoCfg, /\^hotfix\/v\.\+\$/)
+  assert.doesNotMatch(repoCfg, /request_changes_workflow/)
+  assert.doesNotMatch(repoCfg, /eggysh\/platform/)
 })

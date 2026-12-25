@@ -590,25 +590,72 @@ async function main() {
     configuredEmails[0] ||
     'owner@acme.example'
 
-  let existingOwner = null
-  if (!shouldReset && existsSync(STAFF_STORE_PATH)) {
+  let existingStaff = []
+  let existingRemovedStaffIds = []
+  let existingRevokedStaffBefore = {}
+  let existingRevokedSessionIds = []
+  if (existsSync(STAFF_STORE_PATH)) {
     try {
       const parsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8'))
-      const list = Array.isArray(parsed)
-        ? parsed
-        : parsed && Array.isArray(parsed.staff)
-          ? parsed.staff
-          : parsed && typeof parsed === 'object'
-            ? [parsed]
-            : []
-      existingOwner =
-        list.find((item) => String(item?.email || '').toLowerCase() === ownerEmail) ||
-        list[0] ||
-        null
+      let rawStaff = []
+      if (Array.isArray(parsed)) {
+        rawStaff = parsed.filter((item) => item && typeof item === 'object')
+      } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.staff)) {
+        rawStaff = parsed.staff.filter((item) => item && typeof item === 'object')
+        if (Array.isArray(parsed.removedStaffIds)) {
+          existingRemovedStaffIds = parsed.removedStaffIds.filter((id) => typeof id === 'string' && id)
+        }
+        if (parsed.revokedStaffBefore && typeof parsed.revokedStaffBefore === 'object') {
+          existingRevokedStaffBefore = parsed.revokedStaffBefore
+        }
+        if (Array.isArray(parsed.revokedSessionIds)) {
+          existingRevokedSessionIds = parsed.revokedSessionIds.filter((sid) => typeof sid === 'string' && sid)
+        }
+      } else if (parsed && typeof parsed === 'object' && parsed.email) {
+        rawStaff = [parsed]
+      }
+      const usedStaffIds = new Set(
+        rawStaff
+          .filter((item) => typeof item.id === 'string' && item.id.trim())
+          .map((item) => item.id.trim())
+      )
+      let nextGeneratedStaffNum = 1
+      existingStaff = rawStaff.map((item) => {
+        if (typeof item.id === 'string' && item.id.trim()) return item
+        let id = \`bo_staff_\${nextGeneratedStaffNum}\`
+        while (usedStaffIds.has(id)) {
+          nextGeneratedStaffNum += 1
+          id = \`bo_staff_\${nextGeneratedStaffNum}\`
+        }
+        nextGeneratedStaffNum += 1
+        usedStaffIds.add(id)
+        return { ...item, id }
+      })
     } catch {
-      existingOwner = null
+      throw new Error(
+        'Existing staff store is unreadable. Repair or move .eggy-backoffice-staff.json before bootstrapping.'
+      )
     }
   }
+  const emailIdx = existingStaff.findIndex(
+    (item) => String(item?.email || '').toLowerCase() === ownerEmail
+  )
+  const ownerIdx =
+    emailIdx >= 0
+      ? emailIdx
+      : existingStaff.findIndex((item) => item?.id === 'bo_owner_01')
+  const existingOwner =
+    !shouldReset && ownerIdx >= 0
+      ? existingStaff[ownerIdx]
+      : !shouldReset && existingStaff.length === 1 && existingStaff[0]?.role === 'superadmin'
+        ? existingStaff[0]
+        : null
+  const replaceIdx =
+    ownerIdx >= 0
+      ? ownerIdx
+      : existingStaff.length === 1 && existingStaff[0]?.role === 'superadmin'
+        ? 0
+        : -1
 
   const tempPassword = generateSecurePassword(24)
   const passwordHash = hashPasswordScrypt(tempPassword)
@@ -624,7 +671,7 @@ async function main() {
     DEFAULT_ORIGIN
 
   const record = {
-    id: (!shouldReset && existingOwner?.id) || 'bo_owner_01',
+    id: (!shouldReset && existingOwner?.id) || (replaceIdx >= 0 && existingStaff[replaceIdx]?.id) || 'bo_owner_01',
     name: (!shouldReset && existingOwner?.name) || 'Project Owner',
     username: (!shouldReset && existingOwner?.username) || 'owner',
     email: ownerEmail,
@@ -651,7 +698,16 @@ async function main() {
     updatedAt: new Date().toISOString(),
   }
 
-  writeFileSync(STAFF_STORE_PATH, \`\${JSON.stringify(record, null, 2)}\\n\`, { mode: 0o600 })
+  const nextStaff = [...existingStaff]
+  if (replaceIdx >= 0) nextStaff[replaceIdx] = record
+  else nextStaff.unshift(record)
+  const nextSnapshot = {
+    staff: nextStaff,
+    removedStaffIds: existingRemovedStaffIds.filter((id) => id !== record.id),
+    revokedStaffBefore: existingRevokedStaffBefore,
+    revokedSessionIds: existingRevokedSessionIds,
+  }
+  writeFileSync(STAFF_STORE_PATH, \`\${JSON.stringify(nextSnapshot, null, 2)}\\n\`, { mode: 0o600 })
   chmodSync(STAFF_STORE_PATH, 0o600)
 
   const envPayload = [
@@ -1075,13 +1131,17 @@ async function main() {
   const verifyLive = args.includes('--verify-live')
   const bootstrapOwner = !args.includes('--no-bootstrap-owner')
   const resetOwner = args.includes('--reset-owner')
+  const allowCgnatAsnFlag = args.includes('--allow-cgnat-asn')
 
   const dotEnv = readEnvFile(ENV_PATH)
   const localEnv = readEnvFile(join(ROOT, '.env.local'))
   const pick = (...keys) => {
-    for (const k of keys) {
-      const val = String(process.env[k] || localEnv.get(k) || dotEnv.get(k) || '').trim()
-      if (val) return val
+    for (const source of [process.env, localEnv, dotEnv]) {
+      for (const k of keys) {
+        const raw = source instanceof Map ? source.get(k) : source[k]
+        const val = String(raw || '').trim()
+        if (val) return val
+      }
     }
     return ''
   }
@@ -1147,6 +1207,9 @@ async function main() {
     }
   }
 
+  const allowCgnatAsn = allowCgnatAsnFlag
+    ? '1'
+    : pick('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', 'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN')
   const ownerEnv = readEnvFile(OWNER_ENV_PATH)
   const envToSync = {
     NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl,
@@ -1157,6 +1220,7 @@ async function main() {
     BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret,
     BACKOFFICE_TAILSCALE_TAILNET: tailnet,
     BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
+    ...(allowCgnatAsn ? { BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: allowCgnatAsn } : {}),
     ...(oauthClientId ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: oauthClientId } : {}),
     ...(oauthSecret ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: oauthSecret } : {}),
     ...(apiKey ? { BACKOFFICE_TAILSCALE_API_KEY: apiKey } : {}),
@@ -2370,7 +2434,7 @@ Every Backoffice \`/login\` page **MUST ALWAYS** ship with all 3 default login m
   - Supports **\`$0\` Serverless Tailscale Control-Plane Mode (Zero VPS / Zero Exit Node on Vercel)**:
     - Validates read-only Tailscale OAuth (\`devices:core:read\`, \`BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET\`) or API key against the Tailscale Control Plane with a **4-second snapshot cache TTL** (\`2s\` refresh debounce).
     - **Tier 1 (0ms, zero DNS):** Exact public STUN IPv4/IPv6 endpoint + strict **Per-OS Family Isolation** (\`macOS\`, \`iOS\`, \`Windows\`, \`Linux\`, \`Android\`) — disconnecting Tailscale on a laptop revokes access within 4 seconds even when a phone stays connected on the same Wi-Fi.
-    - **Tier 2 (CGNAT, Dual-SIM & IPv6 DNS64/NAT64 Continuity):** Privacy-preserving anonymized \`/24\` IPv4 and \`/48\` IPv6 BGP ASN + country prefix continuity so first-time Tailscale connect works cleanly across mobile/fiber CGNAT and IPv6 NAT64 gateways (never transmitting host IP octets or \`/64\`/\`/128\` interface IDs over DNS; opt out via \`BACKOFFICE_TAILSCALE_STRICT_EXACT_IP=1\`).
+    - **Tier 2 (Opt-In CGNAT, Dual-SIM & IPv6 DNS64/NAT64 Continuity):** Privacy-preserving anonymized \`/24\` IPv4 and \`/48\` IPv6 BGP ASN + country prefix continuity (never transmitting host IP octets or \`/64\`/\`/128\` interface IDs over DNS), enabled via explicit opt-in \`BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN=1\` (or \`pnpm backoffice:provision --allow-cgnat-asn\`) ahead of mandatory Passkey/2FA + Staff RBAC for mobile/fiber CGNAT and IPv6 NAT64 gateways (and hard-disabled whenever \`BACKOFFICE_TAILSCALE_STRICT_EXACT_IP=1\`).
   - Also allows Tailscale overlay ranges (\`100.64.0.0/10\`, \`fd7a:115c:a1e0::/48\`), active local VPN tunnel interfaces (\`utun\`/\`wg\`/\`tailscale\` for local \`localhost:3005\` WebAuthn compatibility), WireGuard private RFC1918/ULA ranges, explicit \`BACKOFFICE_VPN_ALLOWED_CIDRS\` / \`BACKOFFICE_VPN_ALLOWED_IPS\`, or a constant-time \`x-backoffice-vpn-token\` (\`BACKOFFICE_VPN_HEADER_SECRET\`) tunnel header.
   - Keeps \`/api/health\`, \`/health\`, \`/terms\`, \`/privacy\`, \`/vpn-required\`, and static metadata routes reachable for uptime probes.
 - **Complete 4-Method 2FA / MFA & Account Security:**
@@ -3312,7 +3376,7 @@ export function createInitialBackofficeSnapshot(): BackofficeSnapshot {
     [
       'apps/backoffice/lib/backoffice-session-server.ts',
       `import 'server-only'
-import { createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { resolveMx as dnsResolveMx } from 'node:dns/promises'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -4957,9 +5021,137 @@ export async function enableStaffTotp(
   })
 }
 
-export function createStaffSessionId(staffId = staffAccounts[0]!.id): string {
+function computePhoneOtpChallengeTag(staffId: string, otpCode: string): string {
+  return createHmac('sha256', resolveBackofficeSecret())
+    .update(\`bo_phone_otp:\${staffId}:\${otpCode.trim()}\`)
+    .digest('hex')
+    .slice(0, 32)
+}
+
+export function setBackofficeMfaChallengeCookie(
+  res: NextResponse,
+  account: StaffAccountRecord,
+  otpCode?: string
+): void {
+  const credTag = computeStaffCredTag(account)
+  const otpTag = otpCode ? computePhoneOtpChallengeTag(account.id, otpCode) : ''
+  const payload = \`mfa|\${encodeURIComponent(account.id)}|\${credTag}|\${otpTag}\`
+  const token = signHmacSessionToken(payload, resolveBackofficeSecret(), Date.now() + 5 * 60_000)
+  res.cookies.set(BACKOFFICE_MFA_COOKIE, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    path: '/api/auth',
+    maxAge: 300,
+  })
+}
+
+export function clearBackofficeMfaChallengeCookie(res: NextResponse): void {
+  res.cookies.set(BACKOFFICE_MFA_COOKIE, '', {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    path: '/api/auth',
+    maxAge: 0,
+  })
+}
+
+export function resolvePendingMfaChallenge(
+  rawCookie: string | undefined
+): { staffId: string; credTag: string; otpTag: string } | null {
+  if (!rawCookie) return null
+  const payload = verifyHmacSessionToken(rawCookie, resolveBackofficeSecret())
+  if (!payload || !payload.startsWith('mfa|')) return null
+  const parts = payload.split('|')
+  if (parts.length !== 4) return null
+  const [, encStaffId = '', credTag = '', otpTag = ''] = parts
+  if (!encStaffId || !/^[a-f0-9]{16}$/i.test(credTag)) return null
+  let staffId = ''
+  try {
+    staffId = decodeURIComponent(encStaffId)
+  } catch {
+    return null
+  }
+  if (!staffId || removedStaffIds.has(staffId)) return null
+  const account = staffAccounts.find((s) => s.id === staffId)
+  if (!account || computeStaffCredTag(account) !== credTag) return null
+  return { staffId, credTag, otpTag }
+}
+
+export async function verifyAndCompleteStaffMfaChallenge(
+  rawCookie: string | undefined,
+  code: string
+): Promise<string | null> {
+  const cleanCode = code.trim()
+  if (!cleanCode) return null
+  return runSerializedStaffMutation(async () => {
+    await ensureStaffStateHydrated()
+    const pending = resolvePendingMfaChallenge(rawCookie)
+    if (!pending) return null
+    const liveAccount = staffAccounts.find((s) => s.id === pending.staffId)
+    if (!liveAccount || removedStaffIds.has(liveAccount.id)) return null
+
+    if (verifyTotpCode(liveAccount.totpSecretHex, cleanCode)) {
+      return liveAccount.id
+    }
+
+    if (pending.otpTag && /^[a-f0-9]{32}$/i.test(pending.otpTag)) {
+      const expectedBuf = Buffer.from(pending.otpTag, 'hex')
+      const actualBuf = Buffer.from(computePhoneOtpChallengeTag(liveAccount.id, cleanCode), 'hex')
+      if (expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf)) {
+        return liveAccount.id
+      }
+    }
+
+    const candidateHash = hashRecoveryCode(cleanCode, resolveBackofficeSecret())
+    const candBuf = Buffer.from(candidateHash, 'utf8')
+    let matchedIdx = -1
+    for (let i = 0; i < liveAccount.recoveryCodeHashes.length; i += 1) {
+      const storedBuf = Buffer.from(liveAccount.recoveryCodeHashes[i]!, 'utf8')
+      if (storedBuf.length === candBuf.length && timingSafeEqual(storedBuf, candBuf)) {
+        matchedIdx = i
+        break
+      }
+    }
+    if (matchedIdx < 0) return null
+
+    const prevHashes = liveAccount.recoveryCodeHashes
+    const nextHashes = prevHashes.filter((_, idx) => idx !== matchedIdx)
+    const nextRecord: StaffAccountRecord = {
+      ...liveAccount,
+      recoveryCodeHashes: nextHashes,
+    }
+    try {
+      await commitDurableStaffMutation(
+        ['upsert_account', liveAccount.id, JSON.stringify(nextRecord), '', ''],
+        () => {
+          const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
+          if (liveIdx >= 0) {
+            staffAccounts[liveIdx] = {
+              ...staffAccounts[liveIdx]!,
+              recoveryCodeHashes: nextHashes,
+            }
+          }
+        },
+        { strict: true }
+      )
+    } catch (err) {
+      if (!hasUpstashStaffStore()) {
+        const live = staffAccounts.find((s) => s.id === liveAccount.id)
+        if (live) live.recoveryCodeHashes = prevHashes
+      }
+      throw err
+    }
+    return liveAccount.id
+  })
+}
+
+export function createStaffSessionId(staffId: string): string {
   const issuedAtMs = Date.now()
-  const account = staffAccounts.find((s) => s.id === staffId) ?? staffAccounts[0]!
+  const account = staffAccounts.find((s) => s.id === staffId)
+  if (!account || removedStaffIds.has(account.id)) {
+    throw new Error('Staff account not found.')
+  }
   const credTag = computeStaffCredTag(account)
   const sid = \`bo_\${encodeURIComponent(account.id)}__\${issuedAtMs.toString(36)}_\${credTag}_\${randomUUID().replace(/-/g, '')}\`
   const now = new Date(issuedAtMs)
@@ -9740,15 +9932,20 @@ import { NextResponse } from 'next/server'
 import { buildLiveOAuthPkceRedirect, generateNumericOtpCode, verifyHmacSessionToken } from '@workspace/core'
 import {
   assertSameOriginMutation,
+  BACKOFFICE_MFA_COOKIE,
   BACKOFFICE_SESSION_COOKIE,
+  clearBackofficeMfaChallengeCookie,
   createStaffSessionId,
   ensureStaffStateHydrated,
   getServerBackofficeViewer,
   getStaffAccountRecord,
   resolveBackofficeSecret,
+  resolvePendingMfaChallenge,
   revokeStaffSessionId,
+  setBackofficeMfaChallengeCookie,
   setBackofficeSessionCookie,
   updateStaffPassword,
+  verifyAndCompleteStaffMfaChallenge,
   verifyStaffPassword,
 } from '@/lib/backoffice-session-server'
 import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
@@ -9783,7 +9980,11 @@ export async function GET(
       302
     )
   }
-  const sid = createStaffSessionId()
+  const devStaff = getStaffAccountRecord()
+  if (!devStaff) {
+    return NextResponse.redirect(new URL('/login?error=no_staff_account', reqUrl.origin), 302)
+  }
+  const sid = createStaffSessionId(devStaff.id)
   const res = NextResponse.redirect(new URL('/', reqUrl.origin), 302)
   setBackofficeSessionCookie(res, sid)
   return res
@@ -9836,7 +10037,9 @@ export async function POST(
       return NextResponse.json({ ok: false, error: 'Invalid staff credentials.' }, { status: 401 })
     }
     if (staff.totpEnabled) {
-      return NextResponse.json({ ok: true, mfaRequired: true })
+      const res = NextResponse.json({ ok: true, mfaRequired: true })
+      setBackofficeMfaChallengeCookie(res, staff)
+      return res
     }
     const sid = createStaffSessionId(staff.id)
     const res = NextResponse.json({ ok: true })
@@ -9845,11 +10048,22 @@ export async function POST(
   }
 
   if (action === 'phone-otp') {
+    const jar = await cookies()
+    const pending = resolvePendingMfaChallenge(jar.get(BACKOFFICE_MFA_COOKIE)?.value)
+    const pendingStaff = pending ? getStaffAccountRecord(pending.staffId) : null
+    if (!pendingStaff) {
+      return NextResponse.json(
+        { ok: false, error: 'Sign in with your password before requesting an MFA OTP.' },
+        { status: 401 }
+      )
+    }
     const code = generateNumericOtpCode()
-    return NextResponse.json({
+    const res = NextResponse.json({
       ok: true,
       ...(process.env.NODE_ENV !== 'production' ? { devCode: code } : {}),
     })
+    setBackofficeMfaChallengeCookie(res, pendingStaff, code)
+    return res
   }
 
   if (action === 'mfa-verify') {
@@ -9857,8 +10071,26 @@ export async function POST(
     if (!code) {
       return NextResponse.json({ ok: false, error: 'Verification code is required.' }, { status: 400 })
     }
-    const sid = createStaffSessionId()
+    const jar = await cookies()
+    const rawChallenge = jar.get(BACKOFFICE_MFA_COOKIE)?.value
+    let verifiedStaffId: string | null = null
+    try {
+      verifiedStaffId = await verifyAndCompleteStaffMfaChallenge(rawChallenge, code)
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'Unable to verify MFA code.' },
+        { status: 503 }
+      )
+    }
+    if (!verifiedStaffId) {
+      return NextResponse.json(
+        { ok: false, error: 'Invalid or expired verification code.' },
+        { status: 401 }
+      )
+    }
+    const sid = createStaffSessionId(verifiedStaffId)
     const res = NextResponse.json({ ok: true })
+    clearBackofficeMfaChallengeCookie(res)
     setBackofficeSessionCookie(res, sid)
     return res
   }
@@ -9950,6 +10182,7 @@ export async function POST(
 import {
   createStaffSessionId,
   ensureStaffStateHydrated,
+  getStaffAccountRecord,
   setBackofficeSessionCookie,
 } from '@/lib/backoffice-session-server'
 import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
@@ -9963,11 +10196,17 @@ export async function GET(request: Request) {
     return NextResponse.redirect(new URL('/vpn-required', url.origin), 302)
   }
   await ensureStaffStateHydrated()
-  const code = url.searchParams.get('code')
-  if (!code && process.env.NODE_ENV === 'production') {
-    return NextResponse.redirect(new URL('/login?error=google_oauth_denied', url.origin), 302)
+  if (process.env.NODE_ENV === 'production') {
+    return NextResponse.redirect(
+      new URL('/login?error=google_oauth_not_configured', url.origin),
+      302
+    )
   }
-  const sid = createStaffSessionId()
+  const devStaff = getStaffAccountRecord()
+  if (!devStaff) {
+    return NextResponse.redirect(new URL('/login?error=no_staff_account', url.origin), 302)
+  }
+  const sid = createStaffSessionId(devStaff.id)
   const res = NextResponse.redirect(new URL('/', url.origin), 302)
   setBackofficeSessionCookie(res, sid)
   return res

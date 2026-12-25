@@ -1,23 +1,72 @@
 # Copyright (c) 2026 Eggy
 # Author: Muhammad Rendra (https://github.com/mnrendra)
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
-# Managed by Eggy (https://eggy.sh) — CodeRabbit (free plan)
+# Managed by Eggy (https://eggy.sh) — CodeRabbit
 language: "en-US"
+tone_instructions: "Focus strictly on high-impact security, data-loss, race-condition, and runtime bugs. Respect Eggy AGENTS.md architectural invariants; skip minor style or prose nitpicks."
 early_access: false
 reviews:
-  profile: "chill"
-  request_changes_workflow: true
+  profile: "quiet"
+  auto_approvals:
+    enabled: true
+    min_blocking_severity: "major"
+    approve_on_skipped_review: true
   high_level_summary: true
   poem: false
   review_status: true
-  collapse_walkthrough: false
+  collapse_walkthrough: true
+  abort_on_close: true
+  path_filters:
+    - "!**/dist/**"
+    - "!**/coverage/**"
+    - "!**/pnpm-lock.yaml"
+    - "!**/package-lock.json"
+    - "!**/yarn.lock"
+  path_instructions:
+    - path: "**/*"
+      instructions: >-
+        Obey AGENTS.md and eggy/*.md. Eggy ships topologically (gitops -> core -> cli -> docs), so sibling eggysh/*
+        features may precede npm publication. Preserve Unprotected Private Repo Warn-and-Allow compatibility (never
+        demand hard-blocking missing GitHub Rulesets; preserve all 5 compensating software guards), 100% Cloud-Signed
+        Tags via api.eggy.sh (never demand local user GPG keys), and zero-dependency Node 24 built-ins without
+        shell:true (execFileSync/spawn with fixed arg arrays is safe by design).
+    - path: "{src/enums/**,src/blueprints/**,src/eggy-blueprint.ts,src/presets/public-suffix-list.ts}"
+      instructions: >-
+        These files are synced verbatim from @eggysh/core via core/scripts/sync-consumers.mjs (SHA-256 parity). Only
+        flag genuine Critical/Major security or runtime defects; never request local style/refactor divergence.
+    - path: "{test/**,**/*.test.*}"
+      instructions: >-
+        Test files intentionally use synthetic RFC 2606 domains, loopback HTTP, and dummy fixture tokens; do not flag
+        synthetic test fixtures as leaked live credentials.
   auto_review:
     enabled: true
     drafts: false
     base_branches:
       - "^main$"
       - "^dev$"
-      - "^hotfix(/.*)?$"
-      - "^release(/.*)?$"
+      - "^release/v.+$"
+      - "^hotfix/v.+$"
+  tools:
+    dotenvLint:
+      enabled: false
+    languagetool:
+      enabled: false
 chat:
   auto_reply: true
+knowledge_base:
+  code_guidelines:
+    enabled: true
+  learnings:
+    scope: "global"
+  issues:
+    scope: "global"
+  pull_requests:
+    scope: "global"
+  automatic_linking_mode: "auto"
+  linked_repositories:
+    - repository: "eggysh/core"
+      instructions: "Canonical @eggysh/core zero-dependency SSoT library."
+    - repository: "eggysh/gitops"
+      instructions: "Eggysh GitOps GitHub Marketplace Action."
+    - repository: "eggysh/docs"
+      instructions: "Official Eggy documentation site (docs.eggy.sh)."
