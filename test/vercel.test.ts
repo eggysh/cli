@@ -944,3 +944,80 @@ test('eggy vercel automates Backoffice $0 Serverless Tailscale OAuth verificatio
     rmSync(workDir, { recursive: true, force: true })
   }
 })
+
+test('eggy vercel validates .eggy-backoffice-staff.json before writing owner env and allocates unused staff IDs on retry', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-bo-store-'))
+  try {
+    mkdirSync(join(workDir, 'apps', 'backoffice'), { recursive: true })
+    const storePath = join(workDir, '.eggy-backoffice-staff.json')
+    const ownerEnvPath = join(workDir, '.env.backoffice-owner.local')
+    writeFileSync(storePath, '{corrupted', 'utf8')
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === 'https://api.vercel.com/v2/user') {
+        return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
+      }
+      if (url.startsWith('https://api.vercel.com/v9/projects/')) {
+        return new Response(JSON.stringify({ id: 'prj_bo_2', accountId: 'team_bo_2' }), { status: 200 })
+      }
+      if (url.includes('/env?upsert=true') && method === 'POST') {
+        return new Response(JSON.stringify({ created: true }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+
+    await assert.rejects(
+      () =>
+        runVercelWorkflow({
+          cwd: workDir,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: mockFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            BACKOFFICE_OWNER_EMAIL: 'owner@acme.dev'
+          }
+        }),
+      /Existing staff store is unreadable/
+    )
+    assert.equal(existsSync(ownerEnvPath), false)
+
+    writeFileSync(
+      storePath,
+      JSON.stringify([
+        { id: 'bo_staff_1', email: 'first@acme.dev', role: 'support', passwordHash: 'scrypt$16384$8$1$00$00' },
+        { email: 'second@acme.dev', role: 'support', passwordHash: 'scrypt$16384$8$1$11$11' }
+      ]),
+      'utf8'
+    )
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: mockFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'owner@acme.dev'
+      }
+    })
+    assert.equal(existsSync(ownerEnvPath), true)
+    const snap = JSON.parse(readFileSync(storePath, 'utf8')) as { staff: Array<{ id: string; email: string }> }
+    const ids = snap.staff.map((s) => s.id)
+    assert.equal(new Set(ids).size, snap.staff.length)
+    assert.ok(ids.includes('bo_owner_01'))
+    assert.ok(ids.includes('bo_staff_1'))
+    assert.ok(ids.includes('bo_staff_2'))
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
