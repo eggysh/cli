@@ -3012,7 +3012,13 @@ test('eggy push ignores stale Draft-phase CodeRabbit check runs after Ready tran
       pollIntervalMs: 15,
       waitTimeoutMs: 10_000,
       repo: 'mnrendra/draft-race',
-      env: { ...gitEnv, GH_TOKEN: TOKEN, GITHUB_API_URL: apiUrl },
+      env: {
+        ...gitEnv,
+        GH_TOKEN: TOKEN,
+        GITHUB_API_URL: apiUrl,
+        GITHUB_GRAPHQL_URL: `${apiUrl}/graphql`,
+        GITHUB_STATUS_URL: `${apiUrl}/status`
+      },
       log: () => {}
     })
     assert.equal(result.status, 'review-changes-requested', 'must wait for real post-Ready CodeRabbit review instead of merging on stale Draft check')
