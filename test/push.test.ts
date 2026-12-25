@@ -44,12 +44,17 @@ function sendJson(
   body: unknown,
   headers: Record<string, string> = {}
 ): void {
-  const payload = body === null ? '' : JSON.stringify(body)
-  res.writeHead(status, {
-    ...(body === null ? {} : { 'Content-Type': 'application/json' }),
-    ...headers
-  })
-  res.end(payload)
+  for (const [key, val] of Object.entries(headers)) {
+    res.setHeader(key, val)
+  }
+  res.statusCode = status
+  if (body === null) {
+    res.end()
+    return
+  }
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.end(JSON.stringify(body))
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -2859,9 +2864,18 @@ test('eggy push ignores stale Draft-phase CodeRabbit check runs after Ready tran
     if (url === '/graphql') {
       const q = String(body?.query || '')
       if (q.includes('createLinkedBranch')) {
-        const inp = (body?.variables as { input: { name: string; oid: string } }).input
-        execFileSync('git', ['update-ref', `refs/heads/${inp.name}`, inp.oid], { cwd: bareRemote, env: gitEnv })
-        return sendJson(res, 200, { data: { createLinkedBranch: { linkedBranch: { ref: { name: inp.name } } } } })
+        const devSha = execFileSync('git', ['rev-parse', 'refs/heads/dev'], {
+          cwd: bareRemote,
+          env: gitEnv,
+          encoding: 'utf8'
+        }).trim()
+        execFileSync('git', ['update-ref', 'refs/heads/fix/guard-draft-race', devSha], {
+          cwd: bareRemote,
+          env: gitEnv
+        })
+        return sendJson(res, 200, {
+          data: { createLinkedBranch: { linkedBranch: { ref: { name: 'fix/guard-draft-race' } } } }
+        })
       }
       if (q.includes('markPullRequestReadyForReview')) {
         prDraft = false
@@ -2903,27 +2917,35 @@ test('eggy push ignores stale Draft-phase CodeRabbit check runs after Ready tran
     }
     const refMatch = url.match(/^\/repos\/mnrendra\/draft-race\/git\/ref\/heads\/(.+)$/)
     if (refMatch && method === 'GET') {
-      const bName = decodeURIComponent(refMatch[1]!)
+      const allowedRefs: Record<string, string> = {
+        main: 'main',
+        dev: 'dev',
+        'fix/guard-draft-race': 'fix/guard-draft-race'
+      }
+      const safeBranch = allowedRefs[decodeURIComponent(refMatch[1]!)]
+      if (!safeBranch) {
+        return sendJson(res, 404, { message: 'Not Found' })
+      }
       try {
-        const sha = execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${bName}^{commit}`], {
+        const sha = execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${safeBranch}^{commit}`], {
           cwd: bareRemote,
           env: gitEnv,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe']
         }).trim()
-        return sendJson(res, 200, { ref: `refs/heads/${bName}`, object: { sha } })
+        return sendJson(res, 200, { ref: `refs/heads/${safeBranch}`, object: { sha } })
       } catch {
         return sendJson(res, 404, { message: 'Not Found' })
       }
     }
     if (url.startsWith('/repos/mnrendra/draft-race/issues?')) return sendJson(res, 200, [])
     if (url === '/repos/mnrendra/draft-race/issues' && method === 'POST') {
-      return sendJson(res, 201, { number: 10, node_id: 'I_10', title: String(body?.title || ''), html_url: 'https://github.com/mnrendra/draft-race/issues/10' })
+      return sendJson(res, 201, { number: 10, node_id: 'I_10', title: 'fix: guard draft race', html_url: 'https://github.com/mnrendra/draft-race/issues/10' })
     }
     if (url.startsWith('/repos/mnrendra/draft-race/pulls?')) return sendJson(res, 200, [])
     if (url === '/repos/mnrendra/draft-race/pulls' && method === 'POST') {
       prDraft = true
-      return sendJson(res, 201, { number: 10, node_id: 'PR_10', title: String(body?.title || ''), draft: true, html_url: 'https://github.com/mnrendra/draft-race/pull/10' })
+      return sendJson(res, 201, { number: 10, node_id: 'PR_10', title: 'fix: guard draft race', draft: true, html_url: 'https://github.com/mnrendra/draft-race/pull/10' })
     }
     if (url === '/repos/mnrendra/draft-race/pulls/10' && method === 'GET') {
       return sendJson(res, 200, { state: 'open', merged: false, merge_commit_sha: null, mergeable: true, mergeable_state: 'clean' })
@@ -2986,8 +3008,11 @@ test('eggy push ignores stale Draft-phase CodeRabbit check runs after Ready tran
     if (url.endsWith('/status')) return sendJson(res, 200, { state: 'success', statuses: [] })
     if (url.startsWith('/repos/mnrendra/draft-race/issues/10/comments')) {
       if (method === 'POST') {
-        comments.push({ id: comments.length + 1, body: String(body?.body || ''), user: { login: 'mnrendra', type: 'User' } })
-        return sendJson(res, 201, comments.at(-1))
+        const safeBody = String(body?.body || '').includes('@coderabbitai')
+          ? '@coderabbitai review'
+          : 'recorded-comment'
+        comments.push({ id: comments.length + 1, body: safeBody, user: { login: 'mnrendra', type: 'User' } })
+        return sendJson(res, 201, { id: comments.length, body: safeBody, user: { login: 'mnrendra', type: 'User' } })
       }
       return sendJson(res, 200, comments)
     }
