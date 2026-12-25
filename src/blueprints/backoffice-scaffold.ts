@@ -1242,11 +1242,22 @@ async function main() {
     upsertEnvFile(ENV_PATH, envToSync)
   }
 
+  const vercelEnvToSync = {
+    ...envToSync,
+    ...(allowCgnatAsnFlag ? { BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: '1' } : {}),
+  }
+  if (!allowCgnatAsnFlag) {
+    delete vercelEnvToSync.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN
+  }
+  if (strictExactIp !== '1') {
+    delete vercelEnvToSync.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP
+  }
+
   const syncedVercelKeys = []
   const projectRef = readFlag('--project') || pick('VERCEL_BACKOFFICE_PROJECT_ID', 'VERCEL_PROJECT_ID') || DEFAULT_PROJECT
   const teamId = readFlag('--team') || pick('VERCEL_ORG_ID', 'VERCEL_TEAM_ID')
   if (!dryRun && syncVercel && vercelToken) {
-    for (const [key, value] of Object.entries(envToSync)) {
+    for (const [key, value] of Object.entries(vercelEnvToSync)) {
       if (!value) continue
       await upsertVercelSensitiveEnv({ token: vercelToken, projectRef, teamId, key, value })
       syncedVercelKeys.push(key)
@@ -3745,7 +3756,49 @@ elseif op == 'upsert_account' then
   if redis.call('SISMEMBER', removedKey, staffId) == 1 then
     return redis.error_reply('ERR_STAFF_NOT_FOUND')
   end
-  redis.call('HSET', accountsKey, staffId, payload)
+  local patchMode = ARGV[5]
+  local existingRaw = redis.call('HGET', accountsKey, staffId)
+  local finalPayload = payload
+  if existingRaw and existingRaw ~= '' then
+    local okLive, liveRec = pcall(cjson.decode, existingRaw)
+    local okIn, incomingRec = pcall(cjson.decode, payload)
+    if okLive and type(liveRec) == 'table' and okIn and type(incomingRec) == 'table' then
+      if patchMode == 'replace_totp' then
+        liveRec['totpEnabled'] = incomingRec['totpEnabled']
+        liveRec['totpSecretHex'] = incomingRec['totpSecretHex']
+        liveRec['recoveryCodeHashes'] = incomingRec['recoveryCodeHashes']
+      else
+        for _, field in ipairs({
+          'name',
+          'username',
+          'email',
+          'avatarUrl',
+          'role',
+          'passwordHash',
+          'mustChangePassword',
+          'totpIssuer',
+          'passkeys',
+          'phoneE164',
+          'verifiedPhoneChannels',
+        }) do
+          if incomingRec[field] ~= nil then
+            liveRec[field] = incomingRec[field]
+          end
+        end
+      end
+      local emptySentinel = '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__'
+      for _, arrField in ipairs({ 'passkeys', 'recoveryCodeHashes', 'verifiedPhoneChannels' }) do
+        if type(liveRec[arrField]) ~= 'table' or next(liveRec[arrField]) == nil then
+          liveRec[arrField] = { emptySentinel }
+        end
+      end
+      local encoded = cjson.encode(liveRec)
+      local sentinelJson = cjson.encode({ emptySentinel })
+      local escapedPattern = string.gsub(sentinelJson, '([%^%$%(%)%%%.%[%]%*%+%-%?])', '%%%1')
+      finalPayload = string.gsub(encoded, escapedPattern, '[]')
+    end
+  end
+  redis.call('HSET', accountsKey, staffId, finalPayload)
   if cutoffMs and cutoffMs ~= '' then
     redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
   end
@@ -5189,7 +5242,7 @@ export async function enableStaffTotp(
     }
     try {
       await commitDurableStaffMutation(
-        ['upsert_account', liveAccount.id, JSON.stringify(nextRecord), '', ''],
+        ['upsert_account', liveAccount.id, JSON.stringify(nextRecord), '', 'replace_totp'],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
           if (liveIdx >= 0) {
@@ -5232,7 +5285,7 @@ export async function disableStaffTotp(account?: StaffAccountRecord): Promise<bo
     }
     try {
       await commitDurableStaffMutation(
-        ['upsert_account', liveAccount.id, JSON.stringify(nextRecord), '', ''],
+        ['upsert_account', liveAccount.id, JSON.stringify(nextRecord), '', 'replace_totp'],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
           if (liveIdx >= 0) {
@@ -10780,7 +10833,12 @@ export async function POST(
         { status: msg.includes('not found') ? 404 : 503 }
       )
     }
-    return NextResponse.json({ ok: true, mustChangePassword: false })
+    const res = NextResponse.json({ ok: true, mustChangePassword: false })
+    if (viewer.authenticated && viewer.authorized && viewer.user?.id === targetStaff.id) {
+      const nextSid = createStaffSessionId(targetStaff.id)
+      setBackofficeSessionCookie(res, nextSid)
+    }
+    return res
   }
 
   if (action === 'enable-totp') {
