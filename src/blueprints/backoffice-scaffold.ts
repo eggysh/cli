@@ -6756,7 +6756,6 @@ async function commitDurableStaffMutation(
   }
 
   const runLockedLocalStore = (assertLocksHeld: () => void) => {
-    assertStaffStoreExcludedFromDockerContext(WORKSPACE_ROOT, STAFF_STORE_PATH)
     const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
     if (prevStaffRaw !== null) {
       try {
@@ -6809,6 +6808,8 @@ async function commitDurableStaffMutation(
       throw commitWriteErr
     }
   }
+  assertStaffStoreExcludedFromDockerContext(WORKSPACE_ROOT, STAFF_STORE_PATH)
+  let lastWriteErr: unknown = null
   try {
     withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertStaffHeld) => {
       if (needsWebauthnLock) {
@@ -6825,8 +6826,12 @@ async function commitDurableStaffMutation(
     fileOk = true
     staffStoreWritable = true
   } catch (err) {
+    lastWriteErr = err
     if (domainError !== null) {
       throw domainError
+    }
+    if (err instanceof AggregateError) {
+      throw err
     }
     if (!localMutated && !isStrictDurable) {
       applyLocalMutation()
@@ -6838,7 +6843,8 @@ async function commitDurableStaffMutation(
   }
   if (!fileOk && isStrictDurable) {
     throw new Error(
-      'Durable staff storage (UPSTASH_REDIS_REST_URL/TOKEN or writable BACKOFFICE_STAFF_STORE_PATH) is required to persist password, staff, or revocation changes across serverless instances; rotate BACKOFFICE_OWNER_PASSWORD_HASH via pnpm backoffice:provision --vercel.'
+      'Durable staff storage (UPSTASH_REDIS_REST_URL/TOKEN or writable BACKOFFICE_STAFF_STORE_PATH) is required to persist password, staff, or revocation changes across serverless instances; rotate BACKOFFICE_OWNER_PASSWORD_HASH via pnpm backoffice:provision --vercel.',
+      { cause: lastWriteErr }
     )
   }
   return fileOk
@@ -8413,11 +8419,11 @@ async function consumeMfaChallengeOnce(challengeId: string): Promise<'CONSUMED' 
   const isStrictDurable = Boolean(
     process.env.NODE_ENV === 'production' || Boolean(process.env.BACKOFFICE_OWNER_PASSWORD_HASH?.trim())
   )
+  assertStaffStoreExcludedFromDockerContext(WORKSPACE_ROOT, STAFF_STORE_PATH)
   let didSetLocal = false
   let prevExp: number | undefined
   try {
     return withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertHeld) => {
-      assertStaffStoreExcludedFromDockerContext(WORKSPACE_ROOT, STAFF_STORE_PATH)
       const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
       if (prevStaffRaw !== null) {
         try {
@@ -8479,13 +8485,20 @@ async function consumeMfaChallengeOnce(challengeId: string): Promise<'CONSUMED' 
       staffStoreWritable = true
       return 'CONSUMED' as const
     })
-  } catch {
+  } catch (err) {
+    if (err instanceof AggregateError) {
+      if (didSetLocal) {
+        if (prevExp === undefined) consumedMfaChallenges.delete(challengeId)
+        else consumedMfaChallenges.set(challengeId, prevExp)
+      }
+      throw err
+    }
     if (isStrictDurable) {
       if (didSetLocal) {
         if (prevExp === undefined) consumedMfaChallenges.delete(challengeId)
         else consumedMfaChallenges.set(challengeId, prevExp)
       }
-      throw new Error('Unable to durably record consumed Backoffice MFA challenge.')
+      throw new Error('Unable to durably record consumed Backoffice MFA challenge.', { cause: err })
     }
     if (didSetLocal) return 'CONSUMED'
   }
@@ -8741,11 +8754,11 @@ export async function markBackofficePasswordResetTokenUsed(jti: string): Promise
   const isStrictDurable = Boolean(
     process.env.NODE_ENV === 'production' || Boolean(process.env.BACKOFFICE_OWNER_PASSWORD_HASH?.trim())
   )
+  assertStaffStoreExcludedFromDockerContext(WORKSPACE_ROOT, STAFF_STORE_PATH)
   let prevExp: number | undefined
   let didMutateJti = false
   try {
     withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertHeld) => {
-      assertStaffStoreExcludedFromDockerContext(WORKSPACE_ROOT, STAFF_STORE_PATH)
       const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
       if (prevStaffRaw !== null) {
         try {
@@ -8802,6 +8815,13 @@ export async function markBackofficePasswordResetTokenUsed(jti: string): Promise
       staffStoreWritable = true
     })
   } catch (err) {
+    if (err instanceof AggregateError) {
+      if (didMutateJti) {
+        if (prevExp === undefined) usedPasswordResetJtis.delete(jti)
+        else usedPasswordResetJtis.set(jti, prevExp)
+      }
+      throw err
+    }
     if (isStrictDurable) {
       if (didMutateJti) {
         if (prevExp === undefined) usedPasswordResetJtis.delete(jti)

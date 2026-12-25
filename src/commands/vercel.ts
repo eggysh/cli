@@ -20,7 +20,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { isIP } from 'node:net'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
   BACKOFFICE_PLAIN_ENV_KEYS,
@@ -1752,7 +1752,9 @@ export async function runVercelWorkflow(
           env.BACKOFFICE_TAILSCALE_ALLOWED_TAGS.trim()
         )
       }
-      const strictExactIp = (env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP || '').trim()
+      const rawCanonicalStrict = (env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP ?? '').trim()
+      const strictExactIp =
+        rawCanonicalStrict || (env.EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP ?? '').trim()
       if (strictExactIp) {
         runtimeEnv.set('BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', strictExactIp)
       }
@@ -1769,7 +1771,9 @@ export async function runVercelWorkflow(
         runtimeEnv.set('BACKOFFICE_TAILSCALE_API_KEY', resolvedTailscale.apiKey)
       }
       runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS', '1')
-      const allowCgnatAsn = (env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN || '').trim()
+      const rawCanonicalCgnat = (env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ?? '').trim()
+      const allowCgnatAsn =
+        rawCanonicalCgnat || (env.EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ?? '').trim()
       if (allowCgnatAsn) {
         runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', allowCgnatAsn)
       }
@@ -1851,14 +1855,12 @@ export async function runVercelWorkflow(
       let ownerEnvFileTotpHex = ''
       if (existsSync(ownerEnvPath)) {
         try {
-          const prev = readFileSync(ownerEnvPath, 'utf8')
-          const em = /^BACKOFFICE_OWNER_EMAIL=(.+)$/m.exec(prev)
-          ownerEnvFileEmail = (em?.[1] || '').trim().replace(/^['"]|['"]$/g, '').toLowerCase()
+          ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
           if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
-            const hm = /^BACKOFFICE_OWNER_PASSWORD_HASH=(.+)$/m.exec(prev)
-            const tm = /^BACKOFFICE_OWNER_TOTP_SECRET_HEX=(.+)$/m.exec(prev)
-            if (hm?.[1]?.trim().startsWith('scrypt$')) ownerEnvFileHash = hm[1].trim()
-            if (tm?.[1]?.trim()) ownerEnvFileTotpHex = tm[1].trim()
+            const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
+            const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+            if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
+            if (tm) ownerEnvFileTotpHex = tm
           }
         } catch {
           // Best-effort read of existing bootstrap file
@@ -1866,6 +1868,67 @@ export async function runVercelWorkflow(
       }
 
       const staffStorePath = resolve(backofficeRoot, configuredStaffStorePath)
+      const resolveRealWithTail = (targetPath: string): string => {
+        let cur = resolve(targetPath)
+        const tail: string[] = []
+        while (!existsSync(cur)) {
+          const parent = dirname(cur)
+          if (parent === cur) break
+          tail.unshift(basename(cur))
+          cur = parent
+        }
+        const realBase = existsSync(cur) ? realpathSync(cur) : cur
+        return tail.length > 0 ? join(realBase, ...tail) : realBase
+      }
+      const assertStaffStoreExcludedFromDockerContext = (rootDir: string, storePath: string): void => {
+        const dockerfilePath = join(rootDir, 'Dockerfile')
+        const dockerignorePath = join(rootDir, '.dockerignore')
+        if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return
+        const realRoot = resolveRealWithTail(rootDir)
+        const realStore = resolveRealWithTail(storePath)
+        const normSep = (p: string) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p)
+        const rel = normSep(relative(realRoot, realStore))
+        if (rel === '' || rel === '.') {
+          throw new CliError('BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.')
+        }
+        if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return
+        if (!existsSync(dockerignorePath)) {
+          throw new CliError(
+            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') without a .dockerignore excluding '${rel}' and '${rel}.*'.`
+          )
+        }
+        if (/[\r\n*?[\]\\]/.test(rel) || rel.startsWith('!') || rel.startsWith('#') || rel.trim() !== rel) {
+          throw new CliError(
+            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') because the path cannot be safely excluded in .dockerignore.`
+          )
+        }
+        const rules = readFileSync(dockerignorePath, 'utf8')
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0 && !line.startsWith('#'))
+        const isExcludedPair = (exactPat: string, sidecarPat: string): boolean => {
+          const exactIdx = rules.lastIndexOf(exactPat)
+          const sidecarIdx = rules.lastIndexOf(sidecarPat)
+          if (exactIdx < 0 || sidecarIdx < 0) return false
+          const earliest = Math.min(exactIdx, sidecarIdx)
+          for (let i = earliest + 1; i < rules.length; i += 1) {
+            if (rules[i]!.startsWith('!')) return false
+          }
+          return true
+        }
+        const covered =
+          isExcludedPair(rel, `${rel}.*`) ||
+          (basename(rel) === '.eggy-backoffice-staff.json' &&
+            (isExcludedPair('**/.eggy-backoffice-staff.json', '**/.eggy-backoffice-staff.json.*') ||
+              (rel === '.eggy-backoffice-staff.json' &&
+                isExcludedPair('.eggy-backoffice-staff.json', '.eggy-backoffice-staff.json.*'))))
+        if (!covered) {
+          throw new CliError(
+            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') because .dockerignore does not exclude '${rel}' and '${rel}.*'.`
+          )
+        }
+      }
+      assertStaffStoreExcludedFromDockerContext(backofficeRoot, staffStorePath)
       const webauthnSidecarPath = `${staffStorePath}.webauthn.json`
       const mfaSidecarPath = `${staffStorePath}.mfa.json`
       const defaultStaffStorePath = join(backofficeRoot, '.eggy-backoffice-staff.json')
