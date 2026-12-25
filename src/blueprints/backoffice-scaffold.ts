@@ -488,9 +488,9 @@ export function buildBackofficeOwnerBootstrapScriptMjs(params: {
   const backofficeOrigin = params.backofficeOrigin?.trim() || 'http://localhost:3005'
   const totpIssuer = `${brandName} Backoffice`
   return `import { createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 function resolveWorkspaceRoot(startDir) {
   const norm = resolve(startDir)
@@ -624,6 +624,95 @@ function hashPasswordScrypt(password) {
   return \`scrypt$16384$8$1$\${saltBuf.toString('hex')}$\${derived}\`
 }
 
+function parseEnvScalarValue(raw) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const quote = trimmed[0]
+  if (quote === '"' || quote === "'") {
+    let end = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === '\\\\') {
+        i += 1
+        continue
+      }
+      if (trimmed[i] === quote) {
+        end = i
+        break
+      }
+    }
+    if (end > 0) {
+      const rest = trimmed.slice(end + 1).trim()
+      if (!rest || rest.startsWith('#')) {
+        return trimmed.slice(1, end).trim()
+      }
+    }
+    return trimmed.replace(/^['"]|['"]$/g, '').trim()
+  }
+  return trimmed.replace(/\\s+#.*$/, '').trim()
+}
+
+function resolveRealWithTail(targetPath) {
+  let cur = resolve(targetPath)
+  const tail = []
+  while (!existsSync(cur)) {
+    const parent = dirname(cur)
+    if (parent === cur) break
+    tail.unshift(basename(cur))
+    cur = parent
+  }
+  const realBase = existsSync(cur) ? realpathSync(cur) : cur
+  return tail.length > 0 ? join(realBase, ...tail) : realBase
+}
+
+function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
+  const dockerfilePath = join(rootDir, 'Dockerfile')
+  const dockerignorePath = join(rootDir, '.dockerignore')
+  if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return
+  const realRoot = resolveRealWithTail(rootDir)
+  const realStore = resolveRealWithTail(storePath)
+  const normSep = (p) => (process.platform === 'win32' ? p.replace(/\\\\/g, '/') : p)
+  const rel = normSep(relative(realRoot, realStore))
+  if (rel === '' || rel === '.') {
+    throw new Error('BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.')
+  }
+  if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return
+  if (!existsSync(dockerignorePath)) {
+    throw new Error(
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') without a .dockerignore excluding '\${rel}' and '\${rel}.*'.\`
+    )
+  }
+  if (/[\\r\\n*?[\\]\\\\]/.test(rel) || rel.startsWith('!') || rel.startsWith('#') || rel.trim() !== rel) {
+    throw new Error(
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because the path cannot be safely excluded in .dockerignore.\`
+    )
+  }
+  const rules = readFileSync(dockerignorePath, 'utf8')
+    .split(/\\r?\\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'))
+  const isExcludedPair = (exactPat, sidecarPat) => {
+    const exactIdx = rules.lastIndexOf(exactPat)
+    const sidecarIdx = rules.lastIndexOf(sidecarPat)
+    if (exactIdx < 0 || sidecarIdx < 0) return false
+    const earliest = Math.min(exactIdx, sidecarIdx)
+    for (let i = earliest + 1; i < rules.length; i += 1) {
+      if (rules[i].startsWith('!')) return false
+    }
+    return true
+  }
+  const covered =
+    isExcludedPair(rel, \`\${rel}.*\`) ||
+    (basename(rel) === '.eggy-backoffice-staff.json' &&
+      (isExcludedPair('**/.eggy-backoffice-staff.json', '**/.eggy-backoffice-staff.json.*') ||
+        (rel === '.eggy-backoffice-staff.json' &&
+          isExcludedPair('.eggy-backoffice-staff.json', '.eggy-backoffice-staff.json.*'))))
+  if (!covered) {
+    throw new Error(
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because .dockerignore does not exclude '\${rel}' and '\${rel}.*'.\`
+    )
+  }
+}
+
 function readDotEnv() {
   const out = {}
   for (const envPath of [join(ROOT, '.env'), join(ROOT, '.env.local')]) {
@@ -633,7 +722,8 @@ function readDotEnv() {
       if (!trimmed || trimmed.startsWith('#')) continue
       const eq = trimmed.indexOf('=')
       if (eq <= 0) continue
-      out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '')
+      const rawKey = trimmed.slice(0, eq).trim().replace(/^export\\s+/, '')
+      out[rawKey] = parseEnvScalarValue(trimmed.slice(eq + 1))
     }
   }
   return out
@@ -652,12 +742,13 @@ async function main() {
   const dotEnv = readDotEnv()
   const STAFF_STORE_PATH = resolve(
     ROOT,
-    String(
+    parseEnvScalarValue(
       process.env.BACKOFFICE_STAFF_STORE_PATH ||
         dotEnv.BACKOFFICE_STAFF_STORE_PATH ||
         '.eggy-backoffice-staff.json'
-    ).trim() || '.eggy-backoffice-staff.json'
+    ) || '.eggy-backoffice-staff.json'
   )
+  assertStaffStoreExcludedFromDockerContext(ROOT, STAFF_STORE_PATH)
   const configuredEmails = String(
     process.env.BACKOFFICE_OWNER_EMAIL ||
       dotEnv.BACKOFFICE_OWNER_EMAIL ||
@@ -691,6 +782,8 @@ async function main() {
     STAFF_STORE_PATH === defaultStaffStorePath
       ? \`\${defaultStaffStorePath}.pending-owner.json\`
       : \`\${defaultStaffStorePath}.pending-owner.\${createHash('sha256').update(STAFF_STORE_PATH).digest('hex').slice(0, 12)}.json\`
+  const legacyPendingJournalPath =
+    STAFF_STORE_PATH === defaultStaffStorePath ? '' : \`\${STAFF_STORE_PATH}.pending-owner.json\`
   const writeAtomic0600 = (targetPath, data) => {
     const tmp = \`\${targetPath}.tmp.\${process.pid}.\${randomUUID().slice(0, 8)}\`
     try {
@@ -732,6 +825,7 @@ async function main() {
     const upstashToken = String(process.env.UPSTASH_REDIS_REST_TOKEN || dotEnv.UPSTASH_REDIS_REST_TOKEN || '').trim()
 
     let pendingJournal = null
+    let loadedFromLegacyJournal = false
     if (existsSync(pendingJournalPath)) {
       try {
         const parsedPending = JSON.parse(readFileSync(pendingJournalPath, 'utf8'))
@@ -742,6 +836,26 @@ async function main() {
         throw new Error(
           \`Pending owner bootstrap journal (\${pendingJournalPath}) is unreadable. Inspect or remove it before retrying.\`
         )
+      }
+      if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+        assertLocksHeld()
+        unlinkSync(legacyPendingJournalPath)
+      }
+    } else if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+      try {
+        const parsedLegacy = JSON.parse(readFileSync(legacyPendingJournalPath, 'utf8'))
+        if (parsedLegacy && typeof parsedLegacy === 'object' && !Array.isArray(parsedLegacy)) {
+          pendingJournal = parsedLegacy
+          loadedFromLegacyJournal = true
+        }
+      } catch {
+        throw new Error(
+          \`Pending owner bootstrap journal (\${legacyPendingJournalPath}) is unreadable. Inspect or remove it before retrying.\`
+        )
+      }
+      if (!pendingJournal) {
+        assertLocksHeld()
+        unlinkSync(legacyPendingJournalPath)
       }
     }
 
@@ -1109,6 +1223,12 @@ async function main() {
                 )
               : null
           if (liveCommittedRec) {
+            if (loadedFromLegacyJournal && legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+              assertLocksHeld()
+              writeAtomic0600(pendingJournalPath, \`\${JSON.stringify(pendingJournal, null, 2)}\\n\`)
+              unlinkSync(legacyPendingJournalPath)
+              loadedFromLegacyJournal = false
+            }
             activeJournalOperationId =
               typeof pendingJournal.operationId === 'string' ? pendingJournal.operationId.trim() : ''
             activeJournalPasswordHash = pendingJournal.passwordHash
@@ -1181,6 +1301,11 @@ async function main() {
             break
           }
           // hydrateState() succeeded against live Redis (or Upstash is disabled); journal is uncommitted or superseded
+          if (loadedFromLegacyJournal && legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+            assertLocksHeld()
+            unlinkSync(legacyPendingJournalPath)
+            loadedFromLegacyJournal = false
+          }
           pendingJournal = null
         }
 
@@ -1721,6 +1846,9 @@ async function main() {
         if (matchesThisRun) {
           cleanupLock.assertHeld()
           unlinkSync(pendingJournalPath)
+          if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+            unlinkSync(legacyPendingJournalPath)
+          }
           journalDeletedByThisRun = true
         }
       }
@@ -1803,6 +1931,33 @@ const PLAIN_KEYS = new Set([
   'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
 ])
 
+function parseEnvScalarValue(raw) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const quote = trimmed[0]
+  if (quote === '"' || quote === "'") {
+    let end = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === '\\\\') {
+        i += 1
+        continue
+      }
+      if (trimmed[i] === quote) {
+        end = i
+        break
+      }
+    }
+    if (end > 0) {
+      const rest = trimmed.slice(end + 1).trim()
+      if (!rest || rest.startsWith('#')) {
+        return trimmed.slice(1, end).trim()
+      }
+    }
+    return trimmed.replace(/^['"]|['"]$/g, '').trim()
+  }
+  return trimmed.replace(/\\s+#.*$/, '').trim()
+}
+
 function readEnvFile(path) {
   const map = new Map()
   if (!existsSync(path)) return map
@@ -1811,7 +1966,8 @@ function readEnvFile(path) {
     if (!trimmed || trimmed.startsWith('#')) continue
     const eq = trimmed.indexOf('=')
     if (eq <= 0) continue
-    map.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim().replace(/^['"]|['"]$/g, ''))
+    const rawKey = trimmed.slice(0, eq).trim().replace(/^export\\s+/, '')
+    map.set(rawKey, parseEnvScalarValue(trimmed.slice(eq + 1)))
   }
   return map
 }
@@ -2065,18 +2221,28 @@ async function main() {
     }
   }
 
-  const explicitProcessCgnat = (process.env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ?? '').trim()
-  const explicitProcessStrict = (process.env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP ?? '').trim()
+  const rawProcessCanonicalCgnat = process.env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN
+  const explicitProcessCgnat = (
+    rawProcessCanonicalCgnat !== undefined && rawProcessCanonicalCgnat.trim() !== ''
+      ? rawProcessCanonicalCgnat
+      : process.env.EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ?? ''
+  ).trim()
+  const rawProcessCanonicalStrict = process.env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP
+  const explicitProcessStrict = (
+    rawProcessCanonicalStrict !== undefined && rawProcessCanonicalStrict.trim() !== ''
+      ? rawProcessCanonicalStrict
+      : process.env.EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP ?? ''
+  ).trim()
   const allowCgnatAsn = disallowCgnatAsnFlag
     ? '0'
     : allowCgnatAsnFlag
       ? '1'
-      : pick('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN')
+      : pick('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', 'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN')
   const strictExactIp = noStrictExactIpFlag
     ? '0'
     : strictExactIpFlag
       ? '1'
-      : pick('BACKOFFICE_TAILSCALE_STRICT_EXACT_IP')
+      : pick('BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', 'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP')
   const ownerEnv = readEnvFile(OWNER_ENV_PATH)
   const ownerEnvEmail = (ownerEnv.get('BACKOFFICE_OWNER_EMAIL') || '').trim().toLowerCase()
   const ownerEnvMatchesEmail = !ownerEnvEmail || ownerEnvEmail === ownerEmail
@@ -4354,12 +4520,13 @@ import {
   existsSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { cache } from 'react'
 import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
@@ -4408,10 +4575,99 @@ function resolveBackofficeWorkspaceRoot(startDir: string): string {
   return norm
 }
 
+function parseBackofficeEnvPathValue(raw: string | undefined): string {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const quote = trimmed[0]
+  if (quote === '"' || quote === "'") {
+    let end = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === '\\\\') {
+        i += 1
+        continue
+      }
+      if (trimmed[i] === quote) {
+        end = i
+        break
+      }
+    }
+    if (end > 0) {
+      const rest = trimmed.slice(end + 1).trim()
+      if (!rest || rest.startsWith('#')) {
+        return trimmed.slice(1, end).trim()
+      }
+    }
+    return trimmed.replace(/^['"]|['"]$/g, '').trim()
+  }
+  return trimmed.replace(/\\s+#.*$/, '').trim()
+}
+
+function resolveBackofficeRealWithTail(targetPath: string): string {
+  let cur = resolve(targetPath)
+  const tail: string[] = []
+  while (!existsSync(cur)) {
+    const parent = dirname(cur)
+    if (parent === cur) break
+    tail.unshift(basename(cur))
+    cur = parent
+  }
+  const realBase = existsSync(cur) ? realpathSync(cur) : cur
+  return tail.length > 0 ? join(realBase, ...tail) : realBase
+}
+
+function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: string): void {
+  const dockerfilePath = join(rootDir, 'Dockerfile')
+  const dockerignorePath = join(rootDir, '.dockerignore')
+  if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return
+  const realRoot = resolveBackofficeRealWithTail(rootDir)
+  const realStore = resolveBackofficeRealWithTail(storePath)
+  const normSep = (p: string) => (process.platform === 'win32' ? p.replace(/\\\\/g, '/') : p)
+  const rel = normSep(relative(realRoot, realStore))
+  if (rel === '' || rel === '.') {
+    throw new Error('BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.')
+  }
+  if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return
+  if (!existsSync(dockerignorePath)) {
+    throw new Error(
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') without a .dockerignore excluding '\${rel}' and '\${rel}.*'.\`
+    )
+  }
+  if (/[\\r\\n*?[\\]\\\\]/.test(rel) || rel.startsWith('!') || rel.startsWith('#') || rel.trim() !== rel) {
+    throw new Error(
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because the path cannot be safely excluded in .dockerignore.\`
+    )
+  }
+  const rules = readFileSync(dockerignorePath, 'utf8')
+    .split(/\\r?\\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'))
+  const isExcludedPair = (exactPat: string, sidecarPat: string): boolean => {
+    const exactIdx = rules.lastIndexOf(exactPat)
+    const sidecarIdx = rules.lastIndexOf(sidecarPat)
+    if (exactIdx < 0 || sidecarIdx < 0) return false
+    const earliest = Math.min(exactIdx, sidecarIdx)
+    for (let i = earliest + 1; i < rules.length; i += 1) {
+      if (rules[i]!.startsWith('!')) return false
+    }
+    return true
+  }
+  const covered =
+    isExcludedPair(rel, \`\${rel}.*\`) ||
+    (basename(rel) === '.eggy-backoffice-staff.json' &&
+      (isExcludedPair('**/.eggy-backoffice-staff.json', '**/.eggy-backoffice-staff.json.*') ||
+        (rel === '.eggy-backoffice-staff.json' &&
+          isExcludedPair('.eggy-backoffice-staff.json', '.eggy-backoffice-staff.json.*'))))
+  if (!covered) {
+    throw new Error(
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because .dockerignore does not exclude '\${rel}' and '\${rel}.*'.\`
+    )
+  }
+}
+
 const WORKSPACE_ROOT = resolveBackofficeWorkspaceRoot(process.cwd())
 const STAFF_STORE_PATH = resolve(
   WORKSPACE_ROOT,
-  process.env.BACKOFFICE_STAFF_STORE_PATH?.trim() || '.eggy-backoffice-staff.json'
+  parseBackofficeEnvPathValue(process.env.BACKOFFICE_STAFF_STORE_PATH) || '.eggy-backoffice-staff.json'
 )
 const WEBAUTHN_STORE_PATH = \`\${STAFF_STORE_PATH}.webauthn.json\`
 const MFA_STATE_STORE_PATH = \`\${STAFF_STORE_PATH}.mfa.json\`
@@ -6421,6 +6677,7 @@ async function commitDurableStaffMutation(
     options?.localStore === 'webauthn' || Boolean(options?.localCleanupWebauthnStaffId)
   const commitLocalStaffAndSidecarsSync = (params: {
     assertHeld: () => void
+    prevStaffRaw: string | null
     prevMfaRaw: string | null
     nextStaffContent: string
     nextMfaContent: string
@@ -6434,7 +6691,7 @@ async function commitDurableStaffMutation(
     let staffTmpReady = false
     let mfaTmpReady = false
     let waTmpReady = false
-    let waRenamed = false
+    let mfaRenamed = false
     try {
       // Phase 1: stage all temp files before any target renameSync so ENOSPC/EACCES/EROFS leaves disk untouched
       writeFileSync(staffTmp, params.nextStaffContent, { mode: 0o600 })
@@ -6446,44 +6703,44 @@ async function commitDurableStaffMutation(
         waTmpReady = true
       }
 
-      // Phase 2: rename sidecars first, then authoritative STAFF_STORE_PATH last (zero post-commit failure window)
+      // Phase 2: commit authoritative STAFF_STORE_PATH first (atomically committing staff, recoveryCodeHashes,
+      // removedStaffIds, and receipts together), then update sidecars; roll back on sidecar error and throw.
       params.assertHeld()
-      renameSync(mfaTmp, MFA_STATE_STORE_PATH)
-      mfaTmpReady = false
+      renameSync(staffTmp, STAFF_STORE_PATH)
+      staffTmpReady = false
       try {
+        params.assertHeld()
+        renameSync(mfaTmp, MFA_STATE_STORE_PATH)
+        mfaTmpReady = false
+        mfaRenamed = true
         if (waTmpReady) {
           params.assertHeld()
           renameSync(waTmp, WEBAUTHN_STORE_PATH)
           waTmpReady = false
-          waRenamed = true
         }
-        params.assertHeld()
-        renameSync(staffTmp, STAFF_STORE_PATH)
-        staffTmpReady = false
-      } catch (commitErr) {
-        // STAFF_STORE_PATH was NOT renamed; roll back sidecars under active lock and unconditionally fail closed
+      } catch (sidecarErr) {
         try {
-          if (waRenamed) {
+          if (mfaRenamed) {
             params.assertHeld()
-            if (params.prevWebauthnRaw === undefined || params.prevWebauthnRaw === null) {
-              if (existsSync(WEBAUTHN_STORE_PATH)) unlinkSync(WEBAUTHN_STORE_PATH)
+            if (params.prevMfaRaw === null) {
+              if (existsSync(MFA_STATE_STORE_PATH)) unlinkSync(MFA_STATE_STORE_PATH)
             } else {
-              writeFileAtomicSync(WEBAUTHN_STORE_PATH, params.prevWebauthnRaw)
+              writeFileAtomicSync(MFA_STATE_STORE_PATH, params.prevMfaRaw)
             }
           }
           params.assertHeld()
-          if (params.prevMfaRaw === null) {
-            if (existsSync(MFA_STATE_STORE_PATH)) unlinkSync(MFA_STATE_STORE_PATH)
+          if (params.prevStaffRaw === null) {
+            if (existsSync(STAFF_STORE_PATH)) unlinkSync(STAFF_STORE_PATH)
           } else {
-            writeFileAtomicSync(MFA_STATE_STORE_PATH, params.prevMfaRaw)
+            writeFileAtomicSync(STAFF_STORE_PATH, params.prevStaffRaw)
           }
         } catch (rollbackErr) {
           throw new AggregateError(
-            [commitErr, rollbackErr],
-            'Unable to roll back Backoffice sidecar stores.'
+            [sidecarErr, rollbackErr],
+            'Unable to roll back Backoffice staff and sidecar stores.'
           )
         }
-        throw commitErr
+        throw sidecarErr
       }
     } finally {
       if (staffTmpReady) {
@@ -6499,9 +6756,11 @@ async function commitDurableStaffMutation(
   }
 
   const runLockedLocalStore = (assertLocksHeld: () => void) => {
-    if (existsSync(STAFF_STORE_PATH)) {
+    assertStaffStoreExcludedFromDockerContext(WORKSPACE_ROOT, STAFF_STORE_PATH)
+    const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
+    if (prevStaffRaw !== null) {
       try {
-        applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
+        applySerializedStaffSnapshot(JSON.parse(prevStaffRaw))
       } catch (parseErr) {
         if (isStrictDurable) throw parseErr
       }
@@ -6536,6 +6795,7 @@ async function commitDurableStaffMutation(
     try {
       commitLocalStaffAndSidecarsSync({
         assertHeld: assertLocksHeld,
+        prevStaffRaw,
         prevMfaRaw,
         nextStaffContent: serializeStaffState(),
         nextMfaContent: serializeMfaReplayState(),
@@ -8157,14 +8417,15 @@ async function consumeMfaChallengeOnce(challengeId: string): Promise<'CONSUMED' 
   let prevExp: number | undefined
   try {
     return withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertHeld) => {
-      if (existsSync(STAFF_STORE_PATH)) {
+      assertStaffStoreExcludedFromDockerContext(WORKSPACE_ROOT, STAFF_STORE_PATH)
+      const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
+      if (prevStaffRaw !== null) {
         try {
-          applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
+          applySerializedStaffSnapshot(JSON.parse(prevStaffRaw))
         } catch (parseErr) {
           if (isStrictDurable) throw parseErr
         }
       }
-      const prevMfaRaw = existsSync(MFA_STATE_STORE_PATH) ? readFileSync(MFA_STATE_STORE_PATH, 'utf8') : null
       loadLocalMfaReplayStateFromDisk(isStrictDurable)
       const nowMs = Date.now()
       for (const [key, exp] of consumedMfaChallenges.entries()) {
@@ -8185,27 +8446,27 @@ async function consumeMfaChallengeOnce(challengeId: string): Promise<'CONSUMED' 
         writeFileSync(mfaTmp, serializeMfaReplayState(), { mode: 0o600 })
         mfaTmpReady = true
         assertHeld()
-        renameSync(mfaTmp, MFA_STATE_STORE_PATH)
-        mfaTmpReady = false
+        renameSync(staffTmp, STAFF_STORE_PATH)
+        staffTmpReady = false
         try {
           assertHeld()
-          renameSync(staffTmp, STAFF_STORE_PATH)
-          staffTmpReady = false
-        } catch (staffErr) {
+          renameSync(mfaTmp, MFA_STATE_STORE_PATH)
+          mfaTmpReady = false
+        } catch (mfaErr) {
           try {
             assertHeld()
-            if (prevMfaRaw === null) {
-              if (existsSync(MFA_STATE_STORE_PATH)) unlinkSync(MFA_STATE_STORE_PATH)
+            if (prevStaffRaw === null) {
+              if (existsSync(STAFF_STORE_PATH)) unlinkSync(STAFF_STORE_PATH)
             } else {
-              writeFileAtomicSync(MFA_STATE_STORE_PATH, prevMfaRaw)
+              writeFileAtomicSync(STAFF_STORE_PATH, prevStaffRaw)
             }
           } catch (rollbackErr) {
             throw new AggregateError(
-              [staffErr, rollbackErr],
-              'Unable to roll back Backoffice MFA replay store.'
+              [mfaErr, rollbackErr],
+              'Unable to roll back Backoffice staff store after MFA replay persistence failure.'
             )
           }
-          throw staffErr
+          throw mfaErr
         }
       } finally {
         if (staffTmpReady) {
@@ -8484,14 +8745,15 @@ export async function markBackofficePasswordResetTokenUsed(jti: string): Promise
   let didMutateJti = false
   try {
     withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertHeld) => {
-      if (existsSync(STAFF_STORE_PATH)) {
+      assertStaffStoreExcludedFromDockerContext(WORKSPACE_ROOT, STAFF_STORE_PATH)
+      const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
+      if (prevStaffRaw !== null) {
         try {
-          applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
+          applySerializedStaffSnapshot(JSON.parse(prevStaffRaw))
         } catch (parseErr) {
           if (isStrictDurable) throw parseErr
         }
       }
-      const prevMfaRaw = existsSync(MFA_STATE_STORE_PATH) ? readFileSync(MFA_STATE_STORE_PATH, 'utf8') : null
       loadLocalMfaReplayStateFromDisk(isStrictDurable)
       prevExp = usedPasswordResetJtis.get(jti)
       usedPasswordResetJtis.set(jti, Date.now() + PW_RESET_TOKEN_USED_TTL_SEC * 1000)
@@ -8507,27 +8769,27 @@ export async function markBackofficePasswordResetTokenUsed(jti: string): Promise
         writeFileSync(mfaTmp, serializeMfaReplayState(), { mode: 0o600 })
         mfaTmpReady = true
         assertHeld()
-        renameSync(mfaTmp, MFA_STATE_STORE_PATH)
-        mfaTmpReady = false
+        renameSync(staffTmp, STAFF_STORE_PATH)
+        staffTmpReady = false
         try {
           assertHeld()
-          renameSync(staffTmp, STAFF_STORE_PATH)
-          staffTmpReady = false
-        } catch (staffErr) {
+          renameSync(mfaTmp, MFA_STATE_STORE_PATH)
+          mfaTmpReady = false
+        } catch (mfaErr) {
           try {
             assertHeld()
-            if (prevMfaRaw === null) {
-              if (existsSync(MFA_STATE_STORE_PATH)) unlinkSync(MFA_STATE_STORE_PATH)
+            if (prevStaffRaw === null) {
+              if (existsSync(STAFF_STORE_PATH)) unlinkSync(STAFF_STORE_PATH)
             } else {
-              writeFileAtomicSync(MFA_STATE_STORE_PATH, prevMfaRaw)
+              writeFileAtomicSync(STAFF_STORE_PATH, prevStaffRaw)
             }
           } catch (rollbackErr) {
             throw new AggregateError(
-              [staffErr, rollbackErr],
-              'Unable to roll back Backoffice MFA replay store.'
+              [mfaErr, rollbackErr],
+              'Unable to roll back Backoffice staff store after password reset token persistence failure.'
             )
           }
-          throw staffErr
+          throw mfaErr
         }
       } finally {
         if (staffTmpReady) {
@@ -9269,7 +9531,64 @@ async function lookupRecordedRecoveryReceipt(
     if (!isRecordedStaffSessionStillValid(existingReceipt.sid, liveAccount)) {
       return { found: true, sid: null }
     }
-    consumedMfaChallenges.set(challengeId, nowMs + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000)
+    const hasUnspentCodeInStaff = liveAccount.recoveryCodeHashes.some((h) => {
+      const hBuf = Buffer.from(h, 'utf8')
+      return hBuf.length === candBuf.length && timingSafeEqual(hBuf, candBuf)
+    })
+    if (hasUnspentCodeInStaff) {
+      let prevReconcileHashes: string[] = []
+      let prevConsumedExp: number | undefined
+      let didReconcileMutate = false
+      try {
+        await commitDurableStaffMutation(
+          [],
+          () => {
+            const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
+            const current = liveIdx >= 0 ? staffAccounts[liveIdx] : undefined
+            if (
+              !current ||
+              removedStaffIds.has(current.id) ||
+              !isRecordedStaffSessionStillValid(existingReceipt.sid, current)
+            ) {
+              throw new Error('ERR_MFA_AUTH_STALE')
+            }
+            prevReconcileHashes = [...current.recoveryCodeHashes]
+            prevConsumedExp = consumedMfaChallenges.get(challengeId)
+            const filteredHashes = current.recoveryCodeHashes.filter((h) => {
+              const hBuf = Buffer.from(h, 'utf8')
+              return !(hBuf.length === candBuf.length && timingSafeEqual(hBuf, candBuf))
+            })
+            staffAccounts[liveIdx] = {
+              ...current,
+              recoveryCodeHashes: filteredHashes,
+            }
+            consumedRecoveryReceipts.set(challengeId, existingReceipt)
+            consumedMfaChallenges.set(
+              challengeId,
+              Math.max(
+                consumedMfaChallenges.get(challengeId) ?? 0,
+                Date.now() + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000
+              )
+            )
+            didReconcileMutate = true
+          },
+          { strict: true }
+        )
+      } catch (reconcileErr) {
+        if (didReconcileMutate) {
+          const live = staffAccounts.find((s) => s.id === liveAccount.id)
+          if (live) live.recoveryCodeHashes = prevReconcileHashes
+          if (prevConsumedExp === undefined) consumedMfaChallenges.delete(challengeId)
+          else consumedMfaChallenges.set(challengeId, prevConsumedExp)
+        }
+        if (reconcileErr instanceof Error && reconcileErr.message.includes('ERR_MFA_AUTH_STALE')) {
+          return { found: true, sid: null }
+        }
+        throw reconcileErr
+      }
+    } else {
+      consumedMfaChallenges.set(challengeId, nowMs + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000)
+    }
     return { found: true, sid: existingReceipt.sid }
   }
   return { found: false }

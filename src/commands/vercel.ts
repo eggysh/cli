@@ -1790,19 +1790,53 @@ export async function runVercelWorkflow(
         'BACKOFFICE_SUPERADMIN_EMAILS',
         (env.BACKOFFICE_SUPERADMIN_EMAILS || ownerEmail).trim()
       )
+      const parseEnvScalarValue = (raw: string | undefined): string => {
+        const trimmed = String(raw || '').trim()
+        if (!trimmed) return ''
+        const quote = trimmed[0]
+        if (quote === '"' || quote === "'") {
+          let end = -1
+          for (let i = 1; i < trimmed.length; i += 1) {
+            if (quote === '"' && trimmed[i] === '\\') {
+              i += 1
+              continue
+            }
+            if (trimmed[i] === quote) {
+              end = i
+              break
+            }
+          }
+          if (end > 0) {
+            const rest = trimmed.slice(end + 1).trim()
+            if (!rest || rest.startsWith('#')) {
+              return trimmed.slice(1, end).trim()
+            }
+          }
+          return trimmed.replace(/^['"]|['"]$/g, '').trim()
+        }
+        return trimmed.replace(/\s+#.*$/, '').trim()
+      }
       const readDotEnvKey = (filePath: string, key: string): string => {
         if (!existsSync(filePath)) return ''
         try {
-          const raw = readFileSync(filePath, 'utf8')
-          const m = new RegExp(`^\\s*${key}\\s*=\\s*(.*)$`, 'm').exec(raw)
-          if (!m?.[1]) return ''
-          return m[1].trim().replace(/^['"]|['"]$/g, '').trim()
+          let found = ''
+          for (const line of readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+            const trimmed = line.trim()
+            if (!trimmed || trimmed.startsWith('#')) continue
+            const eq = trimmed.indexOf('=')
+            if (eq <= 0) continue
+            const rawKey = trimmed.slice(0, eq).trim().replace(/^export\s+/, '')
+            if (rawKey === key) {
+              found = parseEnvScalarValue(trimmed.slice(eq + 1))
+            }
+          }
+          return found
         } catch {
           return ''
         }
       }
       const configuredStaffStorePath =
-        (env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
+        parseEnvScalarValue(env.BACKOFFICE_STAFF_STORE_PATH) ||
         readDotEnvKey(join(backofficeRoot, '.env.local'), 'BACKOFFICE_STAFF_STORE_PATH') ||
         readDotEnvKey(join(backofficeRoot, '.env'), 'BACKOFFICE_STAFF_STORE_PATH') ||
         '.eggy-backoffice-staff.json'
@@ -1839,6 +1873,8 @@ export async function runVercelWorkflow(
         staffStorePath === defaultStaffStorePath
           ? `${defaultStaffStorePath}.pending-owner.json`
           : `${defaultStaffStorePath}.pending-owner.${createHash('sha256').update(staffStorePath).digest('hex').slice(0, 12)}.json`
+      const legacyPendingJournalPath =
+        staffStorePath === defaultStaffStorePath ? '' : `${staffStorePath}.pending-owner.json`
       const writeAtomic0600 = (targetPath: string, data: string): void => {
         const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
         try {
@@ -1964,6 +2000,7 @@ export async function runVercelWorkflow(
         const validatedUpstashToken = runtimeEnv.get('UPSTASH_REDIS_REST_TOKEN') || ''
 
         let pendingJournal: Record<string, unknown> | null = null
+        let loadedFromLegacyJournal = false
         if (existsSync(pendingJournalPath)) {
           try {
             const parsedPending = JSON.parse(readFileSync(pendingJournalPath, 'utf8')) as unknown
@@ -1975,6 +2012,27 @@ export async function runVercelWorkflow(
               `Pending owner bootstrap journal (${pendingJournalPath}) is unreadable. Inspect or remove it before retrying.`,
               { cause: pendingErr }
             )
+          }
+          if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+            assertLocksHeld()
+            unlinkSync(legacyPendingJournalPath)
+          }
+        } else if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+          try {
+            const parsedLegacy = JSON.parse(readFileSync(legacyPendingJournalPath, 'utf8')) as unknown
+            if (parsedLegacy && typeof parsedLegacy === 'object' && !Array.isArray(parsedLegacy)) {
+              pendingJournal = parsedLegacy as Record<string, unknown>
+              loadedFromLegacyJournal = true
+            }
+          } catch (pendingErr) {
+            throw new Error(
+              `Pending owner bootstrap journal (${legacyPendingJournalPath}) is unreadable. Inspect or remove it before retrying.`,
+              { cause: pendingErr }
+            )
+          }
+          if (!pendingJournal) {
+            assertLocksHeld()
+            unlinkSync(legacyPendingJournalPath)
           }
         }
 
@@ -2493,12 +2551,23 @@ export async function runVercelWorkflow(
                   }
                 }
               }
+              if (loadedFromLegacyJournal && legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+                assertLocksHeld()
+                writeAtomic0600(pendingJournalPath, `${JSON.stringify(pendingJournal, null, 2)}\n`)
+                unlinkSync(legacyPendingJournalPath)
+                loadedFromLegacyJournal = false
+              }
               readiness.backofficeOwnerBootstrapped = true
               ownerBootstrappedNow = true
               pendingJournalToClearAfterSync = pendingJournalPath
               break
             }
             // hydrateOwnerStore() succeeded against live Redis (or Upstash is disabled); journal is uncommitted or superseded
+            if (loadedFromLegacyJournal && legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+              assertLocksHeld()
+              unlinkSync(legacyPendingJournalPath)
+              loadedFromLegacyJournal = false
+            }
             invalidatedJournalOperationId =
               typeof pendingJournal.operationId === 'string'
                 ? pendingJournal.operationId.trim()
@@ -3232,6 +3301,9 @@ export async function runVercelWorkflow(
               if (matchesExpected) {
                 cleanupLock.assertHeld()
                 unlinkSync(pendingJournalPath)
+                if (legacyPendingJournalPath && existsSync(legacyPendingJournalPath)) {
+                  unlinkSync(legacyPendingJournalPath)
+                }
               }
             }
           } catch {

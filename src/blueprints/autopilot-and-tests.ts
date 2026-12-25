@@ -141,11 +141,42 @@ function resolveRealWithTail(targetPath) {
   return tail.length > 0 ? join(realBase, ...tail) : realBase;
 }
 
+function parseEnvScalarValue(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  const quote = trimmed[0];
+  if (quote === '"' || quote === "'") {
+    let end = -1;
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === "\\\\") {
+        i += 1;
+        continue;
+      }
+      if (trimmed[i] === quote) {
+        end = i;
+        break;
+      }
+    }
+    if (end > 0) {
+      const rest = trimmed.slice(end + 1).trim();
+      if (!rest || rest.startsWith("#")) {
+        return trimmed.slice(1, end).trim();
+      }
+    }
+    return trimmed.replace(/^['"]|['"]$/g, "").trim();
+  }
+  return trimmed.replace(/\\s+#.*$/, "").trim();
+}
+
+function normSep(p) {
+  return process.platform === "win32" ? p.replace(/\\\\/g, "/") : p;
+}
+
 function collectConfiguredStaffStoreRelPaths() {
   const relPaths = new Set();
   const realRoot = resolveRealWithTail(ROOT_DIR);
   const addCandidate = (rawVal) => {
-    const trimmed = String(rawVal || "").trim().replace(/^['"]|['"]$/g, "").trim();
+    const trimmed = parseEnvScalarValue(rawVal);
     if (!trimmed) return;
     let absReal;
     try {
@@ -154,7 +185,7 @@ function collectConfiguredStaffStoreRelPaths() {
       fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${trimmed}') could not be safely resolved.\`);
       return;
     }
-    const rel = relative(realRoot, absReal).replace(/\\\\/g, "/");
+    const rel = normSep(relative(realRoot, absReal));
     if (rel === "" || rel === ".") {
       fail("BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.");
       return;
@@ -185,20 +216,60 @@ function collectConfiguredStaffStoreRelPaths() {
         if (!trimmed || trimmed.startsWith("#")) continue;
         const m = /^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(trimmed);
         if (m && m[1] !== undefined) {
-          const rawVal = m[1].trim();
-          const unquoted =
-            (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
-            (rawVal.startsWith("'") && rawVal.endsWith("'"))
-              ? rawVal.slice(1, -1)
-              : rawVal.replace(/\\s+#.*$/, "");
-          addCandidate(unquoted);
+          addCandidate(m[1]);
         }
       }
     } catch {
-      fail(\`\${relative(ROOT_DIR, envFile).replace(/\\\\/g, "/")}: unable to read environment file while verifying BACKOFFICE_STAFF_STORE_PATH.\`);
+      fail(\`\${normSep(relative(ROOT_DIR, envFile))}: unable to read environment file while verifying BACKOFFICE_STAFF_STORE_PATH.\`);
     }
   }
   return [...relPaths];
+}
+
+function verifyDockerignoreCoversConfiguredStores(configuredRelPaths) {
+  if (configuredRelPaths.length === 0) return;
+  const dockerfilePath = join(ROOT_DIR, "Dockerfile");
+  const dockerignorePath = join(ROOT_DIR, ".dockerignore");
+  if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return;
+  if (!existsSync(dockerignorePath)) {
+    fail("Dockerfile exists without .dockerignore excluding configured BACKOFFICE_STAFF_STORE_PATH files.");
+    return;
+  }
+  let rules;
+  try {
+    rules = readFileSync(dockerignorePath, "utf8")
+      .split(/\\r?\\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#"));
+  } catch {
+    fail(".dockerignore: unable to read file while verifying BACKOFFICE_STAFF_STORE_PATH exclusions.");
+    return;
+  }
+  const isExcludedPair = (exactPat, sidecarPat) => {
+    const exactIdx = rules.lastIndexOf(exactPat);
+    const sidecarIdx = rules.lastIndexOf(sidecarPat);
+    if (exactIdx < 0 || sidecarIdx < 0) return false;
+    const earliest = Math.min(exactIdx, sidecarIdx);
+    for (let i = earliest + 1; i < rules.length; i += 1) {
+      if (rules[i].startsWith("!")) return false;
+    }
+    return true;
+  };
+  for (const rel of configuredRelPaths) {
+    if (/[\\r\\n*?[\\]\\\\]/.test(rel) || rel.startsWith("!") || rel.startsWith("#") || rel.trim() !== rel) {
+      fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${rel}') cannot be safely excluded in .dockerignore.\`);
+      continue;
+    }
+    const covered =
+      isExcludedPair(rel, \`\${rel}.*\`) ||
+      (basename(rel) === ".eggy-backoffice-staff.json" &&
+        (isExcludedPair("**/.eggy-backoffice-staff.json", "**/.eggy-backoffice-staff.json.*") ||
+          (rel === ".eggy-backoffice-staff.json" &&
+            isExcludedPair(".eggy-backoffice-staff.json", ".eggy-backoffice-staff.json.*"))));
+    if (!covered) {
+      fail(\`.dockerignore: must exclude configured BACKOFFICE_STAFF_STORE_PATH ('\${rel}' and '\${rel}.*') from Docker build context.\`);
+    }
+  }
 }
 
 function isConfiguredStaffStoreOrSidecar(normRelPath, configuredRelPaths) {
@@ -239,6 +310,7 @@ function isTestOrVerifierPath(rel) {
 
 // 1. Check tracked files via git ls-files for committed sensitive files
 const configuredStaffStoreRelPaths = collectConfiguredStaffStoreRelPaths();
+verifyDockerignoreCoversConfiguredStores(configuredStaffStoreRelPaths);
 try {
   const trackedRaw = execFileSync("git", ["ls-files", "-z"], {
     cwd: ROOT_DIR,
@@ -247,7 +319,7 @@ try {
   });
   for (const rel of trackedRaw.split("\\0")) {
     if (!rel) continue;
-    const norm = rel.replace(/\\\\/g, "/");
+    const norm = normSep(rel);
     if (FORBIDDEN_DEEPSEC_PATH_RE.test(norm)) {
       fail(\`\${norm}: local .deepsec/ audit workspace (vulnerability findings & AI Gateway credentials) must never be tracked in Git; add '.deepsec/' to .gitignore.\`);
       continue;

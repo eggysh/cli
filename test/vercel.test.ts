@@ -1625,6 +1625,53 @@ test('eggy vercel hydrates Upstash Redis staff state and atomically retires prio
       true,
       'must anchor custom-store pending-owner journal at root under .eggy-backoffice-staff.json.*'
     )
+
+    // Inline # comment in .env + legacy ad05d8e <customStore>.pending-owner.json must migrate and clean up without leaving plaintext in custom subdirectory
+    rmSync(expectedRootJournalPath, { force: true })
+    const legacyCustomJournalPath = `${customSubStoreAbs}.pending-owner.json`
+    const legacyHash =
+      'scrypt$16384$8$1$00112233445566778899aabbccddeeff$11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff'
+    writeFileSync(
+      join(workDir, '.env'),
+      `BACKOFFICE_STAFF_STORE_PATH=${customSubStoreRel} # inline comment\n`,
+      'utf8'
+    )
+    writeFileSync(
+      legacyCustomJournalPath,
+      JSON.stringify({
+        operationId: 'legacy-cli-op-1',
+        ownerEmail: 'custom-journal@acme.dev',
+        tempPassword: 'LegacyCliPassword123',
+        passwordHash: legacyHash,
+        totpSecretHex: '0123456789abcdef0123456789abcdef01234567'
+      }),
+      'utf8'
+    )
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: mockFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'custom-journal@acme.dev'
+      }
+    })
+    assert.equal(
+      existsSync(legacyCustomJournalPath),
+      false,
+      'must remove legacy ad05d8e pending-owner journal from custom subdirectory'
+    )
+    assert.equal(
+      existsSync(`${customSubStoreAbs} # inline comment`),
+      false,
+      'must strip inline comment from BACKOFFICE_STAFF_STORE_PATH in .env'
+    )
+    assert.equal(existsSync(customSubStoreAbs), true)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

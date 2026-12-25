@@ -63,6 +63,37 @@ const FORBIDDEN_SECRET_BASENAME_RE =
 const ALLOWED_ENV_TEMPLATE_BASENAME_RE =
   /^(?:\.env|[^/]+\.env)\.(?:example|sample|template)$/i
 
+function parseEnvScalarValue(raw: string | undefined): string {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const quote = trimmed[0]
+  if (quote === '"' || quote === "'") {
+    let end = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === '\\') {
+        i += 1
+        continue
+      }
+      if (trimmed[i] === quote) {
+        end = i
+        break
+      }
+    }
+    if (end > 0) {
+      const rest = trimmed.slice(end + 1).trim()
+      if (!rest || rest.startsWith('#')) {
+        return trimmed.slice(1, end).trim()
+      }
+    }
+    return trimmed.replace(/^['"]|['"]$/g, '').trim()
+  }
+  return trimmed.replace(/\s+#.*$/, '').trim()
+}
+
+function normPathSep(filePath: string): string {
+  return process.platform === 'win32' ? filePath.replace(/\\/g, '/') : filePath
+}
+
 function resolveRealWithTail(targetPath: string): string {
   let cur = resolve(targetPath)
   const tail: string[] = []
@@ -91,10 +122,7 @@ function collectConfiguredStaffStoreRelPaths(
     )
   }
   const addCandidate = (rawVal: string | undefined): void => {
-    const trimmed = String(rawVal || '')
-      .trim()
-      .replace(/^['"]|['"]$/g, '')
-      .trim()
+    const trimmed = parseEnvScalarValue(rawVal)
     if (!trimmed) return
     let absReal: string
     try {
@@ -105,7 +133,7 @@ function collectConfiguredStaffStoreRelPaths(
         `Security check failed: BACKOFFICE_STAFF_STORE_PATH ('${trimmed}') could not be safely resolved${detail}.`
       )
     }
-    const rel = relative(realRoot, absReal).replace(/\\/g, '/')
+    const rel = normPathSep(relative(realRoot, absReal))
     if (rel === '' || rel === '.') {
       throw new CliError(
         'Security check failed: BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.'
@@ -137,13 +165,7 @@ function collectConfiguredStaffStoreRelPaths(
         if (!trimmed || trimmed.startsWith('#')) continue
         const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(trimmed)
         if (m && m[1] !== undefined) {
-          const rawVal = m[1].trim()
-          const unquoted =
-            (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
-            (rawVal.startsWith("'") && rawVal.endsWith("'"))
-              ? rawVal.slice(1, -1)
-              : rawVal.replace(/\s+#.*$/, '')
-          addCandidate(unquoted)
+          addCandidate(m[1])
         }
       }
     } catch (err) {
@@ -161,7 +183,7 @@ function isConfiguredStaffStoreOrSidecar(
   filePath: string,
   configuredRelPaths: readonly string[]
 ): boolean {
-  const norm = filePath.replace(/\\/g, '/')
+  const norm = normPathSep(filePath)
   for (const cfgRel of configuredRelPaths) {
     if (norm === cfgRel) return true
     if (norm.startsWith(`${cfgRel}.`) && !norm.slice(cfgRel.length + 1).includes('/')) {

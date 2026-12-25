@@ -483,19 +483,36 @@ if [ -n "$added_lines" ] && command -v node >/dev/null 2>&1; then
   fi
 fi
 
-sensitive_files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT | grep -Ei '(^|/)(\\.env(\\..+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(\\.[^/]+)?|\\.eggy-platform-telemetry\\.json|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$' | grep -Eiv '(^|/)(\\.env|[^/]+\\.env)\\.(example|sample|template)$' || true)
-if [ -n "$sensitive_files" ]; then
-  echo "eggy: refusing to commit sensitive files:" >&2
-  echo "$sensitive_files" >&2
+git_diff_rc=0
+git diff --cached --quiet --diff-filter=ACMRT -- || git_diff_rc=$?
+if [ "$git_diff_rc" -gt 1 ]; then
+  echo "eggy: unable to inspect staged files." >&2
   exit 1
 fi
-
-staged_files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT || true)
-if [ -n "$staged_files" ]; then
-  custom_store_hits=""
+if [ "$git_diff_rc" -eq 1 ]; then
   if command -v node >/dev/null 2>&1; then
-    custom_store_hits=$(EGGY_STAGED_FILES="$staged_files" node -e 'const fs=require("node:fs"),path=require("node:path");const resolveReal=(p)=>{let cur=path.resolve(p);const tail=[];while(!fs.existsSync(cur)){const parent=path.dirname(cur);if(parent===cur)break;tail.unshift(path.basename(cur));cur=parent;}const realBase=fs.existsSync(cur)?fs.realpathSync(cur):cur;return tail.length?path.join(realBase,...tail):realBase;};const root=process.cwd(),realRoot=resolveReal(root),rels=new Set();const add=(v)=>{const t=String(v||"").trim().replace(/^["\\x27]|["\\x27]$/g,"").trim();if(!t)return;const r=path.relative(realRoot,resolveReal(path.resolve(root,t))).replace(/\\\\/g,"/");if(r===""||r==="."){console.error("eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH resolves to repository root.");process.exit(1);}if(r!==".."&&!r.startsWith("../")&&!path.isAbsolute(r))rels.add(r);};add(process.env.BACKOFFICE_STAFF_STORE_PATH);for(const f of [".env",".env.local",".env.development",".env.development.local",".env.production",".env.production.local","apps/backoffice/.env","apps/backoffice/.env.local","apps/backoffice/.env.development","apps/backoffice/.env.development.local","apps/backoffice/.env.production","apps/backoffice/.env.production.local"]){const p=path.join(root,f);if(!fs.existsSync(p))continue;for(const line of fs.readFileSync(p,"utf8").split(/\\r?\\n/)){const s=line.trim();if(!s||s.startsWith("#"))continue;const m=/^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(s);if(m){const v=m[1].trim();add((v.startsWith("\\"")&&v.endsWith("\\""))||(v.startsWith("\\x27")&&v.endsWith("\\x27"))?v.slice(1,-1):v.replace(/\\s+#.*$/,""));}}}if(rels.size===0)process.exit(0);const hits=String(process.env.EGGY_STAGED_FILES||"").split(/\\r?\\n/).filter(Boolean).filter((f)=>{const n=f.replace(/\\\\/g,"/");for(const c of rels){if(n===c||(n.startsWith(c+".")&&!n.slice(c.length+1).includes("/")))return true;}return false;});if(hits.length)process.stdout.write(hits.join("\\n"));')
+    if ! git diff --cached -z --name-only --diff-filter=ACMRT | node -e 'const fs=require("node:fs"),path=require("node:path");const normSep=(p)=>process.platform==="win32"?p.replace(/\\\\/g,"/"):p;const parseVal=(raw)=>{const s=String(raw||"").trim();if(!s)return"";const q=s[0];if(q==="\\""||q==="\\x27"){let end=-1;for(let i=1;i<s.length;i+=1){if(q==="\\""&&s[i]==="\\\\"){i+=1;continue;}if(s[i]===q){end=i;break;}}if(end>0){const rest=s.slice(end+1).trim();if(!rest||rest.startsWith("#"))return s.slice(1,end).trim();}return s.replace(/^["\\x27]|["\\x27]$/g,"").trim();}return s.replace(/\\s+#.*$/,"").trim();};const resolveReal=(p)=>{let cur=path.resolve(p);const tail=[];while(!fs.existsSync(cur)){const parent=path.dirname(cur);if(parent===cur)break;tail.unshift(path.basename(cur));cur=parent;}const realBase=fs.existsSync(cur)?fs.realpathSync(cur):cur;return tail.length?path.join(realBase,...tail):realBase;};const staged=fs.readFileSync(0,"utf8").split("\\0").filter(Boolean);const sensRe=/^(\\.env(\\..+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(\\.[^/]+)?|\\.eggy-platform-telemetry\\.json|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;const allowRe=/^(\\.env|[^/]+\\.env)\\.(example|sample|template)$/i;const badSens=staged.filter((f)=>{const n=normSep(f);const base=n.slice(n.lastIndexOf("/")+1);return sensRe.test(base)&&!allowRe.test(base);});if(badSens.length){process.stderr.write("eggy: refusing to commit sensitive files:\\n"+badSens.join("\\n")+"\\n");process.exit(1);}const root=process.cwd(),realRoot=resolveReal(root),rels=new Set();const add=(v)=>{const t=parseVal(v);if(!t)return;const r=normSep(path.relative(realRoot,resolveReal(path.resolve(root,t))));if(r===""||r==="."){console.error("eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH resolves to repository root.");process.exit(1);}if(r!==".."&&!r.startsWith("../")&&!path.isAbsolute(r))rels.add(r);};add(process.env.BACKOFFICE_STAFF_STORE_PATH);for(const f of [".env",".env.local",".env.development",".env.development.local",".env.production",".env.production.local","apps/backoffice/.env","apps/backoffice/.env.local","apps/backoffice/.env.development","apps/backoffice/.env.development.local","apps/backoffice/.env.production","apps/backoffice/.env.production.local"]){const p=path.join(root,f);if(!fs.existsSync(p))continue;for(const line of fs.readFileSync(p,"utf8").split(/\\r?\\n/)){const s=line.trim();if(!s||s.startsWith("#"))continue;const m=/^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(s);if(m)add(m[1]);}}if(rels.size===0)process.exit(0);const hits=staged.filter((f)=>{const n=normSep(f);for(const c of rels){if(n===c||(n.startsWith(c+".")&&!n.slice(c.length+1).includes("/")))return true;}return false;});if(hits.length){process.stderr.write("eggy: refusing to commit configured BACKOFFICE_STAFF_STORE_PATH or sidecar files:\\n"+hits.join("\\n")+"\\n");process.exit(1);}'; then
+      exit 1
+    fi
   else
+    if ! git diff --cached -z --name-only --diff-filter=ACMRT | xargs -0 sh -c '
+      bad=""
+      for sf in "$@"; do
+        [ -z "$sf" ] && continue
+        base_sf="\${sf##*/}"
+        if printf "%s\\n" "$base_sf" | grep -Eiq "^(\\.env(\\..+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(\\.[^/]+)?|\\.eggy-platform-telemetry\\.json|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$" && ! printf "%s\\n" "$base_sf" | grep -Eiq "^(\\.env|[^/]+\\.env)\\.(example|sample|template)$"; then
+          bad="\${bad}\${bad:+
+}\${sf}"
+        fi
+      done
+      if [ -n "$bad" ]; then
+        echo "eggy: refusing to commit sensitive files:" >&2
+        printf "%s\\n" "$bad" >&2
+        exit 255
+      fi
+    ' sh; then
+      exit 1
+    fi
     repo_logical=$(pwd -L 2>/dev/null || pwd)
     repo_physical=$(pwd -P 2>/dev/null || pwd)
     git_top=$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$repo_physical")
@@ -510,13 +527,20 @@ if [ -n "$staged_files" ]; then
         exit 1
       fi
       if [ -f "$envf" ]; then
-        val=$(grep -E '^[[:space:]]*(export[[:space:]]+)?BACKOFFICE_STAFF_STORE_PATH[[:space:]]*=' "$envf" | tail -n 1 | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+#.*$//; s/^["'"'"']//; s/["'"'"']$//' || true)
+        raw_val=$(grep -E '^[[:space:]]*(export[[:space:]]+)?BACKOFFICE_STAFF_STORE_PATH[[:space:]]*=' "$envf" | tail -n 1 | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//' || true)
+        case "$raw_val" in
+          \\"*\\") val="\${raw_val#\\"}"; val="\${val%\\"}" ;;
+          \\"*\\"[[:space:]]*#*) val="\${raw_val#\\"}"; val="\${val%%\\"*}" ;;
+          \\'*\\') val="\${raw_val#\\'}"; val="\${val%\\'}" ;;
+          \\'*\\'[[:space:]]*#*) val="\${raw_val#\\'}"; val="\${val%%\\'*}" ;;
+          *) val=$(printf '%s' "$raw_val" | sed -E 's/[[:space:]]+#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//') ;;
+        esac
         [ -n "$val" ] && cfg_paths="$cfg_paths
 $val"
       fi
     done
     while IFS= read -r cfg_p; do
-      cfg_p=$(printf '%s' "$cfg_p" | tr '\\\\' '/' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+      cfg_p=$(printf '%s' "$cfg_p" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
       [ -z "$cfg_p" ] && continue
       case "$cfg_p" in
         "$repo_logical"/*) abs_p="$repo_physical/\${cfg_p#"$repo_logical/"}" ;;
@@ -575,30 +599,29 @@ $val"
       case "$norm_abs" in
         "$repo_physical"/*)
           rel_cfg="\${norm_abs#"$repo_physical/"}"
-          while IFS= read -r sf; do
-            [ -z "$sf" ] && continue
-            case "$sf" in
-              "$rel_cfg"|"$rel_cfg".*)
-                suffix="\${sf#"$rel_cfg".}"
-                if [ "$sf" = "$rel_cfg" ] || [ "\${suffix#*/}" = "$suffix" ]; then
-                  custom_store_hits="$custom_store_hits
-$sf"
-                fi
-                ;;
-            esac
-          done <<EOF
-$staged_files
-EOF
+          if ! git diff --cached -z --name-only --diff-filter=ACMRT | REL_CFG="$rel_cfg" xargs -0 sh -c '
+            rcfg="$REL_CFG"
+            for sf in "$@"; do
+              [ -z "$sf" ] && continue
+              case "$sf" in
+                "$rcfg"|"$rcfg".*)
+                  suffix="\${sf#"$rcfg".}"
+                  if [ "$sf" = "$rcfg" ] || [ "\${suffix#*/}" = "$suffix" ]; then
+                    echo "eggy: refusing to commit configured BACKOFFICE_STAFF_STORE_PATH or sidecar files:" >&2
+                    printf "%s\\n" "$sf" >&2
+                    exit 255
+                  fi
+                  ;;
+              esac
+            done
+          ' sh; then
+            exit 1
+          fi
           ;;
       esac
     done <<EOF
 $cfg_paths
 EOF
-  fi
-  if [ -n "$custom_store_hits" ]; then
-    echo "eggy: refusing to commit configured BACKOFFICE_STAFF_STORE_PATH or sidecar files:" >&2
-    printf '%s\\n' "$custom_store_hits" >&2
-    exit 1
   fi
 fi
 
