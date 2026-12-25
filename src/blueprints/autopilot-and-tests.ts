@@ -124,6 +124,8 @@ const CODE_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs",
 const FORBIDDEN_SECRET_PATH_RE =
   /(?:^|\\/)(\\.env(?:\\.[^/]+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|(?:credentials|auth)\\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;
 const FORBIDDEN_DEEPSEC_PATH_RE = /(?:^|\\/)\\.deepsec(?:\\/|$)/i;
+const FORBIDDEN_TRACKED_RUNTIME_STORE_RE =
+  /(?:^|\\/)(\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(?:\\..+)?|\\.eggy-platform-telemetry\\.json)$/i;
 const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\\/)(\\.env|[^/]+\\.env)\\.(?:example|sample|template|test)$/i;
 
 const HARDCODED_SECRET_RE =
@@ -161,6 +163,10 @@ try {
     const norm = rel.replace(/\\\\/g, "/");
     if (FORBIDDEN_DEEPSEC_PATH_RE.test(norm)) {
       fail(\`\${norm}: local .deepsec/ audit workspace (vulnerability findings & AI Gateway credentials) must never be tracked in Git; add '.deepsec/' to .gitignore.\`);
+      continue;
+    }
+    if (FORBIDDEN_TRACKED_RUNTIME_STORE_RE.test(norm)) {
+      fail(\`\${norm}: local runtime staff/session/telemetry store must never be tracked in Git.\`);
       continue;
     }
     if (FORBIDDEN_SECRET_PATH_RE.test(norm) && !ALLOWED_ENV_TEMPLATE_RE.test(norm)) {

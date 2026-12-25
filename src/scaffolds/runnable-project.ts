@@ -711,9 +711,13 @@ function decodeTotpBase32(rawSecret: string): Buffer | null {
 }
 
 function decodeTotpBase32OrHex(rawSecret: string): Buffer | null {
-  const clean = String(rawSecret ?? '').trim().replace(/[\\s=-]+/g, '')
+  const rawTrimmed = String(rawSecret ?? '').trim()
+  if (/^base32:/i.test(rawTrimmed)) {
+    return decodeTotpBase32(rawTrimmed.slice(7))
+  }
+  const clean = rawTrimmed.replace(/[\\s=-]+/g, '')
   if (!clean) return null
-  if (/^[0-9a-f]+$/.test(clean) && clean.length % 2 === 0 && clean.length >= 20) {
+  if (/^[0-9a-f]+$/i.test(clean) && clean.length % 2 === 0 && clean.length >= 20) {
     return Buffer.from(clean, 'hex')
   }
   return decodeTotpBase32(clean)

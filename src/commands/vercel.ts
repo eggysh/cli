@@ -20,7 +20,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { isIP } from 'node:net'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
   BACKOFFICE_PLAIN_ENV_KEYS,
@@ -1677,7 +1677,11 @@ export async function runVercelWorkflow(
   }
 
   // Backoffice Zero-Trust VPN + $0 Serverless Tailscale Control-Plane + First-Time Owner Bootstrap
-  const hasBackofficeWorkspace = existsSync(join(cwd, 'apps', 'backoffice'))
+  const backofficeRoot =
+    basename(cwd) === 'backoffice' && basename(dirname(cwd)) === 'apps'
+      ? resolve(cwd, '..', '..')
+      : cwd
+  const hasBackofficeWorkspace = existsSync(join(backofficeRoot, 'apps', 'backoffice'))
   const resolvedTailscale = (() => {
     try {
       return resolveTailscaleOAuthCredentialsFromEnv(env)
@@ -1699,6 +1703,16 @@ export async function runVercelWorkflow(
 
   if (backofficeActive) {
     readiness.backofficeDetected = true
+    const existingVpnSecret = (env.BACKOFFICE_VPN_HEADER_SECRET || '').trim()
+    const vpnHeaderSecret =
+      existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
+    const vpnHeaderName =
+      (env.BACKOFFICE_VPN_HEADER_NAME || '').trim().toLowerCase() || 'x-backoffice-vpn-token'
+    runtimeEnv.set('NEXT_PUBLIC_BACKOFFICE_URL', backofficeUrl)
+    runtimeEnv.set('BACKOFFICE_REQUIRE_VPN', (env.BACKOFFICE_REQUIRE_VPN || '1').trim() || '1')
+    runtimeEnv.set('BACKOFFICE_VPN_HEADER_NAME', vpnHeaderName)
+    runtimeEnv.set('BACKOFFICE_VPN_HEADER_SECRET', vpnHeaderSecret)
+
     if (resolvedTailscale.authMode !== 'none') {
       const tsCheck = await verifyTailscaleControlPlaneAccess({
         fetchFn,
@@ -1722,20 +1736,8 @@ export async function runVercelWorkflow(
         warnings.push(msg)
         log(`⚠️  ${msg}`)
       }
+      // Restrictive Tailscale filters first, then credentials, then permissive opt-in flags last
       runtimeEnv.set('BACKOFFICE_TAILSCALE_TAILNET', resolvedTailscale.tailnet)
-      runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS', '1')
-      if (resolvedTailscale.oauthClientId) {
-        runtimeEnv.set('BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID', resolvedTailscale.oauthClientId)
-      }
-      if (resolvedTailscale.oauthClientSecret) {
-        runtimeEnv.set(
-          'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
-          resolvedTailscale.oauthClientSecret
-        )
-      }
-      if (resolvedTailscale.apiKey) {
-        runtimeEnv.set('BACKOFFICE_TAILSCALE_API_KEY', resolvedTailscale.apiKey)
-      }
       if (env.BACKOFFICE_TAILSCALE_ALLOWED_USERS?.trim()) {
         runtimeEnv.set(
           'BACKOFFICE_TAILSCALE_ALLOWED_USERS',
@@ -1748,25 +1750,28 @@ export async function runVercelWorkflow(
           env.BACKOFFICE_TAILSCALE_ALLOWED_TAGS.trim()
         )
       }
-      const allowCgnatAsn = (env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN || '').trim()
-      if (allowCgnatAsn) {
-        runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', allowCgnatAsn)
-      }
       const strictExactIp = (env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP || '').trim()
       if (strictExactIp) {
         runtimeEnv.set('BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', strictExactIp)
       }
+      if (resolvedTailscale.oauthClientId) {
+        runtimeEnv.set('BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID', resolvedTailscale.oauthClientId)
+      }
+      if (resolvedTailscale.oauthClientSecret) {
+        runtimeEnv.set(
+          'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+          resolvedTailscale.oauthClientSecret
+        )
+      }
+      if (resolvedTailscale.apiKey) {
+        runtimeEnv.set('BACKOFFICE_TAILSCALE_API_KEY', resolvedTailscale.apiKey)
+      }
+      runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS', '1')
+      const allowCgnatAsn = (env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN || '').trim()
+      if (allowCgnatAsn) {
+        runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', allowCgnatAsn)
+      }
     }
-
-    const existingVpnSecret = (env.BACKOFFICE_VPN_HEADER_SECRET || '').trim()
-    const vpnHeaderSecret =
-      existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
-    const vpnHeaderName =
-      (env.BACKOFFICE_VPN_HEADER_NAME || '').trim().toLowerCase() || 'x-backoffice-vpn-token'
-    runtimeEnv.set('NEXT_PUBLIC_BACKOFFICE_URL', backofficeUrl)
-    runtimeEnv.set('BACKOFFICE_REQUIRE_VPN', (env.BACKOFFICE_REQUIRE_VPN || '1').trim() || '1')
-    runtimeEnv.set('BACKOFFICE_VPN_HEADER_NAME', vpnHeaderName)
-    runtimeEnv.set('BACKOFFICE_VPN_HEADER_SECRET', vpnHeaderSecret)
 
     const ownerEmail = (
       env.BACKOFFICE_OWNER_EMAIL ||
@@ -1783,7 +1788,23 @@ export async function runVercelWorkflow(
         'BACKOFFICE_SUPERADMIN_EMAILS',
         (env.BACKOFFICE_SUPERADMIN_EMAILS || ownerEmail).trim()
       )
-      const ownerEnvPath = join(cwd, '.env.backoffice-owner.local')
+      const readDotEnvKey = (filePath: string, key: string): string => {
+        if (!existsSync(filePath)) return ''
+        try {
+          const raw = readFileSync(filePath, 'utf8')
+          const m = new RegExp(`^\\s*${key}\\s*=\\s*(.*)$`, 'm').exec(raw)
+          if (!m?.[1]) return ''
+          return m[1].trim().replace(/^['"]|['"]$/g, '').trim()
+        } catch {
+          return ''
+        }
+      }
+      const configuredStaffStorePath =
+        (env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
+        readDotEnvKey(join(backofficeRoot, '.env.local'), 'BACKOFFICE_STAFF_STORE_PATH') ||
+        readDotEnvKey(join(backofficeRoot, '.env'), 'BACKOFFICE_STAFF_STORE_PATH') ||
+        '.eggy-backoffice-staff.json'
+      const ownerEnvPath = join(backofficeRoot, '.env.backoffice-owner.local')
       const rawExplicitEnvHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
       const explicitEnvHash = rawExplicitEnvHash.startsWith('scrypt$') ? rawExplicitEnvHash : ''
       const explicitEnvTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
@@ -1808,9 +1829,29 @@ export async function runVercelWorkflow(
         }
       }
 
-      const staffStorePath = join(cwd, '.eggy-backoffice-staff.json')
+      const staffStorePath = resolve(backofficeRoot, configuredStaffStorePath)
       const webauthnSidecarPath = `${staffStorePath}.webauthn.json`
-      const acquireStaffLockSync = (lockPath: string): (() => void) => {
+      const mfaSidecarPath = `${staffStorePath}.mfa.json`
+      const pendingJournalPath = `${staffStorePath}.pending-owner.json`
+      const writeAtomic0600 = (targetPath: string, data: string): void => {
+        const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+        try {
+          writeFileSync(tmpPath, data, { mode: 0o600 })
+          chmodSync(tmpPath, 0o600)
+          renameSync(tmpPath, targetPath)
+          chmodSync(targetPath, 0o600)
+        } catch (err) {
+          try {
+            if (existsSync(tmpPath)) unlinkSync(tmpPath)
+          } catch {
+            // ignore cleanup errors
+          }
+          throw err
+        }
+      }
+      const acquireStaffLockSync = (
+        lockPath: string
+      ): { release: () => void; assertHeld: () => void } => {
         const waitBuf = new Int32Array(new SharedArrayBuffer(4))
         const lockToken = `${process.pid}:${Date.now()}:${randomUUID().slice(0, 8)}`
         const deadline = Date.now() + 2_500
@@ -1836,15 +1877,17 @@ export async function runVercelWorkflow(
                   Number.isFinite(createdMs) && createdMs > 0
                     ? Date.now() - createdMs
                     : Date.now() - st.mtimeMs
+                const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
                 let pidDead = false
-                if (Number.isInteger(ownerPid) && ownerPid > 0) {
+                if (hasValidOwnerPid) {
                   try {
                     process.kill(ownerPid, 0)
                   } catch (killErr) {
                     pidDead = (killErr as NodeJS.ErrnoException | null)?.code === 'ESRCH'
                   }
                 }
-                if (ageMs > 30_000 || pidDead) {
+                const shouldBreakStaleLock = hasValidOwnerPid ? pidDead : ageMs > 30_000
+                if (shouldBreakStaleLock) {
                   const stNow = statSync(lockPath)
                   if (stNow.ino === st.ino) unlinkSync(lockPath)
                 }
@@ -1862,11 +1905,18 @@ export async function runVercelWorkflow(
             throw lockErr
           }
         }
-        return () => {
-          try {
-            if (readFileSync(lockPath, 'utf8') === lockToken) unlinkSync(lockPath)
-          } catch {
-            // Lock already cleaned up
+        return {
+          assertHeld: () => {
+            if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
+              throw new Error(`Lost exclusive lock ownership on ${lockPath}`)
+            }
+          },
+          release: () => {
+            try {
+              if (readFileSync(lockPath, 'utf8') === lockToken) unlinkSync(lockPath)
+            } catch {
+              // Lock already cleaned up
+            }
           }
         }
       }
@@ -1887,270 +1937,176 @@ export async function runVercelWorkflow(
       const totpIssuer = `${projectName} Backoffice`
       let tempPassword = ''
       let ownerBootstrappedNow = false
-      const releaseStaffLock = acquireStaffLockSync(`${staffStorePath}.lock`)
-      let releaseWebauthnLock: (() => void) | null = null
+      let pendingJournalToClearAfterSync = ''
+      let stalePendingJournalInvalidated = false
+      const staffLock = acquireStaffLockSync(`${staffStorePath}.lock`)
+      let webauthnLock: { release: () => void; assertHeld: () => void } | null = null
       try {
-        releaseWebauthnLock = acquireStaffLockSync(`${webauthnSidecarPath}.lock`)
-        let existingStaff: Array<Record<string, unknown>> = []
-        let existingRemovedIds: string[] = []
-        let existingRevokedBefore: Record<string, number> = {}
-        let existingRevokedSids: string[] = []
-        let existingConsumedMfaChallenges: Record<string, unknown> = {}
-        let existingConsumedRecoveryReceipts: Record<string, unknown> = {}
-        let existingUsedPasswordResetJtis: Record<string, unknown> = {}
-        const usedStaffIds = new Set<string>()
-        if (existsSync(staffStorePath)) {
-          try {
-            const parsed = JSON.parse(readFileSync(staffStorePath, 'utf8')) as
-              | Record<string, unknown>
-              | Array<Record<string, unknown>>
-            let rawStaff: Array<Record<string, unknown>> = []
-            if (Array.isArray(parsed)) {
-              rawStaff = parsed.filter((item) => Boolean(item && typeof item === 'object'))
-            } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.staff)) {
-              rawStaff = (parsed.staff as Array<Record<string, unknown>>).filter((item) =>
-                Boolean(item && typeof item === 'object')
-              )
-              if (Array.isArray(parsed.removedStaffIds)) {
-                existingRemovedIds = parsed.removedStaffIds.filter(
-                  (id): id is string => typeof id === 'string' && id.length > 0
-                )
-              }
-              if (parsed.revokedStaffBefore && typeof parsed.revokedStaffBefore === 'object') {
-                existingRevokedBefore = parsed.revokedStaffBefore as Record<string, number>
-              }
-              if (Array.isArray(parsed.revokedSessionIds)) {
-                existingRevokedSids = parsed.revokedSessionIds.filter(
-                  (sid): sid is string => typeof sid === 'string' && sid.length > 0
-                )
-              }
-              if (parsed.consumedMfaChallenges && typeof parsed.consumedMfaChallenges === 'object') {
-                existingConsumedMfaChallenges = {
-                  ...(parsed.consumedMfaChallenges as Record<string, unknown>)
-                }
-              }
-              if (
-                parsed.consumedRecoveryReceipts &&
-                typeof parsed.consumedRecoveryReceipts === 'object'
-              ) {
-                existingConsumedRecoveryReceipts = {
-                  ...(parsed.consumedRecoveryReceipts as Record<string, unknown>)
-                }
-              }
-              if (parsed.usedPasswordResetJtis && typeof parsed.usedPasswordResetJtis === 'object') {
-                existingUsedPasswordResetJtis = {
-                  ...(parsed.usedPasswordResetJtis as Record<string, unknown>)
-                }
-              }
-            } else if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
-              rawStaff = [parsed]
-            }
-            for (const item of rawStaff) {
-              if (typeof item.id === 'string' && item.id.trim().length > 0) {
-                usedStaffIds.add(String(item.id).trim())
-              }
-            }
-            for (const id of existingRemovedIds) {
-              if (id.trim()) usedStaffIds.add(id.trim())
-            }
-            let nextGeneratedStaffNum = 1
-            existingStaff = rawStaff.map((item) => {
-              if (typeof item.id === 'string' && item.id.trim().length > 0) return item
-              let id = `bo_staff_${nextGeneratedStaffNum}`
-              while (usedStaffIds.has(id)) {
-                nextGeneratedStaffNum += 1
-                id = `bo_staff_${nextGeneratedStaffNum}`
-              }
-              nextGeneratedStaffNum += 1
-              usedStaffIds.add(id)
-              return { ...item, id }
-            })
-          } catch {
-            throw new Error(
-              'Existing staff store is unreadable. Repair or move .eggy-backoffice-staff.json before provisioning.'
-            )
-          }
+        webauthnLock = acquireStaffLockSync(`${webauthnSidecarPath}.lock`)
+        const assertLocksHeld = (): void => {
+          staffLock.assertHeld()
+          webauthnLock!.assertHeld()
         }
-
         const validatedUpstashUrl = (runtimeEnv.get('UPSTASH_REDIS_REST_URL') || '').replace(
           /\/+$/,
           ''
         )
         const validatedUpstashToken = runtimeEnv.get('UPSTASH_REDIS_REST_TOKEN') || ''
-        const redisAccountIds = new Set<string>()
-        const redisRemovedIds = new Set<string>()
-        if (validatedUpstashUrl && validatedUpstashToken) {
-          const pipeRes = await fetchJsonSafe(
-            fetchFn,
-            `${validatedUpstashUrl}/pipeline`,
-            {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${validatedUpstashToken}`,
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify([
-                ['HGETALL', 'bo:staff:accounts'],
-                ['SMEMBERS', 'bo:staff:removed_ids']
-              ])
-            },
-            timeoutMs
-          )
-          const pipeEntries = Array.isArray(pipeRes.data)
-            ? (pipeRes.data as Array<{ result?: unknown; error?: unknown }>)
-            : null
-          if (
-            !pipeRes.ok ||
-            !pipeEntries ||
-            pipeEntries.length < 2 ||
-            pipeEntries.some((entry) => entry && typeof entry === 'object' && Boolean(entry.error))
-          ) {
-            const errDetail =
-              pipeEntries?.find((entry) => entry && typeof entry === 'object' && entry.error)
-                ?.error ??
-              (pipeRes.data && typeof pipeRes.data === 'object' && 'error' in pipeRes.data
-                ? (pipeRes.data as { error?: unknown }).error
-                : undefined) ??
-              pipeRes.status
+
+        let pendingJournal: Record<string, unknown> | null = null
+        if (existsSync(pendingJournalPath)) {
+          try {
+            const parsedPending = JSON.parse(readFileSync(pendingJournalPath, 'utf8')) as unknown
+            if (parsedPending && typeof parsedPending === 'object' && !Array.isArray(parsedPending)) {
+              pendingJournal = parsedPending as Record<string, unknown>
+            }
+          } catch (pendingErr) {
             throw new Error(
-              `Upstash Redis owner bootstrap pre-read failed (${String(errDetail || 'invalid response')})`
+              `Pending owner bootstrap journal (${pendingJournalPath}) is unreadable. Inspect or remove it before retrying.`,
+              { cause: pendingErr }
             )
           }
-          const rawRemoved = pipeEntries[1]?.result
-          if (Array.isArray(rawRemoved)) {
-            for (const rawId of rawRemoved) {
-              const id = typeof rawId === 'string' ? rawId.trim() : ''
-              if (!id) continue
-              redisRemovedIds.add(id)
-              usedStaffIds.add(id)
-              if (!existingRemovedIds.includes(id)) {
-                existingRemovedIds.push(id)
-              }
-            }
-          }
-          if (redisRemovedIds.size > 0) {
-            existingStaff = existingStaff.filter(
-              (item) => !redisRemovedIds.has(String(item.id || '').trim())
-            )
-          }
-          const rawAccounts = pipeEntries[0]?.result
-          const redisEntries: Array<[string, unknown]> = []
-          if (Array.isArray(rawAccounts)) {
-            for (let i = 0; i + 1 < rawAccounts.length; i += 2) {
-              redisEntries.push([String(rawAccounts[i] ?? '').trim(), rawAccounts[i + 1]])
-            }
-          } else if (rawAccounts && typeof rawAccounts === 'object') {
-            for (const [k, v] of Object.entries(rawAccounts as Record<string, unknown>)) {
-              redisEntries.push([String(k).trim(), v])
-            }
-          }
-          for (const [fieldId, rawJson] of redisEntries) {
-            if (typeof rawJson !== 'string' || !rawJson.trim()) continue
-            let parsedRec: unknown
+        }
+
+        const hydrateOwnerStore = async () => {
+          let existingStaff: Array<Record<string, unknown>> = []
+          let existingRemovedIds: string[] = []
+          let existingRevokedBefore: Record<string, number> = {}
+          let existingRevokedSids: string[] = []
+          let existingConsumedMfaChallenges: Record<string, unknown> = {}
+          let existingConsumedRecoveryReceipts: Record<string, unknown> = {}
+          let existingUsedPasswordResetJtis: Record<string, unknown> = {}
+          const usedStaffIds = new Set<string>()
+          const redisAccountIds = new Set<string>()
+          const redisRemovedIds = new Set<string>()
+          const redisRawById = new Map<string, string>()
+
+          if (existsSync(staffStorePath)) {
             try {
-              parsedRec = JSON.parse(rawJson)
-            } catch (parseErr) {
+              const parsed = JSON.parse(readFileSync(staffStorePath, 'utf8')) as
+                | Record<string, unknown>
+                | Array<Record<string, unknown>>
+              let rawStaff: Array<Record<string, unknown>> = []
+              if (Array.isArray(parsed)) {
+                rawStaff = parsed.filter((item) => Boolean(item && typeof item === 'object'))
+              } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.staff)) {
+                rawStaff = (parsed.staff as Array<Record<string, unknown>>).filter((item) =>
+                  Boolean(item && typeof item === 'object')
+                )
+                if (Array.isArray(parsed.removedStaffIds)) {
+                  existingRemovedIds = parsed.removedStaffIds.filter(
+                    (id): id is string => typeof id === 'string' && id.length > 0
+                  )
+                }
+                if (parsed.revokedStaffBefore && typeof parsed.revokedStaffBefore === 'object') {
+                  existingRevokedBefore = {
+                    ...(parsed.revokedStaffBefore as Record<string, number>)
+                  }
+                }
+                if (Array.isArray(parsed.revokedSessionIds)) {
+                  existingRevokedSids = parsed.revokedSessionIds.filter(
+                    (sid): sid is string => typeof sid === 'string' && sid.length > 0
+                  )
+                }
+                if (
+                  parsed.consumedMfaChallenges &&
+                  typeof parsed.consumedMfaChallenges === 'object'
+                ) {
+                  existingConsumedMfaChallenges = {
+                    ...(parsed.consumedMfaChallenges as Record<string, unknown>)
+                  }
+                }
+                if (
+                  parsed.consumedRecoveryReceipts &&
+                  typeof parsed.consumedRecoveryReceipts === 'object'
+                ) {
+                  existingConsumedRecoveryReceipts = {
+                    ...(parsed.consumedRecoveryReceipts as Record<string, unknown>)
+                  }
+                }
+                if (
+                  parsed.usedPasswordResetJtis &&
+                  typeof parsed.usedPasswordResetJtis === 'object'
+                ) {
+                  existingUsedPasswordResetJtis = {
+                    ...(parsed.usedPasswordResetJtis as Record<string, unknown>)
+                  }
+                }
+              } else if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
+                rawStaff = [parsed]
+              }
+              for (const item of rawStaff) {
+                if (typeof item.id === 'string' && item.id.trim().length > 0) {
+                  usedStaffIds.add(String(item.id).trim())
+                }
+              }
+              for (const id of existingRemovedIds) {
+                if (id.trim()) usedStaffIds.add(id.trim())
+              }
+              let nextGeneratedStaffNum = 1
+              existingStaff = rawStaff.map((item) => {
+                if (typeof item.id === 'string' && item.id.trim().length > 0) return item
+                let id = `bo_staff_${nextGeneratedStaffNum}`
+                while (usedStaffIds.has(id)) {
+                  nextGeneratedStaffNum += 1
+                  id = `bo_staff_${nextGeneratedStaffNum}`
+                }
+                nextGeneratedStaffNum += 1
+                usedStaffIds.add(id)
+                return { ...item, id }
+              })
+            } catch {
               throw new Error(
-                `Upstash Redis staff record for ${fieldId || 'unknown'} is unreadable JSON.`,
-                { cause: parseErr }
+                'Existing staff store is unreadable. Repair or move .eggy-backoffice-staff.json before provisioning.'
               )
             }
-            if (!parsedRec || typeof parsedRec !== 'object' || Array.isArray(parsedRec)) {
-              throw new Error(
-                `Upstash Redis staff record for ${fieldId || 'unknown'} has invalid structure.`
-              )
-            }
-            const recObj = parsedRec as Record<string, unknown>
-            const recId = String(recObj.id || fieldId || '').trim()
-            if (!recId) continue
-            recObj.id = recId
-            usedStaffIds.add(recId)
-            if (redisRemovedIds.has(recId)) continue
-            redisAccountIds.add(recId)
-            const existingIdx = existingStaff.findIndex(
-              (item) => String(item.id || '').trim() === recId
-            )
-            if (existingIdx >= 0) {
-              existingStaff[existingIdx] = recObj
-            } else {
-              existingStaff.push(recObj)
-            }
           }
-        }
 
-        const emailIdx = existingStaff.findIndex(
-          (item) => String(item.email || '').trim().toLowerCase() === ownerEmail
-        )
-        const invitedStaffUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
-        const anyBootstrappedOwnerIdExists = Array.from(usedStaffIds).some((id) =>
-          /^bo_owner_\d+$/.test(id)
-        )
-        const isBootstrappedOwnerSlot = (item: Record<string, unknown> | undefined): boolean => {
-          if (!item) return false
-          const itemId = String(item.id || '').trim()
-          if (/^bo_owner_\d+$/.test(itemId)) return true
-          if (anyBootstrappedOwnerIdExists) return false
-          if (invitedStaffUuidRe.test(itemId)) return false
-          return item.role === 'superadmin'
-        }
-        const hasOtherBootstrappedOwner = existingStaff.some((item) => {
-          const itemEmail = String(item.email || '').trim().toLowerCase()
-          return isBootstrappedOwnerSlot(item) && itemEmail !== ownerEmail
-        })
-        const matchedEmailRec = emailIdx >= 0 ? existingStaff[emailIdx] : undefined
-        const matchedEmailIsBootstrappedOwner = isBootstrappedOwnerSlot(matchedEmailRec)
-        const isOwnerEmailRotation = Boolean(
-          hasOtherBootstrappedOwner ||
-            (ownerEnvFileEmail && ownerEnvFileEmail !== ownerEmail) ||
-            (matchedEmailRec && !matchedEmailIsBootstrappedOwner)
-        )
-        if (isOwnerEmailRotation) {
-          existingHash = ''
-          existingTotpHex = ''
-        } else {
-          const rawStoredHash =
-            typeof matchedEmailRec?.passwordHash === 'string'
-              ? String(matchedEmailRec.passwordHash).trim()
-              : ''
-          const storedHash = rawStoredHash.startsWith('scrypt$') ? rawStoredHash : ''
-          const storedTotpHex =
-            typeof matchedEmailRec?.totpSecretHex === 'string'
-              ? String(matchedEmailRec.totpSecretHex).trim()
-              : ''
-          if (matchedEmailRec?.mustChangePassword === false && storedHash) {
-            existingHash =
-              explicitEnvHash && explicitEnvHash !== ownerEnvFileHash
-                ? explicitEnvHash
-                : storedHash
-          } else {
-            existingHash = explicitEnvHash || storedHash || ownerEnvFileHash
+          if (existsSync(mfaSidecarPath)) {
+            try {
+              const parsedMfa = JSON.parse(readFileSync(mfaSidecarPath, 'utf8')) as Record<
+                string,
+                unknown
+              >
+              if (parsedMfa && typeof parsedMfa === 'object' && !Array.isArray(parsedMfa)) {
+                const rawMfa = parsedMfa.consumedMfaChallenges as Record<string, unknown> | undefined
+                if (rawMfa && typeof rawMfa === 'object') {
+                  for (const [k, v] of Object.entries(rawMfa)) {
+                    if (typeof v === 'number' && v > (Number(existingConsumedMfaChallenges[k]) || 0)) {
+                      existingConsumedMfaChallenges[k] = v
+                    }
+                  }
+                }
+                const rawRec = parsedMfa.consumedRecoveryReceipts as
+                  | Record<string, unknown>
+                  | undefined
+                if (rawRec && typeof rawRec === 'object') {
+                  for (const [k, v] of Object.entries(rawRec)) {
+                    if (v && typeof v === 'object' && !(k in existingConsumedRecoveryReceipts)) {
+                      existingConsumedRecoveryReceipts[k] = v
+                    }
+                  }
+                }
+                const rawJti = parsedMfa.usedPasswordResetJtis as Record<string, unknown> | undefined
+                if (rawJti && typeof rawJti === 'object') {
+                  for (const [k, v] of Object.entries(rawJti)) {
+                    if (typeof v === 'number' && v > (Number(existingUsedPasswordResetJtis[k]) || 0)) {
+                      existingUsedPasswordResetJtis[k] = v
+                    }
+                  }
+                }
+              }
+            } catch (mfaErr) {
+              throw new Error(`Existing MFA replay store (${mfaSidecarPath}) is unreadable.`, {
+                cause: mfaErr
+              })
+            }
           }
-          if (matchedEmailRec?.totpEnabled === true && storedTotpHex) {
-            existingTotpHex = storedTotpHex
-          } else {
-            existingTotpHex = explicitEnvTotpHex || storedTotpHex || ownerEnvFileTotpHex
-          }
-        }
 
-        if (existingHash) {
-          if (
-            validatedUpstashUrl &&
-            validatedUpstashToken &&
-            !isOwnerEmailRotation &&
-            matchedEmailRec &&
-            typeof matchedEmailRec.id === 'string' &&
-            matchedEmailRec.id.trim() &&
-            !redisAccountIds.has(matchedEmailRec.id.trim()) &&
-            !redisRemovedIds.has(matchedEmailRec.id.trim())
-          ) {
-            const seedLua = [
-              "if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then return redis.error_reply('ERR_OWNER_ID_ALREADY_RETIRED') end",
-              "if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]) end",
-              "return 'OK'"
-            ].join('\n')
-            const seedRes = await fetchJsonSafe(
+          if (validatedUpstashUrl && validatedUpstashToken) {
+            const pipeRes = await fetchJsonSafe(
               fetchFn,
-              validatedUpstashUrl,
+              `${validatedUpstashUrl}/pipeline`,
               {
                 method: 'POST',
                 headers: {
@@ -2158,30 +2114,495 @@ export async function runVercelWorkflow(
                   'Content-Type': 'application/json'
                 },
                 body: JSON.stringify([
-                  'EVAL',
-                  seedLua,
-                  '2',
-                  'bo:staff:accounts',
-                  'bo:staff:removed_ids',
-                  matchedEmailRec.id.trim(),
-                  JSON.stringify(matchedEmailRec)
+                  ['HGETALL', 'bo:staff:accounts'],
+                  ['SMEMBERS', 'bo:staff:removed_ids']
                 ])
               },
               timeoutMs
             )
-            const seedErr =
-              seedRes.data && typeof seedRes.data === 'object' && 'error' in seedRes.data
-                ? (seedRes.data as { error?: unknown }).error
-                : undefined
-            if (!seedRes.ok || seedErr) {
+            const pipeEntries = Array.isArray(pipeRes.data)
+              ? (pipeRes.data as Array<{ result?: unknown; error?: unknown }>)
+              : null
+            if (
+              !pipeRes.ok ||
+              !pipeEntries ||
+              pipeEntries.length < 2 ||
+              pipeEntries.some((entry) => entry && typeof entry === 'object' && Boolean(entry.error))
+            ) {
+              const errDetail =
+                pipeEntries?.find((entry) => entry && typeof entry === 'object' && entry.error)
+                  ?.error ??
+                (pipeRes.data && typeof pipeRes.data === 'object' && 'error' in pipeRes.data
+                  ? (pipeRes.data as { error?: unknown }).error
+                  : undefined) ??
+                pipeRes.status
               throw new Error(
-                `Upstash Redis owner seed sync failed (${String(seedErr || seedRes.status)})`
+                `Upstash Redis owner bootstrap pre-read failed (${String(errDetail || 'invalid response')})`
               )
             }
+            const rawRemoved = pipeEntries[1]?.result
+            if (Array.isArray(rawRemoved)) {
+              for (const rawId of rawRemoved) {
+                const id = typeof rawId === 'string' ? rawId.trim() : ''
+                if (!id) continue
+                redisRemovedIds.add(id)
+                usedStaffIds.add(id)
+                if (!existingRemovedIds.includes(id)) {
+                  existingRemovedIds.push(id)
+                }
+              }
+            }
+            if (redisRemovedIds.size > 0) {
+              existingStaff = existingStaff.filter(
+                (item) => !redisRemovedIds.has(String(item.id || '').trim())
+              )
+            }
+            const rawAccounts = pipeEntries[0]?.result
+            const redisEntries: Array<[string, unknown]> = []
+            if (Array.isArray(rawAccounts)) {
+              for (let i = 0; i + 1 < rawAccounts.length; i += 2) {
+                redisEntries.push([String(rawAccounts[i] ?? '').trim(), rawAccounts[i + 1]])
+              }
+            } else if (rawAccounts && typeof rawAccounts === 'object') {
+              for (const [k, v] of Object.entries(rawAccounts as Record<string, unknown>)) {
+                redisEntries.push([String(k).trim(), v])
+              }
+            }
+            for (const [fieldId, rawJson] of redisEntries) {
+              if (typeof rawJson !== 'string' || !rawJson.trim()) continue
+              let parsedRec: unknown
+              try {
+                parsedRec = JSON.parse(rawJson)
+              } catch (parseErr) {
+                throw new Error(
+                  `Upstash Redis staff record for ${fieldId || 'unknown'} is unreadable JSON.`,
+                  { cause: parseErr }
+                )
+              }
+              if (!parsedRec || typeof parsedRec !== 'object' || Array.isArray(parsedRec)) {
+                throw new Error(
+                  `Upstash Redis staff record for ${fieldId || 'unknown'} has invalid structure.`
+                )
+              }
+              const recObj = parsedRec as Record<string, unknown>
+              const recId = String(recObj.id || fieldId || '').trim()
+              if (!recId) continue
+              recObj.id = recId
+              usedStaffIds.add(recId)
+              if (redisRemovedIds.has(recId)) continue
+              redisAccountIds.add(recId)
+              redisRawById.set(recId, rawJson)
+              const existingIdx = existingStaff.findIndex(
+                (item) => String(item.id || '').trim() === recId
+              )
+              if (existingIdx >= 0) {
+                existingStaff[existingIdx] = recObj
+              } else {
+                existingStaff.push(recObj)
+              }
+            }
+          }
+
+          return {
+            existingStaff,
+            existingRemovedIds,
+            existingRevokedBefore,
+            existingRevokedSids,
+            existingConsumedMfaChallenges,
+            existingConsumedRecoveryReceipts,
+            existingUsedPasswordResetJtis,
+            usedStaffIds,
+            redisAccountIds,
+            redisRemovedIds,
+            redisRawById
           }
         }
 
-        if (!existingHash) {
+        const bootstrapRedisLua = [
+          'local accountsKey, removedKey, revokedBeforeKey, revokedSidsKey, webauthnKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]',
+          "local newId, payload, preserveFlag, cutoff, targetEmail = ARGV[1], ARGV[2], ARGV[3], ARGV[4], string.lower(ARGV[5] or '')",
+          "local expectedLiveRaw = ARGV[6] or ''",
+          "local expectedReplacedId = ARGV[7] or ''",
+          "local expectedReplacedRaw = ARGV[8] or ''",
+          'local function encodeCleanStaffRecord(rec, emptySentinel)',
+          "  for _, arrField in ipairs({ 'passkeys', 'recoveryCodeHashes', 'verifiedPhoneChannels' }) do",
+          "    if type(rec[arrField]) ~= 'table' or next(rec[arrField]) == nil then",
+          '      rec[arrField] = { emptySentinel }',
+          '    end',
+          '  end',
+          '  local encoded = cjson.encode(rec)',
+          '  local sentinelJson = cjson.encode({ emptySentinel })',
+          "  local escapedPattern = string.gsub(sentinelJson, '([%^%$%(%)%%%.%[%]%*%+%-%?])', '%%%1')",
+          "  return string.gsub(encoded, escapedPattern, '[]')",
+          'end',
+          "if redis.call('SISMEMBER', removedKey, newId) == 1 then",
+          "  return redis.error_reply('ERR_OWNER_ID_ALREADY_RETIRED')",
+          'end',
+          "local curRaw = redis.call('HGET', accountsKey, newId)",
+          "if preserveFlag == '1' then",
+          "  if expectedLiveRaw ~= '' then",
+          '    if not curRaw or curRaw ~= expectedLiveRaw then',
+          "      return redis.error_reply('ERR_BOOTSTRAP_STALE_READ')",
+          '    end',
+          '    local okLive, liveRec = pcall(cjson.decode, curRaw)',
+          '    local okIn, inRec = pcall(cjson.decode, payload)',
+          "    if not okLive or type(liveRec) ~= 'table' or not okIn or type(inRec) ~= 'table' then",
+          "      return redis.error_reply('ERR_STAFF_RECORD_CORRUPT')",
+          '    end',
+          "    liveRec['passwordHash'] = inRec['passwordHash']",
+          "    liveRec['mustChangePassword'] = inRec['mustChangePassword']",
+          "    liveRec['totpIssuer'] = inRec['totpIssuer']",
+          "    if type(liveRec['totpSecretHex']) ~= 'string' or liveRec['totpSecretHex'] == '' then",
+          "      liveRec['totpSecretHex'] = inRec['totpSecretHex']",
+          '    end',
+          "    liveRec['updatedAt'] = inRec['updatedAt']",
+          "    liveRec['email'] = inRec['email']",
+          "    liveRec['role'] = 'superadmin'",
+          "    local committedPayload = encodeCleanStaffRecord(liveRec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')",
+          "    redis.call('HSET', accountsKey, newId, committedPayload)",
+          "    redis.call('SREM', removedKey, newId)",
+          '    return committedPayload',
+          '  else',
+          "    if curRaw and curRaw ~= '' then",
+          "      return redis.error_reply('ERR_BOOTSTRAP_STALE_READ')",
+          '    end',
+          "    redis.call('HSET', accountsKey, newId, payload)",
+          "    redis.call('SREM', removedKey, newId)",
+          '    return payload',
+          '  end',
+          'end',
+          "if curRaw and curRaw ~= '' then",
+          "  return redis.error_reply('ERR_OWNER_ID_CONFLICT')",
+          'end',
+          "if expectedReplacedId ~= '' then",
+          "  local curRepRaw = redis.call('HGET', accountsKey, expectedReplacedId) or ''",
+          '  if curRepRaw ~= expectedReplacedRaw then',
+          "    return redis.error_reply('ERR_BOOTSTRAP_STALE_READ')",
+          '  end',
+          'end',
+          "redis.call('HDEL', webauthnKey, newId)",
+          "local all = redis.call('HGETALL', accountsKey)",
+          'local hasAnyOwnerId = false',
+          'for idx = 1, #all, 2 do',
+          '  local eid = all[idx]',
+          "  if eid and eid ~= newId and string.match(eid, '^bo_owner_%d+$') ~= nil then",
+          '    hasAnyOwnerId = true',
+          '    break',
+          '  end',
+          'end',
+          'if not hasAnyOwnerId then',
+          "  local removedMembers = redis.call('SMEMBERS', removedKey)",
+          '  for _, rid in ipairs(removedMembers) do',
+          "    if rid and string.match(rid, '^bo_owner_%d+$') ~= nil then",
+          '      hasAnyOwnerId = true',
+          '      break',
+          '    end',
+          '  end',
+          'end',
+          'for idx = 1, #all, 2 do',
+          '  local eid = all[idx]',
+          '  local eraw = all[idx + 1]',
+          '  if eid and eid ~= newId then',
+          "    local shouldRetire = string.match(eid, '^bo_owner_%d+$') ~= nil",
+          "    if not shouldRetire and eraw and eraw ~= '' then",
+          '      local okDec, parsed = pcall(cjson.decode, eraw)',
+          "      if okDec and type(parsed) == 'table' then",
+          "        local erole = parsed['role']",
+          "        local eemail = type(parsed['email']) == 'string' and string.lower(parsed['email']) or ''",
+          "        local isInvitedUuidId = string.match(string.lower(eid), '^bo_%x%x%x%x%x%x%x%x%-%x$') ~= nil",
+          "        if (not hasAnyOwnerId and not isInvitedUuidId and erole == 'superadmin') or (targetEmail ~= '' and eemail == targetEmail) then",
+          '          shouldRetire = true',
+          '        end',
+          '      end',
+          '    end',
+          '    if shouldRetire then',
+          "      redis.call('HDEL', accountsKey, eid)",
+          "      redis.call('HDEL', webauthnKey, eid)",
+          "      redis.call('SADD', removedKey, eid)",
+          "      redis.call('HSET', revokedBeforeKey, eid, cutoff)",
+          '    end',
+          '  end',
+          'end',
+          'for i = 9, #ARGV do',
+          '  local oldId = ARGV[i]',
+          "  if oldId and oldId ~= '' and oldId ~= newId then",
+          "    redis.call('HDEL', accountsKey, oldId)",
+          "    redis.call('HDEL', webauthnKey, oldId)",
+          "    redis.call('SADD', removedKey, oldId)",
+          "    redis.call('HSET', revokedBeforeKey, oldId, cutoff)",
+          '  end',
+          'end',
+          "redis.call('HSET', accountsKey, newId, payload)",
+          "redis.call('SREM', removedKey, newId)",
+          'return payload'
+        ].join('\n')
+
+        const maxCasAttempts = validatedUpstashUrl && validatedUpstashToken ? 3 : 1
+        for (let casAttempt = 1; casAttempt <= maxCasAttempts; casAttempt += 1) {
+          const state = await hydrateOwnerStore()
+          const {
+            existingStaff,
+            existingRemovedIds,
+            existingRevokedSids,
+            existingConsumedMfaChallenges,
+            existingConsumedRecoveryReceipts,
+            existingUsedPasswordResetJtis,
+            usedStaffIds,
+            redisAccountIds,
+            redisRemovedIds,
+            redisRawById
+          } = state
+          let existingRevokedBefore = state.existingRevokedBefore
+
+          // Reconcile pending owner journal if previous Redis commit succeeded before local write / email / Vercel sync finished
+          if (pendingJournal) {
+            const pendingOwnerId =
+              typeof pendingJournal.ownerId === 'string' ? pendingJournal.ownerId.trim() : ''
+            const journalEligible =
+              Boolean(validatedUpstashUrl && validatedUpstashToken) &&
+              (!explicitEnvHash || explicitEnvHash === pendingJournal.passwordHash) &&
+              String(pendingJournal.ownerEmail || '').trim().toLowerCase() === ownerEmail &&
+              typeof pendingJournal.tempPassword === 'string' &&
+              pendingJournal.tempPassword.length >= 8 &&
+              typeof pendingJournal.passwordHash === 'string' &&
+              pendingJournal.passwordHash.startsWith('scrypt$')
+            const liveCommittedRec =
+              journalEligible && pendingOwnerId && redisAccountIds.has(pendingOwnerId)
+                ? existingStaff.find(
+                    (item) =>
+                      String(item.id || '').trim() === pendingOwnerId &&
+                      String(item.passwordHash || '').trim() === pendingJournal!.passwordHash
+                  )
+                : undefined
+            if (liveCommittedRec) {
+              tempPassword = String(pendingJournal.tempPassword)
+              existingHash = String(pendingJournal.passwordHash)
+              existingTotpHex =
+                (typeof liveCommittedRec.totpSecretHex === 'string' &&
+                  liveCommittedRec.totpSecretHex.trim()) ||
+                (typeof pendingJournal.totpSecretHex === 'string' &&
+                  pendingJournal.totpSecretHex.trim()) ||
+                precomputedTotpHex
+              const preserveFromJournal = Boolean(pendingJournal.preserveSameOwnerSecurity)
+              const retiredFromJournal = Array.isArray(pendingJournal.retiredOwnerIds)
+                ? pendingJournal.retiredOwnerIds.filter(
+                    (id): id is string =>
+                      typeof id === 'string' && id.length > 0 && id !== String(liveCommittedRec.id)
+                  )
+                : []
+              const journalCutoff =
+                typeof pendingJournal.createdAtMs === 'number' &&
+                Number.isFinite(pendingJournal.createdAtMs) &&
+                pendingJournal.createdAtMs > 0
+                  ? pendingJournal.createdAtMs
+                  : Date.now()
+              if (!preserveFromJournal && retiredFromJournal.length > 0) {
+                for (const retiredId of retiredFromJournal) {
+                  const prevCutoff = Number(existingRevokedBefore[retiredId]) || 0
+                  existingRevokedBefore = {
+                    ...existingRevokedBefore,
+                    [retiredId]: Math.max(prevCutoff, journalCutoff)
+                  }
+                }
+              }
+              const retiredSet = new Set(retiredFromJournal)
+              const filteredNextStaff = existingStaff.filter(
+                (item) => !retiredSet.has(String(item.id || ''))
+              )
+              const nextRemovedIds = existingRemovedIds.filter(
+                (id) => id !== String(liveCommittedRec.id)
+              )
+              for (const retiredId of retiredFromJournal) {
+                if (!nextRemovedIds.includes(retiredId)) nextRemovedIds.push(retiredId)
+              }
+              const nextReceipts: Record<string, unknown> = {}
+              for (const [chalId, rec] of Object.entries(existingConsumedRecoveryReceipts)) {
+                if (!rec || typeof rec !== 'object') continue
+                const recStaffId = String((rec as { staffId?: unknown }).staffId || '')
+                if (retiredSet.has(recStaffId)) continue
+                if (!preserveFromJournal && recStaffId === String(liveCommittedRec.id)) continue
+                nextReceipts[chalId] = rec
+              }
+              const reconciledSnapshot = {
+                staff: filteredNextStaff,
+                removedStaffIds: nextRemovedIds,
+                revokedStaffBefore: existingRevokedBefore,
+                revokedSessionIds: existingRevokedSids,
+                consumedMfaChallenges: existingConsumedMfaChallenges,
+                consumedRecoveryReceipts: nextReceipts,
+                usedPasswordResetJtis: existingUsedPasswordResetJtis
+              }
+              const reconciledMfa = {
+                consumedMfaChallenges: existingConsumedMfaChallenges,
+                consumedRecoveryReceipts: nextReceipts,
+                usedPasswordResetJtis: existingUsedPasswordResetJtis
+              }
+              const reconciledOwnerPayload = [
+                '# Generated by Eggy CLI Backoffice Provisioner (chmod 0600, gitignored)',
+                '# Delete this file after completing your 4-step Backoffice security onboarding.',
+                `BACKOFFICE_URL=${backofficeUrl}`,
+                `BACKOFFICE_OWNER_EMAIL=${ownerEmail}`,
+                `BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`,
+                `BACKOFFICE_OWNER_PASSWORD_HASH=${existingHash}`,
+                `BACKOFFICE_OWNER_TOTP_SECRET_HEX=${existingTotpHex}`,
+                `BACKOFFICE_TOTP_ISSUER=${totpIssuer}`,
+                `BACKOFFICE_VPN_HEADER_SECRET=${vpnHeaderSecret}`,
+                ''
+              ].join('\n')
+              assertLocksHeld()
+              writeAtomic0600(ownerEnvPath, reconciledOwnerPayload)
+              assertLocksHeld()
+              writeAtomic0600(staffStorePath, `${JSON.stringify(reconciledSnapshot, null, 2)}\n`)
+              assertLocksHeld()
+              writeAtomic0600(mfaSidecarPath, `${JSON.stringify(reconciledMfa, null, 2)}\n`)
+              if (!preserveFromJournal && existsSync(webauthnSidecarPath)) {
+                const parsedWa = JSON.parse(readFileSync(webauthnSidecarPath, 'utf8')) as Record<
+                  string,
+                  unknown
+                >
+                if (parsedWa && typeof parsedWa === 'object' && !Array.isArray(parsedWa)) {
+                  let waChanged = false
+                  if (String(liveCommittedRec.id) in parsedWa) {
+                    delete parsedWa[String(liveCommittedRec.id)]
+                    waChanged = true
+                  }
+                  for (const retiredId of retiredFromJournal) {
+                    if (retiredId in parsedWa) {
+                      delete parsedWa[retiredId]
+                      waChanged = true
+                    }
+                  }
+                  if (waChanged) {
+                    assertLocksHeld()
+                    writeAtomic0600(webauthnSidecarPath, `${JSON.stringify(parsedWa, null, 2)}\n`)
+                  }
+                }
+              }
+              readiness.backofficeOwnerBootstrapped = true
+              ownerBootstrappedNow = true
+              pendingJournalToClearAfterSync = pendingJournalPath
+              break
+            }
+            // hydrateOwnerStore() succeeded against live Redis (or Upstash is disabled); journal is uncommitted or superseded
+            pendingJournal = null
+            stalePendingJournalInvalidated = true
+          }
+
+          const emailIdx = existingStaff.findIndex(
+            (item) => String(item.email || '').trim().toLowerCase() === ownerEmail
+          )
+          const invitedStaffUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
+          const anyBootstrappedOwnerIdExists = Array.from(usedStaffIds).some((id) =>
+            /^bo_owner_\d+$/.test(id)
+          )
+          const isBootstrappedOwnerSlot = (item: Record<string, unknown> | undefined): boolean => {
+            if (!item) return false
+            const itemId = String(item.id || '').trim()
+            if (/^bo_owner_\d+$/.test(itemId)) return true
+            if (anyBootstrappedOwnerIdExists) return false
+            if (invitedStaffUuidRe.test(itemId)) return false
+            return item.role === 'superadmin'
+          }
+          const hasOtherBootstrappedOwner = existingStaff.some((item) => {
+            const itemEmail = String(item.email || '').trim().toLowerCase()
+            return isBootstrappedOwnerSlot(item) && itemEmail !== ownerEmail
+          })
+          const matchedEmailRec = emailIdx >= 0 ? existingStaff[emailIdx] : undefined
+          const matchedEmailIsBootstrappedOwner = isBootstrappedOwnerSlot(matchedEmailRec)
+          const isOwnerEmailRotation = Boolean(
+            hasOtherBootstrappedOwner ||
+              (ownerEnvFileEmail && ownerEnvFileEmail !== ownerEmail) ||
+              (matchedEmailRec && !matchedEmailIsBootstrappedOwner)
+          )
+          if (isOwnerEmailRotation) {
+            existingHash = ''
+            existingTotpHex = ''
+          } else {
+            const rawStoredHash =
+              typeof matchedEmailRec?.passwordHash === 'string'
+                ? String(matchedEmailRec.passwordHash).trim()
+                : ''
+            const storedHash = rawStoredHash.startsWith('scrypt$') ? rawStoredHash : ''
+            const storedTotpHex =
+              typeof matchedEmailRec?.totpSecretHex === 'string'
+                ? String(matchedEmailRec.totpSecretHex).trim()
+                : ''
+            const hasExistingDurableStaffState =
+              existsSync(staffStorePath) ||
+              redisAccountIds.size > 0 ||
+              redisRemovedIds.size > 0 ||
+              existingRemovedIds.length > 0
+            const canUseOwnerEnvFallback =
+              Boolean(matchedEmailRec) || !hasExistingDurableStaffState
+            if (matchedEmailRec?.mustChangePassword === false && storedHash) {
+              existingHash =
+                explicitEnvHash && explicitEnvHash !== ownerEnvFileHash
+                  ? explicitEnvHash
+                  : storedHash
+            } else {
+              existingHash =
+                explicitEnvHash || storedHash || (canUseOwnerEnvFallback ? ownerEnvFileHash : '')
+            }
+            if (matchedEmailRec?.totpEnabled === true && storedTotpHex) {
+              existingTotpHex = storedTotpHex
+            } else {
+              existingTotpHex =
+                explicitEnvTotpHex ||
+                storedTotpHex ||
+                (canUseOwnerEnvFallback ? ownerEnvFileTotpHex : '')
+            }
+          }
+
+          if (existingHash) {
+            if (
+              validatedUpstashUrl &&
+              validatedUpstashToken &&
+              !isOwnerEmailRotation &&
+              matchedEmailRec &&
+              typeof matchedEmailRec.id === 'string' &&
+              matchedEmailRec.id.trim() &&
+              !redisAccountIds.has(matchedEmailRec.id.trim()) &&
+              !redisRemovedIds.has(matchedEmailRec.id.trim())
+            ) {
+              const seedLua = [
+                "if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then return redis.error_reply('ERR_OWNER_ID_ALREADY_RETIRED') end",
+                "if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]) end",
+                "return 'OK'"
+              ].join('\n')
+              const seedRes = await fetchJsonSafe(
+                fetchFn,
+                validatedUpstashUrl,
+                {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${validatedUpstashToken}`,
+                    'Content-Type': 'application/json'
+                  },
+                  body: JSON.stringify([
+                    'EVAL',
+                    seedLua,
+                    '2',
+                    'bo:staff:accounts',
+                    'bo:staff:removed_ids',
+                    matchedEmailRec.id.trim(),
+                    JSON.stringify(matchedEmailRec)
+                  ])
+                },
+                timeoutMs
+              )
+              const seedErr =
+                seedRes.data && typeof seedRes.data === 'object' && 'error' in seedRes.data
+                  ? (seedRes.data as { error?: unknown }).error
+                  : undefined
+              if (!seedRes.ok || seedErr) {
+                throw new Error(
+                  `Upstash Redis owner seed sync failed (${String(seedErr || seedRes.status)})`
+                )
+              }
+            }
+            break
+          }
+
           tempPassword = precomputedTempPassword
           existingHash = precomputedHash
           existingTotpHex = existingTotpHex || precomputedTotpHex
@@ -2203,7 +2624,7 @@ export async function runVercelWorkflow(
             typeof prevOwnerRec?.id === 'string' &&
             prevOwnerRec.id.trim()
               ? prevOwnerRec.id.trim()
-              : null
+              : ''
           const priorOwnerIds = !preserveSameOwnerSecurity
             ? existingStaff
                 .filter(
@@ -2243,7 +2664,7 @@ export async function runVercelWorkflow(
           ) {
             existingTotpHex = prevOwnerRec.totpSecretHex.trim()
           }
-          const staffRecord = {
+          let staffRecord: Record<string, unknown> = {
             id: resolvedOwnerId,
             name:
               preserveSameOwnerSecurity &&
@@ -2291,49 +2712,16 @@ export async function runVercelWorkflow(
           const retiredOwnerIds = Array.from(
             new Set(
               [...(replacedOwnerId ? [replacedOwnerId] : []), ...priorOwnerIds].filter(
-                (id) => id !== staffRecord.id
+                (id) => id !== String(staffRecord.id)
               )
             )
           )
-          const retiredSet = new Set(retiredOwnerIds)
           const nowCutoff = Date.now()
           for (const retiredId of retiredOwnerIds) {
             existingRevokedBefore = {
               ...existingRevokedBefore,
               [retiredId]: nowCutoff
             }
-          }
-          const nextStaff = [...existingStaff]
-          if (ownerIdx >= 0) {
-            nextStaff[ownerIdx] = staffRecord
-          } else {
-            nextStaff.unshift(staffRecord)
-          }
-          const filteredNextStaff = nextStaff.filter(
-            (item) => !retiredSet.has(String(item.id || ''))
-          )
-          const nextRemovedIds = existingRemovedIds.filter((id) => id !== staffRecord.id)
-          for (const retiredId of retiredOwnerIds) {
-            if (!nextRemovedIds.includes(retiredId)) {
-              nextRemovedIds.push(retiredId)
-            }
-          }
-          const nextReceipts: Record<string, unknown> = {}
-          for (const [chalId, rec] of Object.entries(existingConsumedRecoveryReceipts)) {
-            if (!rec || typeof rec !== 'object') continue
-            const recStaffId = String((rec as { staffId?: unknown }).staffId || '')
-            if (retiredSet.has(recStaffId)) continue
-            if (!preserveSameOwnerSecurity && recStaffId === staffRecord.id) continue
-            nextReceipts[chalId] = rec
-          }
-          const nextSnapshot = {
-            staff: filteredNextStaff,
-            removedStaffIds: nextRemovedIds,
-            revokedStaffBefore: existingRevokedBefore,
-            revokedSessionIds: existingRevokedSids,
-            consumedMfaChallenges: existingConsumedMfaChallenges,
-            consumedRecoveryReceipts: nextReceipts,
-            usedPasswordResetJtis: existingUsedPasswordResetJtis
           }
           const ownerPayload = [
             '# Generated by Eggy CLI Backoffice Provisioner (chmod 0600, gitignored)',
@@ -2348,27 +2736,14 @@ export async function runVercelWorkflow(
             ''
           ].join('\n')
 
-          const writeAtomic0600 = (targetPath: string, data: string): void => {
-            const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
-            try {
-              writeFileSync(tmpPath, data, { mode: 0o600 })
-              chmodSync(tmpPath, 0o600)
-              renameSync(tmpPath, targetPath)
-            } catch (err) {
-              try {
-                unlinkSync(tmpPath)
-              } catch {
-                // ignore cleanup errors
-              }
-              throw err
-            }
-          }
           const ownerEnvTmpPath = `${ownerEnvPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
           const staffTmpPath = `${staffStorePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+          const mfaTmpPath = `${mfaSidecarPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
           const webauthnTmpPath = `${webauthnSidecarPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
           let preparedWebauthnTmp = false
           let preparedOwnerEnvTmp = false
           let preparedStaffTmp = false
+          let preparedMfaTmp = false
           const cleanupStagedTmps = (): void => {
             if (preparedOwnerEnvTmp) {
               try {
@@ -2386,6 +2761,14 @@ export async function runVercelWorkflow(
               }
               preparedStaffTmp = false
             }
+            if (preparedMfaTmp) {
+              try {
+                if (existsSync(mfaTmpPath)) unlinkSync(mfaTmpPath)
+              } catch {
+                // ignore cleanup errors
+              }
+              preparedMfaTmp = false
+            }
             if (preparedWebauthnTmp) {
               try {
                 if (existsSync(webauthnTmpPath)) unlinkSync(webauthnTmpPath)
@@ -2402,14 +2785,166 @@ export async function runVercelWorkflow(
           const prevStaffContent = existsSync(staffStorePath)
             ? readFileSync(staffStorePath, 'utf8')
             : null
+          const prevMfaContent = existsSync(mfaSidecarPath)
+            ? readFileSync(mfaSidecarPath, 'utf8')
+            : null
           const prevWebauthnContent = existsSync(webauthnSidecarPath)
             ? readFileSync(webauthnSidecarPath, 'utf8')
             : null
           let wroteOwnerEnv = false
           let wroteStaff = false
+          let wroteMfa = false
           let wroteWebauthn = false
+          let redisCommitted = false
+          let redisDefinitelyRejected = false
+          let redisOutcomeUncertain = false
 
           try {
+            if (validatedUpstashUrl && validatedUpstashToken) {
+              assertLocksHeld()
+              writeAtomic0600(
+                pendingJournalPath,
+                `${JSON.stringify(
+                  {
+                    version: 1,
+                    operationId: randomUUID(),
+                    ownerEmail,
+                    ownerId: String(staffRecord.id),
+                    tempPassword,
+                    passwordHash: existingHash,
+                    totpSecretHex: existingTotpHex,
+                    totpIssuer,
+                    preserveSameOwnerSecurity,
+                    retiredOwnerIds,
+                    createdAtMs: nowCutoff
+                  },
+                  null,
+                  2
+                )}\n`
+              )
+              const expectedLiveRaw = preserveSameOwnerSecurity
+                ? redisRawById.get(String(staffRecord.id)) || ''
+                : ''
+              const expectedReplacedId = !preserveSameOwnerSecurity ? replacedOwnerId : ''
+              const expectedReplacedRaw =
+                !preserveSameOwnerSecurity && replacedOwnerId
+                  ? redisRawById.get(replacedOwnerId) || ''
+                  : ''
+              const evalRes = await fetchJsonSafe(
+                fetchFn,
+                validatedUpstashUrl,
+                {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${validatedUpstashToken}`,
+                    'Content-Type': 'application/json'
+                  },
+                  body: JSON.stringify([
+                    'EVAL',
+                    bootstrapRedisLua,
+                    '5',
+                    'bo:staff:accounts',
+                    'bo:staff:removed_ids',
+                    'bo:staff:revoked_before',
+                    'bo:staff:revoked_sids',
+                    'bo:staff:webauthn_passkeys',
+                    String(staffRecord.id),
+                    JSON.stringify(staffRecord),
+                    preserveSameOwnerSecurity ? '1' : '0',
+                    String(nowCutoff),
+                    ownerEmail,
+                    expectedLiveRaw,
+                    expectedReplacedId,
+                    expectedReplacedRaw,
+                    ...retiredOwnerIds
+                  ])
+                },
+                timeoutMs
+              )
+              const evalErr =
+                evalRes.data && typeof evalRes.data === 'object' && 'error' in evalRes.data
+                  ? String((evalRes.data as { error?: unknown }).error ?? '')
+                  : ''
+              if (!evalRes.ok || evalErr) {
+                const isCasConflict =
+                  evalErr.includes('ERR_BOOTSTRAP_STALE_READ') ||
+                  evalErr.includes('ERR_OWNER_ID_CONFLICT') ||
+                  evalErr.includes('ERR_OWNER_ID_ALREADY_RETIRED')
+                if (isCasConflict && casAttempt < maxCasAttempts) {
+                  cleanupStagedTmps()
+                  continue
+                }
+                const isDeterministicReject =
+                  Boolean(evalErr) || [400, 401, 403, 404, 422].includes(evalRes.status)
+                if (isDeterministicReject) {
+                  redisDefinitelyRejected = true
+                } else {
+                  redisOutcomeUncertain = true
+                }
+                throw new Error(
+                  `Upstash Redis owner bootstrap sync failed (${evalErr || evalRes.status})${redisOutcomeUncertain ? `. Pending credentials preserved in ${pendingJournalPath}; re-run to reconcile.` : ''}`
+                )
+              }
+              redisCommitted = true
+              const evalResult =
+                evalRes.data && typeof evalRes.data === 'object' && 'result' in evalRes.data
+                  ? (evalRes.data as { result?: unknown }).result
+                  : undefined
+              if (typeof evalResult === 'string' && evalResult.trim().startsWith('{')) {
+                try {
+                  const committedParsed = JSON.parse(evalResult) as unknown
+                  if (
+                    committedParsed &&
+                    typeof committedParsed === 'object' &&
+                    !Array.isArray(committedParsed)
+                  ) {
+                    staffRecord = committedParsed as Record<string, unknown>
+                  }
+                } catch {
+                  // Keep local staffRecord fallback
+                }
+              }
+            }
+
+            const retiredSet = new Set(retiredOwnerIds)
+            const nextStaff = [...existingStaff]
+            if (ownerIdx >= 0) {
+              nextStaff[ownerIdx] = staffRecord
+            } else {
+              nextStaff.unshift(staffRecord)
+            }
+            const filteredNextStaff = nextStaff.filter(
+              (item) => !retiredSet.has(String(item.id || ''))
+            )
+            const nextRemovedIds = existingRemovedIds.filter((id) => id !== String(staffRecord.id))
+            for (const retiredId of retiredOwnerIds) {
+              if (!nextRemovedIds.includes(retiredId)) {
+                nextRemovedIds.push(retiredId)
+              }
+            }
+            const nextReceipts: Record<string, unknown> = {}
+            for (const [chalId, rec] of Object.entries(existingConsumedRecoveryReceipts)) {
+              if (!rec || typeof rec !== 'object') continue
+              const recStaffId = String((rec as { staffId?: unknown }).staffId || '')
+              if (retiredSet.has(recStaffId)) continue
+              if (!preserveSameOwnerSecurity && recStaffId === String(staffRecord.id)) continue
+              nextReceipts[chalId] = rec
+            }
+            const nextSnapshot = {
+              staff: filteredNextStaff,
+              removedStaffIds: nextRemovedIds,
+              revokedStaffBefore: existingRevokedBefore,
+              revokedSessionIds: existingRevokedSids,
+              consumedMfaChallenges: existingConsumedMfaChallenges,
+              consumedRecoveryReceipts: nextReceipts,
+              usedPasswordResetJtis: existingUsedPasswordResetJtis
+            }
+            const nextMfaSnapshot = {
+              consumedMfaChallenges: existingConsumedMfaChallenges,
+              consumedRecoveryReceipts: nextReceipts,
+              usedPasswordResetJtis: existingUsedPasswordResetJtis
+            }
+
             if (!preserveSameOwnerSecurity && existsSync(webauthnSidecarPath)) {
               const parsedWa = JSON.parse(readFileSync(webauthnSidecarPath, 'utf8')) as Record<
                 string,
@@ -2419,8 +2954,8 @@ export async function runVercelWorkflow(
                 throw new Error(`Invalid WebAuthn sidecar format in ${webauthnSidecarPath}`)
               }
               let waChanged = false
-              if (staffRecord.id in parsedWa) {
-                delete parsedWa[staffRecord.id]
+              if (String(staffRecord.id) in parsedWa) {
+                delete parsedWa[String(staffRecord.id)]
                 waChanged = true
               }
               for (const retiredId of retiredOwnerIds) {
@@ -2445,120 +2980,29 @@ export async function runVercelWorkflow(
             })
             chmodSync(staffTmpPath, 0o600)
             preparedStaffTmp = true
+            writeFileSync(mfaTmpPath, `${JSON.stringify(nextMfaSnapshot, null, 2)}\n`, {
+              mode: 0o600
+            })
+            chmodSync(mfaTmpPath, 0o600)
+            preparedMfaTmp = true
 
-            if (validatedUpstashUrl && validatedUpstashToken) {
-              const bootstrapRedisLua = [
-                'local accountsKey, removedKey, revokedBeforeKey, revokedSidsKey, webauthnKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]',
-                "local newId, payload, preserveFlag, cutoff, targetEmail = ARGV[1], ARGV[2], ARGV[3], ARGV[4], string.lower(ARGV[5] or '')",
-                "if redis.call('SISMEMBER', removedKey, newId) == 1 then",
-                "  return redis.error_reply('ERR_OWNER_ID_ALREADY_RETIRED')",
-                'end',
-                "if preserveFlag ~= '1' then",
-                "  redis.call('HDEL', webauthnKey, newId)",
-                "  local all = redis.call('HGETALL', accountsKey)",
-                '  local hasAnyOwnerId = false',
-                '  for idx = 1, #all, 2 do',
-                '    local eid = all[idx]',
-                "    if eid and eid ~= newId and string.match(eid, '^bo_owner_%d+$') ~= nil then",
-                '      hasAnyOwnerId = true',
-                '      break',
-                '    end',
-                '  end',
-                '  if not hasAnyOwnerId then',
-                "    local removedMembers = redis.call('SMEMBERS', removedKey)",
-                '    for _, rid in ipairs(removedMembers) do',
-                "      if rid and string.match(rid, '^bo_owner_%d+$') ~= nil then",
-                '        hasAnyOwnerId = true',
-                '        break',
-                '      end',
-                '    end',
-                '  end',
-                '  for idx = 1, #all, 2 do',
-                '    local eid = all[idx]',
-                '    local eraw = all[idx + 1]',
-                '    if eid and eid ~= newId then',
-                "      local shouldRetire = string.match(eid, '^bo_owner_%d+$') ~= nil",
-                "      if not shouldRetire and eraw and eraw ~= '' then",
-                '        local okDec, parsed = pcall(cjson.decode, eraw)',
-                "        if okDec and type(parsed) == 'table' then",
-                "          local erole = parsed['role']",
-                "          local eemail = type(parsed['email']) == 'string' and string.lower(parsed['email']) or ''",
-                "          local isInvitedUuidId = string.match(string.lower(eid), '^bo_%x%x%x%x%x%x%x%x%-%x$') ~= nil",
-                "          if (not hasAnyOwnerId and not isInvitedUuidId and erole == 'superadmin') or (targetEmail ~= '' and eemail == targetEmail) then",
-                '            shouldRetire = true',
-                '          end',
-                '        end',
-                '      end',
-                '      if shouldRetire then',
-                "        redis.call('HDEL', accountsKey, eid)",
-                "        redis.call('HDEL', webauthnKey, eid)",
-                "        redis.call('SADD', removedKey, eid)",
-                "        redis.call('HSET', revokedBeforeKey, eid, cutoff)",
-                '      end',
-                '    end',
-                '  end',
-                '  for i = 6, #ARGV do',
-                '    local oldId = ARGV[i]',
-                "    if oldId and oldId ~= '' and oldId ~= newId then",
-                "      redis.call('HDEL', accountsKey, oldId)",
-                "      redis.call('HDEL', webauthnKey, oldId)",
-                "      redis.call('SADD', removedKey, oldId)",
-                "      redis.call('HSET', revokedBeforeKey, oldId, cutoff)",
-                '    end',
-                '  end',
-                'end',
-                "redis.call('HSET', accountsKey, newId, payload)",
-                "redis.call('SREM', removedKey, newId)",
-                "return 'OK'"
-              ].join('\n')
-              const evalRes = await fetchJsonSafe(
-                fetchFn,
-                validatedUpstashUrl,
-                {
-                  method: 'POST',
-                  headers: {
-                    Authorization: `Bearer ${validatedUpstashToken}`,
-                    'Content-Type': 'application/json'
-                  },
-                  body: JSON.stringify([
-                    'EVAL',
-                    bootstrapRedisLua,
-                    '5',
-                    'bo:staff:accounts',
-                    'bo:staff:removed_ids',
-                    'bo:staff:revoked_before',
-                    'bo:staff:revoked_sids',
-                    'bo:staff:webauthn_passkeys',
-                    staffRecord.id,
-                    JSON.stringify(staffRecord),
-                    preserveSameOwnerSecurity ? '1' : '0',
-                    String(nowCutoff),
-                    ownerEmail,
-                    ...retiredOwnerIds
-                  ])
-                },
-                timeoutMs
-              )
-              const evalErr =
-                evalRes.data && typeof evalRes.data === 'object' && 'error' in evalRes.data
-                  ? (evalRes.data as { error?: unknown }).error
-                  : undefined
-              if (!evalRes.ok || evalErr) {
-                throw new Error(
-                  `Upstash Redis owner bootstrap sync failed (${String(evalErr || evalRes.status)})`
-                )
-              }
-            }
-
+            assertLocksHeld()
             renameSync(ownerEnvTmpPath, ownerEnvPath)
             preparedOwnerEnvTmp = false
             chmodSync(ownerEnvPath, 0o600)
             wroteOwnerEnv = true
+            assertLocksHeld()
             renameSync(staffTmpPath, staffStorePath)
             preparedStaffTmp = false
             chmodSync(staffStorePath, 0o600)
             wroteStaff = true
+            assertLocksHeld()
+            renameSync(mfaTmpPath, mfaSidecarPath)
+            preparedMfaTmp = false
+            chmodSync(mfaSidecarPath, 0o600)
+            wroteMfa = true
             if (preparedWebauthnTmp) {
+              assertLocksHeld()
               renameSync(webauthnTmpPath, webauthnSidecarPath)
               preparedWebauthnTmp = false
               chmodSync(webauthnSidecarPath, 0o600)
@@ -2566,37 +3010,71 @@ export async function runVercelWorkflow(
             }
           } catch (err) {
             cleanupStagedTmps()
-            if (wroteWebauthn) {
+            if (!redisCommitted && !redisOutcomeUncertain) {
+              let canRollbackSafely = false
               try {
-                if (prevWebauthnContent !== null) {
-                  writeAtomic0600(webauthnSidecarPath, prevWebauthnContent)
-                } else if (existsSync(webauthnSidecarPath)) {
-                  unlinkSync(webauthnSidecarPath)
-                }
+                assertLocksHeld()
+                canRollbackSafely = true
               } catch {
-                // best-effort rollback
+                canRollbackSafely = false
               }
-            }
-            if (wroteStaff) {
-              try {
-                if (prevStaffContent !== null) {
-                  writeAtomic0600(staffStorePath, prevStaffContent)
-                } else if (existsSync(staffStorePath)) {
-                  unlinkSync(staffStorePath)
+              if (canRollbackSafely) {
+                if (wroteWebauthn) {
+                  try {
+                    assertLocksHeld()
+                    if (prevWebauthnContent !== null) {
+                      writeAtomic0600(webauthnSidecarPath, prevWebauthnContent)
+                    } else if (existsSync(webauthnSidecarPath)) {
+                      unlinkSync(webauthnSidecarPath)
+                    }
+                  } catch {
+                    // best-effort rollback
+                  }
                 }
-              } catch {
-                // best-effort rollback
-              }
-            }
-            if (wroteOwnerEnv) {
-              try {
-                if (prevOwnerEnvContent !== null) {
-                  writeAtomic0600(ownerEnvPath, prevOwnerEnvContent)
-                } else if (existsSync(ownerEnvPath)) {
-                  unlinkSync(ownerEnvPath)
+                if (wroteMfa) {
+                  try {
+                    assertLocksHeld()
+                    if (prevMfaContent !== null) {
+                      writeAtomic0600(mfaSidecarPath, prevMfaContent)
+                    } else if (existsSync(mfaSidecarPath)) {
+                      unlinkSync(mfaSidecarPath)
+                    }
+                  } catch {
+                    // best-effort rollback
+                  }
                 }
-              } catch {
-                // best-effort rollback
+                if (wroteStaff) {
+                  try {
+                    assertLocksHeld()
+                    if (prevStaffContent !== null) {
+                      writeAtomic0600(staffStorePath, prevStaffContent)
+                    } else if (existsSync(staffStorePath)) {
+                      unlinkSync(staffStorePath)
+                    }
+                  } catch {
+                    // best-effort rollback
+                  }
+                }
+                if (wroteOwnerEnv) {
+                  try {
+                    assertLocksHeld()
+                    if (prevOwnerEnvContent !== null) {
+                      writeAtomic0600(ownerEnvPath, prevOwnerEnvContent)
+                    } else if (existsSync(ownerEnvPath)) {
+                      unlinkSync(ownerEnvPath)
+                    }
+                  } catch {
+                    // best-effort rollback
+                  }
+                }
+                if (redisDefinitelyRejected && existsSync(pendingJournalPath)) {
+                  try {
+                    assertLocksHeld()
+                    unlinkSync(pendingJournalPath)
+                  } catch {
+                    // best-effort cleanup
+                  }
+                }
               }
             }
             throw err
@@ -2605,15 +3083,19 @@ export async function runVercelWorkflow(
           }
           readiness.backofficeOwnerBootstrapped = true
           ownerBootstrappedNow = true
+          if (validatedUpstashUrl && validatedUpstashToken) {
+            pendingJournalToClearAfterSync = pendingJournalPath
+          }
+          break
         }
       } finally {
         try {
-          if (releaseWebauthnLock) releaseWebauthnLock()
+          if (webauthnLock) webauthnLock.release()
         } catch {
           // ignore
         }
         try {
-          releaseStaffLock()
+          staffLock.release()
         } catch {
           // ignore
         }
@@ -2677,6 +3159,20 @@ export async function runVercelWorkflow(
       if (existingTotpHex) {
         runtimeEnv.set('BACKOFFICE_OWNER_TOTP_SECRET_HEX', existingTotpHex)
       }
+      if (pendingJournalToClearAfterSync && existsSync(pendingJournalToClearAfterSync)) {
+        const resendRequired = Boolean(
+          (env.RESEND_API_KEY || '').trim() &&
+            ((env.RESEND_FROM_EMAIL || env.AUTH_EMAIL_FROM || '').trim() ||
+              runtimeEnv.get('RESEND_FROM_EMAIL')) &&
+            !ownerEmail.endsWith('.example')
+        )
+        if (!resendRequired || readiness.backofficeOwnerEmailDelivered) {
+          // Reconciled and delivered locally; remove journal once Vercel env sync completes below
+          runtimeEnv.set('__EGGY_PENDING_OWNER_JOURNAL_CLEAR__', pendingJournalToClearAfterSync)
+        }
+      } else if (!ownerBootstrappedNow && stalePendingJournalInvalidated && existsSync(pendingJournalPath)) {
+        runtimeEnv.set('__EGGY_PENDING_OWNER_JOURNAL_CLEAR__', pendingJournalPath)
+      }
     }
   }
 
@@ -2699,6 +3195,8 @@ export async function runVercelWorkflow(
     ...PUBLIC_PLAIN_ENV_KEYS,
     ...BACKOFFICE_PLAIN_ENV_KEYS
   ])
+  const pendingJournalClearPath = runtimeEnv.get('__EGGY_PENDING_OWNER_JOURNAL_CLEAR__') || ''
+  runtimeEnv.delete('__EGGY_PENDING_OWNER_JOURNAL_CLEAR__')
   for (const [key, value] of runtimeEnv.entries()) {
     const upsertRes = await upsertVercelEnvVarPrivate({
       fetchFn,
@@ -2717,6 +3215,13 @@ export async function runVercelWorkflow(
       )
     }
     readiness.syncedVercelEnvKeys.push(key)
+  }
+  if (pendingJournalClearPath && existsSync(pendingJournalClearPath)) {
+    try {
+      unlinkSync(pendingJournalClearPath)
+    } catch {
+      // ignore cleanup error after successful Vercel sync
+    }
   }
 
   // 5. Attach domains on Vercel (custom `<domain>`, `dev.<domain>`, `stg.<domain>`, `hot.<domain>` OR zero-domain `<slug>-dev.vercel.app`, `<slug>-stg.vercel.app`, `<slug>-hot.vercel.app`) + optional Cloudflare DNS CNAME
