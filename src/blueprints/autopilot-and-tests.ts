@@ -77,7 +77,7 @@ export function buildVerifySecurityScriptMjs(repoName = 'repository'): string {
   const safeName = String(repoName || 'repository').replace(/[`$\\]/g, '')
   return `import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -125,8 +125,62 @@ const FORBIDDEN_SECRET_PATH_RE =
   /(?:^|\\/)(\\.env(?:\\.[^/]+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|(?:credentials|auth)\\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;
 const FORBIDDEN_DEEPSEC_PATH_RE = /(?:^|\\/)\\.deepsec(?:\\/|$)/i;
 const FORBIDDEN_TRACKED_RUNTIME_STORE_RE =
-  /(?:^|\\/)(\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(?:\\..+)?|\\.eggy-platform-telemetry\\.json)$/i;
+  /(?:^|\\/)(\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(?:\\.[^/]+)?|\\.eggy-platform-telemetry\\.json)$/i;
 const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\\/)(\\.env|[^/]+\\.env)\\.(?:example|sample|template|test)$/i;
+
+function collectConfiguredStaffStoreRelPaths() {
+  const relPaths = new Set();
+  const addCandidate = (rawVal) => {
+    const trimmed = String(rawVal || "").trim().replace(/^['"]|['"]$/g, "").trim();
+    if (!trimmed) return;
+    const abs = resolve(ROOT_DIR, trimmed);
+    const rel = relative(ROOT_DIR, abs).replace(/\\\\/g, "/");
+    if (rel && rel !== "." && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) {
+      relPaths.add(rel);
+    }
+  };
+  addCandidate(process.env.BACKOFFICE_STAFF_STORE_PATH);
+  for (const envFile of [
+    join(ROOT_DIR, ".env"),
+    join(ROOT_DIR, ".env.local"),
+    join(ROOT_DIR, "apps", "backoffice", ".env"),
+    join(ROOT_DIR, "apps", "backoffice", ".env.local"),
+  ]) {
+    if (!existsSync(envFile)) continue;
+    try {
+      for (const line of readFileSync(envFile, "utf8").split(/\\r?\\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const m = /^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(trimmed);
+        if (m && m[1] !== undefined) {
+          const rawVal = m[1].trim();
+          const unquoted =
+            (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
+            (rawVal.startsWith("'") && rawVal.endsWith("'"))
+              ? rawVal.slice(1, -1)
+              : rawVal.replace(/\\s+#.*$/, "");
+          addCandidate(unquoted);
+        }
+      }
+    } catch {
+      // Ignore unreadable env file
+    }
+  }
+  return [...relPaths];
+}
+
+function isConfiguredStaffStoreOrSidecar(normRelPath, configuredRelPaths) {
+  for (const cfgRel of configuredRelPaths) {
+    if (normRelPath === cfgRel) return true;
+    if (
+      normRelPath.startsWith(\`\${cfgRel}.\`) &&
+      !normRelPath.slice(cfgRel.length + 1).includes("/")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const HARDCODED_SECRET_RE =
   /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\\r?\\n|\\s)+[A-Za-z0-9+/=]{24,}|"private_key"\\s*:\\s*"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\\\n|\\r?\\n)[A-Za-z0-9+/=]{24,}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA(?!IOSFODNN7EXAMPLE)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https:\\/\\/hooks\\.slack\\.com\\/services\\/T[A-Z0-9]{8,}\\/B[A-Z0-9]{8,}\\/[A-Za-z0-9]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|\\bre_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}\\b|\\bsbp_[a-f0-9]{40}\\b)/;
@@ -152,6 +206,7 @@ function isTestOrVerifierPath(rel) {
 }
 
 // 1. Check tracked files via git ls-files for committed sensitive files
+const configuredStaffStoreRelPaths = collectConfiguredStaffStoreRelPaths();
 try {
   const trackedRaw = execFileSync("git", ["ls-files", "-z"], {
     cwd: ROOT_DIR,
@@ -165,7 +220,10 @@ try {
       fail(\`\${norm}: local .deepsec/ audit workspace (vulnerability findings & AI Gateway credentials) must never be tracked in Git; add '.deepsec/' to .gitignore.\`);
       continue;
     }
-    if (FORBIDDEN_TRACKED_RUNTIME_STORE_RE.test(norm)) {
+    if (
+      FORBIDDEN_TRACKED_RUNTIME_STORE_RE.test(norm) ||
+      isConfiguredStaffStoreOrSidecar(norm, configuredStaffStoreRelPaths)
+    ) {
       fail(\`\${norm}: local runtime staff/session/telemetry store must never be tracked in Git.\`);
       continue;
     }
@@ -174,6 +232,9 @@ try {
     }
   }
 } catch {
+  if (existsSync(join(ROOT_DIR, ".git"))) {
+    fail("git ls-files failed; tracked-file checks could not run.");
+  }
   // Non-git sandbox fallback: filesystem scan below still inspects every file.
 }
 

@@ -716,6 +716,8 @@ async function main() {
   let totpSecretHex
   let preserveOwnerIdentity = false
   let keepPendingJournalAfterCommit = false
+  let activeJournalOperationId = ''
+  let activeJournalPasswordHash = ''
   try {
     webauthnLock = acquireExclusiveLockSync(\`\${webauthnPath}.lock\`)
     const assertLocksHeld = () => {
@@ -1103,6 +1105,9 @@ async function main() {
                 )
               : null
           if (liveCommittedRec) {
+            activeJournalOperationId =
+              typeof pendingJournal.operationId === 'string' ? pendingJournal.operationId.trim() : ''
+            activeJournalPasswordHash = pendingJournal.passwordHash
             tempPassword = pendingJournal.tempPassword
             passwordHash = pendingJournal.passwordHash
             totpSecretHex =
@@ -1293,13 +1298,16 @@ async function main() {
         ].join('\\n')
 
         if (upstashUrl && upstashToken) {
+          const journalOperationId = randomUUID()
+          activeJournalOperationId = journalOperationId
+          activeJournalPasswordHash = passwordHash
           assertLocksHeld()
           writeAtomic0600(
             pendingJournalPath,
             \`\${JSON.stringify(
               {
                 version: 1,
-                operationId: randomUUID(),
+                operationId: journalOperationId,
                 ownerEmail,
                 shouldReset,
                 ownerId: record.id,
@@ -1475,6 +1483,10 @@ async function main() {
         preparedWebauthnTmp = false
         wroteWebauthn = true
       }
+      if (!(upstashUrl && upstashToken) && existsSync(pendingJournalPath)) {
+        assertLocksHeld()
+        unlinkSync(pendingJournalPath)
+      }
       keepPendingJournalAfterCommit = Boolean(upstashUrl && upstashToken)
     } catch (commitErr) {
       if (!redisCommitted && !redisOutcomeUncertain) {
@@ -1497,7 +1509,17 @@ async function main() {
             try { assertLocksHeld(); restoreAtomic0600(OWNER_ENV_PATH, prevOwnerEnv) } catch {}
           }
           if (redisDefinitelyRejected && existsSync(pendingJournalPath)) {
-            try { assertLocksHeld(); unlinkSync(pendingJournalPath) } catch {}
+            try {
+              assertLocksHeld()
+              const curJournal = JSON.parse(readFileSync(pendingJournalPath, 'utf8'))
+              if (
+                activeJournalOperationId
+                  ? curJournal?.operationId === activeJournalOperationId
+                  : !curJournal?.operationId && curJournal?.passwordHash === activeJournalPasswordHash
+              ) {
+                unlinkSync(pendingJournalPath)
+              }
+            } catch {}
           }
         }
       }
@@ -1678,8 +1700,31 @@ async function main() {
   const emailDeliveryRequired = Boolean(
     resendKey && resendFrom && ownerEmail.includes('@') && !ownerEmail.endsWith('.example')
   )
-  if ((!emailDeliveryRequired || emailSent) && existsSync(pendingJournalPath)) {
-    try { unlinkSync(pendingJournalPath) } catch {}
+  let journalDeletedByThisRun = false
+  if (
+    (!emailDeliveryRequired || emailSent) &&
+    (activeJournalOperationId || activeJournalPasswordHash) &&
+    existsSync(pendingJournalPath)
+  ) {
+    let cleanupLock = null
+    try {
+      cleanupLock = acquireExclusiveLockSync(\`\${STAFF_STORE_PATH}.lock\`)
+      if (existsSync(pendingJournalPath)) {
+        const currentJournal = JSON.parse(readFileSync(pendingJournalPath, 'utf8'))
+        const matchesThisRun = activeJournalOperationId
+          ? currentJournal?.operationId === activeJournalOperationId
+          : !currentJournal?.operationId && currentJournal?.passwordHash === activeJournalPasswordHash
+        if (matchesThisRun) {
+          cleanupLock.assertHeld()
+          unlinkSync(pendingJournalPath)
+          journalDeletedByThisRun = true
+        }
+      }
+    } catch {
+      // Preserve pending journal if another bootstrap holds the lock or wrote a newer operation
+    } finally {
+      try { if (cleanupLock) cleanupLock.release() } catch {}
+    }
   }
 
   console.log(
@@ -1691,7 +1736,9 @@ async function main() {
       credentialsFile: '.env.backoffice-owner.local (chmod 0600, gitignored)',
       mustChangePassword: true,
       emailDelivered: emailSent,
-      pendingJournalRetained: Boolean(keepPendingJournalAfterCommit && existsSync(pendingJournalPath)),
+      pendingJournalRetained: Boolean(
+        keepPendingJournalAfterCommit && !journalDeletedByThisRun && existsSync(pendingJournalPath)
+      ),
     })
   )
 }
@@ -6366,19 +6413,104 @@ async function commitDurableStaffMutation(
       process.env.NODE_ENV === 'production' ||
       Boolean(process.env.BACKOFFICE_OWNER_PASSWORD_HASH?.trim())
   )
-  const targetPath = options?.localStore === 'webauthn' ? WEBAUTHN_STORE_PATH : STAFF_STORE_PATH
   const needsWebauthnLock =
     options?.localStore === 'webauthn' || Boolean(options?.localCleanupWebauthnStaffId)
-  const runLockedLocalStore = (assertLocksHeld: () => void) => {
-    if (existsSync(STAFF_STORE_PATH)) {
+  const commitLocalStaffAndSidecarsSync = (params: {
+    assertHeld: () => void
+    prevStaffRaw: string | null
+    prevMfaRaw: string | null
+    nextStaffContent: string
+    nextMfaContent: string
+    prevWebauthnRaw?: string | null
+    nextWebauthnContent?: string | null
+  }): void => {
+    const suffix = \`\${process.pid}.\${randomUUID().slice(0, 8)}\`
+    const staffTmp = \`\${STAFF_STORE_PATH}.tmp.\${suffix}\`
+    const mfaTmp = \`\${MFA_STATE_STORE_PATH}.tmp.\${suffix}\`
+    const waTmp = \`\${WEBAUTHN_STORE_PATH}.tmp.\${suffix}\`
+    let staffTmpReady = false
+    let mfaTmpReady = false
+    let waTmpReady = false
+    let mfaRenamed = false
+    try {
+      // Phase 1: stage all temp files before any target renameSync so ENOSPC/EACCES/EROFS leaves disk untouched
+      writeFileSync(staffTmp, params.nextStaffContent, { mode: 0o600 })
+      staffTmpReady = true
+      writeFileSync(mfaTmp, params.nextMfaContent, { mode: 0o600 })
+      mfaTmpReady = true
+      if (params.nextWebauthnContent !== undefined && params.nextWebauthnContent !== null) {
+        writeFileSync(waTmp, params.nextWebauthnContent, { mode: 0o600 })
+        waTmpReady = true
+      }
+
+      // Phase 2: atomic renameSync under active lock fencing
+      params.assertHeld()
+      renameSync(staffTmp, STAFF_STORE_PATH)
+      staffTmpReady = false
       try {
-        applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
+        params.assertHeld()
+        renameSync(mfaTmp, MFA_STATE_STORE_PATH)
+        mfaTmpReady = false
+        mfaRenamed = true
+        if (waTmpReady) {
+          params.assertHeld()
+          renameSync(waTmp, WEBAUTHN_STORE_PATH)
+          waTmpReady = false
+        }
+      } catch (sidecarErr) {
+        // Attempt fenced disk rollback so disk and caller never disagree
+        let rolledBackAll = false
+        try {
+          params.assertHeld()
+          if (mfaRenamed) {
+            if (params.prevMfaRaw === null) {
+              if (existsSync(MFA_STATE_STORE_PATH)) unlinkSync(MFA_STATE_STORE_PATH)
+            } else {
+              writeFileAtomicSync(MFA_STATE_STORE_PATH, params.prevMfaRaw)
+            }
+          }
+          params.assertHeld()
+          if (params.prevStaffRaw === null) {
+            if (existsSync(STAFF_STORE_PATH)) unlinkSync(STAFF_STORE_PATH)
+          } else {
+            writeFileAtomicSync(STAFF_STORE_PATH, params.prevStaffRaw)
+          }
+          rolledBackAll = true
+        } catch {
+          rolledBackAll = false
+        }
+        if (rolledBackAll) {
+          throw sidecarErr
+        }
+        // If rollback could not run after STAFF_STORE_PATH already renamed, STAFF_STORE_PATH (which embeds all replay metadata) is authoritative on disk — do not misreport failure or roll back only memory
+      }
+    } finally {
+      if (staffTmpReady) {
+        try { if (existsSync(staffTmp)) unlinkSync(staffTmp) } catch {}
+      }
+      if (mfaTmpReady) {
+        try { if (existsSync(mfaTmp)) unlinkSync(mfaTmp) } catch {}
+      }
+      if (waTmpReady) {
+        try { if (existsSync(waTmp)) unlinkSync(waTmp) } catch {}
+      }
+    }
+  }
+
+  const runLockedLocalStore = (assertLocksHeld: () => void) => {
+    const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
+    if (prevStaffRaw !== null) {
+      try {
+        applySerializedStaffSnapshot(JSON.parse(prevStaffRaw))
       } catch (parseErr) {
         if (isStrictDurable) throw parseErr
       }
     }
+    const prevMfaRaw = existsSync(MFA_STATE_STORE_PATH) ? readFileSync(MFA_STATE_STORE_PATH, 'utf8') : null
     loadLocalMfaReplayStateFromDisk(isStrictDurable)
+    let prevWebauthnRaw: string | null = null
     if (needsWebauthnLock) {
+      prevWebauthnRaw = existsSync(WEBAUTHN_STORE_PATH) ? readFileSync(WEBAUTHN_STORE_PATH, 'utf8') : null
       loadLocalWebauthnPasskeysFromDisk(isStrictDurable)
     }
     try {
@@ -6388,19 +6520,34 @@ async function commitDurableStaffMutation(
       domainError = mutErr
       throw mutErr
     }
-    assertLocksHeld()
-    writeFileAtomicSync(
-      targetPath,
-      options?.localStore === 'webauthn' ? serializeWebauthnPasskeys() : serializeStaffState()
-    )
-    if (options?.localStore !== 'webauthn') {
-      assertLocksHeld()
-      writeFileAtomicSync(MFA_STATE_STORE_PATH, serializeMfaReplayState())
-    }
-    if (options?.localCleanupWebauthnStaffId && existsSync(WEBAUTHN_STORE_PATH)) {
-      staffWebauthnPasskeys.delete(options.localCleanupWebauthnStaffId)
+    if (options?.localStore === 'webauthn') {
       assertLocksHeld()
       writeFileAtomicSync(WEBAUTHN_STORE_PATH, serializeWebauthnPasskeys())
+      return
+    }
+    let nextWebauthnContent: string | null = null
+    const cleanupStaffId = options?.localCleanupWebauthnStaffId
+    const prevCleanupPasskeys =
+      cleanupStaffId && prevWebauthnRaw !== null ? staffWebauthnPasskeys.get(cleanupStaffId) : undefined
+    if (cleanupStaffId && prevWebauthnRaw !== null) {
+      staffWebauthnPasskeys.delete(cleanupStaffId)
+      nextWebauthnContent = serializeWebauthnPasskeys()
+    }
+    try {
+      commitLocalStaffAndSidecarsSync({
+        assertHeld: assertLocksHeld,
+        prevStaffRaw,
+        prevMfaRaw,
+        nextStaffContent: serializeStaffState(),
+        nextMfaContent: serializeMfaReplayState(),
+        prevWebauthnRaw,
+        nextWebauthnContent,
+      })
+    } catch (commitWriteErr) {
+      if (cleanupStaffId && prevCleanupPasskeys !== undefined) {
+        staffWebauthnPasskeys.set(cleanupStaffId, prevCleanupPasskeys)
+      }
+      throw commitWriteErr
     }
   }
   try {
@@ -6514,6 +6661,9 @@ export function buildBackofficeTotpUri(account = staffAccounts[0]!): string {
   const issuer = account.totpIssuer || BACKOFFICE_TOTP_ISSUER
   const label = \`\${encodeURIComponent(issuer)}:\${encodeURIComponent(account.email)}\`
   const secret = deriveStaffTotpBase32Secret(account.totpSecretHex)
+  if (!secret) {
+    return ''
+  }
   const query = [
     \`secret=\${encodeURIComponent(secret)}\`,
     \`issuer=\${encodeURIComponent(issuer)}\`,
@@ -7700,6 +7850,9 @@ export async function enableStaffTotp(
     const liveAccount = staffAccounts.find((s) => s.id === requestedId)
     if (!liveAccount || removedStaffIds.has(liveAccount.id)) return null
     assertLocalAuthGuardValid(liveAccount, authGuard)
+    if (!deriveStaffTotpBase32Secret(liveAccount.totpSecretHex)) {
+      throw new Error('ERR_TOTP_SECRET_INVALID')
+    }
     const reservation = await runMfaAttemptOp('reserve', liveAccount.id)
     if (reservation === 'LOCKED') {
       throw new Error('ERR_MFA_RATE_LIMITED')
@@ -7781,6 +7934,9 @@ export async function disableStaffTotp(
     if (!liveAccount || removedStaffIds.has(liveAccount.id)) return false
     assertLocalAuthGuardValid(liveAccount, authGuard)
     if (liveAccount.totpEnabled) {
+      if (!deriveStaffTotpBase32Secret(liveAccount.totpSecretHex)) {
+        throw new Error('ERR_TOTP_SECRET_INVALID')
+      }
       const reservation = await runMfaAttemptOp('reserve', liveAccount.id)
       if (reservation === 'LOCKED') {
         throw new Error('ERR_MFA_RATE_LIMITED')
@@ -8002,13 +8158,15 @@ async function consumeMfaChallengeOnce(challengeId: string): Promise<'CONSUMED' 
   let prevExp: number | undefined
   try {
     return withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertHeld) => {
-      if (existsSync(STAFF_STORE_PATH)) {
+      const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
+      if (prevStaffRaw !== null) {
         try {
-          applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
+          applySerializedStaffSnapshot(JSON.parse(prevStaffRaw))
         } catch (parseErr) {
           if (isStrictDurable) throw parseErr
         }
       }
+      const prevMfaRaw = existsSync(MFA_STATE_STORE_PATH) ? readFileSync(MFA_STATE_STORE_PATH, 'utf8') : null
       loadLocalMfaReplayStateFromDisk(isStrictDurable)
       const nowMs = Date.now()
       for (const [key, exp] of consumedMfaChallenges.entries()) {
@@ -8018,10 +8176,49 @@ async function consumeMfaChallengeOnce(challengeId: string): Promise<'CONSUMED' 
       prevExp = consumedMfaChallenges.get(challengeId)
       consumedMfaChallenges.set(challengeId, nowMs + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000)
       didSetLocal = true
-      assertHeld()
-      writeFileAtomicSync(STAFF_STORE_PATH, serializeStaffState())
-      assertHeld()
-      writeFileAtomicSync(MFA_STATE_STORE_PATH, serializeMfaReplayState())
+      const suffix = \`\${process.pid}.\${randomUUID().slice(0, 8)}\`
+      const staffTmp = \`\${STAFF_STORE_PATH}.tmp.\${suffix}\`
+      const mfaTmp = \`\${MFA_STATE_STORE_PATH}.tmp.\${suffix}\`
+      let staffTmpReady = false
+      let mfaTmpReady = false
+      try {
+        writeFileSync(staffTmp, serializeStaffState(), { mode: 0o600 })
+        staffTmpReady = true
+        writeFileSync(mfaTmp, serializeMfaReplayState(), { mode: 0o600 })
+        mfaTmpReady = true
+        assertHeld()
+        renameSync(staffTmp, STAFF_STORE_PATH)
+        staffTmpReady = false
+        try {
+          assertHeld()
+          renameSync(mfaTmp, MFA_STATE_STORE_PATH)
+          mfaTmpReady = false
+        } catch (sidecarErr) {
+          let rolledBack = false
+          try {
+            assertHeld()
+            if (prevStaffRaw === null) {
+              if (existsSync(STAFF_STORE_PATH)) unlinkSync(STAFF_STORE_PATH)
+            } else {
+              writeFileAtomicSync(STAFF_STORE_PATH, prevStaffRaw)
+            }
+            if (prevMfaRaw !== null && existsSync(MFA_STATE_STORE_PATH)) {
+              writeFileAtomicSync(MFA_STATE_STORE_PATH, prevMfaRaw)
+            }
+            rolledBack = true
+          } catch {
+            rolledBack = false
+          }
+          if (rolledBack) throw sidecarErr
+        }
+      } finally {
+        if (staffTmpReady) {
+          try { if (existsSync(staffTmp)) unlinkSync(staffTmp) } catch {}
+        }
+        if (mfaTmpReady) {
+          try { if (existsSync(mfaTmp)) unlinkSync(mfaTmp) } catch {}
+        }
+      }
       staffStoreWritable = true
       return 'CONSUMED' as const
     })
@@ -8291,21 +8488,62 @@ export async function markBackofficePasswordResetTokenUsed(jti: string): Promise
   let didMutateJti = false
   try {
     withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertHeld) => {
-      if (existsSync(STAFF_STORE_PATH)) {
+      const prevStaffRaw = existsSync(STAFF_STORE_PATH) ? readFileSync(STAFF_STORE_PATH, 'utf8') : null
+      if (prevStaffRaw !== null) {
         try {
-          applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
+          applySerializedStaffSnapshot(JSON.parse(prevStaffRaw))
         } catch (parseErr) {
           if (isStrictDurable) throw parseErr
         }
       }
+      const prevMfaRaw = existsSync(MFA_STATE_STORE_PATH) ? readFileSync(MFA_STATE_STORE_PATH, 'utf8') : null
       loadLocalMfaReplayStateFromDisk(isStrictDurable)
       prevExp = usedPasswordResetJtis.get(jti)
       usedPasswordResetJtis.set(jti, Date.now() + PW_RESET_TOKEN_USED_TTL_SEC * 1000)
       didMutateJti = true
-      assertHeld()
-      writeFileAtomicSync(STAFF_STORE_PATH, serializeStaffState())
-      assertHeld()
-      writeFileAtomicSync(MFA_STATE_STORE_PATH, serializeMfaReplayState())
+      const suffix = \`\${process.pid}.\${randomUUID().slice(0, 8)}\`
+      const staffTmp = \`\${STAFF_STORE_PATH}.tmp.\${suffix}\`
+      const mfaTmp = \`\${MFA_STATE_STORE_PATH}.tmp.\${suffix}\`
+      let staffTmpReady = false
+      let mfaTmpReady = false
+      try {
+        writeFileSync(staffTmp, serializeStaffState(), { mode: 0o600 })
+        staffTmpReady = true
+        writeFileSync(mfaTmp, serializeMfaReplayState(), { mode: 0o600 })
+        mfaTmpReady = true
+        assertHeld()
+        renameSync(staffTmp, STAFF_STORE_PATH)
+        staffTmpReady = false
+        try {
+          assertHeld()
+          renameSync(mfaTmp, MFA_STATE_STORE_PATH)
+          mfaTmpReady = false
+        } catch (sidecarErr) {
+          let rolledBack = false
+          try {
+            assertHeld()
+            if (prevStaffRaw === null) {
+              if (existsSync(STAFF_STORE_PATH)) unlinkSync(STAFF_STORE_PATH)
+            } else {
+              writeFileAtomicSync(STAFF_STORE_PATH, prevStaffRaw)
+            }
+            if (prevMfaRaw !== null && existsSync(MFA_STATE_STORE_PATH)) {
+              writeFileAtomicSync(MFA_STATE_STORE_PATH, prevMfaRaw)
+            }
+            rolledBack = true
+          } catch {
+            rolledBack = false
+          }
+          if (rolledBack) throw sidecarErr
+        }
+      } finally {
+        if (staffTmpReady) {
+          try { if (existsSync(staffTmp)) unlinkSync(staffTmp) } catch {}
+        }
+        if (mfaTmpReady) {
+          try { if (existsSync(mfaTmp)) unlinkSync(mfaTmp) } catch {}
+        }
+      }
       staffStoreWritable = true
     })
   } catch (err) {
@@ -9096,6 +9334,26 @@ export async function verifyAndCompleteStaffMfaChallenge(
       return { status: 'invalid' }
     }
 
+    const derivedTotpSecret = liveAccount.totpEnabled
+      ? deriveStaffTotpBase32Secret(liveAccount.totpSecretHex)
+      : ''
+    const activePhoneForCheck = liveAccount.phoneE164.trim()
+    const hasActivePhoneOtpChallenge = Boolean(
+      pending.otpChannel &&
+        pending.otpTag &&
+        /^[a-f0-9]{32}$/i.test(pending.otpTag) &&
+        activePhoneForCheck &&
+        liveAccount.verifiedPhoneChannels.includes(pending.otpChannel)
+    )
+    if (
+      liveAccount.totpEnabled &&
+      !derivedTotpSecret &&
+      !hasActivePhoneOtpChallenge &&
+      liveAccount.recoveryCodeHashes.length === 0
+    ) {
+      throw new Error('ERR_TOTP_SECRET_INVALID')
+    }
+
     const reservation = await runMfaAttemptOp('reserve', liveAccount.id, pending.challengeId)
     if (reservation === 'LOCKED') {
       return { status: 'locked' }
@@ -9103,7 +9361,7 @@ export async function verifyAndCompleteStaffMfaChallenge(
 
     const chalIssuedAtMs = pending.issuedAtMs ?? receiptPending.issuedAtMs ?? 0
 
-    if (liveAccount.totpEnabled && verifyTotpCode({ secret: deriveStaffTotpBase32Secret(liveAccount.totpSecretHex), code: cleanCode }).valid) {
+    if (derivedTotpSecret && verifyTotpCode({ secret: derivedTotpSecret, code: cleanCode }).valid) {
       let prevTotpConsumedExp = consumedMfaChallenges.get(pending.challengeId)
       let didMutateTotpChallenge = false
       try {
@@ -15494,10 +15752,18 @@ export async function POST(
     try {
       verification = await verifyAndCompleteStaffMfaChallenge(rawChallenge, code)
     } catch (err) {
-      return NextResponse.json(
-        { ok: false, error: err instanceof Error ? err.message : 'Unable to verify MFA code.' },
-        { status: 503 }
-      )
+      const msg = err instanceof Error ? err.message : 'Unable to verify MFA code.'
+      if (msg.includes('ERR_TOTP_SECRET_INVALID')) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              'Backoffice authenticator secret is invalid or unconfigured. Re-run owner bootstrap or sign in with Phone OTP / Recovery Code.',
+          },
+          { status: 400 }
+        )
+      }
+      return NextResponse.json({ ok: false, error: msg }, { status: 503 })
     }
     if (verification.status === 'locked') {
       const lockedRes = NextResponse.json(
@@ -15682,6 +15948,15 @@ export async function POST(
           { status: 401 }
         )
       }
+      if (msg.includes('ERR_TOTP_SECRET_INVALID')) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: 'Backoffice authenticator secret is invalid or unconfigured. Re-run owner bootstrap to repair.',
+          },
+          { status: 400 }
+        )
+      }
       if (msg.includes('ERR_MFA_RATE_LIMITED')) {
         return NextResponse.json(
           { ok: false, error: 'Too many failed MFA attempts. Temporarily locked for 15 minutes.' },
@@ -15729,6 +16004,15 @@ export async function POST(
         return NextResponse.json(
           { ok: false, error: 'Authorizing Backoffice session is no longer valid. Sign in again.' },
           { status: 401 }
+        )
+      }
+      if (msg.includes('ERR_TOTP_SECRET_INVALID')) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: 'Backoffice authenticator secret is invalid or unconfigured. Re-run owner bootstrap to repair.',
+          },
+          { status: 400 }
         )
       }
       if (msg.includes('ERR_MFA_RATE_LIMITED')) {

@@ -1701,6 +1701,8 @@ export async function runVercelWorkflow(
     ? `https://${backofficeCustomDomain}`
     : (env.NEXT_PUBLIC_BACKOFFICE_URL || '').trim() || deploymentUrl
 
+  let clearPendingOwnerJournalAfterVercelSync: (() => void) | null = null
+
   if (backofficeActive) {
     readiness.backofficeDetected = true
     const existingVpnSecret = (env.BACKOFFICE_VPN_HEADER_SECRET || '').trim()
@@ -1939,6 +1941,10 @@ export async function runVercelWorkflow(
       let ownerBootstrappedNow = false
       let pendingJournalToClearAfterSync = ''
       let stalePendingJournalInvalidated = false
+      let activeJournalOperationId = ''
+      let activeJournalPasswordHash = ''
+      let invalidatedJournalOperationId = ''
+      let invalidatedJournalPasswordHash = ''
       const staffLock = acquireStaffLockSync(`${staffStorePath}.lock`)
       let webauthnLock: { release: () => void; assertHeld: () => void } | null = null
       try {
@@ -2375,6 +2381,11 @@ export async function runVercelWorkflow(
                   )
                 : undefined
             if (liveCommittedRec) {
+              activeJournalOperationId =
+                typeof pendingJournal.operationId === 'string'
+                  ? pendingJournal.operationId.trim()
+                  : ''
+              activeJournalPasswordHash = String(pendingJournal.passwordHash)
               tempPassword = String(pendingJournal.tempPassword)
               existingHash = String(pendingJournal.passwordHash)
               existingTotpHex =
@@ -2484,6 +2495,14 @@ export async function runVercelWorkflow(
               break
             }
             // hydrateOwnerStore() succeeded against live Redis (or Upstash is disabled); journal is uncommitted or superseded
+            invalidatedJournalOperationId =
+              typeof pendingJournal.operationId === 'string'
+                ? pendingJournal.operationId.trim()
+                : ''
+            invalidatedJournalPasswordHash =
+              typeof pendingJournal.passwordHash === 'string'
+                ? pendingJournal.passwordHash.trim()
+                : ''
             pendingJournal = null
             stalePendingJournalInvalidated = true
           }
@@ -2801,13 +2820,16 @@ export async function runVercelWorkflow(
 
           try {
             if (validatedUpstashUrl && validatedUpstashToken) {
+              const journalOperationId = randomUUID()
+              activeJournalOperationId = journalOperationId
+              activeJournalPasswordHash = existingHash
               assertLocksHeld()
               writeAtomic0600(
                 pendingJournalPath,
                 `${JSON.stringify(
                   {
                     version: 1,
-                    operationId: randomUUID(),
+                    operationId: journalOperationId,
                     ownerEmail,
                     ownerId: String(staffRecord.id),
                     tempPassword,
@@ -3070,7 +3092,17 @@ export async function runVercelWorkflow(
                 if (redisDefinitelyRejected && existsSync(pendingJournalPath)) {
                   try {
                     assertLocksHeld()
-                    unlinkSync(pendingJournalPath)
+                    const curJournal = JSON.parse(readFileSync(pendingJournalPath, 'utf8')) as {
+                      operationId?: unknown
+                      passwordHash?: unknown
+                    }
+                    const matchesThisAttempt = activeJournalOperationId
+                      ? curJournal?.operationId === activeJournalOperationId
+                      : !curJournal?.operationId &&
+                        curJournal?.passwordHash === activeJournalPasswordHash
+                    if (matchesThisAttempt) {
+                      unlinkSync(pendingJournalPath)
+                    }
                   } catch {
                     // best-effort cleanup
                   }
@@ -3159,6 +3191,8 @@ export async function runVercelWorkflow(
       if (existingTotpHex) {
         runtimeEnv.set('BACKOFFICE_OWNER_TOTP_SECRET_HEX', existingTotpHex)
       }
+      let expectedClearOpId = ''
+      let expectedClearHash = ''
       if (pendingJournalToClearAfterSync && existsSync(pendingJournalToClearAfterSync)) {
         const resendRequired = Boolean(
           (env.RESEND_API_KEY || '').trim() &&
@@ -3167,11 +3201,45 @@ export async function runVercelWorkflow(
             !ownerEmail.endsWith('.example')
         )
         if (!resendRequired || readiness.backofficeOwnerEmailDelivered) {
-          // Reconciled and delivered locally; remove journal once Vercel env sync completes below
-          runtimeEnv.set('__EGGY_PENDING_OWNER_JOURNAL_CLEAR__', pendingJournalToClearAfterSync)
+          expectedClearOpId = activeJournalOperationId
+          expectedClearHash = activeJournalPasswordHash
         }
-      } else if (!ownerBootstrappedNow && stalePendingJournalInvalidated && existsSync(pendingJournalPath)) {
-        runtimeEnv.set('__EGGY_PENDING_OWNER_JOURNAL_CLEAR__', pendingJournalPath)
+      } else if (
+        !ownerBootstrappedNow &&
+        stalePendingJournalInvalidated &&
+        existsSync(pendingJournalPath)
+      ) {
+        expectedClearOpId = invalidatedJournalOperationId
+        expectedClearHash = invalidatedJournalPasswordHash
+      }
+      if (expectedClearOpId || expectedClearHash) {
+        clearPendingOwnerJournalAfterVercelSync = () => {
+          let cleanupLock: { release: () => void; assertHeld: () => void } | null = null
+          try {
+            cleanupLock = acquireStaffLockSync(`${staffStorePath}.lock`)
+            if (existsSync(pendingJournalPath)) {
+              const cur = JSON.parse(readFileSync(pendingJournalPath, 'utf8')) as {
+                operationId?: unknown
+                passwordHash?: unknown
+              }
+              const matchesExpected = expectedClearOpId
+                ? cur?.operationId === expectedClearOpId
+                : !cur?.operationId && cur?.passwordHash === expectedClearHash
+              if (matchesExpected) {
+                cleanupLock.assertHeld()
+                unlinkSync(pendingJournalPath)
+              }
+            }
+          } catch {
+            // Preserve journal if another concurrent operation holds the lock or wrote a newer operation
+          } finally {
+            try {
+              if (cleanupLock) cleanupLock.release()
+            } catch {
+              // ignore cleanup lock release error
+            }
+          }
+        }
       }
     }
   }
@@ -3195,8 +3263,6 @@ export async function runVercelWorkflow(
     ...PUBLIC_PLAIN_ENV_KEYS,
     ...BACKOFFICE_PLAIN_ENV_KEYS
   ])
-  const pendingJournalClearPath = runtimeEnv.get('__EGGY_PENDING_OWNER_JOURNAL_CLEAR__') || ''
-  runtimeEnv.delete('__EGGY_PENDING_OWNER_JOURNAL_CLEAR__')
   for (const [key, value] of runtimeEnv.entries()) {
     const upsertRes = await upsertVercelEnvVarPrivate({
       fetchFn,
@@ -3216,12 +3282,8 @@ export async function runVercelWorkflow(
     }
     readiness.syncedVercelEnvKeys.push(key)
   }
-  if (pendingJournalClearPath && existsSync(pendingJournalClearPath)) {
-    try {
-      unlinkSync(pendingJournalClearPath)
-    } catch {
-      // ignore cleanup error after successful Vercel sync
-    }
+  if (clearPendingOwnerJournalAfterVercelSync) {
+    clearPendingOwnerJournalAfterVercelSync()
   }
 
   // 5. Attach domains on Vercel (custom `<domain>`, `dev.<domain>`, `stg.<domain>`, `hot.<domain>` OR zero-domain `<slug>-dev.vercel.app`, `<slug>-stg.vercel.app`, `<slug>-hot.vercel.app`) + optional Cloudflare DNS CNAME

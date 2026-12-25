@@ -1501,6 +1501,78 @@ test('eggy vercel hydrates Upstash Redis staff state and atomically retires prio
       ),
       'runVercelWorkflow invoked from apps/backoffice must normalize workspace root and honor BACKOFFICE_STAFF_STORE_PATH'
     )
+
+    // Deferred pending-owner.json cleanup must NOT delete a newer operation's journal written while Vercel env sync was in flight
+    const concurrentOpId = 'op_concurrent_newer_bootstrap'
+    writeFileSync(
+      pendingJournalPath,
+      JSON.stringify({
+        version: 1,
+        operationId: 'op_earlier_run',
+        ownerEmail: 'successor@acme.dev',
+        ownerId: 'bo_owner_04',
+        tempPassword: stagedTempPw,
+        passwordHash: stagedHash,
+        totpSecretHex: 'c'.repeat(40),
+        preserveSameOwnerSecurity: false,
+        retiredOwnerIds: ['bo_owner_03'],
+        createdAtMs: Date.now()
+      }),
+      'utf8'
+    )
+    let swappedJournalDuringSync = false
+    const concurrentJournalFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.includes('/env?upsert=true') && method === 'POST') {
+        if (!swappedJournalDuringSync) {
+          swappedJournalDuringSync = true
+          writeFileSync(
+            pendingJournalPath,
+            JSON.stringify({
+              version: 1,
+              operationId: concurrentOpId,
+              ownerEmail: 'successor@acme.dev',
+              ownerId: 'bo_owner_05',
+              tempPassword: 'NewerBootstrapPassword2026',
+              passwordHash: 'scrypt$16384$8$1$newersalt$newerhash',
+              totpSecretHex: 'e'.repeat(40),
+              preserveSameOwnerSecurity: false,
+              retiredOwnerIds: ['bo_owner_04'],
+              createdAtMs: Date.now()
+            }),
+            'utf8'
+          )
+        }
+        return new Response(JSON.stringify({ created: true }), { status: 200 })
+      }
+      return reconcileMockFetch(input, init)
+    }
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: concurrentJournalFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
+        UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
+        BACKOFFICE_OWNER_EMAIL: 'successor@acme.dev'
+      }
+    })
+    assert.equal(
+      existsSync(pendingJournalPath),
+      true,
+      'earlier run cleanup must preserve pending-owner.json when a newer operationId replaced it'
+    )
+    const preservedJournal = JSON.parse(readFileSync(pendingJournalPath, 'utf8')) as {
+      operationId?: string
+    }
+    assert.equal(preservedJournal.operationId, concurrentOpId)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
