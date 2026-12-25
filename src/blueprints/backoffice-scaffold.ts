@@ -3766,6 +3766,51 @@ elseif op == 'remove_account' then
   if cutoffMs and cutoffMs ~= '' then
     redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
   end
+elseif op == 'consume_recovery_code' then
+  if redis.call('SISMEMBER', removedKey, staffId) == 1 then
+    return redis.error_reply('ERR_STAFF_NOT_FOUND')
+  end
+  local targetHash = ARGV[3]
+  local emptySentinel = ARGV[4]
+  local fallbackJson = ARGV[5]
+  local raw = redis.call('HGET', accountsKey, staffId)
+  if (not raw or raw == '') and fallbackJson and fallbackJson ~= '' then
+    raw = fallbackJson
+  end
+  if not raw or raw == '' then
+    return redis.error_reply('ERR_STAFF_NOT_FOUND')
+  end
+  local ok, decoded = pcall(cjson.decode, raw)
+  if not ok or type(decoded) ~= 'table' then
+    return redis.error_reply('ERR_STAFF_RECORD_CORRUPT')
+  end
+  local hashes = decoded['recoveryCodeHashes']
+  if type(hashes) ~= 'table' then
+    return redis.error_reply('ERR_RECOVERY_CODE_INVALID')
+  end
+  local nextHashes = {}
+  local consumed = false
+  for _, h in ipairs(hashes) do
+    if not consumed and h == targetHash then
+      consumed = true
+    else
+      table.insert(nextHashes, h)
+    end
+  end
+  if not consumed then
+    return redis.error_reply('ERR_RECOVERY_CODE_INVALID')
+  end
+  decoded['recoveryCodeHashes'] = nextHashes
+  for _, arrField in ipairs({ 'passkeys', 'recoveryCodeHashes', 'verifiedPhoneChannels' }) do
+    if type(decoded[arrField]) ~= 'table' or next(decoded[arrField]) == nil then
+      decoded[arrField] = { emptySentinel }
+    end
+  end
+  local encoded = cjson.encode(decoded)
+  local sentinelJson = cjson.encode({ emptySentinel })
+  local escapedPattern = string.gsub(sentinelJson, '([%^%$%(%)%%%.%[%]%*%+%-%?])', '%%%1')
+  local cleanJson = string.gsub(encoded, escapedPattern, '[]')
+  redis.call('HSET', accountsKey, staffId, cleanJson)
 elseif op == 'revoke_staff' then
   if cutoffMs and cutoffMs ~= '' then
     redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
@@ -3832,6 +3877,55 @@ end
 redis.call('DEL', legacyKey)
 return 'MIGRATED'
 \`
+
+const STAFF_MFA_ATTEMPT_LUA = \`
+local acctKey = KEYS[1]
+local chalKey = KEYS[2]
+local op = ARGV[1]
+local maxAcct = tonumber(ARGV[2]) or 5
+local acctTtl = tonumber(ARGV[3]) or 900
+local maxChal = tonumber(ARGV[4]) or 3
+local chalTtl = tonumber(ARGV[5]) or 300
+local hasChal = ARGV[6] == '1'
+
+if op == 'check' then
+  local acct = tonumber(redis.call('GET', acctKey)) or 0
+  if acct >= maxAcct then return 'LOCKED' end
+  if hasChal then
+    local chal = tonumber(redis.call('GET', chalKey)) or 0
+    if chal >= maxChal then return 'LOCKED' end
+  end
+  return 'OK'
+elseif op == 'record_failure' then
+  local acct = redis.call('INCR', acctKey)
+  if acct == 1 or redis.call('TTL', acctKey) < 0 then
+    redis.call('EXPIRE', acctKey, acctTtl)
+  end
+  local chal = 0
+  if hasChal then
+    chal = redis.call('INCR', chalKey)
+    if chal == 1 or redis.call('TTL', chalKey) < 0 then
+      redis.call('EXPIRE', chalKey, chalTtl)
+    end
+  end
+  if acct >= maxAcct or (hasChal and chal >= maxChal) then
+    return 'LOCKED'
+  end
+  return 'FAILED'
+elseif op == 'reset' then
+  redis.call('DEL', acctKey)
+  if hasChal then redis.call('DEL', chalKey) end
+  return 'OK'
+end
+return 'OK'
+\`
+
+const MFA_MAX_ACCOUNT_FAILURES = 5
+const MFA_ACCOUNT_WINDOW_SEC = 900
+const MFA_MAX_CHALLENGE_FAILURES = 3
+const MFA_CHALLENGE_WINDOW_SEC = 300
+const mfaAccountFailures = new Map<string, { count: number; resetAtMs: number }>()
+const mfaChallengeFailures = new Map<string, { count: number; resetAtMs: number }>()
 
 let staffMutationChain: Promise<void> = Promise.resolve()
 
@@ -4057,6 +4151,9 @@ async function commitDurableStaffMutation(
       }
       if (res.error?.includes('ERR_STAFF_NOT_FOUND')) {
         throw new Error('Staff account not found.')
+      }
+      if (res.error?.includes('ERR_RECOVERY_CODE_INVALID')) {
+        throw new Error('ERR_RECOVERY_CODE_INVALID')
       }
       throw new Error(\`Failed to commit Backoffice staff mutation to Upstash Redis (\${res.error || 'unknown'}).\`)
     }
@@ -5028,14 +5125,107 @@ function computePhoneOtpChallengeTag(staffId: string, otpCode: string): string {
     .slice(0, 32)
 }
 
+function getLocalFailureCount(
+  map: Map<string, { count: number; resetAtMs: number }>,
+  key: string,
+  nowMs: number
+): number {
+  const rec = map.get(key)
+  if (!rec || rec.resetAtMs <= nowMs) {
+    if (rec) map.delete(key)
+    return 0
+  }
+  return rec.count
+}
+
+function bumpLocalFailureCount(
+  map: Map<string, { count: number; resetAtMs: number }>,
+  key: string,
+  windowSec: number,
+  nowMs: number
+): number {
+  const existing = map.get(key)
+  if (!existing || existing.resetAtMs <= nowMs) {
+    map.set(key, { count: 1, resetAtMs: nowMs + windowSec * 1000 })
+    return 1
+  }
+  existing.count += 1
+  return existing.count
+}
+
+async function runMfaAttemptOp(
+  op: 'check' | 'record_failure' | 'reset',
+  staffId: string,
+  challengeId = ''
+): Promise<'OK' | 'FAILED' | 'LOCKED'> {
+  if (hasUpstashStaffStore()) {
+    const acctKey = \`bo:staff:mfa_acct_fails:\${staffId}\`
+    const chalKey = challengeId ? \`bo:staff:mfa_chal_fails:\${challengeId}\` : acctKey
+    const res = await runUpstashEval(
+      [
+        op,
+        String(MFA_MAX_ACCOUNT_FAILURES),
+        String(MFA_ACCOUNT_WINDOW_SEC),
+        String(MFA_MAX_CHALLENGE_FAILURES),
+        String(MFA_CHALLENGE_WINDOW_SEC),
+        challengeId ? '1' : '0',
+      ],
+      { script: STAFF_MFA_ATTEMPT_LUA, keys: [acctKey, chalKey] }
+    )
+    if (!res.ok) {
+      throw new Error(\`Unable to verify Backoffice MFA rate limit in Upstash Redis (\${res.error || 'unknown'}).\`)
+    }
+    const raw = String(res.result ?? 'OK')
+    if (raw === 'LOCKED') return 'LOCKED'
+    if (raw === 'FAILED') return 'FAILED'
+    return 'OK'
+  }
+  const nowMs = Date.now()
+  if (op === 'reset') {
+    mfaAccountFailures.delete(staffId)
+    if (challengeId) mfaChallengeFailures.delete(challengeId)
+    return 'OK'
+  }
+  if (op === 'check') {
+    if (getLocalFailureCount(mfaAccountFailures, staffId, nowMs) >= MFA_MAX_ACCOUNT_FAILURES) {
+      return 'LOCKED'
+    }
+    if (
+      challengeId &&
+      getLocalFailureCount(mfaChallengeFailures, challengeId, nowMs) >= MFA_MAX_CHALLENGE_FAILURES
+    ) {
+      return 'LOCKED'
+    }
+    return 'OK'
+  }
+  const acct = bumpLocalFailureCount(mfaAccountFailures, staffId, MFA_ACCOUNT_WINDOW_SEC, nowMs)
+  const chal = challengeId
+    ? bumpLocalFailureCount(mfaChallengeFailures, challengeId, MFA_CHALLENGE_WINDOW_SEC, nowMs)
+    : 0
+  if (acct >= MFA_MAX_ACCOUNT_FAILURES || (challengeId && chal >= MFA_MAX_CHALLENGE_FAILURES)) {
+    return 'LOCKED'
+  }
+  return 'FAILED'
+}
+
+export async function isStaffMfaAccountLocked(staffId: string): Promise<boolean> {
+  const status = await runMfaAttemptOp('check', staffId)
+  return status === 'LOCKED'
+}
+
 export function setBackofficeMfaChallengeCookie(
   res: NextResponse,
   account: StaffAccountRecord,
-  otpCode?: string
+  otpCode?: string,
+  existingChallengeId?: string
 ): void {
   const credTag = computeStaffCredTag(account)
   const otpTag = otpCode ? computePhoneOtpChallengeTag(account.id, otpCode) : ''
-  const payload = \`mfa|\${encodeURIComponent(account.id)}|\${credTag}|\${otpTag}\`
+  const challengeId =
+    existingChallengeId && /^[a-z0-9_-]{6,32}$/i.test(existingChallengeId)
+      ? existingChallengeId
+      : randomUUID().replace(/-/g, '').slice(0, 12)
+  const payload = \`mfa|\${encodeURIComponent(account.id)}|\${credTag}|\${otpTag}|\${challengeId}\`
   const token = signHmacSessionToken(payload, resolveBackofficeSecret(), Date.now() + 5 * 60_000)
   res.cookies.set(BACKOFFICE_MFA_COOKIE, token, {
     httpOnly: true,
@@ -5058,14 +5248,16 @@ export function clearBackofficeMfaChallengeCookie(res: NextResponse): void {
 
 export function resolvePendingMfaChallenge(
   rawCookie: string | undefined
-): { staffId: string; credTag: string; otpTag: string } | null {
+): { staffId: string; credTag: string; otpTag: string; challengeId: string } | null {
   if (!rawCookie) return null
   const payload = verifyHmacSessionToken(rawCookie, resolveBackofficeSecret())
   if (!payload || !payload.startsWith('mfa|')) return null
   const parts = payload.split('|')
-  if (parts.length !== 4) return null
-  const [, encStaffId = '', credTag = '', otpTag = ''] = parts
-  if (!encStaffId || !/^[a-f0-9]{16}$/i.test(credTag)) return null
+  if (parts.length !== 5) return null
+  const [, encStaffId = '', credTag = '', otpTag = '', challengeId = ''] = parts
+  if (!encStaffId || !/^[a-f0-9]{16}$/i.test(credTag) || !/^[a-z0-9_-]{6,32}$/i.test(challengeId)) {
+    return null
+  }
   let staffId = ''
   try {
     staffId = decodeURIComponent(encStaffId)
@@ -5075,31 +5267,149 @@ export function resolvePendingMfaChallenge(
   if (!staffId || removedStaffIds.has(staffId)) return null
   const account = staffAccounts.find((s) => s.id === staffId)
   if (!account || computeStaffCredTag(account) !== credTag) return null
-  return { staffId, credTag, otpTag }
+  return { staffId, credTag, otpTag, challengeId }
+}
+
+export async function deliverBackofficePhoneOtp(
+  account: StaffAccountRecord,
+  channel: PhoneOtpChannel,
+  code: string
+): Promise<{ ok: boolean; status: number; devPreview?: boolean; error?: string }> {
+  const phone = account.phoneE164.trim()
+  if (!phone || !account.verifiedPhoneChannels.includes(channel)) {
+    return {
+      ok: false,
+      status: 400,
+      error:
+        'Selected phone MFA channel is not enrolled and verified for this staff account. Use your Authenticator App, Passkey, or a recovery code.',
+    }
+  }
+
+  const msgBody = \`\${SITE_NAME} Backoffice verification code: \${code}. Expires in 5 minutes.\`
+
+  if (channel === 'sms' || channel === 'whatsapp') {
+    const sid = process.env.TWILIO_ACCOUNT_SID?.trim() || ''
+    const authToken = process.env.TWILIO_AUTH_TOKEN?.trim() || ''
+    const rawFrom =
+      channel === 'whatsapp'
+        ? process.env.TWILIO_WHATSAPP_FROM?.trim() || ''
+        : process.env.TWILIO_SMS_FROM?.trim() || ''
+    if (sid && /^AC[a-f0-9]{32}$/i.test(sid) && authToken && rawFrom) {
+      const from =
+        channel === 'whatsapp' && !rawFrom.startsWith('whatsapp:') ? \`whatsapp:\${rawFrom}\` : rawFrom
+      const to = channel === 'whatsapp' && !phone.startsWith('whatsapp:') ? \`whatsapp:\${phone}\` : phone
+      try {
+        const res = await fetch(
+          \`https://api.twilio.com/2010-04-01/Accounts/\${encodeURIComponent(sid)}/Messages.json\`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: \`Basic \${Buffer.from(\`\${sid}:\${authToken}\`).toString('base64')}\`,
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: new URLSearchParams({ From: from, To: to, Body: msgBody }).toString(),
+            redirect: 'error',
+            signal: AbortSignal.timeout(8_000),
+          }
+        )
+        if (!res.ok) {
+          return { ok: false, status: 503, error: 'Failed to deliver OTP via messaging gateway.' }
+        }
+        return { ok: true, status: 200 }
+      } catch {
+        return { ok: false, status: 503, error: 'Unable to reach OTP messaging gateway.' }
+      }
+    }
+  }
+
+  if (channel === 'telegram') {
+    const tgGatewayToken = process.env.TELEGRAM_GATEWAY_TOKEN?.trim() || ''
+    if (tgGatewayToken) {
+      try {
+        const res = await fetch('https://gatewayapi.telegram.org/sendVerificationMessage', {
+          method: 'POST',
+          headers: {
+            Authorization: \`Bearer \${tgGatewayToken}\`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ phone_number: phone, code, ttl: 300 }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(8_000),
+        })
+        const parsed = (await res.json().catch(() => null)) as { ok?: boolean } | null
+        if (!res.ok || !parsed?.ok) {
+          return { ok: false, status: 503, error: 'Failed to deliver Telegram OTP.' }
+        }
+        return { ok: true, status: 200 }
+      } catch {
+        return { ok: false, status: 503, error: 'Unable to reach Telegram Gateway API.' }
+      }
+    }
+    const tgBotToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || ''
+    const tgChatId = process.env.TELEGRAM_STAFF_CHAT_ID?.trim() || ''
+    if (tgBotToken && tgChatId) {
+      try {
+        const res = await fetch(
+          \`https://api.telegram.org/bot\${encodeURIComponent(tgBotToken)}/sendMessage\`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: tgChatId, text: msgBody }),
+            redirect: 'error',
+            signal: AbortSignal.timeout(8_000),
+          }
+        )
+        const parsed = (await res.json().catch(() => null)) as { ok?: boolean } | null
+        if (!res.ok || !parsed?.ok) {
+          return { ok: false, status: 503, error: 'Failed to deliver Telegram Bot OTP.' }
+        }
+        return { ok: true, status: 200 }
+      } catch {
+        return { ok: false, status: 503, error: 'Unable to reach Telegram Bot API.' }
+      }
+    }
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    return {
+      ok: false,
+      status: 503,
+      error:
+        'Phone OTP delivery gateway is not configured in production. Use your Authenticator App, Passkey, or a recovery code.',
+    }
+  }
+  return { ok: true, status: 200, devPreview: true }
 }
 
 export async function verifyAndCompleteStaffMfaChallenge(
   rawCookie: string | undefined,
   code: string
-): Promise<string | null> {
+): Promise<{ status: 'ok'; staffId: string } | { status: 'invalid' } | { status: 'locked' }> {
   const cleanCode = code.trim()
-  if (!cleanCode) return null
+  if (!cleanCode) return { status: 'invalid' }
   return runSerializedStaffMutation(async () => {
     await ensureStaffStateHydrated()
     const pending = resolvePendingMfaChallenge(rawCookie)
-    if (!pending) return null
+    if (!pending) return { status: 'invalid' }
     const liveAccount = staffAccounts.find((s) => s.id === pending.staffId)
-    if (!liveAccount || removedStaffIds.has(liveAccount.id)) return null
+    if (!liveAccount || removedStaffIds.has(liveAccount.id)) return { status: 'invalid' }
+
+    const preCheck = await runMfaAttemptOp('check', liveAccount.id, pending.challengeId)
+    if (preCheck === 'LOCKED') {
+      return { status: 'locked' }
+    }
 
     if (verifyTotpCode(liveAccount.totpSecretHex, cleanCode)) {
-      return liveAccount.id
+      await runMfaAttemptOp('reset', liveAccount.id, pending.challengeId).catch(() => undefined)
+      return { status: 'ok', staffId: liveAccount.id }
     }
 
     if (pending.otpTag && /^[a-f0-9]{32}$/i.test(pending.otpTag)) {
       const expectedBuf = Buffer.from(pending.otpTag, 'hex')
       const actualBuf = Buffer.from(computePhoneOtpChallengeTag(liveAccount.id, cleanCode), 'hex')
       if (expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf)) {
-        return liveAccount.id
+        await runMfaAttemptOp('reset', liveAccount.id, pending.challengeId).catch(() => undefined)
+        return { status: 'ok', staffId: liveAccount.id }
       }
     }
 
@@ -5113,17 +5423,23 @@ export async function verifyAndCompleteStaffMfaChallenge(
         break
       }
     }
-    if (matchedIdx < 0) return null
+    if (matchedIdx < 0) {
+      const failState = await runMfaAttemptOp('record_failure', liveAccount.id, pending.challengeId)
+      return failState === 'LOCKED' ? { status: 'locked' } : { status: 'invalid' }
+    }
 
     const prevHashes = liveAccount.recoveryCodeHashes
     const nextHashes = prevHashes.filter((_, idx) => idx !== matchedIdx)
-    const nextRecord: StaffAccountRecord = {
-      ...liveAccount,
-      recoveryCodeHashes: nextHashes,
-    }
+    const emptySentinel = \`__EMPTY_ARR_\${randomUUID()}__\`
     try {
       await commitDurableStaffMutation(
-        ['upsert_account', liveAccount.id, JSON.stringify(nextRecord), '', ''],
+        [
+          'consume_recovery_code',
+          liveAccount.id,
+          candidateHash,
+          emptySentinel,
+          JSON.stringify(liveAccount),
+        ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
           if (liveIdx >= 0) {
@@ -5140,9 +5456,14 @@ export async function verifyAndCompleteStaffMfaChallenge(
         const live = staffAccounts.find((s) => s.id === liveAccount.id)
         if (live) live.recoveryCodeHashes = prevHashes
       }
+      if (err instanceof Error && err.message.includes('ERR_RECOVERY_CODE_INVALID')) {
+        const failState = await runMfaAttemptOp('record_failure', liveAccount.id, pending.challengeId)
+        return failState === 'LOCKED' ? { status: 'locked' } : { status: 'invalid' }
+      }
       throw err
     }
-    return liveAccount.id
+    await runMfaAttemptOp('reset', liveAccount.id, pending.challengeId).catch(() => undefined)
+    return { status: 'ok', staffId: liveAccount.id }
   })
 }
 
@@ -6299,7 +6620,11 @@ export function BackofficeLoginShell({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ channel }),
       })
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; devCode?: string }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        devCode?: string
+        error?: string
+      }
       const chLabel =
         channel === 'whatsapp' ? 'WhatsApp' : channel === 'telegram' ? 'Telegram' : 'SMS'
       if (res.ok && data.ok) {
@@ -6308,6 +6633,9 @@ export function BackofficeLoginShell({
             ? \`OTP dispatched via \${chLabel} (dev preview: \${data.devCode}).\`
             : \`OTP dispatched via \${chLabel}.\`
         )
+      } else {
+        setStatusMessage(null)
+        setErrorMessage(data.error || \`Unable to dispatch OTP via \${chLabel}.\`)
       }
     } finally {
       setSendingPhoneOtp(false)
@@ -9936,9 +10264,11 @@ import {
   BACKOFFICE_SESSION_COOKIE,
   clearBackofficeMfaChallengeCookie,
   createStaffSessionId,
+  deliverBackofficePhoneOtp,
   ensureStaffStateHydrated,
   getServerBackofficeViewer,
   getStaffAccountRecord,
+  isStaffMfaAccountLocked,
   resolveBackofficeSecret,
   resolvePendingMfaChallenge,
   revokeStaffSessionId,
@@ -10037,6 +10367,22 @@ export async function POST(
       return NextResponse.json({ ok: false, error: 'Invalid staff credentials.' }, { status: 401 })
     }
     if (staff.totpEnabled) {
+      try {
+        if (await isStaffMfaAccountLocked(staff.id)) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: 'Too many failed MFA attempts. Account MFA is temporarily locked for 15 minutes.',
+            },
+            { status: 429 }
+          )
+        }
+      } catch (err) {
+        return NextResponse.json(
+          { ok: false, error: err instanceof Error ? err.message : 'Unable to verify MFA lockout status.' },
+          { status: 503 }
+        )
+      }
       const res = NextResponse.json({ ok: true, mfaRequired: true })
       setBackofficeMfaChallengeCookie(res, staff)
       return res
@@ -10048,21 +10394,52 @@ export async function POST(
   }
 
   if (action === 'phone-otp') {
+    const rawChannel = String(body.channel ?? 'whatsapp').trim().toLowerCase()
+    const channel =
+      rawChannel === 'sms' || rawChannel === 'whatsapp' || rawChannel === 'telegram'
+        ? rawChannel
+        : null
+    if (!channel) {
+      return NextResponse.json({ ok: false, error: 'Unsupported MFA phone channel.' }, { status: 400 })
+    }
     const jar = await cookies()
     const pending = resolvePendingMfaChallenge(jar.get(BACKOFFICE_MFA_COOKIE)?.value)
     const pendingStaff = pending ? getStaffAccountRecord(pending.staffId) : null
-    if (!pendingStaff) {
+    if (!pending || !pendingStaff) {
       return NextResponse.json(
         { ok: false, error: 'Sign in with your password before requesting an MFA OTP.' },
         { status: 401 }
       )
     }
+    try {
+      if (await isStaffMfaAccountLocked(pendingStaff.id)) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: 'Too many failed MFA attempts. Account MFA is temporarily locked for 15 minutes.',
+          },
+          { status: 429 }
+        )
+      }
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'Unable to verify MFA lockout status.' },
+        { status: 503 }
+      )
+    }
     const code = generateNumericOtpCode()
+    const delivery = await deliverBackofficePhoneOtp(pendingStaff, channel, code)
+    if (!delivery.ok) {
+      return NextResponse.json(
+        { ok: false, error: delivery.error || 'Unable to deliver phone OTP.' },
+        { status: delivery.status }
+      )
+    }
     const res = NextResponse.json({
       ok: true,
-      ...(process.env.NODE_ENV !== 'production' ? { devCode: code } : {}),
+      ...(delivery.devPreview && process.env.NODE_ENV !== 'production' ? { devCode: code } : {}),
     })
-    setBackofficeMfaChallengeCookie(res, pendingStaff, code)
+    setBackofficeMfaChallengeCookie(res, pendingStaff, code, pending.challengeId)
     return res
   }
 
@@ -10073,22 +10450,33 @@ export async function POST(
     }
     const jar = await cookies()
     const rawChallenge = jar.get(BACKOFFICE_MFA_COOKIE)?.value
-    let verifiedStaffId: string | null = null
+    let verification: Awaited<ReturnType<typeof verifyAndCompleteStaffMfaChallenge>>
     try {
-      verifiedStaffId = await verifyAndCompleteStaffMfaChallenge(rawChallenge, code)
+      verification = await verifyAndCompleteStaffMfaChallenge(rawChallenge, code)
     } catch (err) {
       return NextResponse.json(
         { ok: false, error: err instanceof Error ? err.message : 'Unable to verify MFA code.' },
         { status: 503 }
       )
     }
-    if (!verifiedStaffId) {
+    if (verification.status === 'locked') {
+      const lockedRes = NextResponse.json(
+        {
+          ok: false,
+          error: 'Too many failed MFA attempts. Account MFA is temporarily locked for 15 minutes.',
+        },
+        { status: 429 }
+      )
+      clearBackofficeMfaChallengeCookie(lockedRes)
+      return lockedRes
+    }
+    if (verification.status !== 'ok') {
       return NextResponse.json(
         { ok: false, error: 'Invalid or expired verification code.' },
         { status: 401 }
       )
     }
-    const sid = createStaffSessionId(verifiedStaffId)
+    const sid = createStaffSessionId(verification.staffId)
     const res = NextResponse.json({ ok: true })
     clearBackofficeMfaChallengeCookie(res)
     setBackofficeSessionCookie(res, sid)
