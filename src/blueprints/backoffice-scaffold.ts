@@ -755,12 +755,7 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
 function readDotEnv(isProdMode = false) {
   const out = {}
   const activeMode = isProdMode || process.env.NODE_ENV === 'production' ? 'production' : 'development'
-  const inactiveMode = activeMode === 'production' ? 'development' : 'production'
   const envPaths = [
-    join(ROOT, \`.env.\${inactiveMode}\`),
-    join(ROOT, 'apps', 'backoffice', \`.env.\${inactiveMode}\`),
-    join(ROOT, \`.env.\${inactiveMode}.local\`),
-    join(ROOT, 'apps', 'backoffice', \`.env.\${inactiveMode}.local\`),
     join(ROOT, '.env'),
     join(ROOT, 'apps', 'backoffice', '.env'),
     join(ROOT, \`.env.\${activeMode}\`),
