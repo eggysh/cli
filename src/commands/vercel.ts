@@ -4878,17 +4878,24 @@ export async function runVercelWorkflow(
           }
         }
         if (!createdId) {
-          const postRows = await listCompleteProjectEnvRows('upstash-sync-lease').catch(() => [])
-          const matchedLease = postRows.find(
-            (r) =>
-              r.key === vercelUpstashLeaseKey &&
-              typeof r.id === 'string' &&
-              r.id.trim().length > 0 &&
-              (typeof r.value !== 'string' || r.value === candidateValue)
-          )
-          if (matchedLease && typeof matchedLease.id === 'string') {
-            createdId = matchedLease.id.trim()
+          const postRows = await listCompleteProjectEnvRows('upstash-sync-lease').catch(() => null)
+          if (Array.isArray(postRows)) {
+            for (const r of postRows) {
+              if (r.key !== vercelUpstashLeaseKey) continue
+              const rowId = typeof r.id === 'string' ? r.id.trim() : ''
+              if (!rowId) continue
+              const rowPlain = await readReadableRowPlainValue(r)
+              if (rowPlain === candidateValue) {
+                createdId = rowId
+                break
+              }
+            }
           }
+        }
+        if (!createdId) {
+          throw new CliError(
+            `Unable to confirm Vercel destination Upstash sync lease ID on project '${projectName}'; aborting before runtime writes.`
+          )
         }
         vercelUpstashDestLeaseId = createdId
         vercelUpstashDestLeaseValue = candidateValue
@@ -4979,16 +4986,10 @@ export async function runVercelWorkflow(
   const assertAndRenewVercelUpstashDestLease = async (forceVerify: boolean): Promise<void> => {
     if (!needsVercelUpstashDestLease) return
     if (!vercelUpstashDestLeaseId) {
-      if (Date.now() >= vercelUpstashDestLeaseExpiresAt) {
-        vercelUpstashDestLeaseLost = true
-        throw new CliError(
-          `Lost Vercel destination Upstash sync lease ownership on project '${projectName}' before completing runtime sync; retry after verifying Upstash settings.`
-        )
-      }
-      if (forceVerify || Date.now() + 30_000 >= vercelUpstashDestLeaseExpiresAt) {
-        vercelUpstashDestLeaseExpiresAt = Date.now() + vercelUpstashLeaseTtlMs
-      }
-      return
+      vercelUpstashDestLeaseLost = true
+      throw new CliError(
+        `Unable to confirm Vercel destination Upstash sync lease ID on project '${projectName}'; aborting before runtime writes.`
+      )
     }
     if (!forceVerify && Date.now() + 30_000 < vercelUpstashDestLeaseExpiresAt) {
       return

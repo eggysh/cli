@@ -3855,6 +3855,19 @@ async function main() {
           : null
       if (priorUrlEntry && priorUrlEntry.type === 'sensitive') {
         const isProdTargetGroup = targets.length === 1 && targets[0] === 'production'
+        const activePriorTok = priorTokEntry || rescopeTokSpec?.entry || null
+        const hasRevisionMetadata = Boolean(
+          priorUrlEntry.id &&
+            typeof priorUrlEntry.updatedAt === 'number' &&
+            activePriorTok?.id &&
+            typeof activePriorTok.updatedAt === 'number'
+        )
+        if (!hasRevisionMetadata) {
+          throw new Error(
+            \`Refusing to rotate unreadable sensitive 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] (id=\${priorUrlEntry.id || 'unknown'}) on Vercel project '\${projectRef}' because current URL/token binding revision metadata cannot be established; update both Upstash bindings together on Vercel.\`
+          )
+        }
+        const currentBindingRevision = \`\${priorUrlEntry.id}@\${priorUrlEntry.updatedAt}|\${activePriorTok.id}@\${activePriorTok.updatedAt}\`
         const prevPairUrl = (
           isProdTargetGroup
             ? pickFrom(vercelProdSources, 'UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_URL') ||
@@ -3869,14 +3882,20 @@ async function main() {
               ? pickFrom(vercelProdSources, 'UPSTASH_PREVIOUS_REDIS_REST_TOKEN')
               : '')
           : pick('UPSTASH_PREVIOUS_PREVIEW_REDIS_REST_TOKEN')
+        const prevBindingRev = isProdTargetGroup
+          ? pickFrom(vercelProdSources, 'UPSTASH_PREVIOUS_PRODUCTION_BINDING_REVISION') ||
+            (!hasDistinctNonProdUpstash
+              ? pickFrom(vercelProdSources, 'UPSTASH_PREVIOUS_BINDING_REVISION')
+              : '')
+          : pick('UPSTASH_PREVIOUS_PREVIEW_BINDING_REVISION')
         const requiredPairHint = isProdTargetGroup
           ? hasDistinctNonProdUpstash
-            ? 'UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_URL and UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_TOKEN'
-            : 'UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_URL and UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_TOKEN (or UPSTASH_PREVIOUS_REDIS_REST_URL and UPSTASH_PREVIOUS_REDIS_REST_TOKEN)'
-          : 'UPSTASH_PREVIOUS_PREVIEW_REDIS_REST_URL and UPSTASH_PREVIOUS_PREVIEW_REDIS_REST_TOKEN'
-        if (!prevPairUrl || !prevPairTok) {
+            ? 'UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_URL, UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_TOKEN, and UPSTASH_PREVIOUS_PRODUCTION_BINDING_REVISION'
+            : 'UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_URL, UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_TOKEN, and UPSTASH_PREVIOUS_PRODUCTION_BINDING_REVISION (or UPSTASH_PREVIOUS_REDIS_REST_URL, UPSTASH_PREVIOUS_REDIS_REST_TOKEN, and UPSTASH_PREVIOUS_BINDING_REVISION)'
+          : 'UPSTASH_PREVIOUS_PREVIEW_REDIS_REST_URL, UPSTASH_PREVIOUS_PREVIEW_REDIS_REST_TOKEN, and UPSTASH_PREVIOUS_PREVIEW_BINDING_REVISION'
+        if (!prevPairUrl || !prevPairTok || prevBindingRev !== currentBindingRevision) {
           throw new Error(
-            \`Refusing to rotate unreadable sensitive 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] (id=\${priorUrlEntry.id || 'unknown'}) on Vercel project '\${projectRef}' without a target-scoped recoverable prior pair; set \${requiredPairHint} together or update both Upstash bindings together on Vercel.\`
+            \`Refusing to rotate unreadable sensitive 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] (id=\${priorUrlEntry.id || 'unknown'}) on Vercel project '\${projectRef}' without a target-scoped recoverable prior pair matching current binding revision '\${currentBindingRevision}'; set \${requiredPairHint} together or update both Upstash bindings together on Vercel.\`
           )
         }
         await preflightValidateUpstashPair(prevPairUrl, prevPairTok, false)
@@ -4716,9 +4735,14 @@ async function main() {
                 const tokUnchangedSinceSnapshot = Boolean(
                   liveTok &&
                     liveTok.id === priorTokEntry.id &&
-                    (priorTokUpdatedAt !== null
-                      ? typeof liveTok.updatedAt === 'number' && liveTok.updatedAt === priorTokUpdatedAt
-                      : true)
+                    (targetUrlEnvType === 'sensitive'
+                      ? priorTokUpdatedAt !== null &&
+                        typeof liveTok.updatedAt === 'number' &&
+                        liveTok.updatedAt === priorTokUpdatedAt
+                      : priorTokUpdatedAt !== null
+                        ? typeof liveTok.updatedAt === 'number' &&
+                          liveTok.updatedAt === priorTokUpdatedAt
+                        : true)
                 )
                 if (urlStillOwned && tokUnchangedSinceSnapshot) {
                   if (priorUrlEntry && priorUrlVal !== null) {
@@ -4731,10 +4755,14 @@ async function main() {
                     )
                     if (restoreUrl.ok) {
                       const rescopeRest = await restoreRescopedTargetsIfOwned()
+                      const restoredUrlLabel =
+                        targetUrlEnvType === 'sensitive'
+                          ? 'Restored previous UPSTASH_REDIS_REST_URL (existing UPSTASH_REDIS_REST_TOKEN was retained unchanged, not restored).'
+                          : 'Restored previous UPSTASH_REDIS_REST_URL.'
                       rollbackNote =
                         !rescopeRest.attempted || rescopeRest.ok
-                          ? \` Restored previous UPSTASH_REDIS_REST_URL.\${formatRescopeRestoreNote(rescopeRest)}\`
-                          : \` Restored previous UPSTASH_REDIS_REST_URL, but failed to restore rescoped target binding(s): \${rescopeRest.failedKeys.join(', ')}; withhold deployment until verified.\`
+                          ? \` \${restoredUrlLabel}\${formatRescopeRestoreNote(rescopeRest)}\`
+                          : \` \${restoredUrlLabel} Failed to restore rescoped target binding(s): \${rescopeRest.failedKeys.join(', ')}; withhold deployment until verified.\`
                     }
                   } else if (!priorUrlEntry) {
                     const delRes = await fetch(

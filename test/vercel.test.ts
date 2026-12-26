@@ -1159,17 +1159,64 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
       { result: [] }
     ]
 
+    let mockUpstashLeaseRow: {
+      id: string
+      key: string
+      value: string
+      type: string
+      target: string[]
+    } | null = null
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input)
       const method = (init?.method ?? 'GET').toUpperCase()
       if (url === 'https://api.vercel.com/v2/user') {
         return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
       }
+      if (url.includes('/env/env_mock_upstash_lease') && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body || '{}')) as { value?: string }
+        if (mockUpstashLeaseRow && typeof body.value === 'string') {
+          mockUpstashLeaseRow = { ...mockUpstashLeaseRow, value: body.value }
+          return new Response(JSON.stringify({ id: 'env_mock_upstash_lease' }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ error: { message: 'not_found' } }), { status: 404 })
+      }
+      if (url.includes('/env/env_mock_upstash_lease') && method === 'DELETE') {
+        mockUpstashLeaseRow = null
+        return new Response(JSON.stringify({ deleted: 'env_mock_upstash_lease' }), { status: 200 })
+      }
+      if (
+        (url.startsWith('https://api.vercel.com/v10/projects/') ||
+          url.startsWith('https://api.vercel.com/v9/projects/')) &&
+        url.includes('/env') &&
+        method === 'GET'
+      ) {
+        return new Response(
+          JSON.stringify({ envs: mockUpstashLeaseRow ? [mockUpstashLeaseRow] : [] }),
+          { status: 200 }
+        )
+      }
+      if (
+        url.startsWith('https://api.vercel.com/v10/projects/') &&
+        url.includes('/env') &&
+        !url.includes('upsert=true') &&
+        method === 'POST'
+      ) {
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          key: string
+          value: string
+          type: string
+          target: string[]
+        }
+        if (body.key === 'EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE') {
+          if (mockUpstashLeaseRow) {
+            return new Response(JSON.stringify({ error: { code: 'ENV_CONFLICT' } }), { status: 409 })
+          }
+          mockUpstashLeaseRow = { id: 'env_mock_upstash_lease', ...body }
+          return new Response(JSON.stringify({ id: 'env_mock_upstash_lease' }), { status: 200 })
+        }
+      }
       if (url.startsWith('https://api.vercel.com/v9/projects/')) {
         return new Response(JSON.stringify({ id: 'prj_bo_3', accountId: 'team_bo_3' }), { status: 200 })
-      }
-      if (url.startsWith('https://api.vercel.com/v10/projects/') && url.includes('/env') && method === 'GET') {
-        return new Response(JSON.stringify({ envs: [] }), { status: 200 })
       }
       if (url.includes('/env?upsert=true') && method === 'POST') {
         return new Response(JSON.stringify({ created: true }), { status: 200 })
@@ -2816,6 +2863,43 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
               'lost lease cleanup must not delete replacement provisioner lease'
             )
             simulateExpiryAfterUrlWrite = false
+
+            // Unconfirmed lease ID (empty POST JSON + empty recovery listing) aborts before any runtime writes
+            leaseEvents.length = 0
+            activeLeaseRow = null
+            await assert.rejects(
+              () =>
+                runVercelWorkflow({
+                  cwd: sharedUpstashWork,
+                  repo: 'acme/acme-saas',
+                  projectName: 'acme-saas',
+                  dbProvider: 'none',
+                  yes: true,
+                  openBrowser: false,
+                  fetchFn: async (input, init) => {
+                    const u = String(input)
+                    const m = (init?.method ?? 'GET').toUpperCase()
+                    if (
+                      u.includes('/v10/projects/') &&
+                      u.includes('/env') &&
+                      !u.includes('upsert=true') &&
+                      m === 'POST'
+                    ) {
+                      return new Response('not-json', { status: 200 })
+                    }
+                    return leaseVerifyFetch(input, init)
+                  },
+                  exec: (() => '') as ExecRunner,
+                  env: {
+                    VERCEL_TOKEN: 'vtok_bo_test',
+                    BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev',
+                    UPSTASH_REDIS_REST_URL: 'https://shared-upstash.acme.example',
+                    UPSTASH_REDIS_REST_TOKEN: 'new_prod_upstash_tok'
+                  }
+                }),
+              /Unable to confirm Vercel destination Upstash sync lease ID/
+            )
+            assert.equal(leaseEvents.length, 0, 'unconfirmed lease ID must abort before any runtime writes')
             activeLeaseRow = {
               id: 'env_other_holder',
               key: 'EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
