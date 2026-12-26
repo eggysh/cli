@@ -1586,7 +1586,9 @@ async function main() {
           upstashStaff.map((rec) => String(rec.id || '').trim()).filter(Boolean)
         )
         const rawKnownOwnerId = String(
-          process.env.BACKOFFICE_OWNER_ID || dotEnv.BACKOFFICE_OWNER_ID || existingOwnerEnvId || ''
+          process.env.BACKOFFICE_OWNER_ID !== undefined
+            ? process.env.BACKOFFICE_OWNER_ID || existingOwnerEnvId || ''
+            : dotEnv.BACKOFFICE_OWNER_ID || existingOwnerEnvId || ''
         ).trim()
         const knownOwnerId =
           validOwnerIdRe.test(rawKnownOwnerId) && activeUpstashIds.has(rawKnownOwnerId)
@@ -2057,11 +2059,25 @@ async function main() {
       )
       const invitedStaffUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
       const validLocalOwnerIdRe = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/
+      let existingLocalOwnerEnvId = ''
+      if (prevOwnerEnv !== null) {
+        for (const line of prevOwnerEnv.split(/\\r?\\n/)) {
+          const t = line.trim()
+          if (!t || t.startsWith('#')) continue
+          const eq = t.indexOf('=')
+          if (eq <= 0) continue
+          const k = t.slice(0, eq).trim()
+          const v = parseEnvScalarValue(t.slice(eq + 1))
+          if (k === 'BACKOFFICE_OWNER_ID' && validLocalOwnerIdRe.test(v)) existingLocalOwnerEnvId = v
+        }
+      }
       const activeLocalIds = new Set(
         existingStaff.map((item) => String(item?.id || '').trim()).filter(Boolean)
       )
       const rawKnownLocalOwnerId = String(
-        process.env.BACKOFFICE_OWNER_ID || dotEnv.BACKOFFICE_OWNER_ID || ''
+        process.env.BACKOFFICE_OWNER_ID !== undefined
+          ? process.env.BACKOFFICE_OWNER_ID || existingLocalOwnerEnvId || ''
+          : dotEnv.BACKOFFICE_OWNER_ID || existingLocalOwnerEnvId || ''
       ).trim()
       const knownLocalOwnerId =
         validLocalOwnerIdRe.test(rawKnownLocalOwnerId) && activeLocalIds.has(rawKnownLocalOwnerId)
@@ -2070,14 +2086,26 @@ async function main() {
       const anyBootstrappedOwnerIdExists = Array.from(activeLocalIds).some((id) =>
         /^bo_owner_\\d+$/.test(id)
       )
+      const customLocalSuperadmins =
+        !knownLocalOwnerId && !anyBootstrappedOwnerIdExists
+          ? existingStaff.filter(
+              (item) =>
+                !invitedStaffUuidRe.test(String(item?.id || '').trim()) &&
+                item?.role === 'superadmin'
+            )
+          : []
+      if (!knownLocalOwnerId && !anyBootstrappedOwnerIdExists && customLocalSuperadmins.length > 1) {
+        throw new Error(
+          'Ambiguous Backoffice owner identity in local staff store: multiple custom-ID superadmin accounts exist without BACKOFFICE_OWNER_ID.'
+        )
+      }
       const isBootstrappedOwnerSlot = (item) => {
         if (!item) return false
         const itemId = String(item?.id || '').trim()
         if (knownLocalOwnerId) return itemId === knownLocalOwnerId || /^bo_owner_\\d+$/.test(itemId)
         if (/^bo_owner_\\d+$/.test(itemId)) return true
         if (anyBootstrappedOwnerIdExists) return false
-        if (invitedStaffUuidRe.test(itemId)) return false
-        return item?.role === 'superadmin'
+        return customLocalSuperadmins.length === 1 && customLocalSuperadmins[0] === item
       }
       const ownerSlotIdx = existingStaff.findIndex((item) => isBootstrappedOwnerSlot(item))
       const ownerIdx = emailIdx >= 0 ? emailIdx : ownerSlotIdx
@@ -2781,14 +2809,66 @@ function upsertEnvFile(path, updates) {
   chmodSync(path, 0o600)
 }
 
-function reconcileEnvOverrideInExistingFile(path, canonicalKey, legacyKey, nextValue) {
-  if (!existsSync(path) || !nextValue) return
+function reconcileEnvOverrideInExistingFile(
+  path,
+  canonicalKey,
+  legacyKey,
+  explicitOverrideValue,
+  mirroredDigests
+) {
+  if (!existsSync(path)) return
   const rawLines = readFileSync(path, 'utf8').split(/\\r?\\n/)
+  let fileCanonicalVal = ''
+  let fileLegacyVal = ''
+  let canonicalCount = 0
+  let legacyCount = 0
+  for (const line of rawLines) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const rawKey = trimmed.slice(0, eq).trim().replace(/^export\\s+/, '')
+    if (rawKey === canonicalKey) {
+      canonicalCount += 1
+      fileCanonicalVal = parseEnvScalarValue(trimmed.slice(eq + 1))
+    } else if (rawKey === legacyKey) {
+      legacyCount += 1
+      fileLegacyVal = parseEnvScalarValue(trimmed.slice(eq + 1))
+    }
+  }
+  const hasExplicit = explicitOverrideValue === '0' || explicitOverrideValue === '1'
+  const effectiveVal = hasExplicit
+    ? explicitOverrideValue
+    : fileCanonicalVal || fileLegacyVal
+  if (!effectiveVal) return
+  if (!hasExplicit && legacyCount === 0 && canonicalCount <= 1) return
+
+  const hadMirroredDigest =
+    mirroredDigests instanceof Map &&
+    (mirroredDigests.has(canonicalKey) || mirroredDigests.has(legacyKey))
+  if (hadMirroredDigest) {
+    mirroredDigests.delete(legacyKey)
+    mirroredDigests.set(canonicalKey, digestMirroredValue(effectiveVal))
+  }
+
   let touched = false
   let wroteCanonical = false
+  let updatedDigestHeader = false
   const nextLines = []
   for (const line of rawLines) {
     const trimmed = line.trim()
+    if (hadMirroredDigest && /^#\\s*eggy-mirrored-root-digests:\\s*/.test(trimmed)) {
+      updatedDigestHeader = true
+      touched = true
+      if (mirroredDigests.size > 0) {
+        nextLines.push(
+          \`# eggy-mirrored-root-digests: \${Array.from(mirroredDigests.entries())
+            .map(([k, d]) => \`\${k}=\${d}\`)
+            .join(',')}\`
+        )
+      }
+      continue
+    }
     if (!trimmed || trimmed.startsWith('#')) {
       nextLines.push(line)
       continue
@@ -2802,7 +2882,7 @@ function reconcileEnvOverrideInExistingFile(path, canonicalKey, legacyKey, nextV
     if (rawKey === canonicalKey) {
       touched = true
       if (!wroteCanonical) {
-        nextLines.push(\`\${canonicalKey}=\${nextValue}\`)
+        nextLines.push(\`\${canonicalKey}=\${serializeEnvScalarValue(effectiveVal)}\`)
         wroteCanonical = true
       }
       continue
@@ -2815,7 +2895,14 @@ function reconcileEnvOverrideInExistingFile(path, canonicalKey, legacyKey, nextV
   }
   if (!touched) return
   if (!wroteCanonical) {
-    nextLines.push(\`\${canonicalKey}=\${nextValue}\`)
+    nextLines.push(\`\${canonicalKey}=\${serializeEnvScalarValue(effectiveVal)}\`)
+  }
+  if (hadMirroredDigest && !updatedDigestHeader && mirroredDigests.size > 0) {
+    nextLines.unshift(
+      \`# eggy-mirrored-root-digests: \${Array.from(mirroredDigests.entries())
+        .map(([k, d]) => \`\${k}=\${d}\`)
+        .join(',')}\`
+    )
   }
   const normalized = nextLines.join('\\n').replace(/\\n+$/, '') + '\\n'
   writeFileSync(path, normalized, { mode: 0o600 })
@@ -3142,11 +3229,55 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
       ).catch(() => null)
     let res = await postOnce()
     let verdict = await validateVercelUpsertResponse(res, target)
-    if (!verdict.ok && (verdict.status === 400 || verdict.status === 409)) {
+    if (!verdict.ok && (verdict.status === 400 || verdict.status === 409 || verdict.status === 422)) {
       const reconciled = await reconcileConflictingTargets(target, allNarrowedBackups, allDeletedBackups)
       if (reconciled) {
         res = await postOnce()
         verdict = await validateVercelUpsertResponse(res, target)
+      } else {
+        const subsetListRes = await fetch(
+          \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${teamOnlyQs}\`,
+          { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
+        ).catch(() => null)
+        const subsetBody = subsetListRes?.ok ? await subsetListRes.json().catch(() => null) : null
+        const overlapping = (Array.isArray(subsetBody?.envs) ? subsetBody.envs : []).filter(
+          (e) =>
+            Boolean(e?.id) &&
+            e.key === key &&
+            !e.gitBranch &&
+            Array.isArray(e.target) &&
+            e.target.some((t) => target.includes(t))
+        )
+        const soleSubset =
+          overlapping.length === 1 &&
+          overlapping[0].type === envType &&
+          (!Array.isArray(overlapping[0].customEnvironmentIds) ||
+            overlapping[0].customEnvironmentIds.length === 0) &&
+          overlapping[0].target.length > 0 &&
+          overlapping[0].target.every((t) => target.includes(t))
+            ? overlapping[0]
+            : null
+        if (soleSubset?.id) {
+          const expandRes = await fetch(
+            \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(soleSubset.id)}\${teamOnlyQs}\`,
+            {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify({
+                value,
+                target,
+                ...(typeof soleSubset.comment === 'string' && soleSubset.comment
+                  ? { comment: soleSubset.comment }
+                  : {}),
+              }),
+              redirect: 'error',
+              signal: AbortSignal.timeout(10_000),
+            }
+          ).catch(() => null)
+          if (await isAcceptedVercelRestoreResponse(expandRes)) {
+            verdict = { ok: true, status: expandRes.status }
+          }
+        }
       }
     }
     if (!verdict.ok) {
@@ -3466,14 +3597,17 @@ async function main() {
     ]
     if (willSyncVercel) bootArgs.push('--production')
     if (resetOwner) bootArgs.push('--reset')
+    const activeBootstrapSources = willSyncVercel ? vercelProdSources : localActiveSources
     const bootstrapStaffStorePath = pickFrom(
-      willSyncVercel ? vercelProdSources : localActiveSources,
+      activeBootstrapSources,
       'BACKOFFICE_STAFF_STORE_PATH'
     )
+    const bootstrapOwnerId = pickFrom(activeBootstrapSources, 'BACKOFFICE_OWNER_ID')
     const bootEnv = {
       ...process.env,
       BACKOFFICE_VPN_HEADER_SECRET: bootstrapVpnSecret,
       BACKOFFICE_STAFF_STORE_PATH: bootstrapStaffStorePath || '.eggy-backoffice-staff.json',
+      BACKOFFICE_OWNER_ID: bootstrapOwnerId,
       ...(willSyncVercel && hasVercelUpstash
         ? {
             UPSTASH_REDIS_REST_URL: vercelUpstashUrl,
@@ -3946,44 +4080,46 @@ async function main() {
         boProdLocalMirroredDigests
       )
     }
-    const scopedReconciliations = [
-      {
-        files: [ENV_PATH, LOCAL_ENV_PATH, BO_ENV_PATH, BO_LOCAL_ENV_PATH],
-        allowCgnat: generalAllowCgnat,
-        strictExact: generalStrictExactIp,
-      },
-      {
-        files: [DEV_ENV_PATH, DEV_LOCAL_ENV_PATH, BO_DEV_ENV_PATH, BO_DEV_LOCAL_ENV_PATH],
-        allowCgnat: devAllowCgnat,
-        strictExact: devStrictExactIp,
-      },
-      {
-        files: [PROD_ENV_PATH, PROD_LOCAL_ENV_PATH, BO_PROD_ENV_PATH, BO_PROD_LOCAL_ENV_PATH],
-        allowCgnat: prodAllowCgnat,
-        strictExact: prodStrictExactIp,
-      },
+    const explicitCliAllowCgnat = disallowCgnatAsnFlag ? '0' : allowCgnatAsnFlag ? '1' : ''
+    const explicitCliStrictExact = noStrictExactIpFlag ? '0' : strictExactIpFlag ? '1' : ''
+    const mirroredDigestByFile = new Map([
+      [BO_ENV_PATH, boEnvMirroredDigests],
+      [BO_LOCAL_ENV_PATH, boLocalMirroredDigests],
+      [BO_DEV_ENV_PATH, boDevMirroredDigests],
+      [BO_DEV_LOCAL_ENV_PATH, boDevLocalMirroredDigests],
+      [BO_PROD_ENV_PATH, boProdMirroredDigests],
+      [BO_PROD_LOCAL_ENV_PATH, boProdLocalMirroredDigests],
+    ])
+    const allEnvFiles = [
+      ENV_PATH,
+      LOCAL_ENV_PATH,
+      BO_ENV_PATH,
+      BO_LOCAL_ENV_PATH,
+      DEV_ENV_PATH,
+      DEV_LOCAL_ENV_PATH,
+      BO_DEV_ENV_PATH,
+      BO_DEV_LOCAL_ENV_PATH,
+      PROD_ENV_PATH,
+      PROD_LOCAL_ENV_PATH,
+      BO_PROD_ENV_PATH,
+      BO_PROD_LOCAL_ENV_PATH,
     ]
-    for (const scope of scopedReconciliations) {
-      if (scope.allowCgnat === '0' || scope.allowCgnat === '1') {
-        for (const filePath of scope.files) {
-          reconcileEnvOverrideInExistingFile(
-            filePath,
-            'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
-            'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
-            scope.allowCgnat
-          )
-        }
-      }
-      if (scope.strictExact === '0' || scope.strictExact === '1') {
-        for (const filePath of scope.files) {
-          reconcileEnvOverrideInExistingFile(
-            filePath,
-            'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
-            'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
-            scope.strictExact
-          )
-        }
-      }
+    for (const filePath of allEnvFiles) {
+      const fileDigests = mirroredDigestByFile.get(filePath)
+      reconcileEnvOverrideInExistingFile(
+        filePath,
+        'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
+        'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
+        explicitCliAllowCgnat,
+        fileDigests
+      )
+      reconcileEnvOverrideInExistingFile(
+        filePath,
+        'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+        'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+        explicitCliStrictExact,
+        fileDigests
+      )
     }
   }
 
@@ -10695,11 +10831,12 @@ export function verifyStaffPassword(password: string, account = staffAccounts[0]
 export async function updateStaffPassword(
   nextPassword: string,
   account?: StaffAccountRecord,
-  authGuard?: StaffAuthGuard
-): Promise<void> {
+  authGuard?: StaffAuthGuard,
+  sessionOptions?: { mfaVerified?: boolean }
+): Promise<string> {
   const requestedId = (account ?? staffAccounts[0])?.id
   if (!requestedId) throw new Error('Staff account not found.')
-  await runSerializedStaffMutation(async () => {
+  return runSerializedStaffMutation(async () => {
     await ensureStaffStateHydrated()
     const liveAccount = staffAccounts.find((s) => s.id === requestedId)
     if (!liveAccount || removedStaffIds.has(liveAccount.id)) {
@@ -10712,6 +10849,8 @@ export async function updateStaffPassword(
     let didMutatePassword = false
     const nextHash = hashPasswordScrypt(nextPassword)
     const cutoffMs = Date.now()
+    const nextIssuedAtMs = cutoffMs + 1
+    let allocatedNextSid = ''
     const revokedLocal: Array<[string, ActiveBackofficeSessionMeta]> = []
     for (const [sid, meta] of activeSessions.entries()) {
       if (meta.staffId === liveAccount.id) {
@@ -10751,22 +10890,41 @@ export async function updateStaffPassword(
           prevHash = current.passwordHash
           prevMustChange = current.mustChangePassword
           prevCutoff = revokedStaffBeforeMs.get(current.id)
-          staffAccounts[liveIdx] = {
+          const updatedAccount: StaffAccountRecord = {
             ...current,
             passwordHash: nextHash,
             mustChangePassword: false,
           }
-          revokedStaffBeforeMs.set(liveAccount.id, Math.max(revokedStaffBeforeMs.get(liveAccount.id) ?? 0, cutoffMs))
+          staffAccounts[liveIdx] = updatedAccount
+          const effectiveCutoff = Math.max(
+            revokedStaffBeforeMs.get(liveAccount.id) ?? 0,
+            cutoffMs
+          )
+          revokedStaffBeforeMs.set(liveAccount.id, effectiveCutoff)
           for (const [sid] of revokedLocal) {
             activeSessions.delete(sid)
             revokedSessionIds.add(sid)
           }
+          const safeIssued = Math.max(nextIssuedAtMs, effectiveCutoff + 1)
+          allocatedNextSid = registerAllocatedStaffSession(
+            allocateStaffSessionId(
+              updatedAccount,
+              safeIssued,
+              Boolean(sessionOptions?.mfaVerified)
+            ),
+            updatedAccount.id,
+            safeIssued
+          )
           didMutatePassword = true
         },
         { strict: true }
       )
+      return allocatedNextSid
     } catch (err) {
       if (!hasUpstashStaffStore() && didMutatePassword) {
+        if (allocatedNextSid) {
+          activeSessions.delete(allocatedNextSid)
+        }
         const live = staffAccounts.find((s) => s.id === liveAccount.id)
         if (live) {
           live.passwordHash = prevHash
@@ -13275,6 +13433,8 @@ export async function registerStaffPasskey(params: {
   expectedOrigin: string
   expectedRpId: string
   label?: string
+  totpCode?: string
+  currentPassword?: string
   expectedPasswordHash?: string
   expectedRole?: StaffRole
   authorizingSid?: string
@@ -13334,6 +13494,146 @@ export async function registerStaffPasskey(params: {
     const localCutoff = revokedStaffBeforeMs.get(liveAccount.id) ?? 0
     if ((params.authorizingIssuedAtMs ?? 0) > 0 && (params.authorizingIssuedAtMs ?? 0) <= localCutoff) {
       throw new Error('ERR_PASSKEY_AUTH_STALE')
+    }
+    const existingPasskeys = listVerifiedStaffWebAuthnPasskeys(liveAccount)
+    const hasVerifiedPhone =
+      Boolean(liveAccount.phoneE164.trim()) && liveAccount.verifiedPhoneChannels.length > 0
+    if (liveAccount.totpEnabled || existingPasskeys.length > 0 || hasVerifiedPhone) {
+      if (await isStaffMfaAccountLocked(liveAccount.id)) {
+        throw new Error('ERR_PASSKEY_STEPUP_LOCKED')
+      }
+      const pkStepupId = \`pk_reg_stepup_\${randomUUID().slice(0, 8)}\`
+      if (liveAccount.totpEnabled) {
+        const cleanTotp = String(params.totpCode ?? '').trim()
+        if (!/^\\d{6}$/.test(cleanTotp)) {
+          throw new Error('ERR_PASSKEY_STEPUP_TOTP_REQUIRED')
+        }
+        const resv = await runMfaAttemptOp('reserve', liveAccount.id, pkStepupId)
+        if (resv === 'LOCKED') {
+          throw new Error('ERR_PASSKEY_STEPUP_LOCKED')
+        }
+        const secret = deriveStaffTotpBase32Secret(liveAccount.totpSecretHex)
+        const totpCheck = secret
+          ? verifyTotpCode({
+              secret,
+              code: cleanTotp,
+              lastUsedStep: liveAccount.totpLastUsedStep ?? null,
+            })
+          : { valid: false, matchedStep: null }
+        if (!totpCheck.valid) {
+          throw new Error(
+            resv === 'RESERVED_LAST' ? 'ERR_PASSKEY_STEPUP_LOCKED' : 'ERR_PASSKEY_STEPUP_TOTP_INVALID'
+          )
+        }
+        const matchedStep =
+          typeof totpCheck.matchedStep === 'number' && Number.isInteger(totpCheck.matchedStep)
+            ? totpCheck.matchedStep
+            : null
+        const verifiedSecretHex = liveAccount.totpSecretHex.trim()
+        let prevConsumedExp = consumedMfaChallenges.get(pkStepupId)
+        let prevLastStep = liveAccount.totpLastUsedStep ?? null
+        let didMutatePkStepUp = false
+        try {
+          await commitDurableStaffMutation(
+            [
+              'consume_totp_challenge',
+              liveAccount.id,
+              JSON.stringify(liveAccount),
+              '',
+              liveAccount.passwordHash,
+              liveAccount.role,
+              '0',
+              String(MFA_CHALLENGE_CONSUMED_TTL_SEC),
+              '1',
+              verifiedSecretHex,
+              '0',
+              matchedStep !== null ? String(matchedStep) : '',
+            ],
+            () => {
+              const current = staffAccounts.find((s) => s.id === liveAccount.id)
+              if (!current || removedStaffIds.has(current.id)) {
+                throw new Error('ERR_PASSKEY_AUTH_STALE')
+              }
+              if (!hasUpstashStaffStore()) {
+                if (
+                  current.passwordHash !== liveAccount.passwordHash ||
+                  current.role !== liveAccount.role ||
+                  current.totpSecretHex.trim() !== verifiedSecretHex
+                ) {
+                  throw new Error('ERR_PASSKEY_AUTH_STALE')
+                }
+                if (
+                  matchedStep !== null &&
+                  typeof current.totpLastUsedStep === 'number' &&
+                  matchedStep <= current.totpLastUsedStep
+                ) {
+                  throw new Error('ERR_PASSKEY_STEPUP_TOTP_INVALID')
+                }
+                const nowMs = Date.now()
+                for (const [k, exp] of consumedMfaChallenges.entries()) {
+                  if (exp <= nowMs) consumedMfaChallenges.delete(k)
+                }
+                prevConsumedExp = consumedMfaChallenges.get(pkStepupId)
+                consumedMfaChallenges.set(
+                  pkStepupId,
+                  nowMs + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000
+                )
+              }
+              prevLastStep = current.totpLastUsedStep ?? null
+              if (matchedStep !== null) {
+                current.totpLastUsedStep = matchedStep
+              }
+              didMutatePkStepUp = true
+            },
+            {
+              strict: true,
+              extraKeys: [
+                \`bo:staff:mfa_consumed:\${pkStepupId}\`,
+                \`bo:staff:mfa_acct_fails:\${liveAccount.id}\`,
+                \`bo:staff:mfa_chal_fails:\${pkStepupId}\`,
+              ],
+            }
+          )
+          if (!hasUpstashStaffStore()) {
+            const nowMs = Date.now()
+            decrementLocalFailureCount(mfaAccountFailures, liveAccount.id, nowMs)
+            decrementLocalFailureCount(mfaChallengeFailures, pkStepupId, nowMs)
+          }
+        } catch (stepErr) {
+          if (!hasUpstashStaffStore() && didMutatePkStepUp) {
+            if (prevConsumedExp === undefined) consumedMfaChallenges.delete(pkStepupId)
+            else consumedMfaChallenges.set(pkStepupId, prevConsumedExp)
+            const cur = staffAccounts.find((s) => s.id === liveAccount.id)
+            if (cur) cur.totpLastUsedStep = prevLastStep
+          }
+          if (
+            stepErr instanceof Error &&
+            (stepErr.message.includes('ERR_TOTP_STEP_REPLAY') ||
+              stepErr.message.includes('ERR_CHALLENGE_REPLAY') ||
+              stepErr.message.includes('ERR_MFA_AUTH_STALE'))
+          ) {
+            throw new Error(
+              resv === 'RESERVED_LAST' ? 'ERR_PASSKEY_STEPUP_LOCKED' : 'ERR_PASSKEY_STEPUP_TOTP_INVALID'
+            )
+          }
+          throw stepErr
+        }
+      } else {
+        const rawPassword = String(params.currentPassword ?? '')
+        if (!rawPassword) {
+          throw new Error('ERR_PASSKEY_STEPUP_PASSWORD_REQUIRED')
+        }
+        const resv = await runMfaAttemptOp('reserve', liveAccount.id, pkStepupId)
+        if (resv === 'LOCKED') {
+          throw new Error('ERR_PASSKEY_STEPUP_LOCKED')
+        }
+        if (!verifyStaffPassword(rawPassword, liveAccount)) {
+          throw new Error(
+            resv === 'RESERVED_LAST' ? 'ERR_PASSKEY_STEPUP_LOCKED' : 'ERR_PASSKEY_STEPUP_PASSWORD_INVALID'
+          )
+        }
+        await runMfaAttemptOp('release', liveAccount.id, pkStepupId).catch(() => undefined)
+      }
     }
     const duplicateExists = staffAccounts.some(
       (s) =>
@@ -16398,6 +16698,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
     viewer.user?.verifiedPhoneChannels ?? []
   )
   const [currentPassword, setCurrentPassword] = React.useState('')
+  const [passkeyStepUpSecret, setPasskeyStepUpSecret] = React.useState('')
   const [newPassword, setNewPassword] = React.useState('')
   const [pendingPhoneChannel, setPendingPhoneChannel] = React.useState<PhoneOtpChannel | null>(null)
   const [phoneStepUpSecret, setPhoneStepUpSecret] = React.useState('')
@@ -16947,6 +17248,24 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 <Badge variant="outline">Active</Badge>
               </div>
             ))}
+            {totpEnabled || passkeys.length > 0 || verifiedChannels.length > 0 ? (
+              <div className="grid min-w-0 content-start gap-1.5">
+                <Label htmlFor="staff-passkey-stepup" className="min-h-5">
+                  {totpEnabled
+                    ? 'Current 6-digit Authenticator Code (required to register another Passkey)'
+                    : 'Current Backoffice Password (required to register another Passkey)'}
+                </Label>
+                <Input
+                  id="staff-passkey-stepup"
+                  type={totpEnabled ? 'text' : 'password'}
+                  inputMode={totpEnabled ? 'numeric' : undefined}
+                  autoComplete={totpEnabled ? 'one-time-code' : 'current-password'}
+                  placeholder={totpEnabled ? '123456' : 'Enter your current Backoffice password'}
+                  value={passkeyStepUpSecret}
+                  onChange={(e) => setPasskeyStepUpSecret(e.target.value)}
+                />
+              </div>
+            ) : null}
             <Button
               type="button"
               variant={passkeys.length === 0 ? 'default' : 'secondary'}
@@ -16955,6 +17274,16 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 if (mustChangePassword) {
                   setNotice(
                     'Complete Step 1 (set your permanent password) before registering a Passkey so your account retains a verified sign-in fallback.'
+                  )
+                  return
+                }
+                const needsPasskeyStepUp =
+                  totpEnabled || passkeys.length > 0 || verifiedChannels.length > 0
+                if (needsPasskeyStepUp && !passkeyStepUpSecret.trim()) {
+                  setNotice(
+                    totpEnabled
+                      ? 'Enter your current 6-digit Authenticator code to register another Backoffice Passkey.'
+                      : 'Enter your current Backoffice password to register another Backoffice Passkey.'
                   )
                   return
                 }
@@ -17034,6 +17363,12 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                     setNotice('Passkey registration was cancelled or unsupported by this browser.')
                     return
                   }
+                  const passkeyStepUpPayload =
+                    totpEnabled || passkeys.length > 0 || verifiedChannels.length > 0
+                      ? totpEnabled
+                        ? { totpCode: passkeyStepUpSecret.trim() }
+                        : { currentPassword: passkeyStepUpSecret }
+                      : {}
                   const saveRes = await fetch('/api/auth/passkey-register', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -17043,6 +17378,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                       authenticatorData: toB64Url(authDataBuf),
                       clientDataJSON: toB64Url(att.clientDataJSON),
                       label: \`Backoffice Passkey #\${passkeys.length + 1}\`,
+                      ...passkeyStepUpPayload,
                     }),
                   })
                   const saveData = (await saveRes.json().catch(() => ({}))) as {
@@ -17055,6 +17391,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                     return
                   }
                   setPasskeys((prev) => [...prev, saveData.passkey!])
+                  setPasskeyStepUpSecret('')
                   setNotice('Step 4 complete: Registered and persisted a cryptographic Backoffice Passkey.')
                 } catch {
                   setNotice('Backoffice Passkey registration was cancelled.')
@@ -19134,6 +19471,9 @@ export async function POST(
         expectedOrigin: reqUrl.origin,
         expectedRpId: reqUrl.hostname,
         label: typeof body.label === 'string' ? body.label : undefined,
+        totpCode: typeof body.totpCode === 'string' ? body.totpCode : undefined,
+        currentPassword:
+          typeof body.currentPassword === 'string' ? body.currentPassword : undefined,
         expectedPasswordHash: targetStaff.passwordHash,
         expectedRole: targetStaff.role,
         authorizingSid: authSession.sid,
@@ -19152,6 +19492,45 @@ export async function POST(
       return res
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to save Passkey.'
+      if (msg.includes('ERR_PASSKEY_STEPUP_LOCKED')) {
+        const errRes = NextResponse.json(
+          {
+            ok: false,
+            error: 'Too many failed verification attempts. Temporarily locked for 15 minutes.',
+          },
+          { status: 429 }
+        )
+        clearBackofficePasskeyChallengeCookie(errRes)
+        return errRes
+      }
+      if (
+        msg.includes('ERR_PASSKEY_STEPUP_TOTP_REQUIRED') ||
+        msg.includes('ERR_PASSKEY_STEPUP_TOTP_INVALID')
+      ) {
+        const errRes = NextResponse.json(
+          {
+            ok: false,
+            error: 'Enter a valid 6-digit Authenticator code to register another Backoffice Passkey.',
+          },
+          { status: 401 }
+        )
+        clearBackofficePasskeyChallengeCookie(errRes)
+        return errRes
+      }
+      if (
+        msg.includes('ERR_PASSKEY_STEPUP_PASSWORD_REQUIRED') ||
+        msg.includes('ERR_PASSKEY_STEPUP_PASSWORD_INVALID')
+      ) {
+        const errRes = NextResponse.json(
+          {
+            ok: false,
+            error: 'Enter your current Backoffice password to register another Backoffice Passkey.',
+          },
+          { status: 401 }
+        )
+        clearBackofficePasskeyChallengeCookie(errRes)
+        return errRes
+      }
       if (msg.includes('ERR_PASSKEY_AUTH_STALE')) {
         const errRes = NextResponse.json(
           { ok: false, error: 'Authorizing Backoffice session is no longer valid. Sign in again to register a Passkey.' },
@@ -19559,13 +19938,14 @@ export async function POST(
         { status: 400 }
       )
     }
+    let nextSid = ''
     try {
-      await updateStaffPassword(newPassword, targetStaff, {
+      nextSid = await updateStaffPassword(newPassword, targetStaff, {
         expectedPasswordHash: targetStaff.passwordHash,
         expectedRole: targetStaff.role,
         authorizingSid: authSession.sid,
         authorizingIssuedAtMs: authSession.issuedAtMs,
-      })
+      }, { mfaVerified: authSession.mfaVerified })
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to persist password update.'
       if (msg.includes('ERR_AUTH_STALE')) {
@@ -19579,8 +19959,13 @@ export async function POST(
         { status: msg.includes('not found') ? 404 : 503 }
       )
     }
+    if (!nextSid || !(await revalidateVerifiedStaffSessionId(nextSid, targetStaff.id))) {
+      return NextResponse.json(
+        { ok: false, error: 'Authorizing Backoffice session is no longer valid. Sign in again.' },
+        { status: 401 }
+      )
+    }
     const res = NextResponse.json({ ok: true, mustChangePassword: false })
-    const nextSid = createStaffSessionId(targetStaff.id, { mfaVerified: authSession.mfaVerified })
     setBackofficeSessionCookie(res, nextSid)
     return res
   }

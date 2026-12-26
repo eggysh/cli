@@ -430,15 +430,11 @@ async function upsertVercelEnvVarPrivateLocked(
   const patchedBackups: Array<{
     id: string
     key: string
-    originalValue: string | null
+    originalValue: string
     type: string
-    originalTargets: string[]
-    narrowedTo: string[]
     strippedTargets: string[]
     gitBranch?: string
-    customEnvironmentIds?: string[]
     comment?: string
-    postPatchUpdatedAt?: number
   }> = []
   const deletedBackups: Array<{
     id: string
@@ -545,10 +541,7 @@ async function upsertVercelEnvVarPrivateLocked(
         const unrequestedTargets = entryTargets.filter((t) => !wantedTargetSet.has(t))
         if (unrequestedTargets.length > 0 || entryCustomIds.length > 0) {
           const priorValue = await readRestorableEntryValue(entry)
-          if (
-            priorValue === null &&
-            (unrequestedTargets.length === 0 || entryTargets.includes('production'))
-          ) {
+          if (priorValue === null) {
             await rollbackReconciledChanges(succeededTargets)
             return { ok: false, status: 409 }
           }
@@ -561,25 +554,18 @@ async function upsertVercelEnvVarPrivateLocked(
           const backupItem: {
             id: string
             key: string
-            originalValue: string | null
+            originalValue: string
             type: string
-            originalTargets: string[]
-            narrowedTo: string[]
             strippedTargets: string[]
             gitBranch?: string
-            customEnvironmentIds?: string[]
             comment?: string
-            postPatchUpdatedAt?: number
           } = {
             id: entry.id,
             key: entry.key,
             originalValue: priorValue,
             type: entry.type || 'encrypted',
-            originalTargets: entryTargets,
-            narrowedTo: unrequestedTargets,
             strippedTargets,
             ...(entry.gitBranch ? { gitBranch: entry.gitBranch } : {}),
-            ...(entryCustomIds.length > 0 ? { customEnvironmentIds: entryCustomIds } : {}),
             ...(entryComment ? { comment: entryComment } : {}),
           }
           patchedBackups.push(backupItem)
@@ -599,12 +585,6 @@ async function upsertVercelEnvVarPrivateLocked(
             }
             await rollbackReconciledChanges(succeededTargets)
             return { ok: false, status: patchRes?.status ?? 502 }
-          }
-          const patchJson = (await patchRes.json().catch(() => null)) as {
-            updatedAt?: unknown
-          } | null
-          if (typeof patchJson?.updatedAt === 'number') {
-            backupItem.postPatchUpdatedAt = patchJson.updatedAt
           }
           continue
         }
@@ -729,14 +709,10 @@ async function upsertVercelEnvVarPrivateLocked(
     const sameKeyBranchLive = liveEnvs.filter(
       (e) => Boolean(e?.id) && e?.key === params.key && (e?.gitBranch || null) === wantedBranch
     )
-    const occupiedTargetsById = new Map<string, Set<string>>()
     const allOccupiedTargets = new Set<string>()
     const allOccupiedCustomIds = new Set<string>()
     for (const item of sameKeyBranchLive) {
-      const id = String(item.id)
-      const tSet = new Set<string>(Array.isArray(item.target) ? item.target : [])
-      occupiedTargetsById.set(id, tSet)
-      for (const t of tSet) allOccupiedTargets.add(t)
+      for (const t of Array.isArray(item.target) ? item.target : []) allOccupiedTargets.add(t)
       if (Array.isArray(item.customEnvironmentIds)) {
         for (const cid of item.customEnvironmentIds) {
           if (typeof cid === 'string' && cid) allOccupiedCustomIds.add(cid)
@@ -749,50 +725,6 @@ async function upsertVercelEnvVarPrivateLocked(
         (t) => !succeededTargets.has(t) && !allOccupiedTargets.has(t)
       )
       if (remainingStripped.length === 0) continue
-      if (p.originalValue === null) {
-        const liveEntry = sameKeyBranchLive.find((e) => e?.id === p.id)
-        const liveTargets = Array.isArray(liveEntry?.target) ? liveEntry.target : []
-        const matchesNarrowed =
-          Boolean(liveEntry) &&
-          p.postPatchUpdatedAt !== undefined &&
-          typeof liveEntry?.updatedAt === 'number' &&
-          liveEntry.updatedAt === p.postPatchUpdatedAt &&
-          liveTargets.length === p.narrowedTo.length &&
-          p.narrowedTo.every((t) => liveTargets.includes(t))
-        if (!matchesNarrowed) {
-          rollbackFailedIds.add(p.id)
-          continue
-        }
-        const occupiedElsewhere = new Set<string>()
-        for (const [otherId, tSet] of occupiedTargetsById.entries()) {
-          if (otherId === p.id) continue
-          for (const t of tSet) occupiedElsewhere.add(t)
-        }
-        const restorableTargets = p.originalTargets.filter(
-          (t) => !succeededTargets.has(t) && !occupiedElsewhere.has(t)
-        )
-        const patchRestoreRes = await fetchImpl(
-          `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(p.id)}${teamQs}`,
-          {
-            method: 'PATCH',
-            headers,
-            body: JSON.stringify({
-              target: restorableTargets,
-              ...(p.customEnvironmentIds?.length
-                ? { customEnvironmentIds: p.customEnvironmentIds }
-                : {}),
-            }),
-            redirect: 'error',
-            signal: AbortSignal.timeout(timeoutMs),
-          }
-        ).catch(() => null)
-        if (patchRestoreRes?.ok) {
-          for (const t of restorableTargets) allOccupiedTargets.add(t)
-        } else {
-          rollbackFailedIds.add(p.id)
-        }
-        continue
-      }
       const restoreStrippedRes = await fetchImpl(
         `${apiBase}/v10/projects/${projPath}/env${teamQs}`,
         {
