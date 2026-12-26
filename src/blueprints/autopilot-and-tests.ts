@@ -347,6 +347,7 @@ function verifyDockerignoreCoversConfiguredStores(configured) {
       patSegs.push(seg);
     }
     if (patSegs.length === 0) return true;
+    if (patSegs.some((seg) => seg.includes("**") && seg !== "**")) return true;
     const relSegs = storeRel.split("/").filter(Boolean);
     const m = relSegs.length;
     if (m === 0) return true;

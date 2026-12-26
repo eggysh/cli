@@ -391,16 +391,10 @@ export async function upsertVercelEnvVarPrivate(
       signal: AbortSignal.timeout(timeoutMs),
     })
     if (!listRes.ok) return
-    const listBody = (await listRes.json().catch(() => ({}))) as
-      | Array<{ id?: string; key?: string; type?: string; target?: string[]; gitBranch?: string }>
-      | {
-          envs?: Array<{ id?: string; key?: string; type?: string; target?: string[]; gitBranch?: string }>
-        }
-    const existing = Array.isArray(listBody)
-      ? listBody
-      : Array.isArray(listBody?.envs)
-        ? listBody.envs
-        : []
+    const listBody = (await listRes.json().catch(() => ({}))) as {
+      envs?: Array<{ id?: string; key?: string; type?: string; target?: string[]; gitBranch?: string }>
+    }
+    const existing = Array.isArray(listBody.envs) ? listBody.envs : []
     const wantedBranch = params.gitBranch || null
 
     const wantedTargetSet = new Set(targetGroups.flat())

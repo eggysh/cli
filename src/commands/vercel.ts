@@ -2029,6 +2029,7 @@ export async function runVercelWorkflow(
             patSegs.push(seg)
           }
           if (patSegs.length === 0) return true
+          if (patSegs.some((seg) => seg.includes('**') && seg !== '**')) return true
           const relSegs = storeRel.split('/').filter(Boolean)
           const m = relSegs.length
           if (m === 0) return true
@@ -2227,15 +2228,21 @@ export async function runVercelWorkflow(
           `Unable to inspect existing Vercel environment variables on '${projectName}' before Backoffice owner provisioning (HTTP ${remoteProjectEnvRes.status}).`
         )
       }
-      let remoteEnvEntries: Array<{ key?: unknown }>
+      type RemoteVercelEnvEntry = {
+        key?: unknown
+        target?: unknown
+        gitBranch?: unknown
+        customEnvironmentIds?: unknown
+      }
+      let remoteEnvEntries: RemoteVercelEnvEntry[]
       if (Array.isArray(remoteProjectEnvRes.data)) {
-        remoteEnvEntries = remoteProjectEnvRes.data as Array<{ key?: unknown }>
+        remoteEnvEntries = remoteProjectEnvRes.data as RemoteVercelEnvEntry[]
       } else if (
         remoteProjectEnvRes.data &&
         typeof remoteProjectEnvRes.data === 'object' &&
         Array.isArray((remoteProjectEnvRes.data as { envs?: unknown }).envs)
       ) {
-        remoteEnvEntries = (remoteProjectEnvRes.data as { envs: Array<{ key?: unknown }> }).envs
+        remoteEnvEntries = (remoteProjectEnvRes.data as { envs: RemoteVercelEnvEntry[] }).envs
       } else {
         throw new CliError(
           `Received an unrecognized environment-variable response format from Vercel project '${projectName}' before Backoffice owner provisioning.`
@@ -2250,9 +2257,33 @@ export async function runVercelWorkflow(
           `Received malformed environment-variable entries from Vercel project '${projectName}' before Backoffice owner provisioning.`
         )
       }
+      const hasScopedRemoteUpstashPair = (scope: 'production' | 'preview'): boolean => {
+        const matchesProvisionedScope = (entry: RemoteVercelEnvEntry): boolean => {
+          if (typeof entry.gitBranch === 'string' && entry.gitBranch.trim() !== '') {
+            return false
+          }
+          if (Array.isArray(entry.target)) {
+            return entry.target.includes(scope)
+          }
+          if (typeof entry.target === 'string' && entry.target.trim() !== '') {
+            return entry.target.trim() === scope
+          }
+          if (Array.isArray(entry.customEnvironmentIds) && entry.customEnvironmentIds.length > 0) {
+            return false
+          }
+          return true
+        }
+        return (
+          remoteEnvEntries.some(
+            (entry) => entry?.key === 'UPSTASH_REDIS_REST_URL' && matchesProvisionedScope(entry)
+          ) &&
+          remoteEnvEntries.some(
+            (entry) => entry?.key === 'UPSTASH_REDIS_REST_TOKEN' && matchesProvisionedScope(entry)
+          )
+        )
+      }
       const remoteVercelHasUpstash =
-        remoteEnvEntries.some((entry) => entry?.key === 'UPSTASH_REDIS_REST_URL') &&
-        remoteEnvEntries.some((entry) => entry?.key === 'UPSTASH_REDIS_REST_TOKEN')
+        hasScopedRemoteUpstashPair('production') || hasScopedRemoteUpstashPair('preview')
 
       let skipLocalFileBootstrap = false
       let skipOwnerEnvSync = false

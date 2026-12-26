@@ -758,6 +758,7 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
       patSegs.push(seg)
     }
     if (patSegs.length === 0) return true
+    if (patSegs.some((seg) => seg.includes('**') && seg !== '**')) return true
     const relSegs = storeRel.split('/').filter(Boolean)
     const m = relSegs.length
     if (m === 0) return true
@@ -2132,6 +2133,47 @@ function upsertEnvFile(path, updates) {
   chmodSync(path, 0o600)
 }
 
+function reconcileEnvOverrideInExistingFile(path, canonicalKey, legacyKey, nextValue) {
+  if (!existsSync(path) || !nextValue) return
+  const rawLines = readFileSync(path, 'utf8').split(/\\r?\\n/)
+  let touched = false
+  let wroteCanonical = false
+  const nextLines = []
+  for (const line of rawLines) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) {
+      nextLines.push(line)
+      continue
+    }
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) {
+      nextLines.push(line)
+      continue
+    }
+    const rawKey = trimmed.slice(0, eq).trim().replace(/^export\\s+/, '')
+    if (rawKey === canonicalKey) {
+      touched = true
+      if (!wroteCanonical) {
+        nextLines.push(\`\${canonicalKey}=\${nextValue}\`)
+        wroteCanonical = true
+      }
+      continue
+    }
+    if (rawKey === legacyKey) {
+      touched = true
+      continue
+    }
+    nextLines.push(line)
+  }
+  if (!touched) return
+  if (!wroteCanonical) {
+    nextLines.push(\`\${canonicalKey}=\${nextValue}\`)
+  }
+  const normalized = nextLines.join('\\n').replace(/\\n+$/, '') + '\\n'
+  writeFileSync(path, normalized, { mode: 0o600 })
+  chmodSync(path, 0o600)
+}
+
 function discoverGitEmail() {
   try {
     return execFileSync('git', ['config', 'user.email'], {
@@ -2285,10 +2327,13 @@ async function main() {
   const strictExactIpFlag = args.includes('--strict-exact-ip') || args.includes('--strict-exact-ip=1')
   const noStrictExactIpFlag = args.includes('--no-strict-exact-ip') || args.includes('--strict-exact-ip=0')
 
+  const LOCAL_ENV_PATH = join(ROOT, '.env.local')
+  const BO_ENV_PATH = join(ROOT, 'apps', 'backoffice', '.env')
+  const BO_LOCAL_ENV_PATH = join(ROOT, 'apps', 'backoffice', '.env.local')
   const dotEnv = readEnvFile(ENV_PATH)
-  const localEnv = readEnvFile(join(ROOT, '.env.local'))
-  const boEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env'))
-  const boLocalEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.local'))
+  const localEnv = readEnvFile(LOCAL_ENV_PATH)
+  const boEnv = readEnvFile(BO_ENV_PATH)
+  const boLocalEnv = readEnvFile(BO_LOCAL_ENV_PATH)
   const pick = (...keys) => {
     for (const source of [process.env, boLocalEnv, localEnv, boEnv, dotEnv]) {
       for (const k of keys) {
@@ -2437,6 +2482,27 @@ async function main() {
 
   if (!dryRun) {
     upsertEnvFile(ENV_PATH, envToSync)
+    const envFilesToReconcile = [ENV_PATH, LOCAL_ENV_PATH, BO_ENV_PATH, BO_LOCAL_ENV_PATH]
+    if (allowCgnatAsn === '0' || allowCgnatAsn === '1') {
+      for (const filePath of envFilesToReconcile) {
+        reconcileEnvOverrideInExistingFile(
+          filePath,
+          'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
+          'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
+          allowCgnatAsn
+        )
+      }
+    }
+    if (strictExactIp === '0' || strictExactIp === '1') {
+      for (const filePath of envFilesToReconcile) {
+        reconcileEnvOverrideInExistingFile(
+          filePath,
+          'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+          'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+          strictExactIp
+        )
+      }
+    }
   }
 
   const vercelAllowCgnat = disallowCgnatAsnFlag
@@ -2902,6 +2968,16 @@ export function evaluateBackofficeVpnAccess(
     .map((s) => s.trim())
     .filter(Boolean)
 
+  const runtimeNodeEnv = String(env.NODE_ENV ?? '').trim().toLowerCase()
+  const isHostedOrProd =
+    runtimeNodeEnv === 'production' ||
+    env.VERCEL === '1' ||
+    Boolean(env.VERCEL_ENV?.trim()) ||
+    Boolean(env.FLY_APP_NAME?.trim()) ||
+    Boolean(env.RAILWAY_ENVIRONMENT?.trim()) ||
+    Boolean(env.COOLIFY_FQDN?.trim()) ||
+    Boolean(env.COOLIFY_CONTAINER_NAME?.trim())
+
   let hostIsLocal = false
   if (request.url) {
     try {
@@ -2915,11 +2991,15 @@ export function evaluateBackofficeVpnAccess(
       hostIsLocal = false
     }
   } else {
-    const hostHeader = (readHeaderValue(request.headers, 'host') ?? '').toLowerCase()
+    const rawHost = (readHeaderValue(request.headers, 'host') ?? '').trim().toLowerCase()
+    const bareHost = rawHost.startsWith('[')
+      ? rawHost.slice(0, rawHost.indexOf(']') + 1)
+      : (rawHost.split(':')[0] ?? '')
     hostIsLocal =
-      hostHeader.startsWith('localhost') ||
-      hostHeader.startsWith('127.0.0.1') ||
-      hostHeader.startsWith('[::1]')
+      bareHost === 'localhost' ||
+      bareHost === '127.0.0.1' ||
+      bareHost === '::1' ||
+      bareHost === '[::1]'
   }
 
   const checkLocalInterfaces =
@@ -2927,6 +3007,7 @@ export function evaluateBackofficeVpnAccess(
     env.BACKOFFICE_CHECK_LOCAL_VPN_INTERFACES === '1' ||
     env.EGGY_BACKOFFICE_CHECK_LOCAL_VPN_INTERFACES === '1'
   if (
+    !isHostedOrProd &&
     hostIsLocal &&
     (!clientIp || isLoopbackIp(clientIp)) &&
     checkLocalInterfaces &&
@@ -4785,6 +4866,7 @@ function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: s
       patSegs.push(seg)
     }
     if (patSegs.length === 0) return true
+    if (patSegs.some((seg) => seg.includes('**') && seg !== '**')) return true
     const relSegs = storeRel.split('/').filter(Boolean)
     const m = relSegs.length
     if (m === 0) return true
@@ -5172,6 +5254,27 @@ function hasUpstashStaffStore(): boolean {
   )
 }
 
+function resolveValidatedRuntimeUpstashBaseUrl(): string | null {
+  const rawUrl = process.env.UPSTASH_REDIS_REST_URL?.trim() ?? ''
+  const rawToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ?? ''
+  if (!rawUrl || !rawToken) return null
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return null
+  }
+  const bareHost = parsed.hostname.replace(/^\\[|\\]$/g, '').toLowerCase()
+  const isLoopback = bareHost === 'localhost' || bareHost === '127.0.0.1' || bareHost === '::1'
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    return null
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null
+  }
+  return rawUrl.replace(/\\/+$/, '')
+}
+
 function hasDurableStaffStore(): boolean {
   return (
     hasUpstashStaffStore() ||
@@ -5207,11 +5310,11 @@ function parseRedisHashPairs(raw: unknown): Record<string, string> {
 async function runUpstashPipeline(
   commands: unknown[][]
 ): Promise<{ ok: boolean; results: Array<{ result?: unknown; error?: string }> }> {
-  if (!hasUpstashStaffStore() || commands.length === 0) {
+  const base = resolveValidatedRuntimeUpstashBaseUrl()
+  if (!base || commands.length === 0) {
     return { ok: false, results: [] }
   }
   try {
-    const base = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\\/+$/, '')
     const res = await fetch(\`\${base}/pipeline\`, {
       method: 'POST',
       headers: {
@@ -6319,6 +6422,8 @@ async function runUpstashEval(
   options?: { script?: string; keys?: string[] }
 ): Promise<{ ok: boolean; result?: unknown; error?: string; uncertain?: boolean }> {
   if (!hasUpstashStaffStore()) return { ok: false, error: 'redis_not_configured' }
+  const base = resolveValidatedRuntimeUpstashBaseUrl()
+  if (!base) return { ok: false, error: 'insecure_or_invalid_upstash_url', uncertain: false }
   const script = options?.script ?? STAFF_MUTATION_LUA
   const keys = options?.keys ?? [
     'bo:staff:accounts',
@@ -6327,7 +6432,6 @@ async function runUpstashEval(
     'bo:staff:revoked_sids',
   ]
   try {
-    const base = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\\/+$/, '')
     const res = await fetch(base, {
       method: 'POST',
       headers: {

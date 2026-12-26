@@ -1567,8 +1567,8 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
       if (url.includes('/v10/projects/') && url.includes('/env') && method === 'GET') {
         return new Response(
           JSON.stringify([
-            { id: 'env_u1', key: 'UPSTASH_REDIS_REST_URL' },
-            { id: 'env_u2', key: 'UPSTASH_REDIS_REST_TOKEN' }
+            { id: 'env_u1', key: 'UPSTASH_REDIS_REST_URL', target: ['production', 'preview'] },
+            { id: 'env_u2', key: 'UPSTASH_REDIS_REST_TOKEN', target: ['production', 'preview'] }
           ]),
           { status: 200, headers: { 'content-type': 'application/json' } }
         )
@@ -1593,6 +1593,41 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
         }),
       /already has UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN configured/
     )
+
+    // Development-only or branch-scoped remote Upstash keys must NOT block unscoped production/preview provisioning
+    rmSync(join(workDir, '.env.backoffice-owner.local'), { force: true })
+    rmSync(storePath, { force: true })
+    const devAndBranchUpstashFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.includes('/v10/projects/') && url.includes('/env') && method === 'GET') {
+        return new Response(
+          JSON.stringify([
+            { id: 'env_d1', key: 'UPSTASH_REDIS_REST_URL', target: ['development'] },
+            { id: 'env_d2', key: 'UPSTASH_REDIS_REST_TOKEN', target: ['development'] },
+            { id: 'env_b1', key: 'UPSTASH_REDIS_REST_URL', target: ['preview'], gitBranch: 'feat/sandbox' },
+            { id: 'env_b2', key: 'UPSTASH_REDIS_REST_TOKEN', target: ['preview'], gitBranch: 'feat/sandbox' }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      return mockFetch(input, init)
+    }
+    const devScopeRes = await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: devAndBranchUpstashFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'prod-unblocked@acme.dev'
+      }
+    })
+    assert.equal(devScopeRes.thirdPartyReadiness.backofficeOwnerBootstrapped, true)
     const malformedEnvFetch: typeof fetch = async (input, init) => {
       const url = String(input)
       const method = (init?.method ?? 'GET').toUpperCase()
