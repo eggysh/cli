@@ -1931,15 +1931,10 @@ export async function runVercelWorkflow(
                     i += 1
                     continue
                   }
-                  if (nxt === 'n') {
-                    out += '\n'
-                    i += 1
-                    continue
-                  }
-                  if (nxt === 'r') {
-                    out += '\r'
-                    i += 1
-                    continue
+                  if (nxt === 'n' || nxt === 'r') {
+                    throw new CliError(
+                      'BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return characters.'
+                    )
                   }
                 }
                 out += inner[i]
@@ -4192,6 +4187,8 @@ export async function runVercelWorkflow(
     ...PUBLIC_PLAIN_ENV_KEYS,
     ...BACKOFFICE_PLAIN_ENV_KEYS
   ])
+  const upstashPairFromExplicitProdDotEnv =
+    upstashUrlFromExplicitProdDotEnv || upstashTokenFromExplicitProdDotEnv
   for (const [key, value] of runtimeEnv.entries()) {
     backofficeProvisionLock?.assertHeld()
     const isProductionOnlySecret =
@@ -4199,8 +4196,8 @@ export async function runVercelWorkflow(
         (key === 'BACKOFFICE_OWNER_PASSWORD_HASH' ||
           key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX' ||
           key === 'BACKOFFICE_OWNER_ID')) ||
-      (upstashUrlFromExplicitProdDotEnv && key === 'UPSTASH_REDIS_REST_URL') ||
-      (upstashTokenFromExplicitProdDotEnv && key === 'UPSTASH_REDIS_REST_TOKEN')
+      (upstashPairFromExplicitProdDotEnv &&
+        (key === 'UPSTASH_REDIS_REST_URL' || key === 'UPSTASH_REDIS_REST_TOKEN'))
     const upsertRes = await upsertVercelEnvVarPrivate({
       fetchFn,
       token: vercelToken,
@@ -4210,11 +4207,15 @@ export async function runVercelWorkflow(
       value,
       targets: isProductionOnlySecret ? ['production'] : ['production', 'preview'],
       explicitPlainKeys: mergedExplicitPlainKeys,
+      allowWriteOnlyTypeReplacement: true,
       timeoutMs
     })
     if (!upsertRes.ok) {
+      const lostDetail = upsertRes.unrecoverableReplacedIds?.length
+        ? `; previous write-only entry ID(s) could not be restored: ${upsertRes.unrecoverableReplacedIds.join(', ')}`
+        : ''
       throw new CliError(
-        `Failed to sync '${key}' to Vercel project '${projectName}' (HTTP ${upsertRes.status}).`
+        `Failed to sync '${key}' to Vercel project '${projectName}' (HTTP ${upsertRes.status})${lostDetail}.`
       )
     }
     readiness.syncedVercelEnvKeys.push(key)
@@ -4762,12 +4763,16 @@ export async function runVercelEnvSetWorkflow(
     explicitPlainKeys: PUBLIC_PLAIN_ENV_KEYS,
     forcePlain: Boolean(options.plain),
     timeoutMs,
-    reconcileExisting: true
+    reconcileExisting: true,
+    allowWriteOnlyTypeReplacement: true
   })
 
   if (!res.ok) {
+    const lostDetail = res.unrecoverableReplacedIds?.length
+      ? `; previous write-only entry ID(s) could not be restored: ${res.unrecoverableReplacedIds.join(', ')}`
+      : ''
     throw new CliError(
-      `Failed to set '${key}' on Vercel project '${projectRef}' (HTTP ${res.status}).`
+      `Failed to set '${key}' on Vercel project '${projectRef}' (HTTP ${res.status})${lostDetail}.`
     )
   }
 

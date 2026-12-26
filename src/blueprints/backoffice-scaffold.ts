@@ -1160,15 +1160,10 @@ async function main() {
                 i += 1
                 continue
               }
-              if (nxt === 'n') {
-                out += '\\n'
-                i += 1
-                continue
-              }
-              if (nxt === 'r') {
-                out += '\\r'
-                i += 1
-                continue
+              if (nxt === 'n' || nxt === 'r') {
+                throw new Error(
+                  'BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return characters.'
+                )
               }
             }
             out += inner[i]
@@ -1226,6 +1221,9 @@ async function main() {
     )
   }
   const normalizedDotEnvStorePath = normalizeDotEnvStorePathOrThrow(dotEnv.__RAW_BACKOFFICE_STAFF_STORE_PATH)
+  if (/[\\r\\n]/.test(String(process.env.BACKOFFICE_STAFF_STORE_PATH ?? ''))) {
+    throw new Error('BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return characters.')
+  }
   const rawConfiguredStorePath =
     (process.env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
     normalizedDotEnvStorePath ||
@@ -2678,14 +2676,6 @@ function stripUneditedMirroredKeys(path, map) {
   const digests = readMirroredRootDigests(path)
   if (digests.size === 0) return digests
   for (const [k, recordedDigest] of digests.entries()) {
-    if (
-      k === 'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN' ||
-      k === 'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN' ||
-      k === 'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP' ||
-      k === 'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP'
-    ) {
-      continue
-    }
     if (map.has(k) && digestMirroredValue(map.get(k)) === recordedDigest) {
       map.delete(k)
     }
@@ -2693,10 +2683,11 @@ function stripUneditedMirroredKeys(path, map) {
   return digests
 }
 
-function upsertMirroredBoEnvFile(path, updates, preservedDigests) {
+function upsertMirroredBoEnvFile(path, updates, preservedDigests, explicitOverrideKeys) {
   const filteredEntries = Object.entries(updates).filter(([, v]) => Boolean(v))
   const nextDigests = new Map()
   for (const [k, v] of filteredEntries) {
+    if (explicitOverrideKeys && explicitOverrideKeys.has(k)) continue
     nextDigests.set(k, digestMirroredValue(v))
   }
   const rawLines = existsSync(path)
@@ -2903,6 +2894,22 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
         ? [['production'], ['preview', 'development']]
         : [['production', 'preview', 'development']]
 
+  const readPriorRestorableValue = async (entry) => {
+    if (entry.type === 'plain' && typeof entry.value === 'string') {
+      return entry.value
+    }
+    if (!entry.id || entry.type === 'sensitive') {
+      return null
+    }
+    const detailRes = await fetch(
+      \`https://api.vercel.com/v1/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
+      { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
+    ).catch(() => null)
+    if (!detailRes?.ok) return null
+    const detailBody = await detailRes.json().catch(() => null)
+    return typeof detailBody?.value === 'string' ? detailBody.value : null
+  }
+
   const reconcileConflictingTargets = async (wantedTargets, narrowedBackups, deletedBackups) => {
     const listRes = await fetch(
       \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${teamOnlyQs}\`,
@@ -2921,22 +2928,25 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
         : []
       if (!wantedTargets.some((t) => entryTargets.includes(t))) continue
       const exactMatch =
-        entryCustomIds.length === 0 &&
         entry.type === envType &&
         entryTargets.length === wantedTargets.length &&
         wantedTargets.every((t) => entryTargets.includes(t))
       if (exactMatch) continue
       const unrequested = entryTargets.filter((t) => !wantedSet.has(t))
-      if (unrequested.length > 0 || entryCustomIds.length > 0) {
+      if (unrequested.length > 0) {
+        const priorValue = await readPriorRestorableValue(entry)
+        if (priorValue === null) continue
+        const strippedTargets = entryTargets.filter((t) => !unrequested.includes(t))
         const patchBody = {
           target: unrequested,
           ...(entryCustomIds.length > 0 ? { customEnvironmentIds: entryCustomIds } : {}),
         }
         narrowedBackups.push({
           id: entry.id,
-          target: entryTargets,
-          narrowedTo: unrequested,
-          ...(entryCustomIds.length > 0 ? { customEnvironmentIds: entryCustomIds } : {}),
+          type: entry.type || 'encrypted',
+          strippedTargets,
+          value: priorValue,
+          comment: typeof entry.comment === 'string' ? entry.comment : '',
         })
         const patchRes = await fetch(
           \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
@@ -2956,18 +2966,9 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
         continue
       }
       if (entry.type !== envType) {
-        let priorValue = null
-        if (entry.type === 'plain' && typeof entry.value === 'string') {
-          priorValue = entry.value
-        } else if (entry.type !== 'sensitive') {
-          const detailRes = await fetch(
-            \`https://api.vercel.com/v1/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
-            { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
-          ).catch(() => null)
-          if (detailRes?.ok) {
-            const detailBody = await detailRes.json().catch(() => null)
-            if (typeof detailBody?.value === 'string') priorValue = detailBody.value
-          }
+        const priorValue = await readPriorRestorableValue(entry)
+        if (priorValue === null && !(entry.type === 'sensitive' && envType === 'plain')) {
+          continue
         }
         deletedBackups.push({
           id: entry.id,
@@ -3007,29 +3008,31 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
       }
     }
     for (const b of narrowedBackups) {
-      let restorable = b.target.filter((t) => !succeededTargets.has(t))
-      if (liveEnvs) {
-        const occupiedElsewhere = new Set()
-        for (const item of liveEnvs) {
-          if (!item?.id || item.id === b.id || item.key !== key || item.gitBranch) continue
-          for (const t of Array.isArray(item.target) ? item.target : []) occupiedElsewhere.add(t)
-        }
-        restorable = restorable.filter((t) => !occupiedElsewhere.has(t))
-      }
-      if (restorable.length === 0 && !(b.customEnvironmentIds && b.customEnvironmentIds.length > 0)) continue
-      await fetch(
-        \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(b.id)}\${teamOnlyQs}\`,
+      const remainingStripped = b.strippedTargets.filter(
+        (t) => !succeededTargets.has(t) && !allOccupied.has(t)
+      )
+      if (remainingStripped.length === 0) continue
+      const restoreNarrowRes = await fetch(
+        \`https://api.vercel.com/v10/projects/\${encodeURIComponent(projectRef)}/env\${teamOnlyQs}\`,
         {
-          method: 'PATCH',
+          method: 'POST',
           headers,
           body: JSON.stringify({
-            target: restorable,
-            ...(b.customEnvironmentIds?.length ? { customEnvironmentIds: b.customEnvironmentIds } : {}),
+            key,
+            value: b.value,
+            type: b.type,
+            target: remainingStripped,
+            ...(b.comment ? { comment: b.comment } : {}),
           }),
           redirect: 'error',
           signal: AbortSignal.timeout(10_000),
         }
       ).catch(() => null)
+      if (restoreNarrowRes?.ok) {
+        for (const t of remainingStripped) allOccupied.add(t)
+      } else {
+        unrestoredIds.push(b.id)
+      }
     }
     for (const d of deletedBackups) {
       const remainingTargets = d.target.filter((t) => !succeededTargets.has(t) && !allOccupied.has(t))
@@ -3203,6 +3206,7 @@ async function main() {
   const boDevLocalEnv = readEnvFile(BO_DEV_LOCAL_ENV_PATH)
   const boProdLocalEnv = readEnvFile(BO_PROD_LOCAL_ENV_PATH)
   const boEnvMirroredDigests = stripUneditedMirroredKeys(BO_ENV_PATH, boEnv)
+  const boLocalMirroredDigests = stripUneditedMirroredKeys(BO_LOCAL_ENV_PATH, boLocalEnv)
   const boDevMirroredDigests = stripUneditedMirroredKeys(BO_DEV_ENV_PATH, boDevEnv)
   const boDevLocalMirroredDigests = stripUneditedMirroredKeys(BO_DEV_LOCAL_ENV_PATH, boDevLocalEnv)
   const boProdMirroredDigests = stripUneditedMirroredKeys(BO_PROD_ENV_PATH, boProdEnv)
@@ -3760,7 +3764,26 @@ async function main() {
         Object.entries(boBaseEnvToSync).filter(([k]) => !boEnv.has(k))
       )
       upsertMirroredBoEnvFile(BO_ENV_PATH, boBaseNonOverridden, boEnvMirroredDigests)
-      upsertEnvFile(BO_LOCAL_ENV_PATH, boLocalEnvToSync)
+      const cliExplicitLocalOverrideKeys = new Set([
+        ...(disallowCgnatAsnFlag || allowCgnatAsnFlag
+          ? ['BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN']
+          : []),
+        ...(strictExactIpFlag || noStrictExactIpFlag
+          ? ['BACKOFFICE_TAILSCALE_STRICT_EXACT_IP']
+          : []),
+        ...(cliBackofficeUrl ? ['NEXT_PUBLIC_BACKOFFICE_URL'] : []),
+      ])
+      const boLocalNonOverridden = Object.fromEntries(
+        Object.entries(boLocalEnvToSync).filter(
+          ([k]) => !boLocalEnv.has(k) || cliExplicitLocalOverrideKeys.has(k)
+        )
+      )
+      upsertMirroredBoEnvFile(
+        BO_LOCAL_ENV_PATH,
+        boLocalNonOverridden,
+        boLocalMirroredDigests,
+        cliExplicitLocalOverrideKeys
+      )
       const mirrorStageToBoApp = (rootStageMap, boStageMap, boStagePath, prevDigests) => {
         const hasKey = (map, ...keys) => Boolean(pickFrom([map], ...keys))
         const nextStage = {}
@@ -7962,6 +7985,14 @@ if not ok or type(data) ~= 'table' then
   return redis.error_reply('ERR_INVALID_LEGACY_MIGRATION_PAYLOAD')
 end
 
+if type(data['removedStaffIds']) == 'table' then
+  for _, rid in ipairs(data['removedStaffIds']) do
+    if type(rid) == 'string' and rid ~= '' then
+      redis.call('SADD', removedKey, rid)
+    end
+  end
+end
+
 if type(data['staff']) == 'table' then
   for _, rec in ipairs(data['staff']) do
     if type(rec) == 'table' and type(rec['id']) == 'string' and rec['id'] ~= '' then
@@ -8310,6 +8341,7 @@ export async function ensureStaffStateHydrated(): Promise<void> {
   if (legacyRaw) {
     let legacy: {
       staff?: Partial<StaffAccountRecord>[]
+      removedStaffIds?: string[]
       revokedStaffBefore?: Record<string, number>
       revokedSessionIds?: string[]
     } | null = null
@@ -8318,6 +8350,7 @@ export async function ensureStaffStateHydrated(): Promise<void> {
       if (parsedLegacy && typeof parsedLegacy === 'object' && !Array.isArray(parsedLegacy)) {
         legacy = parsedLegacy as {
           staff?: Partial<StaffAccountRecord>[]
+          removedStaffIds?: string[]
           revokedStaffBefore?: Record<string, number>
           revokedSessionIds?: string[]
         }
@@ -8334,6 +8367,11 @@ export async function ensureStaffStateHydrated(): Promise<void> {
           legacyStaff.push(normalizeStaffRecord(item, \`bo_staff_\${idx + 1}\`))
         }
       }
+      const legacyRemovedIds = Array.isArray(legacy.removedStaffIds)
+        ? legacy.removedStaffIds
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim())
+        : []
       const legacyRevokedBefore: Record<string, number> = {}
       if (legacy.revokedStaffBefore && typeof legacy.revokedStaffBefore === 'object') {
         for (const [staffId, ts] of Object.entries(legacy.revokedStaffBefore)) {
@@ -8348,6 +8386,7 @@ export async function ensureStaffStateHydrated(): Promise<void> {
       const migRes = await runUpstashEval(
         [
           JSON.stringify({
+            removedStaffIds: legacyRemovedIds,
             staff: legacyStaff,
             revokedStaffBefore: legacyRevokedBefore,
             revokedSessionIds: legacyRevokedSids,

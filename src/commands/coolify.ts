@@ -1315,15 +1315,10 @@ function collectCoolifyConfiguredStaffStoreDockerignoreRelPaths(
                 i += 1
                 continue
               }
-              if (nxt === 'n') {
-                out += '\n'
-                i += 1
-                continue
-              }
-              if (nxt === 'r') {
-                out += '\r'
-                i += 1
-                continue
+              if (nxt === 'n' || nxt === 'r') {
+                throw new CliError(
+                  `'${envFilePath}': BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return escape sequences.`
+                )
               }
             }
             out += inner[i]

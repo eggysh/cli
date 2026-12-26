@@ -199,6 +199,10 @@ function collectConfiguredStaffStorePaths() {
   const symlinkedStorePaths = new Set();
   const realRoot = resolveRealWithTail(ROOT_DIR);
   const addLiteralCandidate = (rawLiteral) => {
+    if (/[\\r\\n]/.test(String(rawLiteral || ""))) {
+      fail("BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return characters.");
+      return;
+    }
     const trimmed = String(rawLiteral || "").trim();
     if (!trimmed) return;
     const absLex = resolve(ROOT_DIR, trimmed);
@@ -270,15 +274,9 @@ function collectConfiguredStaffStorePaths() {
                 i += 1;
                 continue;
               }
-              if (nxt === "n") {
-                out += "\\n";
-                i += 1;
-                continue;
-              }
-              if (nxt === "r") {
-                out += "\\r";
-                i += 1;
-                continue;
+              if (nxt === "n" || nxt === "r") {
+                fail(\`\${envFileRel}: BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return escape sequences.\`);
+                return "";
               }
             }
             out += inner[i];
