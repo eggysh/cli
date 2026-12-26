@@ -4191,6 +4191,130 @@ async function main() {
       return { ok: true, status: res.status, updatedAt, confirmedRejected: false }
     }
 
+    const acquireVercelDestinationPairLease = async (targets) => {
+      const targetSet = new Set(targets)
+      const leaseKey = 'EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE'
+      const leaseNonce = \`\${process.pid}-\${Date.now()}-\${randomBytes(12).toString('hex')}\`
+      const leaseTtlMs = 60_000
+      const deadline = Date.now() + 8_000
+      let leaseId = ''
+      let leaseValue = ''
+      while (!leaseId) {
+        const expiresAtMs = Date.now() + leaseTtlMs
+        const candidateValue = \`\${leaseNonce}:\${expiresAtMs}\`
+        const createRes = await fetch(
+          \`https://api.vercel.com/v10/projects/\${encodeURIComponent(projectRef)}/env\${teamOnlyQs}\`,
+          {
+            method: 'POST',
+            headers: vercelHeaders,
+            body: JSON.stringify({
+              key: leaseKey,
+              value: candidateValue,
+              type: 'plain',
+              target: targets,
+            }),
+            redirect: 'error',
+            signal: AbortSignal.timeout(10_000),
+          }
+        ).catch(() => null)
+        if (createRes?.ok) {
+          const bodyJson = await createRes.json().catch(() => null)
+          let createdId =
+            bodyJson && typeof bodyJson === 'object' && typeof bodyJson.id === 'string'
+              ? bodyJson.id
+              : ''
+          const createdVal =
+            bodyJson && typeof bodyJson === 'object' ? bodyJson.created : null
+          if (!createdId && createdVal && typeof createdVal === 'object') {
+            const arr = Array.isArray(createdVal) ? createdVal : [createdVal]
+            for (const item of arr) {
+              if (item && typeof item === 'object' && typeof item.id === 'string' && item.id) {
+                createdId = item.id
+                break
+              }
+            }
+          }
+          const failedArr =
+            bodyJson && typeof bodyJson === 'object' && Array.isArray(bodyJson.failed)
+              ? bodyJson.failed
+              : []
+          if (createdId && failedArr.length === 0) {
+            leaseId = createdId
+            leaseValue = candidateValue
+            break
+          }
+        }
+        const conflictOrRetryable =
+          createRes !== null && (createRes.status === 409 || createRes.status === 422 || createRes.ok)
+        if (!conflictOrRetryable) {
+          throw new Error(
+            \`Unable to acquire Vercel destination coordination lease on project '\${projectRef}' (HTTP \${createRes?.status || 'network'}).\`
+          )
+        }
+        const liveEnvs = await listAllVercelEnvs().catch(() => [])
+        for (const entry of liveEnvs) {
+          if (!entry || entry.key !== leaseKey || !entry.id) continue
+          const entryTargets = Array.isArray(entry.target) ? entry.target : []
+          if (!entryTargets.some((t) => targetSet.has(t))) continue
+          const rawLeaseVal = await readReadableVercelEnv(entry)
+          const expPart =
+            typeof rawLeaseVal === 'string' ? Number.parseInt(rawLeaseVal.split(':')[1] || '', 10) : Number.NaN
+          if (Number.isFinite(expPart) && Date.now() > expPart) {
+            await fetch(
+              \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
+              {
+                method: 'DELETE',
+                headers: vercelHeaders,
+                redirect: 'error',
+                signal: AbortSignal.timeout(10_000),
+              }
+            ).catch(() => null)
+          }
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(
+            \`Another Backoffice provisioner currently holds the Vercel destination Upstash sync lease on project '\${projectRef}'; retry after it completes.\`
+          )
+        }
+        await new Promise((r) => setTimeout(r, 80))
+      }
+      return {
+        leaseId,
+        leaseValue,
+        matchesEnvSnapshot: (envs) =>
+          Array.isArray(envs) &&
+          envs.some(
+            (e) =>
+              e?.id === leaseId &&
+              e?.key === leaseKey &&
+              (typeof e.value !== 'string' || e.value === leaseValue)
+          ),
+        verifyHeld: async () => {
+          const envs = await listAllVercelEnvs().catch(() => null)
+          return Boolean(
+            envs &&
+              envs.some(
+                (e) =>
+                  e?.id === leaseId &&
+                  e?.key === leaseKey &&
+                  (typeof e.value !== 'string' || e.value === leaseValue)
+              )
+          )
+        },
+        release: async () => {
+          await fetch(
+            \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(leaseId)}\${teamOnlyQs}\`,
+            {
+              method: 'DELETE',
+              headers: vercelHeaders,
+              redirect: 'error',
+              signal: AbortSignal.timeout(10_000),
+            }
+          ).catch(() => null)
+        },
+      }
+    }
+
     const syncPairedUpstashToVercel = async (
       urlVal,
       tokVal,
@@ -4200,19 +4324,29 @@ async function main() {
       const scopeSeed = \`\${teamId || '_'}::\${projectRef}::\${targets.slice().sort().join(',')}\`
       const localLock = acquireLocalVercelPairLock(scopeSeed)
       let remoteLease = null
+      let vercelDestLease = null
       try {
         remoteLease = await acquireRemoteUpstashPairLease(urlVal, tokVal, scopeSeed)
+        vercelDestLease = await acquireVercelDestinationPairLease(targets)
         localLock.assertHeld()
         const lockedEnvs = await listAllVercelEnvs()
+        if (!vercelDestLease.matchesEnvSnapshot(lockedEnvs)) {
+          throw new Error(
+            \`Lost Vercel destination Upstash sync lease on project '\${projectRef}' before paired write.\`
+          )
+        }
         const {
           priorUrlEntry,
           priorTokEntry,
           priorUrlVal,
-          priorUrlIsNonPlain,
           rescopeUrlSpec,
           rescopeTokSpec,
           hasSameTargets,
         } = await inspectUpstashTargetBindings(lockedEnvs, targets, allowSupersetRescope)
+        const targetUrlEnvType =
+          priorUrlEntry && (priorUrlEntry.type === 'sensitive' || priorUrlEntry.type === 'encrypted')
+            ? priorUrlEntry.type
+            : 'plain'
         const priorTokUpdatedAt =
           priorTokEntry && typeof priorTokEntry.updatedAt === 'number' ? priorTokEntry.updatedAt : null
         const findSingleTargetBinding = (envs, keyName) => {
@@ -4227,7 +4361,11 @@ async function main() {
           } catch {
             return false
           }
-          return remoteLease ? await remoteLease.verifyHeld() : false
+          const [upstashHeld, vercelHeld] = await Promise.all([
+            remoteLease ? remoteLease.verifyHeld() : Promise.resolve(false),
+            vercelDestLease ? vercelDestLease.verifyHeld() : Promise.resolve(false),
+          ])
+          return upstashHeld && vercelHeld
         }
 
         const rescopedApplied = []
@@ -4262,97 +4400,13 @@ async function main() {
           rescopedApplied.push({ ...spec, updatedAt: patchRes.updatedAt })
         }
 
-        if (priorUrlEntry && priorUrlIsNonPlain) {
-          // Coordinated migration from previously generated sensitive/encrypted UPSTASH_REDIS_REST_URL binding:
-          // commit the paired token first so old state stays untouched if token write is rejected, then replace URL with plain.
-          let tokWrite = await writeSingleVercelEnv(
-            'UPSTASH_REDIS_REST_TOKEN',
-            tokVal,
-            'sensitive',
-            targets,
-            priorTokEntry?.id || ''
-          )
-          if (!tokWrite.ok && !tokWrite.confirmedRejected) {
-            const afterIndetTok = await listAllVercelEnvs().catch(() => null)
-            const liveTok = afterIndetTok
-              ? findSingleTargetBinding(afterIndetTok, 'UPSTASH_REDIS_REST_TOKEN')
-              : null
-            tokWrite = await writeSingleVercelEnv(
-              'UPSTASH_REDIS_REST_TOKEN',
-              tokVal,
-              'sensitive',
-              targets,
-              liveTok?.id || priorTokEntry?.id || ''
-            )
-          }
-          if (!tokWrite.ok) {
-            if (tokWrite.confirmedRejected) {
-              await restoreRescopedTargetsIfOwned()
-            }
-            throw new Error(
-              \`Failed to sync 'UPSTASH_REDIS_REST_TOKEN' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${tokWrite.status || 'network'}).\`
-            )
-          }
-          const delLegacyUrl = await fetch(
-            \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(priorUrlEntry.id)}\${teamOnlyQs}\`,
-            {
-              method: 'DELETE',
-              headers: vercelHeaders,
-              redirect: 'error',
-              signal: AbortSignal.timeout(10_000),
-            }
-          ).catch(() => null)
-          if (!delLegacyUrl?.ok && delLegacyUrl?.status !== 404) {
-            throw new Error(
-              \`Failed to migrate legacy '\${priorUrlEntry.type}' UPSTASH_REDIS_REST_URL binding (id=\${priorUrlEntry.id}) on Vercel project '\${projectRef}' (HTTP \${delLegacyUrl?.status || 'network'}). Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.\`
-            )
-          }
-          let migratedUrlWrite = await writeSingleVercelEnv(
-            'UPSTASH_REDIS_REST_URL',
-            urlVal,
-            'plain',
-            targets,
-            ''
-          )
-          if (!migratedUrlWrite.ok && !migratedUrlWrite.confirmedRejected) {
-            const afterIndetMig = await listAllVercelEnvs().catch(() => null)
-            const liveMigUrl = afterIndetMig
-              ? findSingleTargetBinding(afterIndetMig, 'UPSTASH_REDIS_REST_URL')
-              : null
-            const liveMigVal = liveMigUrl ? await readReadableVercelEnv(liveMigUrl) : null
-            if (liveMigUrl && liveMigVal === urlVal) {
-              migratedUrlWrite = {
-                ok: true,
-                status: 200,
-                recordId: liveMigUrl.id,
-                updatedAt: typeof liveMigUrl.updatedAt === 'number' ? liveMigUrl.updatedAt : null,
-                confirmedRejected: false,
-              }
-            } else {
-              migratedUrlWrite = await writeSingleVercelEnv(
-                'UPSTASH_REDIS_REST_URL',
-                urlVal,
-                'plain',
-                targets,
-                liveMigUrl?.id || ''
-              )
-            }
-          }
-          if (!migratedUrlWrite.ok) {
-            const fallbackSensUrl = await writeSingleVercelEnv(
-              'UPSTASH_REDIS_REST_URL',
-              urlVal,
-              priorUrlEntry.type || 'sensitive',
-              targets,
-              ''
-            )
-            if (!fallbackSensUrl.ok) {
-              throw new Error(
-                \`Failed to create migrated 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] on Vercel project '\${projectRef}' (HTTP \${migratedUrlWrite.status || 'network'}). Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.\`
-              )
-            }
-          }
-        } else if (!priorTokEntry) {
+        let committedUrlId = priorUrlEntry?.id || ''
+        let committedUrlUpdatedAt =
+          priorUrlEntry && typeof priorUrlEntry.updatedAt === 'number' ? priorUrlEntry.updatedAt : null
+        let committedTokId = priorTokEntry?.id || ''
+        let committedTokUpdatedAt = priorTokUpdatedAt
+
+        if (!priorTokEntry) {
           let tokWrite = await writeSingleVercelEnv(
             'UPSTASH_REDIS_REST_TOKEN',
             tokVal,
@@ -4381,10 +4435,12 @@ async function main() {
               \`Failed to sync 'UPSTASH_REDIS_REST_TOKEN' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${tokWrite.status || 'network'}).\`,
             )
           }
+          committedTokId = tokWrite.recordId
+          committedTokUpdatedAt = tokWrite.updatedAt
           let urlWrite = await writeSingleVercelEnv(
             'UPSTASH_REDIS_REST_URL',
             urlVal,
-            'plain',
+            targetUrlEnvType,
             targets,
             priorUrlEntry?.id || ''
           )
@@ -4392,7 +4448,7 @@ async function main() {
             const afterIndetUrl = await listAllVercelEnvs().catch(() => null)
             const liveUrl = afterIndetUrl ? findSingleTargetBinding(afterIndetUrl, 'UPSTASH_REDIS_REST_URL') : null
             const liveUrlVal = liveUrl ? await readReadableVercelEnv(liveUrl) : null
-            if (liveUrl && liveUrlVal === urlVal) {
+            if (liveUrl && targetUrlEnvType !== 'sensitive' && liveUrlVal === urlVal) {
               urlWrite = {
                 ok: true,
                 status: 200,
@@ -4404,7 +4460,7 @@ async function main() {
               urlWrite = await writeSingleVercelEnv(
                 'UPSTASH_REDIS_REST_URL',
                 urlVal,
-                'plain',
+                targetUrlEnvType,
                 targets,
                 liveUrl?.id || priorUrlEntry?.id || ''
               )
@@ -4423,7 +4479,15 @@ async function main() {
               const liveUrlVal = liveUrl ? await readReadableVercelEnv(liveUrl) : null
               const urlUnchanged = !priorUrlEntry
                 ? !liveUrl
-                : Boolean(liveUrl && liveUrl.id === priorUrlEntry.id && liveUrlVal === priorUrlVal)
+                : Boolean(
+                    liveUrl &&
+                      liveUrl.id === priorUrlEntry.id &&
+                      (priorUrlEntry.type === 'sensitive'
+                        ? typeof priorUrlEntry.updatedAt !== 'number' ||
+                          typeof liveUrl.updatedAt !== 'number' ||
+                          liveUrl.updatedAt === priorUrlEntry.updatedAt
+                        : liveUrlVal === priorUrlVal)
+                  )
               const tokStillOwned = Boolean(
                 liveTok &&
                   liveTok.id === tokWrite.recordId &&
@@ -4451,8 +4515,10 @@ async function main() {
               \`Failed to sync 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${urlWrite.status || 'network'}).\${rollbackOk ? ' Rolled back newly written UPSTASH_REDIS_REST_TOKEN.' : ' Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.'}\`
             )
           }
+          committedUrlId = urlWrite.recordId || priorUrlEntry?.id || ''
+          committedUrlUpdatedAt = urlWrite.updatedAt
         } else {
-          const urlChanged = !priorUrlEntry || priorUrlVal !== urlVal
+          const urlChanged = !priorUrlEntry || priorUrlEntry.type === 'sensitive' || priorUrlVal !== urlVal
           let writtenUrlId = priorUrlEntry?.id || ''
           let writtenUrlUpdatedAt =
             priorUrlEntry && typeof priorUrlEntry.updatedAt === 'number' ? priorUrlEntry.updatedAt : null
@@ -4460,7 +4526,7 @@ async function main() {
             let urlWrite = await writeSingleVercelEnv(
               'UPSTASH_REDIS_REST_URL',
               urlVal,
-              'plain',
+              targetUrlEnvType,
               targets,
               priorUrlEntry?.id || ''
             )
@@ -4468,7 +4534,7 @@ async function main() {
               const afterIndetUrl = await listAllVercelEnvs().catch(() => null)
               const liveUrl = afterIndetUrl ? findSingleTargetBinding(afterIndetUrl, 'UPSTASH_REDIS_REST_URL') : null
               const liveUrlVal = liveUrl ? await readReadableVercelEnv(liveUrl) : null
-              if (liveUrl && liveUrlVal === urlVal) {
+              if (liveUrl && targetUrlEnvType !== 'sensitive' && liveUrlVal === urlVal) {
                 urlWrite = {
                   ok: true,
                   status: 200,
@@ -4480,7 +4546,14 @@ async function main() {
                 afterIndetUrl &&
                 (!priorUrlEntry
                   ? !liveUrl
-                  : Boolean(liveUrl && liveUrl.id === priorUrlEntry.id && liveUrlVal === priorUrlVal))
+                  : Boolean(
+                      liveUrl &&
+                        liveUrl.id === priorUrlEntry.id &&
+                        (priorUrlEntry.type === 'sensitive'
+                          ? typeof priorUrlEntry.updatedAt === 'number' &&
+                            liveUrl.updatedAt === priorUrlEntry.updatedAt
+                          : liveUrlVal === priorUrlVal)
+                    ))
               ) {
                 throw new Error(
                   \`Failed to sync 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${urlWrite.status || 'network'}).\`
@@ -4499,6 +4572,8 @@ async function main() {
             writtenUrlId = urlWrite.recordId || priorUrlEntry?.id || ''
             writtenUrlUpdatedAt = urlWrite.updatedAt
           }
+          committedUrlId = writtenUrlId
+          committedUrlUpdatedAt = writtenUrlUpdatedAt
 
           let tokWrite = await writeSingleVercelEnv(
             'UPSTASH_REDIS_REST_TOKEN',
@@ -4534,7 +4609,7 @@ async function main() {
               const urlStillOwned = Boolean(
                 liveUrl &&
                   liveUrl.id === writtenUrlId &&
-                  liveUrlVal === urlVal &&
+                  (targetUrlEnvType === 'sensitive' || liveUrlVal === urlVal) &&
                   (writtenUrlUpdatedAt === null ||
                     typeof liveUrl.updatedAt !== 'number' ||
                     liveUrl.updatedAt === writtenUrlUpdatedAt)
@@ -4551,14 +4626,14 @@ async function main() {
                   const restoreUrl = await writeSingleVercelEnv(
                     'UPSTASH_REDIS_REST_URL',
                     priorUrlVal,
-                    'plain',
+                    targetUrlEnvType,
                     targets,
                     priorUrlEntry.id
                   )
                   if (restoreUrl.ok) {
                     rollbackNote = ' Restored previous UPSTASH_REDIS_REST_URL.'
                   }
-                } else {
+                } else if (!priorUrlEntry) {
                   const delRes = await fetch(
                     \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(writtenUrlId)}\${teamOnlyQs}\`,
                     {
@@ -4578,22 +4653,44 @@ async function main() {
               \`Failed to sync 'UPSTASH_REDIS_REST_TOKEN' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${tokWrite.status || 'network'}).\${rollbackNote}\`
             )
           }
+          committedTokId = tokWrite.recordId || priorTokEntry.id
+          committedTokUpdatedAt = tokWrite.updatedAt
         }
 
         const verifiedEnvs = await listAllVercelEnvs()
-        const hasVerifiedUrl = verifiedEnvs.some(
+        if (!vercelDestLease.matchesEnvSnapshot(verifiedEnvs)) {
+          throw new Error(
+            \`Lost Vercel destination Upstash sync lease on project '\${projectRef}' during verification; withhold deployment until both settings are verified together.\`
+          )
+        }
+        const verifiedUrlEntry = verifiedEnvs.find(
           (e) =>
             e?.key === 'UPSTASH_REDIS_REST_URL' &&
             !e.gitBranch &&
             hasSameTargets(e.target) &&
-            (typeof e.value !== 'string' || e.value === urlVal)
+            (!committedUrlId || e.id === committedUrlId) &&
+            (committedUrlUpdatedAt === null ||
+              typeof e.updatedAt !== 'number' ||
+              e.updatedAt === committedUrlUpdatedAt)
+        )
+        const verifiedUrlReadable =
+          verifiedUrlEntry && verifiedUrlEntry.type !== 'sensitive'
+            ? await readReadableVercelEnv(verifiedUrlEntry)
+            : null
+        const hasVerifiedUrl = Boolean(
+          verifiedUrlEntry &&
+            (verifiedUrlEntry.type === 'sensitive' || verifiedUrlReadable === urlVal)
         )
         const hasVerifiedTok = verifiedEnvs.some(
           (e) =>
             e?.key === 'UPSTASH_REDIS_REST_TOKEN' &&
             !e.gitBranch &&
             hasSameTargets(e.target) &&
-            e.type === 'sensitive'
+            e.type === 'sensitive' &&
+            (!committedTokId || e.id === committedTokId) &&
+            (committedTokUpdatedAt === null ||
+              typeof e.updatedAt !== 'number' ||
+              e.updatedAt === committedTokUpdatedAt)
         )
         if (!hasVerifiedUrl || !hasVerifiedTok) {
           throw new Error(
@@ -4601,6 +4698,9 @@ async function main() {
           )
         }
       } finally {
+        if (vercelDestLease) {
+          await vercelDestLease.release().catch(() => undefined)
+        }
         if (remoteLease) {
           await remoteLease.release().catch(() => undefined)
         }
