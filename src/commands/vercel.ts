@@ -2880,6 +2880,39 @@ export async function runVercelWorkflow(
         if (!runtimeEnv.has('UPSTASH_REDIS_REST_TOKEN')) {
           runtimeEnv.set('UPSTASH_REDIS_REST_TOKEN', effectiveUpstashToken)
         }
+        for (const entry of remoteEnvEntries) {
+          if (
+            !entry ||
+            (entry.key !== 'UPSTASH_REDIS_REST_TOKEN' && entry.key !== 'UPSTASH_REDIS_REST_URL')
+          ) {
+            continue
+          }
+          const eType = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : ''
+          if (eType !== 'sensitive') continue
+          const eTargets = Array.isArray(entry.target)
+            ? entry.target.filter((t): t is string => typeof t === 'string')
+            : typeof entry.target === 'string' && entry.target.trim() !== ''
+              ? [entry.target.trim()]
+              : []
+          const eBranch = typeof entry.gitBranch === 'string' ? entry.gitBranch.trim() : ''
+          const eCustomIds = Array.isArray(entry.customEnvironmentIds)
+            ? entry.customEnvironmentIds.filter(
+                (cid): cid is string => typeof cid === 'string' && cid.trim().length > 0
+              )
+            : []
+          const overlapsProd = eTargets.includes('production')
+          const overlapsNonProd =
+            eTargets.some((t) => t !== 'production') || eCustomIds.length > 0 || eBranch.length > 0
+          if (overlapsProd && overlapsNonProd) {
+            const eid =
+              typeof (entry as { id?: unknown }).id === 'string'
+                ? String((entry as { id: string }).id)
+                : 'unknown'
+            throw new CliError(
+              `Refusing to narrow shared write-only '${entry.key}' entry (${eid}) to Production on Vercel project '${projectName}' without a separate non-production Upstash binding; configure distinct Preview/Development Upstash credentials first.`
+            )
+          }
+        }
       }
 
       const webauthnSidecarPath = `${staffStorePath}.webauthn.json`
@@ -4482,13 +4515,17 @@ export async function runVercelWorkflow(
           }
           if (!skipLocalFileBootstrap && expectedOwnerHashSnapshot && existsSync(staffStorePath)) {
             const parsedStore = JSON.parse(readFileSync(staffStorePath, 'utf8')) as
-              | { staff?: Array<Record<string, unknown>> }
+              | { staff?: Array<Record<string, unknown>>; email?: unknown }
               | Array<Record<string, unknown>>
             const staffArr = Array.isArray(parsedStore)
               ? parsedStore
               : Array.isArray(parsedStore?.staff)
                 ? parsedStore.staff
-                : []
+                : parsedStore &&
+                    typeof parsedStore === 'object' &&
+                    typeof parsedStore.email === 'string'
+                  ? [parsedStore as Record<string, unknown>]
+                  : []
             const liveOwner = staffArr.find((item) => {
               if (!item || typeof item !== 'object') return false
               const idStr = String(item.id || '').trim()
@@ -4668,9 +4705,46 @@ export async function runVercelWorkflow(
     const ownerKeysToSync = Array.from(OWNER_PRODUCTION_ONLY_SECRET_KEYS).filter((k) =>
       runtimeEnv.has(k)
     )
-    if (ownerKeysToSync.length > 0) {
-      assertBackofficeOwnerGenerationUnchanged?.()
+    const prodOnlyUpstashSync =
+      (backofficeActive || upstashPairFromExplicitProdDotEnv) &&
+      (runtimeEnv.has('UPSTASH_REDIS_REST_URL') || runtimeEnv.has('UPSTASH_REDIS_REST_TOKEN'))
+    if (ownerKeysToSync.length > 0 || prodOnlyUpstashSync) {
+      if (ownerKeysToSync.length > 0) {
+        assertBackofficeOwnerGenerationUnchanged?.()
+      }
       const preRows = await listCompleteProjectEnvRows('backoffice-owner-preflight')
+      if (prodOnlyUpstashSync) {
+        for (const row of preRows) {
+          if (row.key !== 'UPSTASH_REDIS_REST_TOKEN' && row.key !== 'UPSTASH_REDIS_REST_URL') {
+            continue
+          }
+          const rowId = typeof row.id === 'string' ? row.id.trim() || 'unknown' : 'unknown'
+          const rowBranch = typeof row.gitBranch === 'string' ? row.gitBranch.trim() : ''
+          const rowTargets = Array.isArray(row.target)
+            ? row.target.filter((t): t is string => typeof t === 'string')
+            : typeof row.target === 'string' && row.target.trim() !== ''
+              ? [row.target.trim()]
+              : []
+          const rowCustomIds = Array.isArray(row.customEnvironmentIds)
+            ? row.customEnvironmentIds.filter(
+                (cid): cid is string => typeof cid === 'string' && cid.trim().length > 0
+              )
+            : []
+          const overlapsProd = rowTargets.includes('production')
+          const overlapsNonProd =
+            rowTargets.some((t) => t !== 'production') ||
+            rowCustomIds.length > 0 ||
+            rowBranch.length > 0
+          if (overlapsProd && overlapsNonProd) {
+            const readableVal = await readReadableRowPlainValue(row)
+            if (readableVal === null) {
+              throw new CliError(
+                `Refusing to narrow shared write-only '${row.key}' entry (${rowId}) to Production on Vercel project '${projectName}' without a separate non-production Upstash binding; configure distinct Preview/Development Upstash credentials first.`
+              )
+            }
+          }
+        }
+      }
       for (const k of ownerKeysToSync) {
         const targetVal = runtimeEnv.get(k) || ''
         let preUpsertProdValue: string | null = null
@@ -4767,7 +4841,7 @@ export async function runVercelWorkflow(
       targets: isProductionOnlySecret ? ['production'] : ['production', 'preview'],
       explicitPlainKeys: mergedExplicitPlainKeys,
       allowWriteOnlyTypeReplacement: false,
-      allowProductionOnlyWriteOnlyNarrowing: isProductionOnlySecret,
+      allowProductionOnlyWriteOnlyNarrowing: isOwnerSecretKey,
       timeoutMs
     })
     if (!upsertRes.ok) {

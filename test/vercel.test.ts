@@ -2569,6 +2569,117 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
           retryMigStore.filter((r) => r.key === 'BACKOFFICE_OWNER_PASSWORD_HASH').length,
           1
         )
+
+        // Standalone single-object staff store representation ({ id, email, passwordHash }) must pass owner generation check
+        const standaloneStoreWork = mkdtempSync(join(tmpdir(), 'eggy-vercel-standalone-store-'))
+        try {
+          mkdirSync(join(standaloneStoreWork, 'apps', 'backoffice'), { recursive: true })
+          writeFileSync(
+            join(standaloneStoreWork, '.eggy-backoffice-staff.json'),
+            JSON.stringify({
+              id: 'bo_owner_01',
+              email: 'ceo@acme.dev',
+              role: 'superadmin',
+              passwordHash: 'scrypt$16384$8$1$standalonesalt$standalonehash1',
+              totpSecretHex: 'd'.repeat(40)
+            }),
+            'utf8'
+          )
+          await runVercelWorkflow({
+            cwd: standaloneStoreWork,
+            repo: 'acme/acme-saas',
+            projectName: 'acme-saas',
+            dbProvider: 'none',
+            yes: true,
+            openBrowser: false,
+            fetchFn: migFetch,
+            exec: (() => '') as ExecRunner,
+            env: {
+              VERCEL_TOKEN: 'vtok_bo_test',
+              BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev'
+            }
+          })
+          // Shared write-only UPSTASH_REDIS_REST_TOKEN across ['production', 'preview'] must refuse narrowing before mutating UPSTASH_REDIS_REST_URL
+          const sharedWriteOnlyUpstashMutations: string[] = []
+          const sharedWriteOnlyUpstashFetch: typeof fetch = async (input, init) => {
+            const u = String(input)
+            const m = (init?.method ?? 'GET').toUpperCase()
+            if (u.startsWith('https://shared-upstash.acme.example')) {
+              if (u.endsWith('/pipeline')) {
+                return new Response(
+                  JSON.stringify([
+                    { result: [] },
+                    { result: [] },
+                    { result: [] },
+                    { result: null },
+                    { result: [] }
+                  ]),
+                  { status: 200 }
+                )
+              }
+              return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
+            }
+            if ((u.includes('/v10/projects/') || u.includes('/v9/projects/')) && u.includes('/env') && m === 'GET') {
+              return new Response(
+                JSON.stringify({
+                  envs: [
+                    {
+                      id: 'env_shared_upstash_url',
+                      key: 'UPSTASH_REDIS_REST_URL',
+                      type: 'plain',
+                      value: 'https://legacy-shared.acme.example',
+                      target: ['production', 'preview']
+                    },
+                    {
+                      id: 'env_shared_upstash_tok',
+                      key: 'UPSTASH_REDIS_REST_TOKEN',
+                      type: 'sensitive',
+                      target: ['production', 'preview']
+                    }
+                  ]
+                }),
+                { status: 200 }
+              )
+            }
+            if (u.includes('/env') && (m === 'POST' || m === 'PATCH' || m === 'DELETE')) {
+              sharedWriteOnlyUpstashMutations.push(`${m}:${u}`)
+            }
+            return migFetch(input, init)
+          }
+          const sharedUpstashWork = mkdtempSync(join(tmpdir(), 'eggy-vercel-shared-upstash-'))
+          try {
+            mkdirSync(join(sharedUpstashWork, 'apps', 'backoffice'), { recursive: true })
+            await assert.rejects(
+              () =>
+                runVercelWorkflow({
+                  cwd: sharedUpstashWork,
+                  repo: 'acme/acme-saas',
+                  projectName: 'acme-saas',
+                  dbProvider: 'none',
+                  yes: true,
+                  openBrowser: false,
+                  fetchFn: sharedWriteOnlyUpstashFetch,
+                  exec: (() => '') as ExecRunner,
+                  env: {
+                    VERCEL_TOKEN: 'vtok_bo_test',
+                    BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev',
+                    UPSTASH_REDIS_REST_URL: 'https://shared-upstash.acme.example',
+                    UPSTASH_REDIS_REST_TOKEN: 'new_prod_upstash_tok'
+                  }
+                }),
+              /Refusing to narrow shared write-only 'UPSTASH_REDIS_REST_TOKEN' entry/
+            )
+            assert.deepEqual(
+              sharedWriteOnlyUpstashMutations,
+              [],
+              'shared write-only UPSTASH_REDIS_REST_TOKEN must fail closed before mutating UPSTASH_REDIS_REST_URL or stripping Preview token'
+            )
+          } finally {
+            rmSync(sharedUpstashWork, { recursive: true, force: true })
+          }
+        } finally {
+          rmSync(standaloneStoreWork, { recursive: true, force: true })
+        }
       } finally {
         rmSync(customIdColleagueWork, { recursive: true, force: true })
       }
