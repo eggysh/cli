@@ -5177,25 +5177,37 @@ export async function runVercelWorkflow(
 
     try {
       const prePairCheck = await inspectLeaseAndRows()
-      if (prePairCheck.state === 'taken') {
-        vercelUpstashDestLeaseLost = true
+      if (prePairCheck.state !== 'owned' || !Array.isArray(prePairCheck.rows)) {
+        if (prePairCheck.state === 'taken') {
+          vercelUpstashDestLeaseLost = true
+        }
         throw new CliError(
-          `Lost Vercel destination Upstash sync lease ownership on project '${projectName}' before paired Upstash sync.`
+          `Unable to verify Vercel destination Upstash sync lease and existing bindings on project '${projectName}' before paired Upstash sync.`
         )
       }
-      const snapRows = prePairCheck.rows ?? []
+      const snapRows = prePairCheck.rows
       const priorProdUrlRow = findProdOnlyRow(snapRows, 'UPSTASH_REDIS_REST_URL')
       const priorProdUrlHadRow = Boolean(priorProdUrlRow)
       const priorProdUrlReadableVal = priorProdUrlRow
         ? await readReadableRowPlainValue(priorProdUrlRow)
         : null
       const priorProdTokRow = findProdOnlyRow(snapRows, 'UPSTASH_REDIS_REST_TOKEN')
+      const priorProdTokHadRow = Boolean(priorProdTokRow)
       const priorProdTokId =
         priorProdTokRow && typeof priorProdTokRow.id === 'string'
           ? priorProdTokRow.id.trim()
           : ''
+      const priorProdTokUpdatedAt =
+        priorProdTokRow &&
+        typeof (priorProdTokRow as { updatedAt?: unknown }).updatedAt === 'number'
+          ? (priorProdTokRow as { updatedAt: number }).updatedAt
+          : null
+      const priorProdTokReadableVal = priorProdTokRow
+        ? await readReadableRowPlainValue(priorProdTokRow)
+        : null
 
       let wroteNewProdUrl = false
+      let attemptedProdTokenWrite = false
       const restorePriorProdUrlUnderVerifiedLease = async (): Promise<boolean> => {
         if (!wroteNewProdUrl) return true
         const recCheck = await inspectLeaseAndRows()
@@ -5205,8 +5217,23 @@ export async function runVercelWorkflow(
         }
         const liveTok = findProdOnlyRow(recCheck.rows, 'UPSTASH_REDIS_REST_TOKEN')
         const liveTokId = liveTok && typeof liveTok.id === 'string' ? liveTok.id.trim() : ''
-        const tokUnchanged = priorProdTokId ? liveTokId === priorProdTokId : !liveTokId
-        if (!tokUnchanged) return false
+        const liveTokUpdatedAt =
+          liveTok && typeof (liveTok as { updatedAt?: unknown }).updatedAt === 'number'
+            ? (liveTok as { updatedAt: number }).updatedAt
+            : null
+        const liveTokReadableVal = liveTok ? await readReadableRowPlainValue(liveTok) : null
+        const tokKnownUnchanged = !priorProdTokHadRow
+          ? !liveTok
+          : Boolean(
+              liveTok &&
+                liveTokId === priorProdTokId &&
+                (priorProdTokReadableVal !== null
+                  ? liveTokReadableVal === priorProdTokReadableVal
+                  : priorProdTokUpdatedAt !== null
+                    ? liveTokUpdatedAt !== null && liveTokUpdatedAt === priorProdTokUpdatedAt
+                    : !attemptedProdTokenWrite)
+            )
+        if (!tokKnownUnchanged) return false
         if (!priorProdUrlHadRow) {
           const liveUrl = findProdOnlyRow(recCheck.rows, 'UPSTASH_REDIS_REST_URL')
           const liveUrlId = liveUrl && typeof liveUrl.id === 'string' ? liveUrl.id.trim() : ''
@@ -5269,6 +5296,9 @@ export async function runVercelWorkflow(
               `Interrupted while verifying Vercel destination Upstash sync lease ownership on project '${projectName}' before syncing '${key}'${recovered ? ' (restored previous UPSTASH_REDIS_REST_URL under verified lease)' : '; withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are reconciled together'}.`
             )
           }
+        }
+        if (key === 'UPSTASH_REDIS_REST_TOKEN') {
+          attemptedProdTokenWrite = true
         }
         const upsertRes = await upsertVercelEnvVarPrivate({
           fetchFn,

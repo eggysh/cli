@@ -2901,7 +2901,7 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
                     UPSTASH_REDIS_REST_TOKEN: 'new_prod_upstash_tok'
                   }
                 }),
-              /Lost Vercel destination Upstash sync lease ownership/
+              /Unable to verify Vercel destination Upstash sync lease|Lost Vercel destination Upstash sync lease ownership/
             )
             assert.equal(
               leaseEvents.some((ev) => ev.startsWith('write:UPSTASH_REDIS_REST_TOKEN')),

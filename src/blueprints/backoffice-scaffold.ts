@@ -4055,31 +4055,43 @@ async function main() {
         )
       }
     }
+    const assertProdEndpointSwitchAllowed = async (prodInspect) => {
+      if (!hasVercelUpstash || freshUpstashStore) return
+      const existingProdUrlBinding =
+        prodInspect.priorUrlEntry || prodInspect.rescopeUrlSpec?.entry || null
+      const existingProdTokBinding =
+        prodInspect.priorTokEntry || prodInspect.rescopeTokSpec?.entry || null
+      if (!existingProdUrlBinding && !existingProdTokBinding) return
+      const existingProdUrlComparable =
+        prodInspect.priorUrlVal ||
+        (existingProdUrlBinding && existingProdUrlBinding.type !== 'sensitive'
+          ? (await readReadableVercelEnv(existingProdUrlBinding)) || ''
+          : '')
+      const isSwitchingProdEndpoint =
+        !existingProdUrlComparable ||
+        computeUpstashEndpointDigest(existingProdUrlComparable) !== vercelUpstashTargetId
+      if (!isSwitchingProdEndpoint) return
+      if (!prodUpstashPopulated) {
+        const recheck = await preflightValidateUpstashPair(
+          vercelUpstashUrl,
+          vercelUpstashToken,
+          false
+        )
+        prodUpstashPopulated = Boolean(recheck?.populated)
+      }
+      if (!prodUpstashPopulated) {
+        throw new Error(
+          \`Refusing to switch existing Production Upstash Redis endpoint on Vercel project '\${projectRef}' to an empty store without transferred Backoffice staff and security state; migrate existing staff, passkeys, MFA, and session revocations first, or pass '--fresh-upstash-store' to explicitly start fresh.\`
+        )
+      }
+    }
     if (hasVercelUpstash) {
       const prodPreInspect = await inspectUpstashTargetBindings(
         preflightEnvs,
         ['production'],
         hasDistinctNonProdUpstash
       )
-      const existingProdUrlBinding =
-        prodPreInspect.priorUrlEntry || prodPreInspect.rescopeUrlSpec?.entry || null
-      const existingProdTokBinding =
-        prodPreInspect.priorTokEntry || prodPreInspect.rescopeTokSpec?.entry || null
-      if (existingProdUrlBinding || existingProdTokBinding) {
-        const existingProdUrlComparable =
-          prodPreInspect.priorUrlVal ||
-          (existingProdUrlBinding && existingProdUrlBinding.type !== 'sensitive'
-            ? (await readReadableVercelEnv(existingProdUrlBinding)) || ''
-            : '')
-        const isSwitchingProdEndpoint =
-          !existingProdUrlComparable ||
-          computeUpstashEndpointDigest(existingProdUrlComparable) !== vercelUpstashTargetId
-        if (isSwitchingProdEndpoint && !prodUpstashPopulated && !freshUpstashStore) {
-          throw new Error(
-            \`Refusing to switch existing Production Upstash Redis endpoint on Vercel project '\${projectRef}' to an empty store without transferred Backoffice staff and security state; migrate existing staff, passkeys, MFA, and session revocations first, or pass '--fresh-upstash-store' to explicitly start fresh.\`
-          )
-        }
-      }
+      await assertProdEndpointSwitchAllowed(prodPreInspect)
     }
     if (hasDistinctNonProdUpstash) {
       await inspectUpstashTargetBindings(preflightEnvs, ['preview', 'development'], hasVercelUpstash)
@@ -4459,21 +4471,19 @@ async function main() {
         }
         await new Promise((r) => setTimeout(r, 80))
       }
-      const writerCutoffMs = leaseExpiresAtMs - inFlightDrainMarginMs
-      const hasRemainingWriteBudget = (remainingRequests = 1) =>
-        Date.now() + Math.max(1, remainingRequests) * reqBudgetStepMs <= writerCutoffMs
+      const recoveryCutoffMs = leaseExpiresAtMs - inFlightDrainMarginMs
+      const forwardCutoffMs = recoveryCutoffMs - 2 * reqBudgetStepMs
+      const hasForwardBudget = (remainingRequests = 1) =>
+        Date.now() + Math.max(1, remainingRequests) * reqBudgetStepMs <= forwardCutoffMs
+      const hasRecoveryBudget = (remainingRequests = 1) =>
+        Date.now() + Math.max(1, remainingRequests) * reqBudgetStepMs <= recoveryCutoffMs
       return {
         leaseId,
         leaseValue,
-        assertWriteBudget: (remainingRequests = 1) => {
-          if (!hasRemainingWriteBudget(remainingRequests)) {
-            throw new Error(
-              \`Exhausted Vercel destination Upstash sync lease write budget on project '\${projectRef}'; refusing further mutations so in-flight requests cannot cross lease expiry.\`
-            )
-          }
-        },
+        hasForwardWriteBudget: hasForwardBudget,
+        hasRecoveryWriteBudget: hasRecoveryBudget,
         matchesEnvSnapshot: (envs) =>
-          hasRemainingWriteBudget(1) &&
+          hasForwardBudget(1) &&
           Array.isArray(envs) &&
           envs.some(
             (e) =>
@@ -4482,10 +4492,10 @@ async function main() {
               (typeof e.value !== 'string' || e.value === leaseValue)
           ),
         verifyHeld: async () => {
-          if (!hasRemainingWriteBudget(1)) return false
+          if (!hasRecoveryBudget(1)) return false
           const envs = await listAllVercelEnvs().catch(() => null)
           return Boolean(
-            hasRemainingWriteBudget(1) &&
+            hasRecoveryBudget(1) &&
               envs &&
               envs.some(
                 (e) =>
@@ -4529,6 +4539,14 @@ async function main() {
             \`Lost Vercel destination Upstash sync lease on project '\${projectRef}' before paired write.\`
           )
         }
+        const lockedInspect = await inspectUpstashTargetBindings(
+          lockedEnvs,
+          targets,
+          allowSupersetRescope
+        )
+        if (targets.length === 1 && targets[0] === 'production') {
+          await assertProdEndpointSwitchAllowed(lockedInspect)
+        }
         const {
           priorUrlEntry,
           priorTokEntry,
@@ -4536,7 +4554,7 @@ async function main() {
           rescopeUrlSpec,
           rescopeTokSpec,
           hasSameTargets,
-        } = await inspectUpstashTargetBindings(lockedEnvs, targets, allowSupersetRescope)
+        } = lockedInspect
         const targetUrlEnvType =
           priorUrlEntry && (priorUrlEntry.type === 'sensitive' || priorUrlEntry.type === 'encrypted')
             ? priorUrlEntry.type
@@ -4607,6 +4625,134 @@ async function main() {
             : rest.ok
               ? ' Restored rescoped target bindings.'
               : \` Failed to restore rescoped target binding(s): \${rest.failedKeys.join(', ')}.\`
+        let phaseCreatedTokId = ''
+        let phaseCreatedTokUpdatedAt = null
+        let phaseMutatedUrlId = ''
+        let phaseMutatedUrlUpdatedAt = null
+        const ensureForwardBudgetOrRecoverPhase = async (remainingRequests = 1) => {
+          if (vercelDestLease.hasForwardWriteBudget(remainingRequests)) return
+          const baseBudgetMsg = \`Exhausted Vercel destination Upstash sync lease write budget on project '\${projectRef}'; refusing further mutations so in-flight requests cannot cross lease expiry.\`
+          if (rescopedApplied.length === 0 && !phaseCreatedTokId && !phaseMutatedUrlId) {
+            throw new Error(baseBudgetMsg)
+          }
+          let phaseNote =
+            ' Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.'
+          if (phaseCreatedTokId) {
+            if (
+              vercelDestLease.hasRecoveryWriteBudget(1 + rescopedApplied.length) &&
+              (await canSafelyMutateRollback())
+            ) {
+              const snap = await listAllVercelEnvs().catch(() => null)
+              const liveTok = snap ? findSingleTargetBinding(snap, 'UPSTASH_REDIS_REST_TOKEN') : null
+              const liveUrl = snap ? findSingleTargetBinding(snap, 'UPSTASH_REDIS_REST_URL') : null
+              const liveUrlVal = liveUrl ? await readReadableVercelEnv(liveUrl) : null
+              const urlUnchanged = !priorUrlEntry
+                ? !liveUrl
+                : Boolean(
+                    liveUrl &&
+                      liveUrl.id === priorUrlEntry.id &&
+                      (priorUrlEntry.type === 'sensitive'
+                        ? typeof priorUrlEntry.updatedAt !== 'number' ||
+                          typeof liveUrl.updatedAt !== 'number' ||
+                          liveUrl.updatedAt === priorUrlEntry.updatedAt
+                        : liveUrlVal === priorUrlVal)
+                  )
+              const tokOwned = Boolean(
+                liveTok &&
+                  liveTok.id === phaseCreatedTokId &&
+                  (phaseCreatedTokUpdatedAt === null ||
+                    typeof liveTok.updatedAt !== 'number' ||
+                    liveTok.updatedAt === phaseCreatedTokUpdatedAt)
+              )
+              if (urlUnchanged && tokOwned) {
+                const delRes = await fetch(
+                  \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(phaseCreatedTokId)}\${teamOnlyQs}\`,
+                  {
+                    method: 'DELETE',
+                    headers: vercelHeaders,
+                    redirect: 'error',
+                    signal: AbortSignal.timeout(10_000),
+                  }
+                ).catch(() => null)
+                if (delRes?.ok) {
+                  const rescopeRest = await restoreRescopedTargetsIfOwned()
+                  if (!rescopeRest.attempted || rescopeRest.ok) {
+                    phaseNote = \` Rolled back newly written UPSTASH_REDIS_REST_TOKEN.\${formatRescopeRestoreNote(rescopeRest)}\`
+                  } else {
+                    phaseNote = \`\${formatRescopeRestoreNote(rescopeRest)} Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.\`
+                  }
+                }
+              }
+            }
+            throw new Error(\`\${baseBudgetMsg}\${phaseNote}\`)
+          }
+          if (phaseMutatedUrlId) {
+            if (
+              !priorUrlEntry &&
+              vercelDestLease.hasRecoveryWriteBudget(1 + rescopedApplied.length) &&
+              (await canSafelyMutateRollback())
+            ) {
+              const snap = await listAllVercelEnvs().catch(() => null)
+              const liveUrl = snap ? findSingleTargetBinding(snap, 'UPSTASH_REDIS_REST_URL') : null
+              const liveTok = snap ? findSingleTargetBinding(snap, 'UPSTASH_REDIS_REST_TOKEN') : null
+              const liveUrlVal = liveUrl ? await readReadableVercelEnv(liveUrl) : null
+              const urlOwned = Boolean(
+                liveUrl &&
+                  liveUrl.id === phaseMutatedUrlId &&
+                  (targetUrlEnvType === 'sensitive' || liveUrlVal === urlVal) &&
+                  (phaseMutatedUrlUpdatedAt === null ||
+                    typeof liveUrl.updatedAt !== 'number' ||
+                    liveUrl.updatedAt === phaseMutatedUrlUpdatedAt)
+              )
+              const tokUnchanged = Boolean(
+                priorTokEntry &&
+                  liveTok &&
+                  liveTok.id === priorTokEntry.id &&
+                  (priorTokUpdatedAt !== null
+                    ? typeof liveTok.updatedAt === 'number' && liveTok.updatedAt === priorTokUpdatedAt
+                    : true)
+              )
+              if (urlOwned && tokUnchanged) {
+                const delRes = await fetch(
+                  \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(phaseMutatedUrlId)}\${teamOnlyQs}\`,
+                  {
+                    method: 'DELETE',
+                    headers: vercelHeaders,
+                    redirect: 'error',
+                    signal: AbortSignal.timeout(10_000),
+                  }
+                ).catch(() => null)
+                if (delRes?.ok) {
+                  const rescopeRest = await restoreRescopedTargetsIfOwned()
+                  if (!rescopeRest.attempted || rescopeRest.ok) {
+                    phaseNote = \` Rolled back newly written UPSTASH_REDIS_REST_URL.\${formatRescopeRestoreNote(rescopeRest)}\`
+                  } else {
+                    phaseNote = \`\${formatRescopeRestoreNote(rescopeRest)} Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.\`
+                  }
+                }
+              }
+            } else if (
+              rescopedApplied.length > 0 &&
+              vercelDestLease.hasRecoveryWriteBudget(rescopedApplied.length)
+            ) {
+              const rescopeRest = await restoreRescopedTargetsIfOwned()
+              phaseNote = \`\${formatRescopeRestoreNote(rescopeRest)} Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.\`
+            }
+            throw new Error(\`\${baseBudgetMsg}\${phaseNote}\`)
+          }
+          const rescopeRest = vercelDestLease.hasRecoveryWriteBudget(rescopedApplied.length)
+            ? await restoreRescopedTargetsIfOwned()
+            : {
+                attempted: true,
+                ok: false,
+                failedKeys: rescopedApplied.map((item) => item.entry.key),
+              }
+          phaseNote =
+            !rescopeRest.attempted || rescopeRest.ok
+              ? formatRescopeRestoreNote(rescopeRest)
+              : \`\${formatRescopeRestoreNote(rescopeRest)} Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.\`
+          throw new Error(\`\${baseBudgetMsg}\${phaseNote}\`)
+        }
         const hasExactTargetsList = (arr, expected) =>
           Array.isArray(arr) &&
           arr.length === expected.length &&
@@ -4614,7 +4760,7 @@ async function main() {
         const remainingRescopes = [rescopeUrlSpec, rescopeTokSpec].filter(Boolean)
         for (let rIdx = 0; rIdx < remainingRescopes.length; rIdx += 1) {
           const spec = remainingRescopes[rIdx]
-          vercelDestLease.assertWriteBudget(remainingRescopes.length - rIdx + 2)
+          await ensureForwardBudgetOrRecoverPhase(remainingRescopes.length - rIdx + 2)
           const patchRes = await patchVercelEnvTargetsOnly(spec.entry.id, spec.remainingTargets)
           if (!patchRes.ok) {
             if (!patchRes.confirmedRejected) {
@@ -4655,7 +4801,7 @@ async function main() {
         let committedTokUpdatedAt = priorTokUpdatedAt
 
         if (!priorTokEntry) {
-          vercelDestLease.assertWriteBudget(2)
+          await ensureForwardBudgetOrRecoverPhase(2)
           let tokWrite = await writeSingleVercelEnv(
             'UPSTASH_REDIS_REST_TOKEN',
             tokVal,
@@ -4667,7 +4813,10 @@ async function main() {
             const afterIndetTok = await listAllVercelEnvs().catch(() => null)
             const liveTok = afterIndetTok ? findSingleTargetBinding(afterIndetTok, 'UPSTASH_REDIS_REST_TOKEN') : null
             if (liveTok?.id) {
-              vercelDestLease.assertWriteBudget(2)
+              phaseCreatedTokId = liveTok.id
+              phaseCreatedTokUpdatedAt =
+                typeof liveTok.updatedAt === 'number' ? liveTok.updatedAt : null
+              await ensureForwardBudgetOrRecoverPhase(2)
               tokWrite = await writeSingleVercelEnv(
                 'UPSTASH_REDIS_REST_TOKEN',
                 tokVal,
@@ -4689,7 +4838,9 @@ async function main() {
           }
           committedTokId = tokWrite.recordId
           committedTokUpdatedAt = tokWrite.updatedAt
-          vercelDestLease.assertWriteBudget(1)
+          phaseCreatedTokId = tokWrite.recordId
+          phaseCreatedTokUpdatedAt = tokWrite.updatedAt
+          await ensureForwardBudgetOrRecoverPhase(1)
           let urlWrite = await writeSingleVercelEnv(
             'UPSTASH_REDIS_REST_URL',
             urlVal,
@@ -4710,7 +4861,7 @@ async function main() {
                 confirmedRejected: false,
               }
             } else {
-              vercelDestLease.assertWriteBudget(1)
+              await ensureForwardBudgetOrRecoverPhase(1)
               urlWrite = await writeSingleVercelEnv(
                 'UPSTASH_REDIS_REST_URL',
                 urlVal,
@@ -4779,7 +4930,7 @@ async function main() {
           let writtenUrlUpdatedAt =
             priorUrlEntry && typeof priorUrlEntry.updatedAt === 'number' ? priorUrlEntry.updatedAt : null
           if (urlChanged) {
-            vercelDestLease.assertWriteBudget(2)
+            await ensureForwardBudgetOrRecoverPhase(2)
             let urlWrite = await writeSingleVercelEnv(
               'UPSTASH_REDIS_REST_URL',
               urlVal,
@@ -4832,11 +4983,13 @@ async function main() {
             }
             writtenUrlId = urlWrite.recordId || priorUrlEntry?.id || ''
             writtenUrlUpdatedAt = urlWrite.updatedAt
+            phaseMutatedUrlId = writtenUrlId
+            phaseMutatedUrlUpdatedAt = writtenUrlUpdatedAt
           }
           committedUrlId = writtenUrlId
           committedUrlUpdatedAt = writtenUrlUpdatedAt
 
-          vercelDestLease.assertWriteBudget(1)
+          await ensureForwardBudgetOrRecoverPhase(1)
           let tokWrite = await writeSingleVercelEnv(
             'UPSTASH_REDIS_REST_TOKEN',
             tokVal,
@@ -4847,7 +5000,7 @@ async function main() {
           if (!tokWrite.ok && !tokWrite.confirmedRejected) {
             // Indeterminate token write: Vercel may have already committed Token B.
             // Reconcile the (URL B, Token B) pair forward rather than restoring URL A over Token B.
-            vercelDestLease.assertWriteBudget(1)
+            await ensureForwardBudgetOrRecoverPhase(1)
             tokWrite = await writeSingleVercelEnv(
               'UPSTASH_REDIS_REST_TOKEN',
               tokVal,
