@@ -646,12 +646,9 @@ function isLockTokenStale(raw, fallbackMtimeMs, defaultLeaseMs, currentBootId) {
     const [ownerHost, ownerNs = ''] = ownerBootId.split('~')
     const [curHost, curNs = ''] = currentBootId.split('~')
     if (ownerHost && curHost && ownerHost === curHost && ownerNs && curNs && ownerNs !== curNs) {
-      if (ageMs <= ownerLeaseMs) {
-        throw new Error(
-          'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
-        )
-      }
-      return true
+      throw new Error(
+        'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
+      )
     }
     return ageMs > ownerLeaseMs
   }
@@ -4406,7 +4403,31 @@ async function main() {
   // values configure non-production Vercel targets.
   const generalUpstashUrl = pick('UPSTASH_REDIS_REST_URL').replace(/\\/+$/, '')
   const generalUpstashToken = pick('UPSTASH_REDIS_REST_TOKEN')
-  const hasGeneralUpstash = Boolean(generalUpstashUrl && generalUpstashToken)
+  const generalUpstashTargetId = (() => {
+    if (!generalUpstashUrl || !generalUpstashToken) return ''
+    try {
+      const u = new URL(generalUpstashUrl)
+      return createHash('sha256')
+        .update(\`\${u.origin}\${u.pathname.replace(/\\/+$/, '')}\`)
+        .digest('hex')
+        .slice(0, 32)
+    } catch {
+      return createHash('sha256')
+        .update(generalUpstashUrl.replace(/\\/+$/, ''))
+        .digest('hex')
+        .slice(0, 32)
+    }
+  })()
+  // Never extend production Upstash Redis authority to Vercel Preview/Development: only sync
+  // non-production Upstash credentials when an explicitly distinct non-production store is configured.
+  const hasDistinctNonProdUpstash = Boolean(
+    generalUpstashUrl &&
+      generalUpstashToken &&
+      generalUpstashTargetId &&
+      (!hasVercelUpstash ||
+        (generalUpstashTargetId !== vercelUpstashTargetId &&
+          generalUpstashToken !== vercelUpstashToken))
+  )
   const vercelNonProdEnvToSync = {
     ...(includeGeneralUrlInShared ? { NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl } : {}),
     ...(includeGeneralOwnerInShared
@@ -4426,7 +4447,7 @@ async function main() {
     ...(oauthClientId ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: oauthClientId } : {}),
     ...(oauthSecret ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: oauthSecret } : {}),
     ...(apiKey ? { BACKOFFICE_TAILSCALE_API_KEY: apiKey } : {}),
-    ...(hasGeneralUpstash
+    ...(hasDistinctNonProdUpstash
       ? {
           UPSTASH_REDIS_REST_URL: generalUpstashUrl,
           UPSTASH_REDIS_REST_TOKEN: generalUpstashToken,
@@ -9220,12 +9241,9 @@ function isRuntimeLockTokenStale(
     const [ownerHost, ownerNs = ''] = ownerBootId.split('~')
     const [curHost, curNs = ''] = currentBootId.split('~')
     if (ownerHost && curHost && ownerHost === curHost && ownerNs && curNs && ownerNs !== curNs) {
-      if (ageMs <= ownerLeaseMs) {
-        throw new Error(
-          'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
-        )
-      }
-      return true
+      throw new Error(
+        'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
+      )
     }
     return ageMs > ownerLeaseMs
   }

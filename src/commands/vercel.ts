@@ -2374,12 +2374,9 @@ export async function runVercelWorkflow(
           const [ownerHost, ownerNs = ''] = ownerBootId.split('~')
           const [curHost, curNs = ''] = currentBootId.split('~')
           if (ownerHost && curHost && ownerHost === curHost && ownerNs && curNs && ownerNs !== curNs) {
-            if (ageMs <= ownerLeaseMs) {
-              throw new CliError(
-                'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
-              )
-            }
-            return true
+            throw new CliError(
+              'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
+            )
           }
           return ageMs > ownerLeaseMs
         }
