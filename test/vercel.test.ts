@@ -1145,7 +1145,7 @@ test('eggy vercel never mutates hosted Upstash Redis staff state while atomicall
       if (url === 'https://fast.upstash.io/ping') {
         return new Response(JSON.stringify({ result: 'PONG' }), { status: 200 })
       }
-      if (url.startsWith('https://fast.upstash.io') && method === 'POST') {
+      if (new URL(url).origin === 'https://fast.upstash.io' && method === 'POST') {
         sawUpstashStaffMutation = true
         return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
       }
