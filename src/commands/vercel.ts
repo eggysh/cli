@@ -260,32 +260,48 @@ function stripTrailingSlashes(value: string): string {
   return value.slice(0, end)
 }
 
+function stripHyphens(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && value.charCodeAt(start) === 45) start += 1
+  while (end > start && value.charCodeAt(end - 1) === 45) end -= 1
+  return value.slice(start, end)
+}
+
+function stripTrailingHyphens(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 45) end -= 1
+  return value.slice(0, end)
+}
+
 export function buildZeroDomainVercelEnvHost(baseProjectSlug: string, suffix: string): string {
   const cleanSuffix =
-    String(suffix ?? '')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 24) || 'env'
+    stripHyphens(
+      String(suffix ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+    ).slice(0, 24) || 'env'
   const cleanBase =
-    String(baseProjectSlug ?? '')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/-+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'my-app'
+    stripHyphens(
+      String(baseProjectSlug ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/-+/g, '-')
+    ) || 'my-app'
   const maxBaseLen = Math.max(1, 63 - cleanSuffix.length - 1)
-  const clampedBase = cleanBase.slice(0, maxBaseLen).replace(/-+$/g, '') || 'app'
+  const clampedBase = stripTrailingHyphens(cleanBase.slice(0, maxBaseLen)) || 'app'
   return `${clampedBase}-${cleanSuffix}.vercel.app`
 }
 
 export function validateVercelProjectName(raw: string): string {
-  const clean = String(raw ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
+  const clean = stripHyphens(
+    String(raw ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+  )
   if (!clean || clean.includes('..') || !PROJECT_NAME_RE.test(clean)) {
     throw new CliError(
       `Invalid Vercel project name '${raw}'. Use 1-100 lowercase alphanumeric, '.', '_', or '-' characters.`
@@ -655,10 +671,11 @@ export async function runVercelWorkflow(
   const hotfixBranch = detected.hotfixBranch
 
   const repoDerivedName = repository
-    ? (repository.split('/')[1] || '')
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, '-')
-        .replace(/^-+|-+$/g, '')
+    ? stripHyphens(
+        (repository.split('/')[1] || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+      )
     : ''
   let rawProjectName =
     options.projectName?.trim() || repoDerivedName || detected.defaultProjectName
@@ -2638,7 +2655,7 @@ export async function runVercelWorkflow(
               const safeU = validateSafeUpstashRestUrl(rawU)
               const parsedU = new URL(safeU)
               return createHash('sha256')
-                .update(`${parsedU.origin}${parsedU.pathname.replace(/\/+$/, '')}`)
+                .update(`${parsedU.origin}${stripTrailingSlashes(parsedU.pathname)}`)
                 .digest('hex')
                 .slice(0, 32)
             } catch {
@@ -2765,18 +2782,12 @@ export async function runVercelWorkflow(
       }
       if (effectiveUpstashUrl && effectiveUpstashToken) {
         activeUpstashTargetId = (() => {
-          try {
-            const u = new URL(effectiveUpstashUrl)
-            return createHash('sha256')
-              .update(`${u.origin}${u.pathname.replace(/\/+$/, '')}`)
-              .digest('hex')
-              .slice(0, 32)
-          } catch {
-            return createHash('sha256')
-              .update(effectiveUpstashUrl.replace(/\/+$/, ''))
-              .digest('hex')
-              .slice(0, 32)
-          }
+          const safeU = validateSafeUpstashRestUrl(effectiveUpstashUrl)
+          const u = new URL(safeU)
+          return createHash('sha256')
+            .update(`${u.origin}${stripTrailingSlashes(u.pathname)}`)
+            .digest('hex')
+            .slice(0, 32)
         })()
         if (
           ownerEnvPendingUpstash &&
@@ -4561,10 +4572,11 @@ export async function runVercelWorkflow(
 
     if (collidedOnZeroDomainVercel) {
       const ownerSuffix =
-        (readiness.vercelAccountHandle || repository?.split('/')[0] || 'app')
-          .toLowerCase()
-          .replace(/[^a-z0-9-]+/g, '-')
-          .replace(/^-+|-+$/g, '') || 'app'
+        stripHyphens(
+          (readiness.vercelAccountHandle || repository?.split('/')[0] || 'app')
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+        ) || 'app'
       const namespacedSlug = `${projectName.slice(0, 40)}-${ownerSuffix.slice(0, 16)}`.replace(
         /-+/g,
         '-'

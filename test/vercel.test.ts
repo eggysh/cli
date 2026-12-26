@@ -1607,7 +1607,13 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
     const prodDotEnvFetch: typeof fetch = async (input, init) => {
       const url = String(input)
       const method = (init?.method ?? 'GET').toUpperCase()
-      if (url.startsWith(devOnlyUpstashUrl)) {
+      let reqOrigin = ''
+      try {
+        reqOrigin = new URL(url).origin
+      } catch {
+        reqOrigin = ''
+      }
+      if (reqOrigin === new URL(devOnlyUpstashUrl).origin) {
         sawDevUpstashCall = true
       }
       if (url === `${prodDotEnvUpstashUrl}/pipeline` && method === 'POST') {
