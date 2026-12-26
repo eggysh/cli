@@ -1130,6 +1130,11 @@ async function main() {
     const trimmed = String(rawVal ?? '').trim()
     if (!trimmed) return ''
     const quote = trimmed[0]
+    if (quote === '\`') {
+      throw new Error(
+        'BACKOFFICE_STAFF_STORE_PATH in .env* must not use backtick quotes; configure a plain, single-quoted, or double-quoted literal path.'
+      )
+    }
     if (quote === '"') {
       let end = -1
       for (let i = 1; i < trimmed.length; i += 1) {
@@ -2640,7 +2645,13 @@ function readEnvFile(path) {
     const eq = trimmed.indexOf('=')
     if (eq <= 0) continue
     const rawKey = trimmed.slice(0, eq).trim().replace(/^export\\s+/, '')
-    const parsedVal = parseEnvScalarValue(trimmed.slice(eq + 1))
+    const rawScalar = trimmed.slice(eq + 1)
+    if (rawKey === 'BACKOFFICE_STAFF_STORE_PATH' && rawScalar.trim().startsWith('\`')) {
+      throw new Error(
+        'BACKOFFICE_STAFF_STORE_PATH in .env* must not use backtick quotes; configure a plain, single-quoted, or double-quoted literal path.'
+      )
+    }
+    const parsedVal = parseEnvScalarValue(rawScalar)
     map.set(rawKey, parsedVal)
   }
   return map
@@ -5173,11 +5184,6 @@ async function matchTailscaleSnapshotTier(
   const osPrefixes = snapshot.publicPrefixesByOs.get(reqOsFamily)
   if (!osPrefixes || osPrefixes.size === 0) return null
 
-  const vercelCountry =
-    env.VERCEL === '1'
-      ? (readHeaderValue(headers, 'x-vercel-ip-country') || '').trim().toUpperCase()
-      : ''
-
   // Intentional opt-in Tier-2 coarse network pre-filter for mobile CGNAT/NAT64 ahead of mandatory Passkey/2FA + RBAC
   // (disableable via BACKOFFICE_TAILSCALE_STRICT_EXACT_IP=1; never a substitute for device-bound authentication).
   const [clientBgp, ...endpointBgps] = await Promise.all([
@@ -5185,9 +5191,6 @@ async function matchTailscaleSnapshotTier(
     ...Array.from(osPrefixes.values()).map((ep) => lookupPrefixBgpRecord(ep, resolveTxtFn, nowMs)),
   ])
   if (!clientBgp) return null
-  if (vercelCountry && /^[A-Z]{2}$/.test(vercelCountry) && vercelCountry !== clientBgp.country) {
-    return null
-  }
 
   for (const epBgp of endpointBgps) {
     if (!epBgp || epBgp.country !== clientBgp.country) continue

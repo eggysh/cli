@@ -1285,6 +1285,11 @@ function collectCoolifyConfiguredStaffStoreDockerignoreRelPaths(
   const parseCoolifyDotEnvStorePathScalar = (rawValue: string, envFilePath: string): string => {
     const trimmed = String(rawValue || '').trim()
     if (!trimmed) return ''
+    if (trimmed[0] === '`') {
+      throw new CliError(
+        `'${envFilePath}': BACKOFFICE_STAFF_STORE_PATH must not use backtick quotes; configure a plain, single-quoted, or double-quoted literal path.`
+      )
+    }
     if (trimmed[0] === '"') {
       let end = -1
       for (let i = 1; i < trimmed.length; i += 1) {

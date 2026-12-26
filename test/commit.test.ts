@@ -1290,6 +1290,11 @@ test('commit security hardening: opt-in trust, +++ hunk diff, dangling symlink e
       () => assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv }),
       /must not contain unescaped '\$' variable expansion/
     )
+    writeFileSync(join(repoDir, '.env'), 'BACKOFFICE_STAFF_STORE_PATH=`private/staff.json`\n', 'utf8')
+    assert.throws(
+      () => assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv }),
+      /must not use backtick quotes/
+    )
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }

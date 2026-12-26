@@ -1901,6 +1901,11 @@ export async function runVercelWorkflow(
       const normalizeDotEnvStorePathOrThrow = (rawVal: string | undefined): string => {
         const trimmed = String(rawVal ?? '').trim()
         if (!trimmed) return ''
+        if (trimmed[0] === '`') {
+          throw new CliError(
+            'BACKOFFICE_STAFF_STORE_PATH in .env* must not use backtick quotes; configure a plain, single-quoted, or double-quoted literal path.'
+          )
+        }
         if (trimmed[0] === '"') {
           let end = -1
           for (let i = 1; i < trimmed.length; i += 1) {
