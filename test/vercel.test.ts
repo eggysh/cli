@@ -2722,10 +2722,12 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
               'shared write-only UPSTASH_REDIS_REST_TOKEN must fail closed before mutating UPSTASH_REDIS_REST_URL or stripping Preview token'
             )
 
-            // CLI Upstash production pair sync acquires EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE before writing URL/token, renews/verifies ownership across paired writes, aborts if expired/replaced between URL and token writes, and releases it in finally
+            // CLI Upstash production pair sync acquires immutable EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE tightly around URL/token writes, reconciles prior URL under verified lease if interrupted mid-pair, aborts without mutating on takeover, and releases in finally
             const leaseEvents: string[] = []
             let activeLeaseRow: { id: string; key: string; value: string; type: string; target: string[] } | null = null
+            let storedProdUpstashUrl: { id: string; key: string; value: string; type: string; target: string[] } | null = null
             let simulateExpiryAfterUrlWrite = false
+            let failMidPairVerifyCount = 0
             const leaseVerifyFetch: typeof fetch = async (input, init) => {
               const u = String(input)
               const m = (init?.method ?? 'GET').toUpperCase()
@@ -2745,19 +2747,15 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
                 return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
               }
               if ((u.includes('/v10/projects/') || u.includes('/v9/projects/')) && u.includes('/env') && m === 'GET') {
-                return new Response(
-                  JSON.stringify({ envs: activeLeaseRow ? [activeLeaseRow] : [] }),
-                  { status: 200 }
-                )
-              }
-              if (u.includes('/env/env_cli_lease_1') && m === 'PATCH') {
-                const body = JSON.parse(String(init?.body || '{}')) as { value?: string }
-                if (activeLeaseRow && activeLeaseRow.id === 'env_cli_lease_1' && typeof body.value === 'string') {
-                  activeLeaseRow = { ...activeLeaseRow, value: body.value }
-                  leaseEvents.push('renew:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE')
-                  return new Response(JSON.stringify({ id: 'env_cli_lease_1' }), { status: 200 })
+                if (failMidPairVerifyCount > 0) {
+                  failMidPairVerifyCount -= 1
+                  return new Response(JSON.stringify({ error: { message: 'Temporary 503' } }), { status: 503 })
                 }
-                return new Response(JSON.stringify({ error: { message: 'not_found' } }), { status: 404 })
+                const rows = [
+                  ...(activeLeaseRow ? [activeLeaseRow] : []),
+                  ...(storedProdUpstashUrl ? [storedProdUpstashUrl] : [])
+                ]
+                return new Response(JSON.stringify({ envs: rows }), { status: 200 })
               }
               if (u.includes('/v10/projects/') && u.includes('/env') && !u.includes('upsert=true') && m === 'POST') {
                 const body = JSON.parse(String(init?.body || '{}')) as {
@@ -2776,15 +2774,31 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
                 }
               }
               if (u.includes('/v10/projects/') && u.includes('/env?upsert=true') && m === 'POST') {
-                const body = JSON.parse(String(init?.body || '{}')) as { key: string }
+                const body = JSON.parse(String(init?.body || '{}')) as {
+                  key: string
+                  value: string
+                  type: string
+                  target: string[]
+                }
                 if (body.key === 'UPSTASH_REDIS_REST_URL' || body.key === 'UPSTASH_REDIS_REST_TOKEN') {
-                  leaseEvents.push(`write:${body.key}:held=${Boolean(activeLeaseRow)}`)
+                  leaseEvents.push(`write:${body.key}:${body.value}:held=${Boolean(activeLeaseRow)}`)
+                  if (body.key === 'UPSTASH_REDIS_REST_URL') {
+                    storedProdUpstashUrl = {
+                      id: 'env_prod_upstash_url',
+                      key: body.key,
+                      value: body.value,
+                      type: body.type || 'plain',
+                      target: body.target || ['production']
+                    }
+                    if (failMidPairVerifyCount < 0) {
+                      failMidPairVerifyCount = Math.abs(failMidPairVerifyCount)
+                    }
+                  }
                   if (simulateExpiryAfterUrlWrite && body.key === 'UPSTASH_REDIS_REST_URL') {
-                    // Simulate lease expiring during slow request and Provisioner B replacing it
                     activeLeaseRow = {
                       id: 'env_cli_lease_b',
                       key: 'EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
-                      value: `provisioner-b:${Date.now() + 60_000}`,
+                      value: `provisioner-b:${Date.now() + 300_000}`,
                       type: 'plain',
                       target: ['production']
                     }
@@ -2819,14 +2833,51 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
               leaseEvents,
               [
                 'acquire:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
-                'renew:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
-                'write:UPSTASH_REDIS_REST_URL:held=true',
-                'renew:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
-                'write:UPSTASH_REDIS_REST_TOKEN:held=true',
+                'write:UPSTASH_REDIS_REST_URL:https://shared-upstash.acme.example:held=true',
+                'write:UPSTASH_REDIS_REST_TOKEN:new_prod_upstash_tok:held=true',
                 'release:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE'
               ],
-              'eggy vercel must verify and renew EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE across Production Upstash URL/token writes'
+              'eggy vercel must serialize Production Upstash URL/token writes under an immutable EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE'
             )
+
+            // Mid-pair HTTP 503 during pre-token lease verification restores previous Production URL U0 after verifying ownership
+            leaseEvents.length = 0
+            activeLeaseRow = null
+            storedProdUpstashUrl = {
+              id: 'env_prod_upstash_url',
+              key: 'UPSTASH_REDIS_REST_URL',
+              value: 'https://prior-u0.acme.example',
+              type: 'plain',
+              target: ['production']
+            }
+            failMidPairVerifyCount = -2
+            await assert.rejects(
+              () =>
+                runVercelWorkflow({
+                  cwd: sharedUpstashWork,
+                  repo: 'acme/acme-saas',
+                  projectName: 'acme-saas',
+                  dbProvider: 'none',
+                  yes: true,
+                  openBrowser: false,
+                  fetchFn: leaseVerifyFetch,
+                  exec: (() => '') as ExecRunner,
+                  env: {
+                    VERCEL_TOKEN: 'vtok_bo_test',
+                    BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev',
+                    UPSTASH_REDIS_REST_URL: 'https://shared-upstash.acme.example',
+                    UPSTASH_REDIS_REST_TOKEN: 'new_prod_upstash_tok'
+                  }
+                }),
+              /restored previous UPSTASH_REDIS_REST_URL under verified lease/
+            )
+            assert.equal(
+              (storedProdUpstashUrl as { value?: string } | null)?.value,
+              'https://prior-u0.acme.example',
+              'interrupted pre-token lease check must restore U0 once recovery verifies lease ownership'
+            )
+            failMidPairVerifyCount = 0
+            storedProdUpstashUrl = null
 
             // Expiry / takeover between URL and token writes stops further mutations before writing UPSTASH_REDIS_REST_TOKEN
             leaseEvents.length = 0
