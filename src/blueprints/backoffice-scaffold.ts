@@ -2618,7 +2618,13 @@ async function verifyTailscale({ tailnet, clientId, clientSecret, apiKey }) {
 async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value, targets }) {
   const isPlain = PLAIN_KEYS.has(key) || key.startsWith('NEXT_PUBLIC_')
   const envType = isPlain ? 'plain' : 'sensitive'
+  const teamOnlyQs = teamId ? \`?teamId=\${encodeURIComponent(teamId)}\` : ''
   const teamQs = teamId ? \`&teamId=\${encodeURIComponent(teamId)}\` : ''
+  const headers = {
+    Authorization: \`Bearer \${token}\`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  }
   const targetGroups =
     Array.isArray(targets) && targets.length > 0
       ? [targets]
@@ -2626,21 +2632,60 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
         ? [['production'], ['preview', 'development']]
         : [['production', 'preview', 'development']]
 
-  for (const target of targetGroups) {
-    const res = await fetch(
-      \`https://api.vercel.com/v10/projects/\${encodeURIComponent(projectRef)}/env?upsert=true\${teamQs}\`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: \`Bearer \${token}\`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({ key, value, type: envType, target }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(10_000),
+  const narrowConflictingTargets = async (wantedTargets) => {
+    const listRes = await fetch(
+      \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${teamOnlyQs}\`,
+      { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
+    ).catch(() => null)
+    if (!listRes?.ok) return false
+    const listBody = await listRes.json().catch(() => ({}))
+    const existing = Array.isArray(listBody?.envs) ? listBody.envs : []
+    const wantedSet = new Set(wantedTargets)
+    let narrowedAny = false
+    for (const entry of existing) {
+      if (!entry?.id || entry.key !== key || entry.gitBranch) continue
+      const entryTargets = Array.isArray(entry.target) ? entry.target : []
+      if (!wantedTargets.some((t) => entryTargets.includes(t))) continue
+      const exactMatch =
+        entry.type === envType &&
+        entryTargets.length === wantedTargets.length &&
+        wantedTargets.every((t) => entryTargets.includes(t))
+      if (exactMatch) continue
+      const unrequested = entryTargets.filter((t) => !wantedSet.has(t))
+      if (unrequested.length > 0) {
+        const patchRes = await fetch(
+          \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
+          {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify({ target: unrequested }),
+            redirect: 'error',
+            signal: AbortSignal.timeout(10_000),
+          }
+        ).catch(() => null)
+        if (patchRes?.ok) narrowedAny = true
       }
-    )
+    }
+    return narrowedAny
+  }
+
+  for (const target of targetGroups) {
+    const postOnce = () =>
+      fetch(
+        \`https://api.vercel.com/v10/projects/\${encodeURIComponent(projectRef)}/env?upsert=true\${teamQs}\`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ key, value, type: envType, target }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        }
+      )
+    let res = await postOnce()
+    if (!res.ok && (res.status === 400 || res.status === 409)) {
+      const narrowed = await narrowConflictingTargets(target)
+      if (narrowed) res = await postOnce()
+    }
     if (!res.ok) {
       throw new Error(\`Failed to sync '\${key}' to Vercel project '\${projectRef}' (HTTP \${res.status}).\`)
     }
@@ -3076,7 +3121,13 @@ async function main() {
     'BACKOFFICE_OWNER_ID'
   )
   const includeGeneralOwnerInShared =
-    Boolean(cliOwnerEmail || generalPickedOwnerEmail) || !stageHasProdOwnerIdentity
+    Boolean(
+      cliOwnerEmail ||
+        generalPickedOwnerEmail ||
+        pickedOwnerHash ||
+        pickedOwnerTotp ||
+        pickedOwnerId
+    ) || !stageHasProdOwnerIdentity
   const includeGeneralOwnerCredsInShared =
     !localUpstashActive &&
     includeGeneralOwnerInShared &&
@@ -3244,7 +3295,116 @@ async function main() {
   if (!dryRun) {
     upsertEnvFile(ENV_PATH, envToSync)
     if (existsSync(join(ROOT, 'apps', 'backoffice'))) {
+      upsertEnvFile(BO_ENV_PATH, envToSync)
       upsertEnvFile(BO_LOCAL_ENV_PATH, boLocalEnvToSync)
+      const mirrorStageToBoApp = (rootStageMap, boStageMap, boStagePath) => {
+        const hasKey = (map, ...keys) => Boolean(pickFrom([map], ...keys))
+        const nextStage = {}
+        const stageUrl = pickFrom([rootStageMap], 'NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL')
+        if (stageUrl && !hasKey(boStageMap, 'NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL')) {
+          nextStage.NEXT_PUBLIC_BACKOFFICE_URL = stageUrl
+        }
+        const stageEmail =
+          pickFrom(
+            [rootStageMap],
+            'BACKOFFICE_OWNER_EMAIL',
+            'BACKOFFICE_SUPERADMIN_EMAILS',
+            'RESEND_INBOUND_FORWARD_TO'
+          )
+            .split(',')[0]
+            ?.trim()
+            .toLowerCase() || ''
+        if (stageEmail && !hasKey(boStageMap, 'BACKOFFICE_OWNER_EMAIL')) {
+          nextStage.BACKOFFICE_OWNER_EMAIL = stageEmail
+        }
+        const stageSuperadmins =
+          pickFrom([rootStageMap], 'BACKOFFICE_SUPERADMIN_EMAILS') || stageEmail
+        if (stageSuperadmins && !hasKey(boStageMap, 'BACKOFFICE_SUPERADMIN_EMAILS')) {
+          nextStage.BACKOFFICE_SUPERADMIN_EMAILS = stageSuperadmins
+        }
+        const stageOwnerId = pickFrom([rootStageMap], 'BACKOFFICE_OWNER_ID')
+        if (
+          validOwnerIdRe.test(stageOwnerId) &&
+          !hasKey(boStageMap, 'BACKOFFICE_OWNER_ID')
+        ) {
+          nextStage.BACKOFFICE_OWNER_ID = stageOwnerId
+        }
+        const stageHash = pickFrom([rootStageMap], 'BACKOFFICE_OWNER_PASSWORD_HASH')
+        if (
+          stageHash.startsWith('scrypt$') &&
+          !hasKey(boStageMap, 'BACKOFFICE_OWNER_PASSWORD_HASH')
+        ) {
+          nextStage.BACKOFFICE_OWNER_PASSWORD_HASH = stageHash
+        }
+        const stageTotp = pickFrom([rootStageMap], 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+        if (stageTotp && !hasKey(boStageMap, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')) {
+          nextStage.BACKOFFICE_OWNER_TOTP_SECRET_HEX = stageTotp
+        }
+        const stageVpnName = pickFrom([rootStageMap], 'BACKOFFICE_VPN_HEADER_NAME').toLowerCase()
+        if (stageVpnName && !hasKey(boStageMap, 'BACKOFFICE_VPN_HEADER_NAME')) {
+          nextStage.BACKOFFICE_VPN_HEADER_NAME = stageVpnName
+        }
+        const stageVpnSecret = pickFrom([rootStageMap], 'BACKOFFICE_VPN_HEADER_SECRET')
+        if (stageVpnSecret.length >= 32 && !hasKey(boStageMap, 'BACKOFFICE_VPN_HEADER_SECRET')) {
+          nextStage.BACKOFFICE_VPN_HEADER_SECRET = stageVpnSecret
+        }
+        const stageTailnet = pickFrom(
+          [rootStageMap],
+          'BACKOFFICE_TAILSCALE_TAILNET',
+          'TAILSCALE_TAILNET'
+        )
+        if (
+          stageTailnet &&
+          !hasKey(boStageMap, 'BACKOFFICE_TAILSCALE_TAILNET', 'TAILSCALE_TAILNET')
+        ) {
+          nextStage.BACKOFFICE_TAILSCALE_TAILNET = stageTailnet
+        }
+        const stageApiKey = pickFrom(
+          [rootStageMap],
+          'BACKOFFICE_TAILSCALE_API_KEY',
+          'TAILSCALE_API_KEY'
+        )
+        if (
+          stageApiKey &&
+          !hasKey(boStageMap, 'BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY')
+        ) {
+          nextStage.BACKOFFICE_TAILSCALE_API_KEY = stageApiKey
+        }
+        const boHasOauthSecret = hasKey(
+          boStageMap,
+          'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+          'EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+          'TAILSCALE_OAUTH_CLIENT_SECRET',
+          'TAILSCALE_OAUTH_SECRET'
+        )
+        const boHasOauthId = hasKey(
+          boStageMap,
+          'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+          'EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+          'TAILSCALE_OAUTH_CLIENT_ID'
+        )
+        if (boHasOauthSecret && !boHasOauthId) {
+          const boPair = resolveTailscaleOAuthPair([boStageMap])
+          if (boPair.oauthClientId) {
+            nextStage.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID = boPair.oauthClientId
+          }
+        } else if (!boHasOauthSecret && !boHasOauthId) {
+          const rootPair = resolveTailscaleOAuthPair([rootStageMap])
+          if (rootPair.oauthClientId) {
+            nextStage.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID = rootPair.oauthClientId
+          }
+          if (rootPair.oauthSecret) {
+            nextStage.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET = rootPair.oauthSecret
+          }
+        }
+        if (Object.keys(nextStage).length > 0) {
+          upsertEnvFile(boStagePath, nextStage)
+        }
+      }
+      mirrorStageToBoApp(devEnv, boDevEnv, BO_DEV_ENV_PATH)
+      mirrorStageToBoApp(devLocalEnv, boDevLocalEnv, BO_DEV_LOCAL_ENV_PATH)
+      mirrorStageToBoApp(prodEnv, boProdEnv, BO_PROD_ENV_PATH)
+      mirrorStageToBoApp(prodLocalEnv, boProdLocalEnv, BO_PROD_LOCAL_ENV_PATH)
     }
     const scopedReconciliations = [
       {
@@ -3423,18 +3583,22 @@ async function main() {
   if (willSyncVercel) {
     for (const [key, value] of Object.entries(vercelEnvToSync)) {
       if (!value) continue
+      const isPlainKey = PLAIN_KEYS.has(key) || key.startsWith('NEXT_PUBLIC_')
+      const sameAcrossAllTargets = isPlainKey && vercelNonProdEnvToSync[key] === value
       await upsertVercelSensitiveEnv({
         token: vercelToken,
         projectRef,
         teamId,
         key,
         value,
-        targets: ['production'],
+        targets: sameAcrossAllTargets ? ['production', 'preview', 'development'] : ['production'],
       })
       syncedVercelKeys.push(key)
     }
     for (const [key, value] of Object.entries(vercelNonProdEnvToSync)) {
       if (!value) continue
+      const isPlainKey = PLAIN_KEYS.has(key) || key.startsWith('NEXT_PUBLIC_')
+      if (isPlainKey && vercelEnvToSync[key] === value) continue
       await upsertVercelSensitiveEnv({
         token: vercelToken,
         projectRef,
