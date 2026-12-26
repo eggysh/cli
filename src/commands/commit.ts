@@ -126,9 +126,47 @@ function collectConfiguredStaffStoreRelPaths(
       `Security check failed: unable to canonicalize repository root '${repoRoot}'${detail}.`
     )
   }
-  const addLiteralCandidate = (literalVal: string | undefined): void => {
-    const trimmed = String(literalVal || '').trim()
-    if (!trimmed) return
+  const decodeOddBackslashEscapedDollars = (rawVal: string): string => {
+    let out = ''
+    for (let i = 0; i < rawVal.length; i += 1) {
+      if (rawVal[i] === '$') {
+        let bs = 0
+        while (i - 1 - bs >= 0 && rawVal[i - 1 - bs] === '\\') bs += 1
+        if (bs % 2 === 1) {
+          out = `${out.slice(0, -1)}$`
+          continue
+        }
+      }
+      out += rawVal[i]
+    }
+    return out
+  }
+  const parseDotEnvStorePathScalar = (rawValue: string, envFilePath: string): string => {
+    const parsed = parseEnvScalarValue(rawValue)
+    if (!parsed) return ''
+    let out = ''
+    for (let i = 0; i < parsed.length; i += 1) {
+      if (parsed[i] === '$') {
+        let bs = 0
+        while (i - 1 - bs >= 0 && parsed[i - 1 - bs] === '\\') bs += 1
+        if (bs % 2 === 0) {
+          throw new CliError(
+            `Security check failed: '${envFilePath}' BACKOFFICE_STAFF_STORE_PATH must not contain unescaped '$' variable expansion; configure a literal path or escape '\\$'.`
+          )
+        }
+        out = `${out.slice(0, -1)}$`
+        continue
+      }
+      out += parsed[i]
+    }
+    return out
+  }
+  const addLiteralCandidate = (literalVal: string | undefined, decodeEscapedDollar = true): void => {
+    const rawTrimmed = String(literalVal || '').trim()
+    if (!rawTrimmed) return
+    const trimmed = decodeEscapedDollar
+      ? decodeOddBackslashEscapedDollars(rawTrimmed)
+      : rawTrimmed
     const absLex = resolve(repoRoot, trimmed)
     let candidates: string[]
     try {
@@ -154,7 +192,8 @@ function collectConfiguredStaffStoreRelPaths(
       }
     }
   }
-  addLiteralCandidate(env.BACKOFFICE_STAFF_STORE_PATH)
+  addLiteralCandidate(env.BACKOFFICE_STAFF_STORE_PATH, false)
+  addLiteralCandidate(env.BACKOFFICE_STAFF_STORE_PATH, true)
   for (const envFile of [
     join(repoRoot, '.env'),
     join(repoRoot, '.env.local'),
@@ -176,7 +215,7 @@ function collectConfiguredStaffStoreRelPaths(
         if (!trimmed || trimmed.startsWith('#')) continue
         const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(trimmed)
         if (m && m[1] !== undefined) {
-          addLiteralCandidate(parseEnvScalarValue(m[1]))
+          addLiteralCandidate(parseDotEnvStorePathScalar(m[1], envFile), false)
         }
       }
     } catch (err) {

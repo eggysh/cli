@@ -1442,6 +1442,111 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
     })
     assert.equal(existsSync(join(workDir, 'never-selected', 'staff.json')), false)
     assert.equal(existsSync(storePath), true, 'empty .env.local override must fall back to default .eggy-backoffice-staff.json')
+
+    // Dotenv-only Upstash credentials in .env.local must be synced to Vercel when reusing populated Upstash owner
+    rmSync(join(workDir, '.env'), { force: true })
+    rmSync(join(workDir, '.env.backoffice-owner.local'), { force: true })
+    rmSync(storePath, { force: true })
+    const dotenvUpstashUrl = 'https://dotenv-redis.upstash.io'
+    const dotenvUpstashToken = 'dotenv_upstash_tok_123456'
+    writeFileSync(
+      join(workDir, '.env.local'),
+      `UPSTASH_REDIS_REST_URL=${dotenvUpstashUrl}\nUPSTASH_REDIS_REST_TOKEN=${dotenvUpstashToken}\n`,
+      'utf8'
+    )
+    const dotenvUpstashUpserts: Array<{ key: string; value: string }> = []
+    const dotenvUpstashFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === `${dotenvUpstashUrl}/pipeline` && method === 'POST') {
+        return new Response(
+          JSON.stringify([
+            {
+              result: [
+                'bo_owner_04',
+                JSON.stringify({
+                  id: 'bo_owner_04',
+                  email: 'upstash-dotenv@acme.dev',
+                  role: 'superadmin',
+                  passwordHash: permanentHash,
+                  totpSecretHex: 'c'.repeat(40)
+                })
+              ]
+            },
+            { result: [] },
+            { result: [] },
+            { result: null },
+            { result: [] }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      if (url.includes('/env?upsert=true') && method === 'POST') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
+        dotenvUpstashUpserts.push({ key: parsed.key, value: parsed.value })
+        return new Response(JSON.stringify({ created: true }), { status: 200 })
+      }
+      return mockFetch(input, init)
+    }
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: dotenvUpstashFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'upstash-dotenv@acme.dev'
+      }
+    })
+    assert.ok(
+      dotenvUpstashUpserts.some(
+        (e) => e.key === 'UPSTASH_REDIS_REST_URL' && e.value === dotenvUpstashUrl
+      ),
+      'dotenv-resolved UPSTASH_REDIS_REST_URL must be synced to Vercel'
+    )
+    assert.ok(
+      dotenvUpstashUpserts.some(
+        (e) => e.key === 'UPSTASH_REDIS_REST_TOKEN' && e.value === dotenvUpstashToken
+      ),
+      'dotenv-resolved UPSTASH_REDIS_REST_TOKEN must be synced to Vercel'
+    )
+    assert.ok(
+      dotenvUpstashUpserts.some((e) => e.key === 'BACKOFFICE_OWNER_ID' && e.value === 'bo_owner_04'),
+      'Upstash owner ID bo_owner_04 must be synced via BACKOFFICE_OWNER_ID'
+    )
+
+    // Dockerfile.dockerignore override without exclusion must fail closed even if .dockerignore excludes the store
+    rmSync(join(workDir, '.env.local'), { force: true })
+    writeFileSync(join(workDir, 'Dockerfile'), 'FROM node:24-alpine\nCOPY . .\n', 'utf8')
+    writeFileSync(
+      join(workDir, '.dockerignore'),
+      'private/override-staff.json\nprivate/override-staff.json.*\n',
+      'utf8'
+    )
+    writeFileSync(join(workDir, 'Dockerfile.dockerignore'), '.git\nnode_modules\n', 'utf8')
+    await assert.rejects(
+      () =>
+        runVercelWorkflow({
+          cwd: workDir,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: mockFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            BACKOFFICE_OWNER_EMAIL: 'override-check@acme.dev',
+            BACKOFFICE_STAFF_STORE_PATH: 'private/override-staff.json'
+          }
+        }),
+      /Dockerfile\.dockerignore does not exclude/
+    )
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

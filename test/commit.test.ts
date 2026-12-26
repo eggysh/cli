@@ -1265,6 +1265,31 @@ test('commit security hardening: opt-in trust, +++ hunk diff, dangling symlink e
       () => assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv }),
       /unignored \.deepsec audit artifact/
     )
+
+    // 7. Escaped \$ in .env BACKOFFICE_STAFF_STORE_PATH decodes to literal $ and blocks staged store; unescaped $VAR fails closed
+    execFileSync('git', ['rm', '-rf', '--cached', '--ignore-unmatch', '.'], {
+      cwd: repoDir,
+      env: gitEnv
+    })
+    mkdirSync(join(repoDir, 'private'), { recursive: true })
+    writeFileSync(join(repoDir, '.env'), 'BACKOFFICE_STAFF_STORE_PATH=private/staff\\$blue.json\n', 'utf8')
+    writeFileSync(join(repoDir, 'private', 'staff$blue.json'), '{"staff":[]}\n', 'utf8')
+    execFileSync('git', ['add', '-f', 'private/staff$blue.json'], { cwd: repoDir, env: gitEnv })
+    assert.throws(
+      () => assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv }),
+      /private\/staff\$blue\.json \(sensitive credential\/private-key file\)/
+    )
+    execFileSync('git', ['rm', '-rf', '--cached', '--ignore-unmatch', '.'], {
+      cwd: repoDir,
+      env: gitEnv
+    })
+    writeFileSync(join(repoDir, '.env'), 'BACKOFFICE_STAFF_STORE_PATH=$STORE_DIR/staff.json\n', 'utf8')
+    writeFileSync(join(repoDir, 'README.md'), '# ok\n', 'utf8')
+    execFileSync('git', ['add', 'README.md'], { cwd: repoDir, env: gitEnv })
+    assert.throws(
+      () => assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv }),
+      /must not contain unescaped '\$' variable expansion/
+    )
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }

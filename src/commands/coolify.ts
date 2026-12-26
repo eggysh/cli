@@ -1286,6 +1286,26 @@ function collectCoolifyConfiguredStaffStoreDockerignoreRelPaths(
       }
     }
   }
+  const parseCoolifyDotEnvStorePathScalar = (rawValue: string, envFilePath: string): string => {
+    const parsed = parseCoolifyEnvScalarValue(rawValue)
+    if (!parsed) return ''
+    let out = ''
+    for (let i = 0; i < parsed.length; i += 1) {
+      if (parsed[i] === '$') {
+        let bs = 0
+        while (i - 1 - bs >= 0 && parsed[i - 1 - bs] === '\\') bs += 1
+        if (bs % 2 === 0) {
+          throw new CliError(
+            `'${envFilePath}': BACKOFFICE_STAFF_STORE_PATH must not contain unescaped '$' variable expansion; configure a literal path or escape '\\$'.`
+          )
+        }
+        out = `${out.slice(0, -1)}$`
+        continue
+      }
+      out += parsed[i]
+    }
+    return out
+  }
   addLiteralCandidate(env.BACKOFFICE_STAFF_STORE_PATH)
   for (const envFile of [
     join(cwd, '.env'),
@@ -1306,7 +1326,7 @@ function collectCoolifyConfiguredStaffStoreDockerignoreRelPaths(
       const trimmed = line.trim()
       if (!trimmed || trimmed.startsWith('#')) continue
       const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(trimmed)
-      if (m && m[1] !== undefined) addLiteralCandidate(parseCoolifyEnvScalarValue(m[1]))
+      if (m && m[1] !== undefined) addLiteralCandidate(parseCoolifyDotEnvStorePathScalar(m[1], envFile))
     }
   }
   return [...rels]

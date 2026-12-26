@@ -299,14 +299,27 @@ function collectConfiguredStaffStorePaths() {
 
 function verifyDockerignoreCoversConfiguredStores(configured) {
   if (configured.dockerCheckPaths.length === 0 && configured.symlinkedStorePaths.length === 0) return;
+  const hasPathEntry = (p) => {
+    if (existsSync(p)) return true;
+    try {
+      lstatSync(p);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const dockerfilePath = join(ROOT_DIR, "Dockerfile");
-  const dockerignorePath = join(ROOT_DIR, ".dockerignore");
-  if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return;
+  const overrideDockerignorePath = join(ROOT_DIR, "Dockerfile.dockerignore");
+  const rootDockerignorePath = join(ROOT_DIR, ".dockerignore");
+  const useOverrideIgnore = hasPathEntry(overrideDockerignorePath);
+  const dockerignorePath = useOverrideIgnore ? overrideDockerignorePath : rootDockerignorePath;
+  const dockerignoreLabel = useOverrideIgnore ? "Dockerfile.dockerignore" : ".dockerignore";
+  if (!hasPathEntry(dockerfilePath) && !useOverrideIgnore && !hasPathEntry(rootDockerignorePath)) return;
   for (const sym of configured.symlinkedStorePaths) {
     fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${sym}') must not traverse or target a symbolic link inside the Docker build context; configure the real target path directly.\`);
   }
   if (!existsSync(dockerignorePath)) {
-    fail("Dockerfile exists without .dockerignore excluding configured BACKOFFICE_STAFF_STORE_PATH files.");
+    fail(\`Dockerfile exists without \${dockerignoreLabel} excluding configured BACKOFFICE_STAFF_STORE_PATH files.\`);
     return;
   }
   let rules;
@@ -316,7 +329,7 @@ function verifyDockerignoreCoversConfiguredStores(configured) {
       .map((line) => line.trim())
       .filter((line) => line.length > 0 && !line.startsWith("#"));
   } catch {
-    fail(".dockerignore: unable to read file while verifying BACKOFFICE_STAFF_STORE_PATH exclusions.");
+    fail(\`\${dockerignoreLabel}: unable to read file while verifying BACKOFFICE_STAFF_STORE_PATH exclusions.\`);
     return;
   }
   const isExcludedPair = (exactPat, sidecarPat) => {
@@ -331,7 +344,7 @@ function verifyDockerignoreCoversConfiguredStores(configured) {
   };
   for (const rel of configured.dockerCheckPaths) {
     if (/[\\r\\n*?[\\]\\\\]/.test(rel) || rel.startsWith("!") || rel.startsWith("#") || rel.trim() !== rel) {
-      fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${rel}') cannot be safely excluded in .dockerignore.\`);
+      fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${rel}') cannot be safely excluded in \${dockerignoreLabel}.\`);
       continue;
     }
     const covered =
@@ -341,7 +354,7 @@ function verifyDockerignoreCoversConfiguredStores(configured) {
           (rel === ".eggy-backoffice-staff.json" &&
             isExcludedPair(".eggy-backoffice-staff.json", ".eggy-backoffice-staff.json.*"))));
     if (!covered) {
-      fail(\`.dockerignore: must exclude configured BACKOFFICE_STAFF_STORE_PATH ('\${rel}' and '\${rel}.*') from Docker build context.\`);
+      fail(\`\${dockerignoreLabel}: must exclude configured BACKOFFICE_STAFF_STORE_PATH ('\${rel}' and '\${rel}.*') from Docker build context.\`);
     }
   }
 }

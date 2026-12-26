@@ -692,9 +692,22 @@ function hasInRepoSymlinkComponent(rootDir, targetPath) {
 }
 
 function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
+  const hasPathEntry = (p) => {
+    if (existsSync(p)) return true
+    try {
+      lstatSync(p)
+      return true
+    } catch {
+      return false
+    }
+  }
   const dockerfilePath = join(rootDir, 'Dockerfile')
-  const dockerignorePath = join(rootDir, '.dockerignore')
-  if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return
+  const overrideDockerignorePath = join(rootDir, 'Dockerfile.dockerignore')
+  const rootDockerignorePath = join(rootDir, '.dockerignore')
+  const useOverrideIgnore = hasPathEntry(overrideDockerignorePath)
+  const dockerignorePath = useOverrideIgnore ? overrideDockerignorePath : rootDockerignorePath
+  const dockerignoreLabel = useOverrideIgnore ? 'Dockerfile.dockerignore' : '.dockerignore'
+  if (!hasPathEntry(dockerfilePath) && !useOverrideIgnore && !hasPathEntry(rootDockerignorePath)) return
   const realRoot = resolveRealWithTail(rootDir)
   const realParent = resolveRealWithTail(dirname(storePath))
   const writeDest = join(realParent, basename(storePath))
@@ -718,12 +731,12 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
   if (!isInsideContext) return
   if (!existsSync(dockerignorePath)) {
     throw new Error(
-      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') without a .dockerignore excluding '\${rel}' and '\${rel}.*'.\`
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') without a \${dockerignoreLabel} excluding '\${rel}' and '\${rel}.*'.\`
     )
   }
   if (/[\\r\\n*?[\\]\\\\]/.test(rel) || rel.startsWith('!') || rel.startsWith('#') || rel.trim() !== rel) {
     throw new Error(
-      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because the path cannot be safely excluded in .dockerignore.\`
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because the path cannot be safely excluded in \${dockerignoreLabel}.\`
     )
   }
   const rules = readFileSync(dockerignorePath, 'utf8')
@@ -748,7 +761,7 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
           isExcludedPair('.eggy-backoffice-staff.json', '.eggy-backoffice-staff.json.*'))))
   if (!covered) {
     throw new Error(
-      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because .dockerignore does not exclude '\${rel}' and '\${rel}.*'.\`
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because \${dockerignoreLabel} does not exclude '\${rel}' and '\${rel}.*'.\`
     )
   }
 }
@@ -1080,7 +1093,7 @@ async function main() {
       const matchedOwnerId =
         matchedIsOwner &&
         typeof matchedRec?.id === 'string' &&
-        /^bo_[A-Za-z0-9_-]{1,64}$/.test(matchedRec.id.trim())
+        /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(matchedRec.id.trim())
           ? matchedRec.id.trim()
           : ''
       if (hasOtherOwner || !matchedIsOwner || !matchedHash.startsWith('scrypt$')) {
@@ -1533,7 +1546,7 @@ async function main() {
         for (const retiredId of retiredOwnerIds) {
           existingRevokedStaffBefore = {
             ...existingRevokedStaffBefore,
-            [retiredId]: nowCutoff,
+            [retiredId]: Math.max(Number(existingRevokedStaffBefore[retiredId]) || 0, nowCutoff),
           }
         }
       }
@@ -2287,7 +2300,7 @@ async function main() {
   const rawResolvedOwnerId = ownerBootstrapped
     ? ownerEnvId || pickedOwnerId
     : pickedOwnerId || ownerEnvId
-  const resolvedOwnerId = /^bo_[A-Za-z0-9_-]{1,64}$/.test(rawResolvedOwnerId)
+  const resolvedOwnerId = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(rawResolvedOwnerId)
     ? rawResolvedOwnerId
     : ''
   const envToSync = {
@@ -4593,9 +4606,22 @@ function hasInRepoSymlinkComponent(rootDir: string, targetPath: string): boolean
 }
 
 function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: string): void {
+  const hasPathEntry = (p: string): boolean => {
+    if (existsSync(p)) return true
+    try {
+      lstatSync(p)
+      return true
+    } catch {
+      return false
+    }
+  }
   const dockerfilePath = join(rootDir, 'Dockerfile')
-  const dockerignorePath = join(rootDir, '.dockerignore')
-  if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return
+  const overrideDockerignorePath = join(rootDir, 'Dockerfile.dockerignore')
+  const rootDockerignorePath = join(rootDir, '.dockerignore')
+  const useOverrideIgnore = hasPathEntry(overrideDockerignorePath)
+  const dockerignorePath = useOverrideIgnore ? overrideDockerignorePath : rootDockerignorePath
+  const dockerignoreLabel = useOverrideIgnore ? 'Dockerfile.dockerignore' : '.dockerignore'
+  if (!hasPathEntry(dockerfilePath) && !useOverrideIgnore && !hasPathEntry(rootDockerignorePath)) return
   const realRoot = resolveBackofficeRealWithTail(rootDir)
   const realParent = resolveBackofficeRealWithTail(dirname(storePath))
   const writeDest = join(realParent, basename(storePath))
@@ -4619,12 +4645,12 @@ function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: s
   if (!isInsideContext) return
   if (!existsSync(dockerignorePath)) {
     throw new Error(
-      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') without a .dockerignore excluding '\${rel}' and '\${rel}.*'.\`
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') without a \${dockerignoreLabel} excluding '\${rel}' and '\${rel}.*'.\`
     )
   }
   if (/[\\r\\n*?[\\]\\\\]/.test(rel) || rel.startsWith('!') || rel.startsWith('#') || rel.trim() !== rel) {
     throw new Error(
-      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because the path cannot be safely excluded in .dockerignore.\`
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because the path cannot be safely excluded in \${dockerignoreLabel}.\`
     )
   }
   const rules = readFileSync(dockerignorePath, 'utf8')
@@ -4649,7 +4675,7 @@ function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: s
           isExcludedPair('.eggy-backoffice-staff.json', '.eggy-backoffice-staff.json.*'))))
   if (!covered) {
     throw new Error(
-      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because .dockerignore does not exclude '\${rel}' and '\${rel}.*'.\`
+      \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because \${dockerignoreLabel} does not exclude '\${rel}' and '\${rel}.*'.\`
     )
   }
 }
@@ -4820,7 +4846,7 @@ function loadOrInitStaffAccounts(): StaffAccountRecord[] {
   const envPasswordHash = String(process.env.BACKOFFICE_OWNER_PASSWORD_HASH ?? '').trim()
   const envTotpSecret = String(process.env.BACKOFFICE_OWNER_TOTP_SECRET_HEX ?? '').trim()
   const rawEnvOwnerId = String(process.env.BACKOFFICE_OWNER_ID ?? '').trim()
-  const envOwnerId = /^bo_[A-Za-z0-9_-]{1,64}$/.test(rawEnvOwnerId) ? rawEnvOwnerId : ''
+  const envOwnerId = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(rawEnvOwnerId) ? rawEnvOwnerId : ''
   if (envOwnerEmail || envPasswordHash.startsWith('scrypt$')) {
     return [
       normalizeStaffRecord({
@@ -5080,6 +5106,16 @@ local function releaseMfaAttemptKeys(acctKey, chalKey)
   end
 end
 
+local function setMonotonicCutoff(revKey, id, rawCutoff)
+  if not rawCutoff or rawCutoff == '' then return end
+  local nextTs = tonumber(rawCutoff)
+  if not nextTs or nextTs <= 0 then return end
+  local prevTs = tonumber(redis.call('HGET', revKey, id)) or 0
+  if nextTs > prevTs then
+    redis.call('HSET', revKey, id, rawCutoff)
+  end
+end
+
 if not checkType(accountsKey, 'hash') or not checkType(removedKey, 'set') or not checkType(revokedBeforeKey, 'hash') or not checkType(revokedSidsKey, 'set') then
   return redis.error_reply('ERR_STAFF_STORE_KEY_TYPE_MISMATCH')
 end
@@ -5303,9 +5339,7 @@ elseif op == 'upsert_account' then
   end
   local finalPayload = encodeCleanStaffRecord(liveRec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
   redis.call('HSET', accountsKey, staffId, finalPayload)
-  if cutoffMs and cutoffMs ~= '' then
-    redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
-  end
+  setMonotonicCutoff(revokedBeforeKey, staffId, cutoffMs)
 elseif op == 'append_passkey' then
   if redis.call('SISMEMBER', removedKey, staffId) == 1 then
     return redis.error_reply('ERR_STAFF_NOT_FOUND')
@@ -5592,9 +5626,7 @@ elseif op == 'reset_password' then
   local finalPayload = encodeCleanStaffRecord(liveRec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
   redis.call('SET', usedKey, '1', 'EX', usedTtl)
   redis.call('HSET', accountsKey, staffId, finalPayload)
-  if cutoffMs and cutoffMs ~= '' then
-    redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
-  end
+  setMonotonicCutoff(revokedBeforeKey, staffId, cutoffMs)
   for i = 9, #ARGV do
     if ARGV[i] and ARGV[i] ~= '' then
       redis.call('SADD', revokedSidsKey, ARGV[i])
@@ -5673,9 +5705,7 @@ elseif op == 'remove_account' then
     redis.call('HDEL', KEYS[5], staffId)
   end
   redis.call('SADD', removedKey, staffId)
-  if cutoffMs and cutoffMs ~= '' then
-    redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
-  end
+  setMonotonicCutoff(revokedBeforeKey, staffId, cutoffMs)
 elseif op == 'consume_totp_challenge' then
   if redis.call('SISMEMBER', removedKey, staffId) == 1 then
     return redis.error_reply('ERR_STAFF_NOT_FOUND')
@@ -5867,9 +5897,7 @@ elseif op == 'revoke_staff' then
   if effActorRole ~= 'superadmin' and targetRole == 'superadmin' then
     return redis.error_reply('ERR_SUPERADMIN_REQUIRED')
   end
-  if cutoffMs and cutoffMs ~= '' then
-    redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
-  end
+  setMonotonicCutoff(revokedBeforeKey, staffId, cutoffMs)
 elseif op == 'revoke_sid' then
   -- handled below via ARGV[6..]
 end
@@ -7974,7 +8002,7 @@ export async function revokeStaffMemberSessions(
             }
           }
           prevCutoff = revokedStaffBeforeMs.get(cleanStaffId)
-          revokedStaffBeforeMs.set(cleanStaffId, cutoffMs)
+          revokedStaffBeforeMs.set(cleanStaffId, Math.max(revokedStaffBeforeMs.get(cleanStaffId) ?? 0, cutoffMs))
           for (const [sid] of revokedLocal) {
             activeSessions.delete(sid)
             revokedSessionIds.add(sid)
@@ -8107,7 +8135,7 @@ export async function removeStaffMember(
           staffAccounts.splice(liveIdx, 1)
           staffWebauthnPasskeys.delete(staffId)
           removedStaffIds.add(staffId)
-          revokedStaffBeforeMs.set(staffId, cutoffMs)
+          revokedStaffBeforeMs.set(staffId, Math.max(revokedStaffBeforeMs.get(staffId) ?? 0, cutoffMs))
           for (const [sid] of revokedLocal) {
             activeSessions.delete(sid)
             revokedSessionIds.add(sid)
@@ -8437,7 +8465,7 @@ export async function updateStaffPassword(
             passwordHash: nextHash,
             mustChangePassword: false,
           }
-          revokedStaffBeforeMs.set(liveAccount.id, cutoffMs)
+          revokedStaffBeforeMs.set(liveAccount.id, Math.max(revokedStaffBeforeMs.get(liveAccount.id) ?? 0, cutoffMs))
           for (const [sid] of revokedLocal) {
             activeSessions.delete(sid)
             revokedSessionIds.add(sid)
@@ -9284,7 +9312,7 @@ export async function resetStaffPasswordWithToken(
               mustChangePassword: false,
             }
           }
-          revokedStaffBeforeMs.set(liveAccount.id, cutoffMs)
+          revokedStaffBeforeMs.set(liveAccount.id, Math.max(revokedStaffBeforeMs.get(liveAccount.id) ?? 0, cutoffMs))
           for (const [sid] of revokedLocal) {
             activeSessions.delete(sid)
             revokedSessionIds.add(sid)
@@ -9616,10 +9644,11 @@ export async function authorizeStaffPhoneFactorMutation(params: {
         error: 'Enter your current 6-digit Authenticator code to authorize phone MFA changes.',
       }
     }
+    const stepupChallengeId = \`phone_stepup_\${randomUUID().slice(0, 8)}\`
     const resv = await runMfaAttemptOp(
       'reserve',
       params.account.id,
-      \`phone_stepup_\${randomUUID().slice(0, 8)}\`
+      stepupChallengeId
     )
     if (resv === 'LOCKED') {
       return {
@@ -9642,6 +9671,7 @@ export async function authorizeStaffPhoneFactorMutation(params: {
             error: 'Invalid 6-digit Authenticator code.',
           }
     }
+    await runMfaAttemptOp('release', params.account.id, stepupChallengeId).catch(() => undefined)
     return { ok: true }
   }
 
@@ -9662,10 +9692,11 @@ export async function authorizeStaffPhoneFactorMutation(params: {
       error: 'Enter your current Backoffice password to authorize phone MFA changes.',
     }
   }
+  const pwChallengeId = \`phone_pw_\${randomUUID().slice(0, 8)}\`
   const resv = await runMfaAttemptOp(
     'reserve',
     params.account.id,
-    \`phone_pw_\${randomUUID().slice(0, 8)}\`
+    pwChallengeId
   )
   if (resv === 'LOCKED') {
     return {
@@ -9687,6 +9718,7 @@ export async function authorizeStaffPhoneFactorMutation(params: {
           error: 'Invalid current Backoffice password.',
         }
   }
+  await runMfaAttemptOp('release', params.account.id, pwChallengeId).catch(() => undefined)
   return { ok: true }
 }
 

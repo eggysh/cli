@@ -1920,6 +1920,10 @@ export async function runVercelWorkflow(
           if (!isLoopbackHostname(dotEnvUpstashHost) && !options.fetchFn && fetchFn === NATIVE_FETCH) {
             await assertPublicDnsResolution(dotEnvUpstashHost, 'UPSTASH_REDIS_REST_URL')
           }
+          runtimeEnv.set('UPSTASH_REDIS_REST_URL', effectiveUpstashUrl)
+        }
+        if (!runtimeEnv.has('UPSTASH_REDIS_REST_TOKEN')) {
+          runtimeEnv.set('UPSTASH_REDIS_REST_TOKEN', effectiveUpstashToken)
         }
       }
       const ownerEnvPath = join(backofficeRoot, '.env.backoffice-owner.local')
@@ -1943,7 +1947,7 @@ export async function runVercelWorkflow(
             const im = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_ID')
             if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
             if (tm) ownerEnvFileTotpHex = tm
-            if (/^bo_[A-Za-z0-9_-]{1,64}$/.test(im)) ownerEnvFileId = im
+            if (/^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(im)) ownerEnvFileId = im
           }
         } catch {
           // Best-effort read of existing bootstrap file
@@ -1984,9 +1988,22 @@ export async function runVercelWorkflow(
         return false
       }
       const assertStaffStoreExcludedFromDockerContext = (rootDir: string, storePath: string): void => {
+        const hasPathEntry = (p: string): boolean => {
+          if (existsSync(p)) return true
+          try {
+            lstatSync(p)
+            return true
+          } catch {
+            return false
+          }
+        }
         const dockerfilePath = join(rootDir, 'Dockerfile')
-        const dockerignorePath = join(rootDir, '.dockerignore')
-        if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return
+        const overrideDockerignorePath = join(rootDir, 'Dockerfile.dockerignore')
+        const rootDockerignorePath = join(rootDir, '.dockerignore')
+        const useOverrideIgnore = hasPathEntry(overrideDockerignorePath)
+        const dockerignorePath = useOverrideIgnore ? overrideDockerignorePath : rootDockerignorePath
+        const dockerignoreLabel = useOverrideIgnore ? 'Dockerfile.dockerignore' : '.dockerignore'
+        if (!hasPathEntry(dockerfilePath) && !useOverrideIgnore && !hasPathEntry(rootDockerignorePath)) return
         const realRoot = resolveRealWithTail(rootDir)
         const realParent = resolveRealWithTail(dirname(storePath))
         const writeDest = join(realParent, basename(storePath))
@@ -2010,12 +2027,12 @@ export async function runVercelWorkflow(
         if (!isInsideContext) return
         if (!existsSync(dockerignorePath)) {
           throw new CliError(
-            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') without a .dockerignore excluding '${rel}' and '${rel}.*'.`
+            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') without a ${dockerignoreLabel} excluding '${rel}' and '${rel}.*'.`
           )
         }
         if (/[\r\n*?[\]\\]/.test(rel) || rel.startsWith('!') || rel.startsWith('#') || rel.trim() !== rel) {
           throw new CliError(
-            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') because the path cannot be safely excluded in .dockerignore.`
+            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') because the path cannot be safely excluded in ${dockerignoreLabel}.`
           )
         }
         const rules = readFileSync(dockerignorePath, 'utf8')
@@ -2040,7 +2057,7 @@ export async function runVercelWorkflow(
                 isExcludedPair('.eggy-backoffice-staff.json', '.eggy-backoffice-staff.json.*'))))
         if (!covered) {
           throw new CliError(
-            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') because .dockerignore does not exclude '${rel}' and '${rel}.*'.`
+            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') because ${dockerignoreLabel} does not exclude '${rel}' and '${rel}.*'.`
           )
         }
       }
@@ -2227,7 +2244,7 @@ export async function runVercelWorkflow(
           }
           existingHash = upstashOwnerHash
           existingTotpHex = upstashOwnerTotp || explicitEnvTotpHex || ownerEnvFileTotpHex
-          existingOwnerId = /^bo_[A-Za-z0-9_-]{1,64}$/.test(upstashOwnerId) ? upstashOwnerId : ''
+          existingOwnerId = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(upstashOwnerId) ? upstashOwnerId : ''
           readiness.backofficeOwnerBootstrapped = true
           skipLocalFileBootstrap = true
         }
@@ -2563,7 +2580,7 @@ export async function runVercelWorkflow(
                 const tp = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TEMP_PASSWORD')
                 if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
                 if (tm) ownerEnvFileTotpHex = tm
-                if (/^bo_[A-Za-z0-9_-]{1,64}$/.test(im)) ownerEnvFileId = im
+                if (/^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(im)) ownerEnvFileId = im
                 if (tp) {
                   tempPassword = tp
                   ownerBootstrappedNow = true
@@ -2832,7 +2849,7 @@ export async function runVercelWorkflow(
               : ''
           const storedOwnerId =
             typeof matchedEmailRec?.id === 'string' &&
-            /^bo_[A-Za-z0-9_-]{1,64}$/.test(String(matchedEmailRec.id).trim())
+            /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(String(matchedEmailRec.id).trim())
               ? String(matchedEmailRec.id).trim()
               : ''
           const hasExistingDurableStaffState =
@@ -2857,7 +2874,7 @@ export async function runVercelWorkflow(
           }
           existingOwnerId =
             storedOwnerId ||
-            (/^bo_[A-Za-z0-9_-]{1,64}$/.test(explicitEnvOwnerId) ? explicitEnvOwnerId : '') ||
+            (/^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(explicitEnvOwnerId) ? explicitEnvOwnerId : '') ||
             (canUseOwnerEnvFallback ? ownerEnvFileId : '')
         }
 
@@ -2987,7 +3004,7 @@ export async function runVercelWorkflow(
           for (const retiredId of retiredOwnerIds) {
             existingRevokedBefore = {
               ...existingRevokedBefore,
-              [retiredId]: nowCutoff
+              [retiredId]: Math.max(Number(existingRevokedBefore[retiredId]) || 0, nowCutoff)
             }
           }
           existingOwnerId = resolvedOwnerId
@@ -3331,7 +3348,7 @@ export async function runVercelWorkflow(
       if (!skipOwnerEnvSync && existingHash.startsWith('scrypt$')) {
         runtimeEnv.set('BACKOFFICE_OWNER_PASSWORD_HASH', existingHash)
       }
-      if (!skipOwnerEnvSync && /^bo_[A-Za-z0-9_-]{1,64}$/.test(existingOwnerId)) {
+      if (!skipOwnerEnvSync && /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(existingOwnerId)) {
         runtimeEnv.set('BACKOFFICE_OWNER_ID', existingOwnerId)
       }
       if (!skipOwnerEnvSync && existingTotpHex) {
