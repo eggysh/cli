@@ -11499,7 +11499,8 @@ export async function enableStaffTotp(
                     string,
                     unknown
                   >
-                  if (Array.isArray(diskWa?.[current.id])) diskWaCount = diskWa[current.id]!.length
+                  const rawDiskWa = diskWa?.[current.id]
+                  if (Array.isArray(rawDiskWa)) diskWaCount = rawDiskWa.length
                 } catch {
                   throw new Error('ERR_AUTH_STALE')
                 }
@@ -11669,7 +11670,7 @@ export async function disableStaffTotp(
         {
           strict: true,
           ...(authGuard?.requireRetainedStrongFactor
-            ? { extraKeys: ['bo:staff:webauthn'], reloadWebauthnUnderLock: true }
+            ? { extraKeys: ['bo:staff:webauthn_passkeys'], reloadWebauthnUnderLock: true }
             : {}),
         }
       )
@@ -13229,7 +13230,7 @@ export async function removeBackofficePhoneChannel(
         {
           strict: true,
           ...(authGuard?.requireRetainedStrongFactor
-            ? { extraKeys: ['bo:staff:webauthn'], reloadWebauthnUnderLock: true }
+            ? { extraKeys: ['bo:staff:webauthn_passkeys'], reloadWebauthnUnderLock: true }
             : {}),
           onRedisResult: (raw) => {
             if (typeof raw !== 'string') return
