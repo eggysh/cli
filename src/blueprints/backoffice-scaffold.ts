@@ -3849,11 +3849,22 @@ async function main() {
         }
       }
       const priorUrlIsNonPlain = Boolean(priorUrlEntry && priorUrlEntry.type !== 'plain')
-      const priorUrlVal =
+      let priorUrlVal =
         priorUrlEntry && priorUrlEntry.type !== 'sensitive'
           ? await readReadableVercelEnv(priorUrlEntry)
           : null
-      if (priorUrlEntry && priorUrlEntry.type !== 'sensitive' && priorUrlVal === null) {
+      if (priorUrlEntry && priorUrlEntry.type === 'sensitive') {
+        const prevPairUrl = (process.env.UPSTASH_PREVIOUS_REDIS_REST_URL || '').trim()
+        const prevPairTok = (process.env.UPSTASH_PREVIOUS_REDIS_REST_TOKEN || '').trim()
+        if (!prevPairUrl || !prevPairTok) {
+          throw new Error(
+            \`Refusing to rotate unreadable sensitive 'UPSTASH_REDIS_REST_URL' (id=\${priorUrlEntry.id || 'unknown'}) on Vercel project '\${projectRef}' without a recoverable prior pair; set UPSTASH_PREVIOUS_REDIS_REST_URL and UPSTASH_PREVIOUS_REDIS_REST_TOKEN together or update both Upstash bindings together on Vercel.\`
+          )
+        }
+        await preflightValidateUpstashPair(prevPairUrl, prevPairTok, false)
+        priorUrlVal = prevPairUrl
+      }
+      if (priorUrlEntry && priorUrlVal === null) {
         throw new Error(
           \`Unable to read existing 'UPSTASH_REDIS_REST_URL' (id=\${priorUrlEntry.id || 'unknown'}) on Vercel project '\${projectRef}' before paired Upstash sync; verify both Upstash settings together before deploying.\`
         )
@@ -4370,31 +4381,58 @@ async function main() {
 
         const rescopedApplied = []
         const restoreRescopedTargetsIfOwned = async () => {
-          if (rescopedApplied.length === 0 || !(await canSafelyMutateRollback())) return
+          if (rescopedApplied.length === 0) return { attempted: false, ok: true, failedKeys: [] }
+          if (!(await canSafelyMutateRollback())) {
+            return {
+              attempted: true,
+              ok: false,
+              failedKeys: rescopedApplied.map((item) => item.entry.key),
+            }
+          }
           const liveNow = await listAllVercelEnvs().catch(() => null)
-          if (!liveNow) return
+          if (!liveNow) {
+            return {
+              attempted: true,
+              ok: false,
+              failedKeys: rescopedApplied.map((item) => item.entry.key),
+            }
+          }
+          const failedKeys = []
           for (let i = rescopedApplied.length - 1; i >= 0; i -= 1) {
             const item = rescopedApplied[i]
             const liveRow = liveNow.find((e) => e?.id === item.entry.id)
-            if (!liveRow) continue
+            if (!liveRow) {
+              failedKeys.push(item.entry.key)
+              continue
+            }
             const sameRev =
               item.updatedAt === null ||
               typeof liveRow.updatedAt !== 'number' ||
               liveRow.updatedAt === item.updatedAt
             if (sameRev) {
-              await patchVercelEnvTargetsOnly(item.entry.id, item.originalTargets)
+              const restoreRes = await patchVercelEnvTargetsOnly(item.entry.id, item.originalTargets)
+              if (!restoreRes.ok) failedKeys.push(item.entry.key)
+            } else {
+              failedKeys.push(item.entry.key)
             }
           }
+          return { attempted: true, ok: failedKeys.length === 0, failedKeys }
         }
+        const formatRescopeRestoreNote = (rest) =>
+          !rest || !rest.attempted
+            ? ''
+            : rest.ok
+              ? ' Restored rescoped target bindings.'
+              : \` Failed to restore rescoped target binding(s): \${rest.failedKeys.join(', ')}.\`
         for (const spec of [rescopeUrlSpec, rescopeTokSpec]) {
           if (!spec) continue
           const patchRes = await patchVercelEnvTargetsOnly(spec.entry.id, spec.remainingTargets)
           if (!patchRes.ok) {
-            if (patchRes.confirmedRejected) {
-              await restoreRescopedTargetsIfOwned()
-            }
+            const rescopeRest = patchRes.confirmedRejected
+              ? await restoreRescopedTargetsIfOwned()
+              : null
             throw new Error(
-              \`Failed to rescope overlapping Vercel '\${spec.entry.key}' binding (id=\${spec.entry.id}) to [\${spec.remainingTargets.join(',')}] on project '\${projectRef}' (HTTP \${patchRes.status || 'network'}).\`
+              \`Failed to rescope overlapping Vercel '\${spec.entry.key}' binding (id=\${spec.entry.id}) to [\${spec.remainingTargets.join(',')}] on project '\${projectRef}' (HTTP \${patchRes.status || 'network'}).\${formatRescopeRestoreNote(rescopeRest)}\`
             )
           }
           rescopedApplied.push({ ...spec, updatedAt: patchRes.updatedAt })
@@ -4428,11 +4466,11 @@ async function main() {
             }
           }
           if (!tokWrite.ok) {
-            if (tokWrite.confirmedRejected) {
-              await restoreRescopedTargetsIfOwned()
-            }
+            const rescopeRest = tokWrite.confirmedRejected
+              ? await restoreRescopedTargetsIfOwned()
+              : null
             throw new Error(
-              \`Failed to sync 'UPSTASH_REDIS_REST_TOKEN' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${tokWrite.status || 'network'}).\`,
+              \`Failed to sync 'UPSTASH_REDIS_REST_TOKEN' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${tokWrite.status || 'network'}).\${formatRescopeRestoreNote(rescopeRest)}\`,
             )
           }
           committedTokId = tokWrite.recordId
@@ -4468,6 +4506,7 @@ async function main() {
           }
           if (!urlWrite.ok) {
             let rollbackOk = false
+            let rescopeRest = null
             if (
               urlWrite.confirmedRejected &&
               tokWrite.recordId &&
@@ -4507,18 +4546,19 @@ async function main() {
                 ).catch(() => null)
                 rollbackOk = Boolean(delRes?.ok)
                 if (rollbackOk) {
-                  await restoreRescopedTargetsIfOwned()
+                  rescopeRest = await restoreRescopedTargetsIfOwned()
                 }
               }
             }
+            const rescopeFailed = Boolean(rescopeRest && rescopeRest.attempted && !rescopeRest.ok)
             throw new Error(
-              \`Failed to sync 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${urlWrite.status || 'network'}).\${rollbackOk ? ' Rolled back newly written UPSTASH_REDIS_REST_TOKEN.' : ' Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.'}\`
+              \`Failed to sync 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${urlWrite.status || 'network'}).\${rollbackOk && !rescopeFailed ? \` Rolled back newly written UPSTASH_REDIS_REST_TOKEN.\${formatRescopeRestoreNote(rescopeRest)}\` : \`\${formatRescopeRestoreNote(rescopeRest)} Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.\`}\`
             )
           }
           committedUrlId = urlWrite.recordId || priorUrlEntry?.id || ''
           committedUrlUpdatedAt = urlWrite.updatedAt
         } else {
-          const urlChanged = !priorUrlEntry || priorUrlEntry.type === 'sensitive' || priorUrlVal !== urlVal
+          const urlChanged = !priorUrlEntry || priorUrlVal !== urlVal
           let writtenUrlId = priorUrlEntry?.id || ''
           let writtenUrlUpdatedAt =
             priorUrlEntry && typeof priorUrlEntry.updatedAt === 'number' ? priorUrlEntry.updatedAt : null
@@ -4555,8 +4595,9 @@ async function main() {
                           : liveUrlVal === priorUrlVal)
                     ))
               ) {
+                const rescopeRest = await restoreRescopedTargetsIfOwned()
                 throw new Error(
-                  \`Failed to sync 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${urlWrite.status || 'network'}).\`
+                  \`Failed to sync 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${urlWrite.status || 'network'}).\${formatRescopeRestoreNote(rescopeRest)}\`
                 )
               } else {
                 throw new Error(
@@ -4565,8 +4606,11 @@ async function main() {
               }
             }
             if (!urlWrite.ok) {
+              const rescopeRest = urlWrite.confirmedRejected
+                ? await restoreRescopedTargetsIfOwned()
+                : null
               throw new Error(
-                \`Failed to sync 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${urlWrite.status || 'network'}).\`
+                \`Failed to sync 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] to Vercel project '\${projectRef}' (HTTP \${urlWrite.status || 'network'}).\${formatRescopeRestoreNote(rescopeRest)}\`
               )
             }
             writtenUrlId = urlWrite.recordId || priorUrlEntry?.id || ''
@@ -4596,55 +4640,67 @@ async function main() {
           if (!tokWrite.ok) {
             let rollbackNote =
               ' Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.'
-            if (
-              urlChanged &&
-              tokWrite.confirmedRejected &&
-              writtenUrlId &&
-              (await canSafelyMutateRollback())
-            ) {
-              const afterFail = await listAllVercelEnvs().catch(() => null)
-              const liveUrl = afterFail ? findSingleTargetBinding(afterFail, 'UPSTASH_REDIS_REST_URL') : null
-              const liveTok = afterFail ? findSingleTargetBinding(afterFail, 'UPSTASH_REDIS_REST_TOKEN') : null
-              const liveUrlVal = liveUrl ? await readReadableVercelEnv(liveUrl) : null
-              const urlStillOwned = Boolean(
-                liveUrl &&
-                  liveUrl.id === writtenUrlId &&
-                  (targetUrlEnvType === 'sensitive' || liveUrlVal === urlVal) &&
-                  (writtenUrlUpdatedAt === null ||
-                    typeof liveUrl.updatedAt !== 'number' ||
-                    liveUrl.updatedAt === writtenUrlUpdatedAt)
-              )
-              const tokUnchangedSinceSnapshot = Boolean(
-                liveTok &&
-                  liveTok.id === priorTokEntry.id &&
-                  (priorTokUpdatedAt !== null
-                    ? typeof liveTok.updatedAt === 'number' && liveTok.updatedAt === priorTokUpdatedAt
-                    : true)
-              )
-              if (urlStillOwned && tokUnchangedSinceSnapshot) {
-                if (priorUrlEntry && priorUrlVal !== null) {
-                  const restoreUrl = await writeSingleVercelEnv(
-                    'UPSTASH_REDIS_REST_URL',
-                    priorUrlVal,
-                    targetUrlEnvType,
-                    targets,
-                    priorUrlEntry.id
-                  )
-                  if (restoreUrl.ok) {
-                    rollbackNote = ' Restored previous UPSTASH_REDIS_REST_URL.'
-                  }
-                } else if (!priorUrlEntry) {
-                  const delRes = await fetch(
-                    \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(writtenUrlId)}\${teamOnlyQs}\`,
-                    {
-                      method: 'DELETE',
-                      headers: vercelHeaders,
-                      redirect: 'error',
-                      signal: AbortSignal.timeout(10_000),
+            if (tokWrite.confirmedRejected) {
+              if (!urlChanged) {
+                const rescopeRest = await restoreRescopedTargetsIfOwned()
+                if (rescopeRest.attempted) {
+                  rollbackNote = rescopeRest.ok
+                    ? ' Restored rescoped target bindings.'
+                    : \` Failed to restore rescoped target binding(s): \${rescopeRest.failedKeys.join(', ')}; withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.\`
+                }
+              } else if (writtenUrlId && (await canSafelyMutateRollback())) {
+                const afterFail = await listAllVercelEnvs().catch(() => null)
+                const liveUrl = afterFail ? findSingleTargetBinding(afterFail, 'UPSTASH_REDIS_REST_URL') : null
+                const liveTok = afterFail ? findSingleTargetBinding(afterFail, 'UPSTASH_REDIS_REST_TOKEN') : null
+                const liveUrlVal = liveUrl ? await readReadableVercelEnv(liveUrl) : null
+                const urlStillOwned = Boolean(
+                  liveUrl &&
+                    liveUrl.id === writtenUrlId &&
+                    (targetUrlEnvType === 'sensitive' || liveUrlVal === urlVal) &&
+                    (writtenUrlUpdatedAt === null ||
+                      typeof liveUrl.updatedAt !== 'number' ||
+                      liveUrl.updatedAt === writtenUrlUpdatedAt)
+                )
+                const tokUnchangedSinceSnapshot = Boolean(
+                  liveTok &&
+                    liveTok.id === priorTokEntry.id &&
+                    (priorTokUpdatedAt !== null
+                      ? typeof liveTok.updatedAt === 'number' && liveTok.updatedAt === priorTokUpdatedAt
+                      : true)
+                )
+                if (urlStillOwned && tokUnchangedSinceSnapshot) {
+                  if (priorUrlEntry && priorUrlVal !== null) {
+                    const restoreUrl = await writeSingleVercelEnv(
+                      'UPSTASH_REDIS_REST_URL',
+                      priorUrlVal,
+                      targetUrlEnvType,
+                      targets,
+                      priorUrlEntry.id
+                    )
+                    if (restoreUrl.ok) {
+                      const rescopeRest = await restoreRescopedTargetsIfOwned()
+                      rollbackNote =
+                        !rescopeRest.attempted || rescopeRest.ok
+                          ? \` Restored previous UPSTASH_REDIS_REST_URL.\${formatRescopeRestoreNote(rescopeRest)}\`
+                          : \` Restored previous UPSTASH_REDIS_REST_URL, but failed to restore rescoped target binding(s): \${rescopeRest.failedKeys.join(', ')}; withhold deployment until verified.\`
                     }
-                  ).catch(() => null)
-                  if (delRes?.ok) {
-                    rollbackNote = ' Rolled back newly written UPSTASH_REDIS_REST_URL.'
+                  } else if (!priorUrlEntry) {
+                    const delRes = await fetch(
+                      \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(writtenUrlId)}\${teamOnlyQs}\`,
+                      {
+                        method: 'DELETE',
+                        headers: vercelHeaders,
+                        redirect: 'error',
+                        signal: AbortSignal.timeout(10_000),
+                      }
+                    ).catch(() => null)
+                    if (delRes?.ok) {
+                      const rescopeRest = await restoreRescopedTargetsIfOwned()
+                      rollbackNote =
+                        !rescopeRest.attempted || rescopeRest.ok
+                          ? \` Rolled back newly written UPSTASH_REDIS_REST_URL.\${formatRescopeRestoreNote(rescopeRest)}\`
+                          : \` Rolled back newly written UPSTASH_REDIS_REST_URL, but failed to restore rescoped target binding(s): \${rescopeRest.failedKeys.join(', ')}; withhold deployment until verified.\`
+                    }
                   }
                 }
               }

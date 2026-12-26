@@ -2674,6 +2674,118 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
               [],
               'shared write-only UPSTASH_REDIS_REST_TOKEN must fail closed before mutating UPSTASH_REDIS_REST_URL or stripping Preview token'
             )
+
+            // CLI Upstash production pair sync acquires EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE before writing URL/token and releases it in finally (and refuses when an active lease is held)
+            const leaseEvents: string[] = []
+            let activeLeaseRow: { id: string; key: string; value: string; type: string; target: string[] } | null = null
+            const leaseVerifyFetch: typeof fetch = async (input, init) => {
+              const u = String(input)
+              const m = (init?.method ?? 'GET').toUpperCase()
+              if (new URL(u).origin === 'https://shared-upstash.acme.example') {
+                if (u.endsWith('/pipeline')) {
+                  return new Response(
+                    JSON.stringify([
+                      { result: [] },
+                      { result: [] },
+                      { result: [] },
+                      { result: null },
+                      { result: [] }
+                    ]),
+                    { status: 200 }
+                  )
+                }
+                return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
+              }
+              if ((u.includes('/v10/projects/') || u.includes('/v9/projects/')) && u.includes('/env') && m === 'GET') {
+                return new Response(
+                  JSON.stringify({ envs: activeLeaseRow ? [activeLeaseRow] : [] }),
+                  { status: 200 }
+                )
+              }
+              if (u.includes('/v10/projects/') && u.includes('/env') && !u.includes('upsert=true') && m === 'POST') {
+                const body = JSON.parse(String(init?.body || '{}')) as {
+                  key: string
+                  value: string
+                  type: string
+                  target: string[]
+                }
+                if (body.key === 'EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE') {
+                  if (activeLeaseRow) {
+                    return new Response(JSON.stringify({ error: { code: 'env_already_exists' } }), { status: 409 })
+                  }
+                  activeLeaseRow = { id: 'env_cli_lease_1', ...body }
+                  leaseEvents.push('acquire:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE')
+                  return new Response(JSON.stringify({ id: 'env_cli_lease_1' }), { status: 200 })
+                }
+              }
+              if (u.includes('/v10/projects/') && u.includes('/env?upsert=true') && m === 'POST') {
+                const body = JSON.parse(String(init?.body || '{}')) as { key: string }
+                if (body.key === 'UPSTASH_REDIS_REST_URL' || body.key === 'UPSTASH_REDIS_REST_TOKEN') {
+                  leaseEvents.push(`write:${body.key}:held=${Boolean(activeLeaseRow)}`)
+                }
+                return new Response(JSON.stringify({ created: true }), { status: 200 })
+              }
+              if (u.includes('/env/env_cli_lease_1') && m === 'DELETE') {
+                activeLeaseRow = null
+                leaseEvents.push('release:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE')
+                return new Response(JSON.stringify({ deleted: 'env_cli_lease_1' }), { status: 200 })
+              }
+              return migFetch(input, init)
+            }
+            await runVercelWorkflow({
+              cwd: sharedUpstashWork,
+              repo: 'acme/acme-saas',
+              projectName: 'acme-saas',
+              dbProvider: 'none',
+              yes: true,
+              openBrowser: false,
+              fetchFn: leaseVerifyFetch,
+              exec: (() => '') as ExecRunner,
+              env: {
+                VERCEL_TOKEN: 'vtok_bo_test',
+                BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev',
+                UPSTASH_REDIS_REST_URL: 'https://shared-upstash.acme.example',
+                UPSTASH_REDIS_REST_TOKEN: 'new_prod_upstash_tok'
+              }
+            })
+            assert.deepEqual(
+              leaseEvents,
+              [
+                'acquire:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
+                'write:UPSTASH_REDIS_REST_URL:held=true',
+                'write:UPSTASH_REDIS_REST_TOKEN:held=true',
+                'release:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE'
+              ],
+              'eggy vercel must serialize Production Upstash URL/token writes under EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE'
+            )
+            activeLeaseRow = {
+              id: 'env_other_holder',
+              key: 'EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
+              value: `other:${Date.now() + 55_000}`,
+              type: 'plain',
+              target: ['production']
+            }
+            await assert.rejects(
+              () =>
+                runVercelWorkflow({
+                  cwd: sharedUpstashWork,
+                  repo: 'acme/acme-saas',
+                  projectName: 'acme-saas',
+                  dbProvider: 'none',
+                  yes: true,
+                  openBrowser: false,
+                  timeoutMs: 1_000,
+                  fetchFn: leaseVerifyFetch,
+                  exec: (() => '') as ExecRunner,
+                  env: {
+                    VERCEL_TOKEN: 'vtok_bo_test',
+                    BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev',
+                    UPSTASH_REDIS_REST_URL: 'https://shared-upstash.acme.example',
+                    UPSTASH_REDIS_REST_TOKEN: 'new_prod_upstash_tok'
+                  }
+                }),
+              /currently holds the Vercel destination Upstash sync lease/
+            )
           } finally {
             rmSync(sharedUpstashWork, { recursive: true, force: true })
           }
