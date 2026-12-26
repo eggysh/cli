@@ -2675,9 +2675,10 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
               'shared write-only UPSTASH_REDIS_REST_TOKEN must fail closed before mutating UPSTASH_REDIS_REST_URL or stripping Preview token'
             )
 
-            // CLI Upstash production pair sync acquires EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE before writing URL/token and releases it in finally (and refuses when an active lease is held)
+            // CLI Upstash production pair sync acquires EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE before writing URL/token, renews/verifies ownership across paired writes, aborts if expired/replaced between URL and token writes, and releases it in finally
             const leaseEvents: string[] = []
             let activeLeaseRow: { id: string; key: string; value: string; type: string; target: string[] } | null = null
+            let simulateExpiryAfterUrlWrite = false
             const leaseVerifyFetch: typeof fetch = async (input, init) => {
               const u = String(input)
               const m = (init?.method ?? 'GET').toUpperCase()
@@ -2702,6 +2703,15 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
                   { status: 200 }
                 )
               }
+              if (u.includes('/env/env_cli_lease_1') && m === 'PATCH') {
+                const body = JSON.parse(String(init?.body || '{}')) as { value?: string }
+                if (activeLeaseRow && activeLeaseRow.id === 'env_cli_lease_1' && typeof body.value === 'string') {
+                  activeLeaseRow = { ...activeLeaseRow, value: body.value }
+                  leaseEvents.push('renew:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE')
+                  return new Response(JSON.stringify({ id: 'env_cli_lease_1' }), { status: 200 })
+                }
+                return new Response(JSON.stringify({ error: { message: 'not_found' } }), { status: 404 })
+              }
               if (u.includes('/v10/projects/') && u.includes('/env') && !u.includes('upsert=true') && m === 'POST') {
                 const body = JSON.parse(String(init?.body || '{}')) as {
                   key: string
@@ -2722,11 +2732,21 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
                 const body = JSON.parse(String(init?.body || '{}')) as { key: string }
                 if (body.key === 'UPSTASH_REDIS_REST_URL' || body.key === 'UPSTASH_REDIS_REST_TOKEN') {
                   leaseEvents.push(`write:${body.key}:held=${Boolean(activeLeaseRow)}`)
+                  if (simulateExpiryAfterUrlWrite && body.key === 'UPSTASH_REDIS_REST_URL') {
+                    // Simulate lease expiring during slow request and Provisioner B replacing it
+                    activeLeaseRow = {
+                      id: 'env_cli_lease_b',
+                      key: 'EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
+                      value: `provisioner-b:${Date.now() + 60_000}`,
+                      type: 'plain',
+                      target: ['production']
+                    }
+                  }
                 }
                 return new Response(JSON.stringify({ created: true }), { status: 200 })
               }
               if (u.includes('/env/env_cli_lease_1') && m === 'DELETE') {
-                activeLeaseRow = null
+                if (activeLeaseRow?.id === 'env_cli_lease_1') activeLeaseRow = null
                 leaseEvents.push('release:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE')
                 return new Response(JSON.stringify({ deleted: 'env_cli_lease_1' }), { status: 200 })
               }
@@ -2752,12 +2772,50 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
               leaseEvents,
               [
                 'acquire:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
+                'renew:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
                 'write:UPSTASH_REDIS_REST_URL:held=true',
+                'renew:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',
                 'write:UPSTASH_REDIS_REST_TOKEN:held=true',
                 'release:EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE'
               ],
-              'eggy vercel must serialize Production Upstash URL/token writes under EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE'
+              'eggy vercel must verify and renew EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE across Production Upstash URL/token writes'
             )
+
+            // Expiry / takeover between URL and token writes stops further mutations before writing UPSTASH_REDIS_REST_TOKEN
+            leaseEvents.length = 0
+            activeLeaseRow = null
+            simulateExpiryAfterUrlWrite = true
+            await assert.rejects(
+              () =>
+                runVercelWorkflow({
+                  cwd: sharedUpstashWork,
+                  repo: 'acme/acme-saas',
+                  projectName: 'acme-saas',
+                  dbProvider: 'none',
+                  yes: true,
+                  openBrowser: false,
+                  fetchFn: leaseVerifyFetch,
+                  exec: (() => '') as ExecRunner,
+                  env: {
+                    VERCEL_TOKEN: 'vtok_bo_test',
+                    BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev',
+                    UPSTASH_REDIS_REST_URL: 'https://shared-upstash.acme.example',
+                    UPSTASH_REDIS_REST_TOKEN: 'new_prod_upstash_tok'
+                  }
+                }),
+              /Lost Vercel destination Upstash sync lease ownership/
+            )
+            assert.equal(
+              leaseEvents.some((ev) => ev.startsWith('write:UPSTASH_REDIS_REST_TOKEN')),
+              false,
+              'lost lease after URL write must abort before mutating UPSTASH_REDIS_REST_TOKEN'
+            )
+            assert.equal(
+              (activeLeaseRow as { id?: string } | null)?.id,
+              'env_cli_lease_b',
+              'lost lease cleanup must not delete replacement provisioner lease'
+            )
+            simulateExpiryAfterUrlWrite = false
             activeLeaseRow = {
               id: 'env_other_holder',
               key: 'EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE',

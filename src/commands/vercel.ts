@@ -4822,17 +4822,20 @@ export async function runVercelWorkflow(
   const needsVercelUpstashDestLease =
     (backofficeActive || upstashPairFromExplicitProdDotEnv) &&
     (runtimeEnv.has('UPSTASH_REDIS_REST_URL') || runtimeEnv.has('UPSTASH_REDIS_REST_TOKEN'))
+  const vercelUpstashLeaseKey = 'EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE'
+  const vercelUpstashLeaseTargets = ['production']
+  const vercelUpstashLeaseTtlMs = 60_000
+  const vercelUpstashLeaseNonce = `${process.pid}-${Date.now()}-${randomBytes(12).toString('hex')}`
   let vercelUpstashDestLeaseId = ''
+  let vercelUpstashDestLeaseValue = ''
+  let vercelUpstashDestLeaseExpiresAt = 0
+  let vercelUpstashDestLeaseLost = false
   if (needsVercelUpstashDestLease) {
-    const leaseKey = 'EGGY_BACKOFFICE_UPSTASH_SYNC_LEASE'
-    const leaseTargets = ['production']
-    const leaseNonce = `${process.pid}-${Date.now()}-${randomBytes(12).toString('hex')}`
-    const leaseTtlMs = 60_000
     const leaseDeadline = Date.now() + Math.min(8_000, Math.max(1_000, timeoutMs))
     let leaseAcquired = false
     while (!leaseAcquired) {
-      const expiresAtMs = Date.now() + leaseTtlMs
-      const candidateValue = `${leaseNonce}:${expiresAtMs}`
+      const expiresAtMs = Date.now() + vercelUpstashLeaseTtlMs
+      const candidateValue = `${vercelUpstashLeaseNonce}:${expiresAtMs}`
       const createRes = await fetchJsonSafe(
         fetchFn,
         `https://api.vercel.com/v10/projects/${projPathEncForSync}/env${effectiveTeamQsForSync}`,
@@ -4844,10 +4847,10 @@ export async function runVercelWorkflow(
             Accept: 'application/json'
           },
           body: JSON.stringify({
-            key: leaseKey,
+            key: vercelUpstashLeaseKey,
             value: candidateValue,
             type: 'plain',
-            target: leaseTargets
+            target: vercelUpstashLeaseTargets
           })
         },
         timeoutMs
@@ -4878,7 +4881,7 @@ export async function runVercelWorkflow(
           const postRows = await listCompleteProjectEnvRows('upstash-sync-lease').catch(() => [])
           const matchedLease = postRows.find(
             (r) =>
-              r.key === leaseKey &&
+              r.key === vercelUpstashLeaseKey &&
               typeof r.id === 'string' &&
               r.id.trim().length > 0 &&
               (typeof r.value !== 'string' || r.value === candidateValue)
@@ -4888,39 +4891,65 @@ export async function runVercelWorkflow(
           }
         }
         vercelUpstashDestLeaseId = createdId
+        vercelUpstashDestLeaseValue = candidateValue
+        vercelUpstashDestLeaseExpiresAt = expiresAtMs
         leaseAcquired = true
         break
       }
+      const errRawText = JSON.stringify(createRes?.data ?? '')
+      const hasExplicitPermDeny =
+        createRes?.status === 403 &&
+        /\b(forbidden|not_authorized|unauthorized|insufficient[_ -]?permissions?|missing[_ -]?scope)\b/i.test(
+          errRawText
+        ) &&
+        !/\b(already[_ -]?exists|env_already_exists|env_conflict|duplicate)\b/i.test(errRawText)
+      const hasExplicitDupSignal =
+        createRes?.status === 403 &&
+        /\b(already[_ -]?exists|env_already_exists|env_conflict|duplicate)\b/i.test(errRawText)
       const isDuplicateConflict =
         createRes !== null &&
+        !hasExplicitPermDeny &&
         (createRes.status === 409 ||
           createRes.status === 422 ||
-          (createRes.status === 403 &&
-            /already_exists|duplicate/i.test(JSON.stringify(createRes.data ?? ''))) ||
+          createRes.status === 403 ||
           createRes.ok)
       if (!isDuplicateConflict) {
         throw new CliError(
           `Unable to acquire Vercel destination Upstash sync lease on project '${projectName}' (HTTP ${createRes?.status ?? 'network'}).`
         )
       }
-      const liveLeaseRows = await listCompleteProjectEnvRows('upstash-sync-lease').catch(() => [])
-      for (const row of liveLeaseRows) {
-        if (row.key !== leaseKey) continue
+      const liveLeaseRows = await listCompleteProjectEnvRows('upstash-sync-lease').catch(() => null)
+      const matchingLeaseRows = Array.isArray(liveLeaseRows)
+        ? liveLeaseRows.filter((row) => {
+            if (row.key !== vercelUpstashLeaseKey) return false
+            const rowId = typeof row.id === 'string' ? row.id.trim() : ''
+            if (!rowId) return false
+            const rowTargets = Array.isArray(row.target)
+              ? row.target.filter((t): t is string => typeof t === 'string')
+              : typeof row.target === 'string' && row.target.trim() !== ''
+                ? [row.target.trim()]
+                : []
+            return rowTargets.includes('production')
+          })
+        : []
+      if (
+        createRes.status === 403 &&
+        !hasExplicitDupSignal &&
+        (!liveLeaseRows || matchingLeaseRows.length === 0)
+      ) {
+        throw new CliError(
+          `Unable to acquire Vercel destination Upstash sync lease on project '${projectName}' (HTTP 403).`
+        )
+      }
+      for (const row of matchingLeaseRows) {
         const rowId = typeof row.id === 'string' ? row.id.trim() : ''
-        if (!rowId) continue
-        const rowTargets = Array.isArray(row.target)
-          ? row.target.filter((t): t is string => typeof t === 'string')
-          : typeof row.target === 'string' && row.target.trim() !== ''
-            ? [row.target.trim()]
-            : []
-        if (!rowTargets.includes('production')) continue
         const rawLeaseVal = await readReadableRowPlainValue(row)
         const expPart =
           typeof rawLeaseVal === 'string'
             ? Number.parseInt(rawLeaseVal.split(':')[1] || '', 10)
             : Number.NaN
         if (Number.isFinite(expPart) && Date.now() > expPart) {
-          await fetchJsonSafe(
+          const delLeaseRes = await fetchJsonSafe(
             fetchFn,
             `https://api.vercel.com/v9/projects/${projPathEncForSync}/env/${encodeURIComponent(rowId)}${effectiveTeamQsForSync}`,
             {
@@ -4932,6 +4961,11 @@ export async function runVercelWorkflow(
             },
             timeoutMs
           ).catch(() => null)
+          if (delLeaseRes?.status === 403) {
+            throw new CliError(
+              `Unable to acquire Vercel destination Upstash sync lease on project '${projectName}' (HTTP 403).`
+            )
+          }
         }
       }
       if (Date.now() >= leaseDeadline) {
@@ -4942,9 +4976,89 @@ export async function runVercelWorkflow(
       await new Promise((r) => setTimeout(r, 80))
     }
   }
+  const assertAndRenewVercelUpstashDestLease = async (forceVerify: boolean): Promise<void> => {
+    if (!needsVercelUpstashDestLease) return
+    if (!vercelUpstashDestLeaseId) {
+      if (Date.now() >= vercelUpstashDestLeaseExpiresAt) {
+        vercelUpstashDestLeaseLost = true
+        throw new CliError(
+          `Lost Vercel destination Upstash sync lease ownership on project '${projectName}' before completing runtime sync; retry after verifying Upstash settings.`
+        )
+      }
+      if (forceVerify || Date.now() + 30_000 >= vercelUpstashDestLeaseExpiresAt) {
+        vercelUpstashDestLeaseExpiresAt = Date.now() + vercelUpstashLeaseTtlMs
+      }
+      return
+    }
+    if (!forceVerify && Date.now() + 30_000 < vercelUpstashDestLeaseExpiresAt) {
+      return
+    }
+    const liveRows = await listCompleteProjectEnvRows('upstash-sync-lease-verify').catch(() => null)
+    const heldRow = Array.isArray(liveRows)
+      ? liveRows.find(
+          (r) =>
+            r.key === vercelUpstashLeaseKey &&
+            typeof r.id === 'string' &&
+            r.id.trim() === vercelUpstashDestLeaseId
+        )
+      : undefined
+    const heldVal = heldRow ? await readReadableRowPlainValue(heldRow) : null
+    const heldExp =
+      typeof heldVal === 'string' ? Number.parseInt(heldVal.split(':')[1] || '', 10) : Number.NaN
+    if (
+      !heldRow ||
+      heldVal !== vercelUpstashDestLeaseValue ||
+      !Number.isFinite(heldExp) ||
+      Date.now() >= heldExp ||
+      Date.now() >= vercelUpstashDestLeaseExpiresAt
+    ) {
+      vercelUpstashDestLeaseLost = true
+      throw new CliError(
+        `Lost Vercel destination Upstash sync lease ownership on project '${projectName}' before completing runtime sync; retry after verifying Upstash settings.`
+      )
+    }
+    const renewedExpiresAt = Date.now() + vercelUpstashLeaseTtlMs
+    const renewedValue = `${vercelUpstashLeaseNonce}:${renewedExpiresAt}`
+    const renewRes = await fetchJsonSafe(
+      fetchFn,
+      `https://api.vercel.com/v9/projects/${projPathEncForSync}/env/${encodeURIComponent(vercelUpstashDestLeaseId)}${effectiveTeamQsForSync}`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${vercelToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify({
+          value: renewedValue,
+          type: 'plain',
+          target: vercelUpstashLeaseTargets
+        })
+      },
+      timeoutMs
+    ).catch(() => null)
+    if (!renewRes?.ok) {
+      vercelUpstashDestLeaseLost = true
+      throw new CliError(
+        `Lost Vercel destination Upstash sync lease ownership on project '${projectName}' while renewing runtime sync lease (HTTP ${renewRes?.status ?? 'network'}).`
+      )
+    }
+    vercelUpstashDestLeaseValue = renewedValue
+    vercelUpstashDestLeaseExpiresAt = renewedExpiresAt
+  }
+  let startedPairedUpstashRuntimeSync = false
+  let completedPairedUpstashRuntimeSync = false
+  let wroteUpstashRuntimeUrl = false
+  let wroteUpstashRuntimeToken = false
   try {
     for (const [key, value] of runtimeEnv.entries()) {
       backofficeProvisionLock?.assertHeld()
+      const isUpstashRuntimeKey =
+        key === 'UPSTASH_REDIS_REST_URL' || key === 'UPSTASH_REDIS_REST_TOKEN'
+      await assertAndRenewVercelUpstashDestLease(
+        isUpstashRuntimeKey ||
+          (startedPairedUpstashRuntimeSync && !completedPairedUpstashRuntimeSync)
+      )
       const isOwnerSecretKey = OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(key)
       if (isOwnerSecretKey) {
         assertBackofficeOwnerGenerationUnchanged?.()
@@ -5066,10 +5180,24 @@ export async function runVercelWorkflow(
           }
         }
       }
+      if (key === 'UPSTASH_REDIS_REST_URL') {
+        startedPairedUpstashRuntimeSync = true
+        wroteUpstashRuntimeUrl = true
+      } else if (key === 'UPSTASH_REDIS_REST_TOKEN') {
+        startedPairedUpstashRuntimeSync = true
+        wroteUpstashRuntimeToken = true
+      }
+      if (
+        (wroteUpstashRuntimeUrl || !runtimeEnv.has('UPSTASH_REDIS_REST_URL')) &&
+        (wroteUpstashRuntimeToken || !runtimeEnv.has('UPSTASH_REDIS_REST_TOKEN')) &&
+        startedPairedUpstashRuntimeSync
+      ) {
+        completedPairedUpstashRuntimeSync = true
+      }
       readiness.syncedVercelEnvKeys.push(key)
     }
   } finally {
-    if (vercelUpstashDestLeaseId) {
+    if (vercelUpstashDestLeaseId && !vercelUpstashDestLeaseLost) {
       await fetchJsonSafe(
         fetchFn,
         `https://api.vercel.com/v9/projects/${projPathEncForSync}/env/${encodeURIComponent(vercelUpstashDestLeaseId)}${effectiveTeamQsForSync}`,

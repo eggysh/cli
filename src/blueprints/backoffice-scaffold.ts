@@ -3854,11 +3854,29 @@ async function main() {
           ? await readReadableVercelEnv(priorUrlEntry)
           : null
       if (priorUrlEntry && priorUrlEntry.type === 'sensitive') {
-        const prevPairUrl = (process.env.UPSTASH_PREVIOUS_REDIS_REST_URL || '').trim()
-        const prevPairTok = (process.env.UPSTASH_PREVIOUS_REDIS_REST_TOKEN || '').trim()
+        const isProdTargetGroup = targets.length === 1 && targets[0] === 'production'
+        const prevPairUrl = (
+          isProdTargetGroup
+            ? pickFrom(vercelProdSources, 'UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_URL') ||
+              (!hasDistinctNonProdUpstash
+                ? pickFrom(vercelProdSources, 'UPSTASH_PREVIOUS_REDIS_REST_URL')
+                : '')
+            : pick('UPSTASH_PREVIOUS_PREVIEW_REDIS_REST_URL')
+        ).replace(/\\/+$/, '')
+        const prevPairTok = isProdTargetGroup
+          ? pickFrom(vercelProdSources, 'UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_TOKEN') ||
+            (!hasDistinctNonProdUpstash
+              ? pickFrom(vercelProdSources, 'UPSTASH_PREVIOUS_REDIS_REST_TOKEN')
+              : '')
+          : pick('UPSTASH_PREVIOUS_PREVIEW_REDIS_REST_TOKEN')
+        const requiredPairHint = isProdTargetGroup
+          ? hasDistinctNonProdUpstash
+            ? 'UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_URL and UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_TOKEN'
+            : 'UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_URL and UPSTASH_PREVIOUS_PRODUCTION_REDIS_REST_TOKEN (or UPSTASH_PREVIOUS_REDIS_REST_URL and UPSTASH_PREVIOUS_REDIS_REST_TOKEN)'
+          : 'UPSTASH_PREVIOUS_PREVIEW_REDIS_REST_URL and UPSTASH_PREVIOUS_PREVIEW_REDIS_REST_TOKEN'
         if (!prevPairUrl || !prevPairTok) {
           throw new Error(
-            \`Refusing to rotate unreadable sensitive 'UPSTASH_REDIS_REST_URL' (id=\${priorUrlEntry.id || 'unknown'}) on Vercel project '\${projectRef}' without a recoverable prior pair; set UPSTASH_PREVIOUS_REDIS_REST_URL and UPSTASH_PREVIOUS_REDIS_REST_TOKEN together or update both Upstash bindings together on Vercel.\`
+            \`Refusing to rotate unreadable sensitive 'UPSTASH_REDIS_REST_URL' [\${targets.join(',')}] (id=\${priorUrlEntry.id || 'unknown'}) on Vercel project '\${projectRef}' without a target-scoped recoverable prior pair; set \${requiredPairHint} together or update both Upstash bindings together on Vercel.\`
           )
         }
         await preflightValidateUpstashPair(prevPairUrl, prevPairTok, false)
@@ -4255,23 +4273,52 @@ async function main() {
             break
           }
         }
+        const errText =
+          createRes && createRes.status === 403 ? await createRes.text().catch(() => '') : ''
+        const hasExplicitPermDeny =
+          createRes?.status === 403 &&
+          /\\b(forbidden|not_authorized|unauthorized|insufficient[_ -]?permissions?|missing[_ -]?scope)\\b/i.test(
+            errText
+          ) &&
+          !/\\b(already[_ -]?exists|env_already_exists|env_conflict|duplicate)\\b/i.test(errText)
+        const hasExplicitDupSignal =
+          createRes?.status === 403 &&
+          /\\b(already[_ -]?exists|env_already_exists|env_conflict|duplicate)\\b/i.test(errText)
         const conflictOrRetryable =
-          createRes !== null && (createRes.status === 409 || createRes.status === 422 || createRes.ok)
+          createRes !== null &&
+          !hasExplicitPermDeny &&
+          (createRes.status === 409 ||
+            createRes.status === 422 ||
+            createRes.status === 403 ||
+            createRes.ok)
         if (!conflictOrRetryable) {
           throw new Error(
             \`Unable to acquire Vercel destination coordination lease on project '\${projectRef}' (HTTP \${createRes?.status || 'network'}).\`
           )
         }
-        const liveEnvs = await listAllVercelEnvs().catch(() => [])
-        for (const entry of liveEnvs) {
-          if (!entry || entry.key !== leaseKey || !entry.id) continue
-          const entryTargets = Array.isArray(entry.target) ? entry.target : []
-          if (!entryTargets.some((t) => targetSet.has(t))) continue
+        const liveEnvs = await listAllVercelEnvs().catch(() => null)
+        const matchingLeaseEntries = Array.isArray(liveEnvs)
+          ? liveEnvs.filter((entry) => {
+              if (!entry || entry.key !== leaseKey || !entry.id) return false
+              const entryTargets = Array.isArray(entry.target) ? entry.target : []
+              return entryTargets.some((t) => targetSet.has(t))
+            })
+          : []
+        if (
+          createRes.status === 403 &&
+          !hasExplicitDupSignal &&
+          (!liveEnvs || matchingLeaseEntries.length === 0)
+        ) {
+          throw new Error(
+            \`Unable to acquire Vercel destination coordination lease on project '\${projectRef}' (HTTP 403).\`
+          )
+        }
+        for (const entry of matchingLeaseEntries) {
           const rawLeaseVal = await readReadableVercelEnv(entry)
           const expPart =
             typeof rawLeaseVal === 'string' ? Number.parseInt(rawLeaseVal.split(':')[1] || '', 10) : Number.NaN
           if (Number.isFinite(expPart) && Date.now() > expPart) {
-            await fetch(
+            const delLeaseRes = await fetch(
               \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
               {
                 method: 'DELETE',
@@ -4280,6 +4327,11 @@ async function main() {
                 signal: AbortSignal.timeout(10_000),
               }
             ).catch(() => null)
+            if (delLeaseRes?.status === 403) {
+              throw new Error(
+                \`Unable to acquire Vercel destination coordination lease on project '\${projectRef}' (HTTP 403).\`
+              )
+            }
           }
         }
         if (Date.now() >= deadline) {
@@ -4558,7 +4610,7 @@ async function main() {
           committedUrlId = urlWrite.recordId || priorUrlEntry?.id || ''
           committedUrlUpdatedAt = urlWrite.updatedAt
         } else {
-          const urlChanged = !priorUrlEntry || priorUrlVal !== urlVal
+          const urlChanged = !priorUrlEntry || priorUrlEntry.type === 'sensitive' || priorUrlVal !== urlVal
           let writtenUrlId = priorUrlEntry?.id || ''
           let writtenUrlUpdatedAt =
             priorUrlEntry && typeof priorUrlEntry.updatedAt === 'number' ? priorUrlEntry.updatedAt : null
