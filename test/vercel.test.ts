@@ -703,6 +703,11 @@ test('runVercelEnvSetWorkflow & runVercelHardenSecretsWorkflow enforce Always-Pr
         { status: 200 }
       )
     }
+    if (method === 'GET' && url.includes('/v1/projects/eggy-web/env/env_legacy_1')) {
+      return new Response(JSON.stringify({ id: 'env_legacy_1', key: 'SLACK_BOT_TOKEN', value: fakeBotTok }), {
+        status: 200
+      })
+    }
     if (method === 'GET' && url.includes('/v1/projects/eggy-web/env/env_flag_1')) {
       return new Response(JSON.stringify({ id: 'env_flag_1', key: 'SLACK_BOT_TOKEN', value: fakeBotTok }), {
         status: 200

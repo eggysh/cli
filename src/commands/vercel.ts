@@ -1714,6 +1714,7 @@ export async function runVercelWorkflow(
     ownerEnvPath: string
     totpIssuer: string
     finalizeUpstashPending: boolean
+    finalizeLocalWelcomePending: boolean
     upstashTargetId: string
     expectedHash: string
   } | null = null
@@ -1833,12 +1834,8 @@ export async function runVercelWorkflow(
           }
           return trimmed.replace(/^['"]|['"]$/g, '').trim()
         }
-        for (let i = 1; i < trimmed.length; i += 1) {
-          if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
-            return trimmed.slice(0, i - 1).trim()
-          }
-        }
-        return trimmed
+        const hashIdx = trimmed.indexOf('#')
+        return hashIdx >= 0 ? trimmed.slice(0, hashIdx).trim() : trimmed
       }
       const readDotEnvKeyOptional = (filePath: string, key: string): string | undefined => {
         if (!existsSync(filePath)) return undefined
@@ -2404,6 +2401,7 @@ export async function runVercelWorkflow(
       let ownerEnvFileTempPassword = ''
       let ownerEnvRawContent = ''
       let ownerEnvPendingUpstash = false
+      let ownerEnvPendingWelcomeEmail = false
       let ownerEnvUpstashTarget = ''
       let ownerEnvIsUpstashFile = false
       if (existsSync(ownerEnvPath)) {
@@ -2411,6 +2409,8 @@ export async function runVercelWorkflow(
           ownerEnvRawContent = readFileSync(ownerEnvPath, 'utf8')
           ownerEnvPendingUpstash =
             /^#\s*eggy-upstash-bootstrap-state:\s*pending\s*$/m.test(ownerEnvRawContent)
+          ownerEnvPendingWelcomeEmail =
+            /^#\s*eggy-owner-welcome-email:\s*pending\s*$/m.test(ownerEnvRawContent)
           ownerEnvUpstashTarget =
             /^#\s*eggy-upstash-bootstrap-target:\s*([a-f0-9]{16,64})\s*$/m.exec(ownerEnvRawContent)?.[1] ||
             ''
@@ -2572,6 +2572,7 @@ export async function runVercelWorkflow(
       let skipLocalFileBootstrap = false
       let skipOwnerEnvSync = false
       let shouldFinalizeUpstashOwnerEnv = false
+      let shouldFinalizeLocalWelcomeEmail = false
       let activeUpstashTargetId = ''
       hasAuthoritativeUpstash = Boolean(
         (effectiveUpstashUrl && effectiveUpstashToken) || remoteVercelHasUpstash
@@ -3450,14 +3451,20 @@ export async function runVercelWorkflow(
           const hasExistingDurableStaffState =
             existsSync(staffStorePath) || existingRemovedIds.length > 0
           const canUseOwnerEnvFallback = Boolean(matchedEmailRec) || !hasExistingDurableStaffState
-          if (matchedEmailRec?.mustChangePassword === false && storedHash) {
-            existingHash =
-              explicitEnvHash && explicitEnvHash !== ownerEnvFileHash
-                ? explicitEnvHash
-                : storedHash
+          if (storedHash) {
+            if (
+              explicitEnvHash &&
+              explicitEnvHash !== storedHash &&
+              explicitEnvHash !== ownerEnvFileHash
+            ) {
+              throw new CliError(
+                'Cannot override BACKOFFICE_OWNER_PASSWORD_HASH via environment variable while an existing Backoffice owner record with a different password hash is present in the local staff store; update the password in the Backoffice Security console or remove the stale override.'
+              )
+            }
+            existingHash = storedHash
           } else {
             existingHash =
-              explicitEnvHash || storedHash || (canUseOwnerEnvFallback ? ownerEnvFileHash : '')
+              explicitEnvHash || (canUseOwnerEnvFallback ? ownerEnvFileHash : '')
           }
           if (matchedEmailRec?.totpEnabled === true && storedTotpHex) {
             existingTotpHex = storedTotpHex
@@ -3471,11 +3478,26 @@ export async function runVercelWorkflow(
             storedOwnerId ||
             (/^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(explicitEnvOwnerId) ? explicitEnvOwnerId : '') ||
             (canUseOwnerEnvFallback ? ownerEnvFileId : '')
+          if (
+            storedHash &&
+            ownerEnvPendingWelcomeEmail &&
+            (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) &&
+            ownerEnvFileHash === storedHash &&
+            ownerEnvFileTempPassword &&
+            matchedEmailRec?.mustChangePassword !== false
+          ) {
+            tempPassword = ownerEnvFileTempPassword
+            shouldFinalizeLocalWelcomeEmail = true
+          }
         }
 
-        if (!existingHash) {
-          tempPassword = precomputedTempPassword
-          existingHash = precomputedHash
+        const needsLocalStaffWrite =
+          !existingHash || Boolean(matchedEmailRec && !isOwnerEmailRotation && !matchedEmailRec.passwordHash)
+        if (needsLocalStaffWrite) {
+          if (!existingHash) {
+            tempPassword = precomputedTempPassword
+            existingHash = precomputedHash
+          }
           existingTotpHex = existingTotpHex || precomputedTotpHex
 
           const ownerSlotIdx = existingStaff.findIndex((item) => isBootstrappedOwnerSlot(item))
@@ -3606,10 +3628,11 @@ export async function runVercelWorkflow(
           const ownerPayload = [
             '# Generated by Eggy CLI Backoffice Provisioner (chmod 0600, gitignored)',
             '# Delete this file after completing your 4-step Backoffice security onboarding.',
+            ...(tempPassword ? ['# eggy-owner-welcome-email: pending'] : []),
             `BACKOFFICE_URL=${backofficeUrl}`,
             `BACKOFFICE_OWNER_EMAIL=${ownerEmail}`,
             `BACKOFFICE_OWNER_ID=${resolvedOwnerId}`,
-            `BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`,
+            ...(tempPassword ? [`BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`] : []),
             `BACKOFFICE_OWNER_PASSWORD_HASH=${existingHash}`,
             `BACKOFFICE_OWNER_TOTP_SECRET_HEX=${existingTotpHex}`,
             `BACKOFFICE_TOTP_ISSUER=${totpIssuer}`,
@@ -3873,6 +3896,7 @@ export async function runVercelWorkflow(
           }
           readiness.backofficeOwnerBootstrapped = true
           ownerBootstrappedNow = true
+          if (tempPassword) shouldFinalizeLocalWelcomeEmail = true
         }
         } finally {
           try {
@@ -3888,7 +3912,7 @@ export async function runVercelWorkflow(
         }
       }
 
-      if (ownerBootstrappedNow && tempPassword) {
+      if ((ownerBootstrappedNow || shouldFinalizeLocalWelcomeEmail) && tempPassword) {
         pendingOwnerWelcomeEmail = {
           ownerEmail,
           backofficeUrl,
@@ -3896,10 +3920,12 @@ export async function runVercelWorkflow(
           ownerEnvPath,
           totpIssuer,
           finalizeUpstashPending: shouldFinalizeUpstashOwnerEnv,
+          finalizeLocalWelcomePending: shouldFinalizeLocalWelcomeEmail,
           upstashTargetId: activeUpstashTargetId,
           expectedHash: existingHash
         }
-      } else if (!ownerBootstrappedNow && !skipOwnerEnvSync) {
+      }
+      if (!ownerBootstrappedNow && !skipOwnerEnvSync) {
         readiness.backofficeOwnerBootstrapped = existingHash.startsWith('scrypt$')
       }
 
@@ -4014,7 +4040,8 @@ export async function runVercelWorkflow(
       readiness.backofficeOwnerEmailDelivered = Boolean(emailRes?.ok)
     }
     if (
-      pendingOwnerWelcomeEmail.finalizeUpstashPending &&
+      (pendingOwnerWelcomeEmail.finalizeUpstashPending ||
+        pendingOwnerWelcomeEmail.finalizeLocalWelcomePending) &&
       (!canSendEmail || readiness.backofficeOwnerEmailDelivered) &&
       existsSync(pendingOwnerWelcomeEmail.ownerEnvPath)
     ) {
@@ -4022,14 +4049,33 @@ export async function runVercelWorkflow(
       const curRaw = readFileSync(pendingOwnerWelcomeEmail.ownerEnvPath, 'utf8')
       const curTarget =
         /^#\s*eggy-upstash-bootstrap-target:\s*([a-f0-9]{16,64})\s*$/m.exec(curRaw)?.[1] || ''
-      if (
+      const matchesExpectedHash = curRaw.includes(
+        `BACKOFFICE_OWNER_PASSWORD_HASH=${pendingOwnerWelcomeEmail.expectedHash}`
+      )
+      const clearUpstashMarker =
+        pendingOwnerWelcomeEmail.finalizeUpstashPending &&
         /^#\s*eggy-upstash-bootstrap-state:\s*pending\s*$/m.test(curRaw) &&
         curTarget === pendingOwnerWelcomeEmail.upstashTargetId &&
-        curRaw.includes(`BACKOFFICE_OWNER_PASSWORD_HASH=${pendingOwnerWelcomeEmail.expectedHash}`)
-      ) {
+        matchesExpectedHash
+      const clearLocalWelcomeMarker =
+        pendingOwnerWelcomeEmail.finalizeLocalWelcomePending &&
+        /^#\s*eggy-owner-welcome-email:\s*pending\s*$/m.test(curRaw) &&
+        matchesExpectedHash
+      if (clearUpstashMarker || clearLocalWelcomeMarker) {
         const finalized = curRaw
           .split(/\r?\n/)
-          .filter((ln) => !/^#\s*eggy-upstash-bootstrap-state:\s*pending\s*$/.test(ln))
+          .filter((ln) => {
+            if (clearUpstashMarker && /^#\s*eggy-upstash-bootstrap-state:\s*pending\s*$/.test(ln)) {
+              return false
+            }
+            if (
+              clearLocalWelcomeMarker &&
+              /^#\s*eggy-owner-welcome-email:\s*pending\s*$/.test(ln)
+            ) {
+              return false
+            }
+            return true
+          })
           .join('\n')
         const tmpP = `${pendingOwnerWelcomeEmail.ownerEnvPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
         writeFileSync(tmpP, finalized, { mode: 0o600 })

@@ -1227,12 +1227,8 @@ function parseCoolifyEnvScalarValue(raw: string | undefined): string {
     }
     return trimmed.replace(/^['"]|['"]$/g, '').trim()
   }
-  for (let i = 1; i < trimmed.length; i += 1) {
-    if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
-      return trimmed.slice(0, i - 1).trim()
-    }
-  }
-  return trimmed
+  const hashIdx = trimmed.indexOf('#')
+  return hashIdx >= 0 ? trimmed.slice(0, hashIdx).trim() : trimmed
 }
 
 function resolveCoolifyRealWithTail(targetPath: string): string {

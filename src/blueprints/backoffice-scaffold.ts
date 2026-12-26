@@ -1705,14 +1705,17 @@ async function main() {
             writeAtomic0600(webauthnPath, \`\${JSON.stringify(liveWa, null, 2)}\\n\`)
           }
         }
-        if (diskOwnerEnvRaw !== marker.ownerEnvRaw) {
+        if (
+          diskOwnerEnvRaw === marker.prevOwnerEnvRaw ||
+          (diskOwnerEnvRaw === null && marker.prevOwnerEnvRaw !== null)
+        ) {
           assertLocksHeld()
           writeAtomic0600(OWNER_ENV_PATH, marker.ownerEnvRaw)
         }
         assertLocksHeld()
         unlinkSync(commitMarkerPath)
       } else if (diskStaffRaw === marker.prevStaffRaw) {
-        if (diskOwnerEnvRaw !== marker.prevOwnerEnvRaw) {
+        if (diskOwnerEnvRaw === marker.ownerEnvRaw) {
           assertLocksHeld()
           restoreAtomic0600(OWNER_ENV_PATH, marker.prevOwnerEnvRaw)
         }
@@ -3078,7 +3081,14 @@ async function main() {
     !localUpstashActive &&
     includeGeneralOwnerInShared &&
     (!stageHasProdOwnerIdentity ||
-      Boolean(pickedOwnerHash || pickedOwnerTotp || pickedOwnerId) ||
+      Boolean(
+        pickedOwnerHash ||
+          pickedOwnerTotp ||
+          pickedOwnerId ||
+          generalOwnerEnv.hash ||
+          generalOwnerEnv.totp ||
+          generalOwnerEnv.id
+      ) ||
       (ownerBootstrapped && !willSyncVercel))
   const resolvedOwnerHash = includeGeneralOwnerCredsInShared
     ? ownerBootstrapped && !willSyncVercel
@@ -3172,22 +3182,42 @@ async function main() {
     )
       ? { BACKOFFICE_TAILSCALE_STRICT_EXACT_IP: envToSync.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP }
       : {}),
-    ...(envToSync.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID &&
-    canWriteToBoLocal(false, 'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID', 'TAILSCALE_OAUTH_CLIENT_ID')
-      ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: envToSync.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID }
-      : {}),
-    ...(envToSync.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET &&
-    canWriteToBoLocal(
-      false,
-      'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
-      'TAILSCALE_OAUTH_CLIENT_SECRET',
-      'TAILSCALE_OAUTH_SECRET'
-    )
-      ? {
-          BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET:
-            envToSync.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET,
-        }
-      : {}),
+    ...(() => {
+      const oauthIdKeys = [
+        'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+        'EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+        'TAILSCALE_OAUTH_CLIENT_ID',
+      ]
+      const oauthSecretKeys = [
+        'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+        'EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+        'TAILSCALE_OAUTH_CLIENT_SECRET',
+        'TAILSCALE_OAUTH_SECRET',
+      ]
+      const allOauthKeys = [...oauthIdKeys, ...oauthSecretKeys]
+      const hasHigherStageLocalOauth = Boolean(
+        pickFrom([boProdLocalEnv, prodLocalEnv, boDevLocalEnv, devLocalEnv], ...allOauthKeys)
+      )
+      const canWriteOauthPair =
+        !hasHigherStageLocalOauth &&
+        (!hasStageValue(...allOauthKeys) ||
+          hasLocalExplicitValue(...oauthSecretKeys) ||
+          (!oauthSecret &&
+            !hasStageValue(...oauthSecretKeys) &&
+            hasLocalExplicitValue(...oauthIdKeys)))
+      if (!canWriteOauthPair) return {}
+      return {
+        ...(envToSync.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID
+          ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: envToSync.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID }
+          : {}),
+        ...(envToSync.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET
+          ? {
+              BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET:
+                envToSync.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET,
+            }
+          : {}),
+      }
+    })(),
     ...(envToSync.BACKOFFICE_TAILSCALE_API_KEY &&
     canWriteToBoLocal(false, 'BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY')
       ? { BACKOFFICE_TAILSCALE_API_KEY: envToSync.BACKOFFICE_TAILSCALE_API_KEY }
@@ -3359,6 +3389,7 @@ async function main() {
           BACKOFFICE_SUPERADMIN_EMAILS: ownerEmail,
         }
       : {}),
+    ...(resolvedOwnerId ? { BACKOFFICE_OWNER_ID: resolvedOwnerId } : {}),
     BACKOFFICE_REQUIRE_VPN: '1',
     ...(includeGeneralVpnHeaderNameInShared ? { BACKOFFICE_VPN_HEADER_NAME: vpnHeaderName } : {}),
     ...(includeGeneralVpnSecretInShared ? { BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret } : {}),
@@ -3369,6 +3400,8 @@ async function main() {
     ...(oauthClientId ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: oauthClientId } : {}),
     ...(oauthSecret ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: oauthSecret } : {}),
     ...(apiKey ? { BACKOFFICE_TAILSCALE_API_KEY: apiKey } : {}),
+    ...(resolvedOwnerHash ? { BACKOFFICE_OWNER_PASSWORD_HASH: resolvedOwnerHash } : {}),
+    ...(resolvedOwnerTotp ? { BACKOFFICE_OWNER_TOTP_SECRET_HEX: resolvedOwnerTotp } : {}),
     BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
     ...(vercelNonProdAllowCgnat
       ? { BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: vercelNonProdAllowCgnat }
@@ -8252,7 +8285,10 @@ function reconcilePendingBootstrapCommitSync(heldLocks?: {
           writeFileAtomicSync(WEBAUTHN_STORE_PATH, \`\${JSON.stringify(liveWa, null, 2)}\\n\`)
         }
       }
-      if (diskOwnerEnvRaw !== marker.ownerEnvRaw) {
+      if (
+        diskOwnerEnvRaw === marker.prevOwnerEnvRaw ||
+        (diskOwnerEnvRaw === null && marker.prevOwnerEnvRaw !== null)
+      ) {
         assertBothHeld()
         writeFileAtomicSync(OWNER_BOOTSTRAP_ENV_PATH, marker.ownerEnvRaw)
       }
@@ -8262,7 +8298,7 @@ function reconcilePendingBootstrapCommitSync(heldLocks?: {
     }
 
     if (diskStaffRaw === marker.prevStaffRaw) {
-      if (diskOwnerEnvRaw !== marker.prevOwnerEnvRaw) {
+      if (diskOwnerEnvRaw === marker.ownerEnvRaw) {
         assertBothHeld()
         restoreFileAtomic0600Sync(OWNER_BOOTSTRAP_ENV_PATH, marker.prevOwnerEnvRaw)
       }
@@ -8335,15 +8371,23 @@ function reconcilePendingBootstrapCommitSync(heldLocks?: {
     )
   }
 
+  const runWithOwnerEnvLock = (assertStoreLocksHeld: () => void): boolean =>
+    withExclusiveFileLockSync(\`\${OWNER_BOOTSTRAP_ENV_PATH}.lock\`, (assertOwnerEnvHeld) =>
+      runUnderBothLocks(() => {
+        assertStoreLocksHeld()
+        assertOwnerEnvHeld()
+      })
+    )
+
   if (heldLocks) {
     if (heldLocks.assertWebauthnHeld) {
-      return runUnderBothLocks(() => {
+      return runWithOwnerEnvLock(() => {
         heldLocks.assertStaffHeld()
         heldLocks.assertWebauthnHeld!()
       })
     }
     return withExclusiveFileLockSync(\`\${WEBAUTHN_STORE_PATH}.lock\`, (assertWebauthnHeld) =>
-      runUnderBothLocks(() => {
+      runWithOwnerEnvLock(() => {
         heldLocks.assertStaffHeld()
         assertWebauthnHeld()
       })
@@ -8351,7 +8395,7 @@ function reconcilePendingBootstrapCommitSync(heldLocks?: {
   }
   return withExclusiveFileLockSync(\`\${STAFF_STORE_PATH}.lock\`, (assertStaffHeld) =>
     withExclusiveFileLockSync(\`\${WEBAUTHN_STORE_PATH}.lock\`, (assertWebauthnHeld) =>
-      runUnderBothLocks(() => {
+      runWithOwnerEnvLock(() => {
         assertStaffHeld()
         assertWebauthnHeld()
       })

@@ -303,14 +303,8 @@ function resolveRunnableDockerignoreContent(rootDir: string, baseEntries: string
         val = trimmed.replace(/^['"]|['"]$/g, '').trim()
       }
     } else {
-      let commentIdx = -1
-      for (let i = 1; i < trimmed.length; i += 1) {
-        if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
-          commentIdx = i - 1
-          break
-        }
-      }
-      val = (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim()
+      const hashIdx = trimmed.indexOf('#')
+      val = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).trim()
     }
     let out = ''
     for (let i = 0; i < val.length; i += 1) {

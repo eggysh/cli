@@ -2467,6 +2467,32 @@ test('unprotected private repo helpers, pre-push hotfix guard, and private-repo 
       assert.match(literalDockerIgnore, /^package\.json #staff\.\*$/m)
       assert.doesNotMatch(literalDockerIgnore, /^package\.json$/m)
 
+      // Unquoted '#' comment without preceding whitespace must truncate at first '#' (matching Node .env loader)
+      writeFileSync(
+        join(coolifyTmp, '.env'),
+        'BACKOFFICE_STAFF_STORE_PATH=private/staff.db#production\n',
+        'utf8'
+      )
+      writeCommonScaffoldingFiles({
+        localPath: coolifyTmp,
+        owner: 'mnrendra',
+        repoName: 'acme-deepsec-app',
+        description: 'Test app',
+        mainBranch: 'main',
+        devBranch: 'dev',
+        botReviewer: 'coderabbit',
+        mode: 'actions',
+        projectType: 'fullstack',
+        backend: {
+          ...createDefaultBackendConfiguration(),
+          deployment: 'coolify'
+        }
+      })
+      const unquotedHashDockerIgnore = readFileSync(join(coolifyTmp, '.dockerignore'), 'utf8')
+      assert.match(unquotedHashDockerIgnore, /^private\/staff\.db$/m)
+      assert.match(unquotedHashDockerIgnore, /^private\/staff\.db\.\*$/m)
+      assert.doesNotMatch(unquotedHashDockerIgnore, /#production/)
+
       // Runnable project writer with preserveExisting=false and includeDocker=true must preserve custom BACKOFFICE_STAFF_STORE_PATH exclusions in .dockerignore
       writeFileSync(
         join(coolifyTmp, '.env'),
