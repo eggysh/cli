@@ -2438,6 +2438,63 @@ test('unprotected private repo helpers, pre-push hotfix guard, and private-repo 
       pkg.scripts?.['security:deepsec'],
       'pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m'
     )
+
+    // Literal quoted BACKOFFICE_STAFF_STORE_PATH containing spaces and '#' must NOT truncate to 'package.json'
+    const coolifyTmp = mkdtempSync(join(tmpdir(), 'eggy-cli-coolify-literal-'))
+    try {
+      writeFileSync(
+        join(coolifyTmp, '.env'),
+        'BACKOFFICE_STAFF_STORE_PATH="package.json #staff"\n',
+        'utf8'
+      )
+      writeCommonScaffoldingFiles({
+        localPath: coolifyTmp,
+        owner: 'mnrendra',
+        repoName: 'acme-deepsec-app',
+        description: 'Test app',
+        mainBranch: 'main',
+        devBranch: 'dev',
+        botReviewer: 'coderabbit',
+        mode: 'actions',
+        projectType: 'fullstack',
+        backend: {
+          ...createDefaultBackendConfiguration(),
+          deployment: 'coolify'
+        }
+      })
+      const literalDockerIgnore = readFileSync(join(coolifyTmp, '.dockerignore'), 'utf8')
+      assert.match(literalDockerIgnore, /^package\.json #staff$/m)
+      assert.match(literalDockerIgnore, /^package\.json #staff\.\*$/m)
+      assert.doesNotMatch(literalDockerIgnore, /^package\.json$/m)
+
+      // Unescaped $VAR interpolation in .env BACKOFFICE_STAFF_STORE_PATH must fail closed
+      writeFileSync(
+        join(coolifyTmp, '.env'),
+        'STORE_DIR=private\nBACKOFFICE_STAFF_STORE_PATH=$STORE_DIR/staff.json\n',
+        'utf8'
+      )
+      assert.throws(
+        () =>
+          writeCommonScaffoldingFiles({
+            localPath: coolifyTmp,
+            owner: 'mnrendra',
+            repoName: 'acme-deepsec-app',
+            description: 'Test app',
+            mainBranch: 'main',
+            devBranch: 'dev',
+            botReviewer: 'coderabbit',
+            mode: 'actions',
+            projectType: 'fullstack',
+            backend: {
+              ...createDefaultBackendConfiguration(),
+              deployment: 'coolify'
+            }
+          }),
+        /must not contain unescaped '\$' variable expansion/
+      )
+    } finally {
+      rmSync(coolifyTmp, { recursive: true, force: true })
+    }
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })
   }

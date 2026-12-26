@@ -241,6 +241,25 @@ function collectConfiguredStaffStorePaths() {
       dockerCheckPaths.add(relReal);
     }
   };
+  const parseDotEnvStorePathScalar = (rawValue, envFileRel) => {
+    const parsed = parseEnvScalarValue(rawValue);
+    if (!parsed) return "";
+    let out = "";
+    for (let i = 0; i < parsed.length; i += 1) {
+      if (parsed[i] === "$") {
+        let bs = 0;
+        while (i - 1 - bs >= 0 && parsed[i - 1 - bs] === "\\\\") bs += 1;
+        if (bs % 2 === 0) {
+          fail(\`\${envFileRel}: BACKOFFICE_STAFF_STORE_PATH must not contain unescaped '$' variable expansion; configure a literal path or escape '\\\\$'.\`);
+          return "";
+        }
+        out = out.slice(0, -1) + "$";
+        continue;
+      }
+      out += parsed[i];
+    }
+    return out;
+  };
   addLiteralCandidate(process.env.BACKOFFICE_STAFF_STORE_PATH);
   for (const envFile of [
     join(ROOT_DIR, ".env"),
@@ -257,17 +276,18 @@ function collectConfiguredStaffStorePaths() {
     join(ROOT_DIR, "apps", "backoffice", ".env.production.local"),
   ]) {
     if (!existsSync(envFile)) continue;
+    const envFileRel = normSep(relative(ROOT_DIR, envFile));
     try {
       for (const line of readFileSync(envFile, "utf8").split(/\\r?\\n/)) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith("#")) continue;
         const m = /^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(trimmed);
         if (m && m[1] !== undefined) {
-          addLiteralCandidate(parseEnvScalarValue(m[1]));
+          addLiteralCandidate(parseDotEnvStorePathScalar(m[1], envFileRel));
         }
       }
     } catch {
-      fail(\`\${normSep(relative(ROOT_DIR, envFile))}: unable to read environment file while verifying BACKOFFICE_STAFF_STORE_PATH.\`);
+      fail(\`\${envFileRel}: unable to read environment file while verifying BACKOFFICE_STAFF_STORE_PATH.\`);
     }
   }
   return {

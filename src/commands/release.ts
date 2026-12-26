@@ -4462,6 +4462,42 @@ export async function runReleaseWorkflow(
         checkSnap.pending.length === 0 &&
         reviewPolls >= maxReleaseCrGracePolls
       ) {
+        if (findings.length > 0) {
+          return {
+            status: 'changes-requested',
+            repository: fullRepo,
+            sourceBranch,
+            releaseBranch,
+            mainBranch,
+            devBranch,
+            stagingUrl: envUrls.stagingUrl,
+            productionUrl: envUrls.productionUrl,
+            hasWebDeployment: envUrls.hasWebDeployment,
+            versionPlan,
+            confirmationMatched,
+            resumedExistingReleasePr: Boolean(existingStagedPr),
+            commits: releaseCommits.map((c) => ({ sha: c.sha, subject: c.subject })),
+            issue: releaseIssue,
+            issueReused,
+            pullRequest: {
+              number: prNumber,
+              nodeId: prNodeId,
+              title: releaseTitle,
+              body: prBody,
+              htmlUrl: prHtmlUrl,
+              draft: false,
+              merged: false,
+              mergedSha: null
+            },
+            verification: null,
+            devSyncStatus: 'skipped',
+            failedChecks: [],
+            reviewFindings: findings,
+            deletedLocalBranches: [],
+            warnings,
+            actor: identity
+          }
+        }
         warnings.push(
           `CodeRabbit ('${CODERABBIT_GITHUB_APP_SLUG}') did not report a review check on '${fullRepo}'. Proceeding with release merge.`
         )

@@ -2741,6 +2741,9 @@ export async function runPushWorkflow(
         checkSnap.pending.length === 0 &&
         reviewPolls >= maxReviewGracePolls
       ) {
+        if (reviewSnap.changesRequested || reviewSnap.findings.length > 0) {
+          return { outcome: 'changes-requested', findings: reviewSnap.findings }
+        }
         warnings.push(
           `CodeRabbit ('${CODERABBIT_GITHUB_APP_SLUG}') did not report a review check on '${fullRepo}' (ensure https://github.com/apps/${CODERABBIT_GITHUB_APP_SLUG} is installed). Proceeding with merge.`
         )

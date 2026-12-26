@@ -1823,10 +1823,10 @@ export async function runVercelWorkflow(
         }
         return trimmed
       }
-      const readDotEnvKey = (filePath: string, key: string): string => {
-        if (!existsSync(filePath)) return ''
+      const readDotEnvKeyOptional = (filePath: string, key: string): string | undefined => {
+        if (!existsSync(filePath)) return undefined
         try {
-          let found = ''
+          let found: string | undefined
           for (const line of readFileSync(filePath, 'utf8').split(/\r?\n/)) {
             const trimmed = line.trim()
             if (!trimmed || trimmed.startsWith('#')) continue
@@ -1839,9 +1839,11 @@ export async function runVercelWorkflow(
           }
           return found
         } catch {
-          return ''
+          return undefined
         }
       }
+      const readDotEnvKey = (filePath: string, key: string): string =>
+        readDotEnvKeyOptional(filePath, key) ?? ''
       const isProductionEnv = env.NODE_ENV === 'production'
       const dotEnvFiles = isProductionEnv
         ? [
@@ -1864,18 +1866,62 @@ export async function runVercelWorkflow(
             join(backofficeRoot, 'apps', 'backoffice', '.env'),
             join(backofficeRoot, '.env')
           ]
-      let dotEnvStaffStorePath = ''
-      for (const candidateEnvFile of dotEnvFiles) {
-        const val = readDotEnvKey(candidateEnvFile, 'BACKOFFICE_STAFF_STORE_PATH')
-        if (val) {
-          dotEnvStaffStorePath = val
-          break
+      const resolveFirstDotEnvKey = (key: string): string | undefined => {
+        for (const candidateEnvFile of dotEnvFiles) {
+          const val = readDotEnvKeyOptional(candidateEnvFile, key)
+          if (val !== undefined) return val.trim()
         }
+        return undefined
       }
+      const normalizeDotEnvStorePathOrThrow = (rawVal: string | undefined): string => {
+        const s = String(rawVal ?? '').trim()
+        if (!s) return ''
+        let out = ''
+        for (let i = 0; i < s.length; i += 1) {
+          if (s[i] === '$') {
+            let bs = 0
+            while (i - 1 - bs >= 0 && s[i - 1 - bs] === '\\') bs += 1
+            if (bs % 2 === 0) {
+              throw new CliError(
+                "BACKOFFICE_STAFF_STORE_PATH in .env* must not contain unescaped '$' variable expansion; configure a literal path or escape '\\$'."
+              )
+            }
+            out = `${out.slice(0, -1)}$`
+            continue
+          }
+          out += s[i]
+        }
+        return out
+      }
+      const dotEnvStaffStorePath = normalizeDotEnvStorePathOrThrow(
+        resolveFirstDotEnvKey('BACKOFFICE_STAFF_STORE_PATH')
+      )
       const configuredStaffStorePath =
-        (env.BACKOFFICE_STAFF_STORE_PATH || '').trim() ||
+        (env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
         dotEnvStaffStorePath ||
         '.eggy-backoffice-staff.json'
+      const dotEnvUpstashUrl = resolveFirstDotEnvKey('UPSTASH_REDIS_REST_URL')
+      const dotEnvUpstashToken = resolveFirstDotEnvKey('UPSTASH_REDIS_REST_TOKEN')
+      const effectiveUpstashRawUrl =
+        env.UPSTASH_REDIS_REST_URL !== undefined
+          ? env.UPSTASH_REDIS_REST_URL.trim()
+          : (dotEnvUpstashUrl ?? '')
+      const effectiveUpstashToken =
+        env.UPSTASH_REDIS_REST_TOKEN !== undefined
+          ? env.UPSTASH_REDIS_REST_TOKEN.trim()
+          : (dotEnvUpstashToken ?? '')
+      let effectiveUpstashUrl = ''
+      if (effectiveUpstashRawUrl && effectiveUpstashToken) {
+        effectiveUpstashUrl =
+          runtimeEnv.get('UPSTASH_REDIS_REST_URL') ||
+          validateSafeUpstashRestUrl(effectiveUpstashRawUrl)
+        if (!runtimeEnv.has('UPSTASH_REDIS_REST_URL')) {
+          const dotEnvUpstashHost = new URL(effectiveUpstashUrl).hostname
+          if (!isLoopbackHostname(dotEnvUpstashHost) && !options.fetchFn && fetchFn === NATIVE_FETCH) {
+            await assertPublicDnsResolution(dotEnvUpstashHost, 'UPSTASH_REDIS_REST_URL')
+          }
+        }
+      }
       const ownerEnvPath = join(backofficeRoot, '.env.backoffice-owner.local')
       const rawExplicitEnvHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
       const explicitEnvHash = rawExplicitEnvHash.startsWith('scrypt$') ? rawExplicitEnvHash : ''
@@ -1994,6 +2040,208 @@ export async function runVercelWorkflow(
         }
       }
       assertStaffStoreExcludedFromDockerContext(backofficeRoot, staffStorePath)
+      const earlyProjectRef = readiness.vercelProjectId || projectName
+      const remoteProjectEnvRes = await fetchJsonSafe(
+        fetchFn,
+        `https://api.vercel.com/v10/projects/${encodeURIComponent(earlyProjectRef)}/env${teamOnlyQs}`,
+        {
+          headers: {
+            Authorization: `Bearer ${vercelToken}`,
+            Accept: 'application/json'
+          }
+        },
+        timeoutMs
+      )
+      if (!remoteProjectEnvRes.ok) {
+        throw new CliError(
+          `Unable to inspect existing Vercel environment variables on '${projectName}' before Backoffice owner provisioning (HTTP ${remoteProjectEnvRes.status}).`
+        )
+      }
+      const remoteEnvEntries = Array.isArray(
+        (remoteProjectEnvRes.data as { envs?: unknown } | null)?.envs
+      )
+        ? ((remoteProjectEnvRes.data as { envs: Array<{ key?: unknown }> }).envs ?? [])
+        : []
+      const remoteVercelHasUpstash =
+        remoteEnvEntries.some((entry) => entry?.key === 'UPSTASH_REDIS_REST_URL') &&
+        remoteEnvEntries.some((entry) => entry?.key === 'UPSTASH_REDIS_REST_TOKEN')
+
+      let skipLocalFileBootstrap = false
+      let skipOwnerEnvSync = false
+      let hasAuthoritativeUpstash = Boolean(
+        (effectiveUpstashUrl && effectiveUpstashToken) || remoteVercelHasUpstash
+      )
+      if (effectiveUpstashUrl && effectiveUpstashToken) {
+        const upstashPipeRes = await fetchJsonSafe(
+          fetchFn,
+          `${effectiveUpstashUrl}/pipeline`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${effectiveUpstashToken}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json'
+            },
+            body: JSON.stringify([
+              ['HGETALL', 'bo:staff:accounts'],
+              ['SMEMBERS', 'bo:staff:removed_ids'],
+              ['HGETALL', 'bo:staff:revoked_before'],
+              ['GET', 'bo:staff_state'],
+              ['HGETALL', 'bo:staff:webauthn_passkeys']
+            ])
+          },
+          timeoutMs
+        )
+        if (!upstashPipeRes.ok || !Array.isArray(upstashPipeRes.data)) {
+          throw new CliError(
+            `Unable to verify authoritative Upstash Redis Backoffice staff state before owner provisioning (HTTP ${upstashPipeRes.status}).`
+          )
+        }
+        const pipeSlots = upstashPipeRes.data as Array<{ result?: unknown; error?: unknown }>
+        if (pipeSlots.length < 5 || pipeSlots.some((slot) => Boolean(slot?.error))) {
+          throw new CliError(
+            'Unable to verify authoritative Upstash Redis Backoffice staff state before owner provisioning.'
+          )
+        }
+        const parseRedisHash = (raw: unknown): Record<string, string> => {
+          const out: Record<string, string> = {}
+          if (Array.isArray(raw)) {
+            for (let i = 0; i + 1 < raw.length; i += 2) {
+              const k = String(raw[i] ?? '').trim()
+              if (k) out[k] = String(raw[i + 1] ?? '')
+            }
+          } else if (raw && typeof raw === 'object') {
+            for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+              if (k.trim()) out[k.trim()] = String(v ?? '')
+            }
+          }
+          return out
+        }
+        const upstashAccountsMap = parseRedisHash(pipeSlots[0]?.result)
+        const upstashRemovedIds = new Set(
+          Array.isArray(pipeSlots[1]?.result)
+            ? (pipeSlots[1]!.result as unknown[]).map((v) => String(v || '').trim()).filter(Boolean)
+            : []
+        )
+        const upstashRevokedBefore = parseRedisHash(pipeSlots[2]?.result)
+        const upstashLegacyRaw =
+          typeof pipeSlots[3]?.result === 'string' && pipeSlots[3]!.result.trim()
+            ? pipeSlots[3]!.result
+            : null
+        const upstashWebauthnMap = parseRedisHash(pipeSlots[4]?.result)
+        const upstashPopulated =
+          Object.keys(upstashAccountsMap).length > 0 ||
+          upstashRemovedIds.size > 0 ||
+          Object.keys(upstashRevokedBefore).length > 0 ||
+          Boolean(upstashLegacyRaw) ||
+          Object.keys(upstashWebauthnMap).length > 0
+
+        if (upstashPopulated) {
+          const upstashStaff: Array<Record<string, unknown>> = []
+          const upstashAllIds = new Set<string>(upstashRemovedIds)
+          for (const [id, rawJson] of Object.entries(upstashAccountsMap)) {
+            upstashAllIds.add(id)
+            if (upstashRemovedIds.has(id)) continue
+            try {
+              const parsedRec = JSON.parse(rawJson) as Record<string, unknown>
+              if (!parsedRec || typeof parsedRec !== 'object' || Array.isArray(parsedRec)) {
+                throw new Error('Invalid account record')
+              }
+              upstashStaff.push({ ...parsedRec, id })
+            } catch {
+              throw new CliError(
+                'Authoritative Upstash Redis Backoffice staff store contains unreadable records; reconcile Upstash state before running owner provisioning.'
+              )
+            }
+          }
+          if (upstashStaff.length === 0 && upstashLegacyRaw) {
+            try {
+              const parsedLegacy = JSON.parse(upstashLegacyRaw) as {
+                staff?: Array<Record<string, unknown>>
+              }
+              if (Array.isArray(parsedLegacy?.staff)) {
+                parsedLegacy.staff.forEach((item, idx) => {
+                  if (!item || typeof item !== 'object') return
+                  const id =
+                    typeof item.id === 'string' && item.id.trim()
+                      ? item.id.trim()
+                      : `bo_staff_${idx + 1}`
+                  upstashAllIds.add(id)
+                  if (!upstashRemovedIds.has(id)) upstashStaff.push({ ...item, id })
+                })
+              }
+            } catch {
+              throw new CliError(
+                'Authoritative Upstash Redis legacy Backoffice staff snapshot is unreadable; reconcile Upstash state before running owner provisioning.'
+              )
+            }
+          }
+          const invitedUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
+          const anyUpstashOwnerId = Array.from(upstashAllIds).some((id) =>
+            /^bo_owner_\d+$/.test(id)
+          )
+          const isUpstashOwnerSlot = (rec: Record<string, unknown> | undefined): boolean => {
+            if (!rec) return false
+            const id = String(rec.id || '').trim()
+            if (/^bo_owner_\d+$/.test(id)) return true
+            if (anyUpstashOwnerId) return false
+            if (invitedUuidRe.test(id)) return false
+            return rec.role === 'superadmin'
+          }
+          const upstashEmailRec = upstashStaff.find(
+            (rec) => String(rec.email || '').trim().toLowerCase() === ownerEmail
+          )
+          const upstashHasOtherOwner = upstashStaff.some(
+            (rec) =>
+              isUpstashOwnerSlot(rec) &&
+              String(rec.email || '').trim().toLowerCase() !== ownerEmail
+          )
+          const upstashEmailIsOwner = isUpstashOwnerSlot(upstashEmailRec)
+          const upstashOwnerHash =
+            upstashEmailIsOwner && typeof upstashEmailRec?.passwordHash === 'string'
+              ? upstashEmailRec.passwordHash.trim()
+              : ''
+          const upstashOwnerTotp =
+            upstashEmailIsOwner && typeof upstashEmailRec?.totpSecretHex === 'string'
+              ? upstashEmailRec.totpSecretHex.trim()
+              : ''
+          const localOwnerMismatch = Boolean(ownerEnvFileEmail && ownerEnvFileEmail !== ownerEmail)
+          if (
+            upstashHasOtherOwner ||
+            !upstashEmailIsOwner ||
+            !upstashOwnerHash.startsWith('scrypt$') ||
+            localOwnerMismatch
+          ) {
+            throw new CliError(
+              `Cannot replace or retire Backoffice owner via 'eggy vercel' while the deployment's Upstash Redis store is already populated with prior staff state. Manage or rotate staff accounts inside the Backoffice Security console (or reset the authoritative Upstash store explicitly) before re-running 'eggy vercel'.`
+            )
+          }
+          existingHash = upstashOwnerHash
+          existingTotpHex = upstashOwnerTotp || explicitEnvTotpHex || ownerEnvFileTotpHex
+          readiness.backofficeOwnerBootstrapped = true
+          skipLocalFileBootstrap = true
+        }
+      } else if (remoteVercelHasUpstash) {
+        hasAuthoritativeUpstash = true
+        const explicitOwnerRequested = Boolean(
+          env.BACKOFFICE_OWNER_EMAIL?.trim() ||
+            env.BACKOFFICE_SUPERADMIN_EMAILS?.trim() ||
+            (ownerEnvFileEmail && ownerEnvFileEmail !== ownerEmail)
+        )
+        if (explicitOwnerRequested) {
+          throw new CliError(
+            `Cannot verify or replace the Backoffice owner because Vercel project '${projectName}' already has UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN configured, but local Upstash credentials were not provided. Provide UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN so 'eggy vercel' can verify authoritative Upstash state.`
+          )
+        }
+        warnings.push(
+          `Skipped local Backoffice owner bootstrap because Vercel project '${projectName}' already uses Upstash Redis and local Upstash credentials were not provided.`
+        )
+        skipLocalFileBootstrap = true
+        skipOwnerEnvSync = true
+        runtimeEnv.delete('BACKOFFICE_OWNER_EMAIL')
+        runtimeEnv.delete('BACKOFFICE_SUPERADMIN_EMAILS')
+      }
+
       const webauthnSidecarPath = `${staffStorePath}.webauthn.json`
       const mfaSidecarPath = `${staffStorePath}.mfa.json`
       const commitMarkerPath = `${staffStorePath}.commit.json`
@@ -2108,10 +2356,12 @@ export async function runVercelWorkflow(
       const totpIssuer = `${projectName} Backoffice`
       let tempPassword = ''
       let ownerBootstrappedNow = false
-      const staffLock = acquireStaffLockSync(`${staffStorePath}.lock`)
-      let webauthnLock: { release: () => void; assertHeld: () => void } | null = null
-      try {
-        webauthnLock = acquireStaffLockSync(`${webauthnSidecarPath}.lock`)
+      if (!skipLocalFileBootstrap) {
+        mkdirSync(dirname(staffStorePath), { recursive: true })
+        const staffLock = acquireStaffLockSync(`${staffStorePath}.lock`)
+        let webauthnLock: { release: () => void; assertHeld: () => void } | null = null
+        try {
+          webauthnLock = acquireStaffLockSync(`${webauthnSidecarPath}.lock`)
         const assertLocksHeld = (): void => {
           staffLock.assertHeld()
           webauthnLock!.assertHeld()
@@ -2696,6 +2946,14 @@ export async function runVercelWorkflow(
               )
             )
           )
+          if (
+            hasAuthoritativeUpstash &&
+            (isOwnerEmailRotation || retiredOwnerIds.length > 0 || existingRemovedIds.length > 0)
+          ) {
+            throw new CliError(
+              `Cannot complete local-file Backoffice owner replacement while Upstash Redis is configured, because local retirement and session revocation records are not authoritative in Upstash Redis.`
+            )
+          }
           const nowCutoff = Date.now()
           for (const retiredId of retiredOwnerIds) {
             existingRevokedBefore = {
@@ -2973,16 +3231,17 @@ export async function runVercelWorkflow(
           readiness.backofficeOwnerBootstrapped = true
           ownerBootstrappedNow = true
         }
-      } finally {
-        try {
-          if (webauthnLock) webauthnLock.release()
-        } catch {
-          // ignore
-        }
-        try {
-          staffLock.release()
-        } catch {
-          // ignore
+        } finally {
+          try {
+            if (webauthnLock) webauthnLock.release()
+          } catch {
+            // ignore
+          }
+          try {
+            staffLock.release()
+          } catch {
+            // ignore
+          }
         }
       }
 
@@ -3034,14 +3293,14 @@ export async function runVercelWorkflow(
           ).catch(() => null)
           readiness.backofficeOwnerEmailDelivered = Boolean(emailRes?.ok)
         }
-      } else {
+      } else if (!skipOwnerEnvSync) {
         readiness.backofficeOwnerBootstrapped = existingHash.startsWith('scrypt$')
       }
 
-      if (existingHash.startsWith('scrypt$')) {
+      if (!skipOwnerEnvSync && existingHash.startsWith('scrypt$')) {
         runtimeEnv.set('BACKOFFICE_OWNER_PASSWORD_HASH', existingHash)
       }
-      if (existingTotpHex) {
+      if (!skipOwnerEnvSync && existingTotpHex) {
         runtimeEnv.set('BACKOFFICE_OWNER_TOTP_SECRET_HEX', existingTotpHex)
       }
     }

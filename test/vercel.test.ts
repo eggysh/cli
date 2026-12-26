@@ -1093,7 +1093,7 @@ test('eggy vercel validates .eggy-backoffice-staff.json before writing owner env
   }
 })
 
-test('eggy vercel never mutates hosted Upstash Redis staff state while atomically retiring prior local owner IDs/passkeys and honoring BACKOFFICE_STAFF_STORE_PATH', async () => {
+test('eggy vercel refuses owner replacement against populated Upstash store, reuses active Upstash owner, and atomically retires prior local owners with nested dirs & empty dotenv overrides', async () => {
   const workDir = mkdtempSync(join(tmpdir(), 'eggy-vercel-bo-local-atomic-'))
   try {
     mkdirSync(join(workDir, 'apps', 'backoffice'), { recursive: true })
@@ -1129,6 +1129,24 @@ test('eggy vercel never mutates hosted Upstash Redis staff state while atomicall
       'utf8'
     )
     let sawUpstashStaffMutation = false
+    let upstashPipelineData: Array<{ result: unknown }> = [
+      {
+        result: [
+          'bo_owner_01',
+          JSON.stringify({
+            id: 'bo_owner_01',
+            email: 'old-owner@acme.dev',
+            role: 'superadmin',
+            passwordHash: 'scrypt$16384$8$1$upstashsalt$upstashhash',
+            totpSecretHex: 'e'.repeat(40)
+          })
+        ]
+      },
+      { result: [] },
+      { result: [] },
+      { result: null },
+      { result: [] }
+    ]
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input)
@@ -1145,6 +1163,13 @@ test('eggy vercel never mutates hosted Upstash Redis staff state while atomicall
       if (url === 'https://fast.upstash.io/ping') {
         return new Response(JSON.stringify({ result: 'PONG' }), { status: 200 })
       }
+      if (url === 'https://fast.upstash.io/pipeline' && method === 'POST') {
+        const cmds = JSON.parse(String(init?.body || '[]')) as Array<string[]>
+        if (cmds.some((cmd) => !['HGETALL', 'SMEMBERS', 'GET'].includes(String(cmd[0] || '')))) {
+          sawUpstashStaffMutation = true
+        }
+        return new Response(JSON.stringify(upstashPipelineData), { status: 200 })
+      }
       if (new URL(url).origin === 'https://fast.upstash.io' && method === 'POST') {
         sawUpstashStaffMutation = true
         return new Response(JSON.stringify({ result: 'OK' }), { status: 200 })
@@ -1152,6 +1177,69 @@ test('eggy vercel never mutates hosted Upstash Redis staff state while atomicall
       return new Response(JSON.stringify({ ok: true }), { status: 200 })
     }
 
+    // 1. Populated Upstash store MUST refuse owner replacement instead of mutating local files and claiming readiness
+    const beforeUpstashRejectRaw = readFileSync(storePath, 'utf8')
+    await assert.rejects(
+      () =>
+        runVercelWorkflow({
+          cwd: workDir,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: mockFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
+            UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
+            BACKOFFICE_OWNER_EMAIL: 'promoted@acme.dev'
+          }
+        }),
+      /Cannot replace or retire Backoffice owner via 'eggy vercel' while the deployment's Upstash Redis store is already populated/
+    )
+    assert.equal(sawUpstashStaffMutation, false, 'eggy vercel must never mutate hosted Upstash Redis staff records directly')
+    assert.equal(readFileSync(storePath, 'utf8'), beforeUpstashRejectRaw, 'rejected Upstash replacement must leave local store untouched')
+
+    // 1b. Idempotent same-owner run against populated Upstash reuses Upstash's authoritative hash without local overwrite
+    const upstashSameOwnerUpserts: Array<{ key: string; value: string }> = []
+    const upstashSameOwnerRes = await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: async (input, init) => {
+        const url = String(input)
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (url.includes('/env?upsert=true') && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
+          upstashSameOwnerUpserts.push({ key: parsed.key, value: parsed.value })
+          return new Response(JSON.stringify({ created: true }), { status: 200 })
+        }
+        return mockFetch(input, init)
+      },
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
+        UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
+        BACKOFFICE_OWNER_EMAIL: 'old-owner@acme.dev'
+      }
+    })
+    assert.equal(upstashSameOwnerRes.thirdPartyReadiness.backofficeOwnerBootstrapped, true)
+    assert.ok(
+      upstashSameOwnerUpserts.some(
+        (e) =>
+          e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH' &&
+          e.value === 'scrypt$16384$8$1$upstashsalt$upstashhash'
+      )
+    )
+
+    // 2. File-backed deployment (no Upstash) atomically retires prior local owner IDs & passkeys
+    upstashPipelineData = [{ result: [] }, { result: [] }, { result: [] }, { result: null }, { result: [] }]
     await runVercelWorkflow({
       cwd: workDir,
       repo: 'acme/acme-saas',
@@ -1163,17 +1251,10 @@ test('eggy vercel never mutates hosted Upstash Redis staff state while atomicall
       exec: (() => '') as ExecRunner,
       env: {
         VERCEL_TOKEN: 'vtok_bo_test',
-        UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
-        UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
         BACKOFFICE_OWNER_EMAIL: 'promoted@acme.dev'
       }
     })
 
-    assert.equal(
-      sawUpstashStaffMutation,
-      false,
-      'eggy vercel must never mutate hosted Upstash Redis staff records directly'
-    )
     const snap = JSON.parse(readFileSync(storePath, 'utf8')) as {
       staff: Array<{ id: string; email: string; role: string; username: string }>
       removedStaffIds: string[]
@@ -1241,8 +1322,6 @@ test('eggy vercel never mutates hosted Upstash Redis staff state while atomicall
       exec: (() => '') as ExecRunner,
       env: {
         VERCEL_TOKEN: 'vtok_bo_test',
-        UPSTASH_REDIS_REST_URL: 'https://fast.upstash.io',
-        UPSTASH_REDIS_REST_TOKEN: 'AX_upstash_test',
         BACKOFFICE_OWNER_EMAIL: 'promoted@acme.dev',
         BACKOFFICE_OWNER_PASSWORD_HASH: 'not-a-valid-scrypt-placeholder'
       }
@@ -1309,9 +1388,9 @@ test('eggy vercel never mutates hosted Upstash Redis staff state while atomicall
       'runVercelWorkflow invoked from apps/backoffice must normalize workspace root and honor BACKOFFICE_STAFF_STORE_PATH'
     )
 
-    const customSubStoreRel = join('data', 'isolated-staff.json')
+    // Nested BACKOFFICE_STAFF_STORE_PATH must auto-create parent directory before acquiring lock (without pre-existing data/ dir)
+    const customSubStoreRel = join('nested-auto-dir', 'isolated-staff.json')
     const customSubStoreAbs = join(workDir, customSubStoreRel)
-    mkdirSync(join(workDir, 'data'), { recursive: true })
     writeFileSync(
       join(workDir, '.env'),
       `BACKOFFICE_STAFF_STORE_PATH=${customSubStoreRel} # inline comment\n`,
@@ -1337,6 +1416,28 @@ test('eggy vercel never mutates hosted Upstash Redis staff state while atomicall
       'must strip inline comment from BACKOFFICE_STAFF_STORE_PATH in .env'
     )
     assert.equal(existsSync(customSubStoreAbs), true)
+
+    // Empty .env.local override must clear lower-priority .env BACKOFFICE_STAFF_STORE_PATH and select default .eggy-backoffice-staff.json
+    rmSync(join(workDir, '.env.backoffice-owner.local'), { force: true })
+    rmSync(storePath, { force: true })
+    writeFileSync(join(workDir, '.env'), 'BACKOFFICE_STAFF_STORE_PATH=never-selected/staff.json\n', 'utf8')
+    writeFileSync(join(workDir, '.env.local'), 'BACKOFFICE_STAFF_STORE_PATH=\n', 'utf8')
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: mockFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'empty-override@acme.dev'
+      }
+    })
+    assert.equal(existsSync(join(workDir, 'never-selected', 'staff.json')), false)
+    assert.equal(existsSync(storePath), true, 'empty .env.local override must fall back to default .eggy-backoffice-staff.json')
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

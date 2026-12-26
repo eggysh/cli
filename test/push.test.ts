@@ -3164,3 +3164,191 @@ test('extractActionableReviewBodyForTerminal preserves all Architecture Findings
   )
   assert.equal(EXCLUDED_TRIGGER_BOT_LOGINS.has('coderabbitai[bot]'), true)
 })
+
+test('runPushWorkflow CodeRabbit grace fallback blocks merge when unresolved human review findings exist', async () => {
+  const workRoot = mkdtempSync(join(tmpdir(), 'eggy-push-grace-findings-'))
+  const bareRemote = join(workRoot, 'remote.git')
+  const localRepo = join(workRoot, 'repo')
+  const homeDir = join(workRoot, 'home')
+  mkdirSync(bareRemote, { recursive: true })
+  mkdirSync(localRepo, { recursive: true })
+  mkdirSync(homeDir, { recursive: true })
+
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Test Dev',
+    GIT_AUTHOR_EMAIL: 'dev@eggy.test',
+    GIT_COMMITTER_NAME: 'Test Dev',
+    GIT_COMMITTER_EMAIL: 'dev@eggy.test'
+  }
+  execFileSync('git', ['init', '--bare', bareRemote], { env: gitEnv })
+  execFileSync('git', ['init', '-b', 'main'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: localRepo, env: gitEnv })
+  writeFileSync(join(localRepo, 'README.md'), '# demo\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['checkout', '-b', 'dev'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['checkout', '-b', 'fix/guard-grace-findings'], { cwd: localRepo, env: gitEnv })
+  writeFileSync(join(localRepo, 'feature.txt'), 'grace-check\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'fix: guard grace findings'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', '-u', 'origin', 'fix/guard-grace-findings'], { cwd: localRepo, env: gitEnv })
+
+  let mergeCalled = false
+  const server = createServer(async (req, res) => {
+    const url = req.url ?? '/'
+    const method = req.method ?? 'GET'
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(chunk as Buffer)
+    const rawBody = Buffer.concat(chunks).toString('utf8')
+    const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {}
+
+    if (url === '/user') return sendJson(res, 200, { login: 'mnrendra', name: 'Rendra', id: 1 })
+    if (url === '/repos/mnrendra/grace-findings') {
+      return sendJson(res, 200, {
+        id: 1,
+        full_name: 'mnrendra/grace-findings',
+        private: false,
+        default_branch: 'main',
+        allow_squash_merge: true,
+        allow_merge_commit: true,
+        allow_rebase_merge: false,
+        delete_branch_on_merge: true,
+        owner: { login: 'mnrendra', type: 'User' },
+        permissions: { admin: true, push: true, pull: true }
+      })
+    }
+    if (url.startsWith('/repos/mnrendra/grace-findings/rulesets')) return sendJson(res, 200, [])
+    if (url === '/graphql') {
+      const q = String(body.query ?? '')
+      if (q.includes('repository(owner:')) {
+        return sendJson(res, 200, {
+          data: {
+            viewer: { login: 'mnrendra' },
+            repository: {
+              id: 'R_GRACE',
+              pullRequest: {
+                reviewDecision: null,
+                reviewThreads: {
+                  pageInfo: { hasNextPage: false },
+                  nodes: [
+                    {
+                      isResolved: false,
+                      isOutdated: false,
+                      comments: {
+                        nodes: [
+                          {
+                            body: 'Please address this human review thread before merging.',
+                            path: 'feature.txt',
+                            line: 1,
+                            url: 'https://github.com/mnrendra/grace-findings/pull/12#discussion_r99',
+                            author: { login: 'teammate' }
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        })
+      }
+      return sendJson(res, 200, { data: { viewer: { login: 'mnrendra' } } })
+    }
+    if (url.startsWith('/repos/mnrendra/grace-findings/git/ref/heads/')) {
+      const branch = decodeURIComponent(url.replace('/repos/mnrendra/grace-findings/git/ref/heads/', ''))
+      try {
+        const sha = execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], {
+          cwd: bareRemote,
+          env: gitEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe']
+        }).trim()
+        return sendJson(res, 200, { ref: `refs/heads/${branch}`, object: { sha } })
+      } catch {
+        return sendJson(res, 404, { message: 'Not Found' })
+      }
+    }
+    if (url.startsWith('/repos/mnrendra/grace-findings/issues?')) {
+      return sendJson(res, 200, [
+        { number: 12, node_id: 'I_12', title: 'fix: guard grace findings', html_url: 'https://github.com/mnrendra/grace-findings/issues/12' }
+      ])
+    }
+    if (url.startsWith('/repos/mnrendra/grace-findings/pulls?')) {
+      if (!url.includes('head=')) return sendJson(res, 200, [])
+      return sendJson(res, 200, [
+        {
+          number: 12,
+          node_id: 'PR_12',
+          title: 'fix: guard grace findings',
+          draft: false,
+          html_url: 'https://github.com/mnrendra/grace-findings/pull/12',
+          head: { ref: 'fix/guard-grace-findings', label: 'mnrendra:fix/guard-grace-findings' },
+          base: { ref: 'dev' }
+        }
+      ])
+    }
+    if (url === '/repos/mnrendra/grace-findings/pulls/12' && method === 'GET') {
+      return sendJson(res, 200, { state: 'open', merged: false, merge_commit_sha: null, mergeable: true, mergeable_state: 'clean' })
+    }
+    if (url.includes('/check-runs')) {
+      return sendJson(res, 200, {
+        check_runs: [
+          { id: 101, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+          {
+            id: 501,
+            name: 'CodeRabbit',
+            status: 'completed',
+            conclusion: 'neutral',
+            completed_at: new Date(Date.now() - 60_000).toISOString(),
+            app: { slug: 'coderabbitai' },
+            output: { title: 'Review skipped', summary: 'Draft PR not reviewed' }
+          }
+        ]
+      })
+    }
+    if (url.endsWith('/status')) return sendJson(res, 200, { state: 'success', statuses: [] })
+    if (url.startsWith('/repos/mnrendra/grace-findings/issues/12/comments')) {
+      return sendJson(res, method === 'POST' ? 201 : 200, method === 'POST' ? { id: 1 } : [])
+    }
+    if (url.startsWith('/repos/mnrendra/grace-findings/pulls/12/reviews')) return sendJson(res, 200, [])
+    if (url === '/repos/mnrendra/grace-findings/pulls/12/merge' && method === 'PUT') {
+      mergeCalled = true
+      return sendJson(res, 200, { merged: true, sha: 'a'.repeat(40) })
+    }
+    return sendJson(res, 200, {})
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address() as { port: number }
+  const apiUrl = `http://127.0.0.1:${addr.port}`
+
+  try {
+    const result = await runPushWorkflow({
+      cwd: localRepo,
+      yes: true,
+      pollIntervalMs: 15,
+      waitTimeoutMs: 10_000,
+      repo: 'mnrendra/grace-findings',
+      env: {
+        ...gitEnv,
+        GH_TOKEN: 'ghp_test_token_grace_123456',
+        GITHUB_API_URL: apiUrl,
+        GITHUB_GRAPHQL_URL: `${apiUrl}/graphql`,
+        GITHUB_STATUS_URL: `${apiUrl}/status`
+      },
+      log: () => {}
+    })
+    assert.equal(result.status, 'review-changes-requested')
+    assert.equal(mergeCalled, false, 'grace fallback must NOT merge when unresolved human review findings exist')
+    assert.ok(result.reviewFindings.some((f) => f.body.includes('Please address this human review thread')))
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    rmSync(workRoot, { recursive: true, force: true })
+  }
+})

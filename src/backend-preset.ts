@@ -634,6 +634,7 @@ function parseDockerignoreEnvStylePathValue(raw: string): string {
   const trimmed = String(raw || '').trim()
   if (!trimmed) return ''
   const quote = trimmed[0]
+  let val = trimmed
   if (quote === '"' || quote === "'") {
     let end = -1
     for (let i = 1; i < trimmed.length; i += 1) {
@@ -648,18 +649,37 @@ function parseDockerignoreEnvStylePathValue(raw: string): string {
     }
     if (end > 0) {
       const rest = trimmed.slice(end + 1).trim()
-      if (!rest || rest.startsWith('#')) {
-        return trimmed.slice(1, end).trim()
+      val =
+        !rest || rest.startsWith('#')
+          ? trimmed.slice(1, end).trim()
+          : trimmed.replace(/^['"]|['"]$/g, '').trim()
+    } else {
+      val = trimmed.replace(/^['"]|['"]$/g, '').trim()
+    }
+  } else {
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
+        val = trimmed.slice(0, i - 1).trim()
+        break
       }
     }
-    return trimmed.replace(/^['"]|['"]$/g, '').trim()
   }
-  for (let i = 1; i < trimmed.length; i += 1) {
-    if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
-      return trimmed.slice(0, i - 1).trim()
+  let out = ''
+  for (let i = 0; i < val.length; i += 1) {
+    if (val[i] === '$') {
+      let bs = 0
+      while (i - 1 - bs >= 0 && val[i - 1 - bs] === '\\') bs += 1
+      if (bs % 2 === 0) {
+        throw new Error(
+          "BACKOFFICE_STAFF_STORE_PATH must not contain unescaped '$' variable expansion; configure a literal path or escape '\\$'."
+        )
+      }
+      out = `${out.slice(0, -1)}$`
+      continue
     }
+    out += val[i]
   }
-  return trimmed
+  return out
 }
 
 function collapseLexicalSegments(raw: string): { escapedAboveRoot: boolean; segments: string[] } {
@@ -681,9 +701,12 @@ function collapseLexicalSegments(raw: string): { escapedAboveRoot: boolean; segm
 
 function resolveDockerignoreConfiguredStaffStoreRelPath(
   rawStorePath?: string,
-  contextRoot?: string
+  contextRoot?: string,
+  isLiteralResolvedPath = false
 ): string | null {
-  const cleaned = parseDockerignoreEnvStylePathValue(rawStorePath || '')
+  const cleaned = isLiteralResolvedPath
+    ? String(rawStorePath || '').trim()
+    : parseDockerignoreEnvStylePathValue(rawStorePath || '')
   if (!cleaned) return null
   const isPosixAbs = (p: string) => p.startsWith('/')
   const isWinAbs = (p: string) => /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\')
@@ -753,19 +776,27 @@ export function buildBackendDockerignoreContent(
         contextRoot?: string
       }
 ): string {
-  const rawStorePaths: string[] = []
+  const rawStorePaths: Array<{ raw: string; literal: boolean }> = []
   if (typeof options === 'string') {
-    rawStorePaths.push(options)
+    rawStorePaths.push({ raw: options, literal: false })
   } else if (options && typeof options === 'object') {
-    if (options.backofficeStaffStorePath) rawStorePaths.push(options.backofficeStaffStorePath)
+    if (options.backofficeStaffStorePath) {
+      rawStorePaths.push({ raw: options.backofficeStaffStorePath, literal: false })
+    }
     if (Array.isArray(options.backofficeStaffStorePaths)) {
-      rawStorePaths.push(...options.backofficeStaffStorePaths)
+      for (const p of options.backofficeStaffStorePaths) {
+        rawStorePaths.push({ raw: p, literal: true })
+      }
     }
   }
   const contextRoot = typeof options === 'object' && options !== null ? options.contextRoot : undefined
   const configuredRels = new Set<string>()
-  for (const raw of rawStorePaths) {
-    const rel = resolveDockerignoreConfiguredStaffStoreRelPath(raw, contextRoot)
+  for (const entry of rawStorePaths) {
+    const rel = resolveDockerignoreConfiguredStaffStoreRelPath(
+      entry.raw,
+      contextRoot,
+      entry.literal
+    )
     if (rel) configuredRels.add(rel)
   }
   const configuredBlock = [...configuredRels].map((rel) => `${rel}\n${rel}.*\n`).join('')
