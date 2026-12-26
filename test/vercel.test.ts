@@ -2421,6 +2421,154 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
           /Refusing to overwrite or leave unverified non-production 'BACKOFFICE_OWNER_ID'/
         )
         assert.equal(deletedIndependent, false, 'independent non-production owner setting must never be deleted')
+
+        // Failed later-key migration after cleaning legacy Preview H0 keeps cleanup progress so retry succeeds, and unverified non-prod row aborts BEFORE Production upsert
+        const retryMigStore: Array<{
+          id: string
+          key: string
+          value?: string
+          type: string
+          target: string[]
+        }> = [
+          {
+            id: 'env_hash_prod_h0',
+            key: 'BACKOFFICE_OWNER_PASSWORD_HASH',
+            value: 'scrypt$16384$8$1$legacysalt$legacyhash0',
+            type: 'plain',
+            target: ['production']
+          },
+          {
+            id: 'env_hash_prev_h0',
+            key: 'BACKOFFICE_OWNER_PASSWORD_HASH',
+            value: 'scrypt$16384$8$1$legacysalt$legacyhash0',
+            type: 'plain',
+            target: ['preview']
+          },
+          {
+            id: 'env_totp_prod_t0',
+            key: 'BACKOFFICE_OWNER_TOTP_SECRET_HEX',
+            value: 'c'.repeat(40),
+            type: 'plain',
+            target: ['production']
+          }
+        ]
+        let failTotpOnce = true
+        const retryMigFetch: typeof fetch = async (input, init) => {
+          const u = String(input)
+          const m = (init?.method ?? 'GET').toUpperCase()
+          if ((u.includes('/v10/projects/') || u.includes('/v9/projects/')) && u.includes('/env') && m === 'GET') {
+            return new Response(
+              JSON.stringify({
+                envs: retryMigStore.map((row) =>
+                  row.type === 'sensitive' ? { ...row, value: undefined } : row
+                )
+              }),
+              { status: 200 }
+            )
+          }
+          if (u.includes('/v1/projects/') && u.includes('/env/') && m === 'GET') {
+            const rid = u.split('/env/')[1]?.split('?')[0] || ''
+            const found = retryMigStore.find((r) => r.id === rid)
+            return new Response(JSON.stringify(found ?? {}), { status: found ? 200 : 404 })
+          }
+          if (u.includes('/env/') && m === 'DELETE') {
+            const rid = decodeURIComponent(u.split('/env/')[1]?.split('?')[0] || '')
+            const idx = retryMigStore.findIndex((r) => r.id === rid)
+            if (idx >= 0) retryMigStore.splice(idx, 1)
+            return new Response(JSON.stringify({ id: rid }), { status: 200 })
+          }
+          if (u.includes('/env/') && m === 'PATCH') {
+            const rid = decodeURIComponent(u.split('/env/')[1]?.split('?')[0] || '')
+            const body = JSON.parse(String(init?.body ?? '{}')) as {
+              value?: string
+              type?: string
+              target?: string[]
+            }
+            const found = retryMigStore.find((r) => r.id === rid)
+            if (found) {
+              if (typeof body.value === 'string') found.value = body.value
+              if (typeof body.type === 'string') found.type = body.type
+              if (Array.isArray(body.target)) found.target = [...body.target]
+            }
+            return new Response(JSON.stringify({ id: rid }), { status: 200 })
+          }
+          if (u.includes('/v10/projects/') && u.includes('/env') && m === 'POST') {
+            const body = JSON.parse(String(init?.body ?? '{}')) as {
+              key: string
+              value: string
+              type: string
+              target: string[]
+            }
+            if (failTotpOnce && body.key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX') {
+              failTotpOnce = false
+              return new Response(JSON.stringify({ error: { message: 'transient' } }), { status: 503 })
+            }
+            const existingIdx = retryMigStore.findIndex(
+              (r) =>
+                r.key === body.key &&
+                r.target.length === body.target.length &&
+                body.target.every((t) => r.target.includes(t))
+            )
+            if (existingIdx >= 0) {
+              if (retryMigStore[existingIdx]!.type !== body.type) {
+                return new Response(JSON.stringify({ error: { code: 'ENV_CONFLICT' } }), { status: 409 })
+              }
+              retryMigStore[existingIdx] = { ...retryMigStore[existingIdx]!, value: body.value }
+              return new Response(JSON.stringify({ created: retryMigStore[existingIdx] }), { status: 200 })
+            }
+            const created = {
+              id: `env_new_${retryMigStore.length + 1}`,
+              key: body.key,
+              value: body.value,
+              type: body.type,
+              target: body.target
+            }
+            retryMigStore.push(created)
+            return new Response(JSON.stringify({ created }), { status: 200 })
+          }
+          return migFetch(input, init)
+        }
+        await assert.rejects(() =>
+          runVercelWorkflow({
+            cwd: customIdColleagueWork,
+            repo: 'acme/acme-saas',
+            projectName: 'acme-saas',
+            dbProvider: 'none',
+            yes: true,
+            openBrowser: false,
+            fetchFn: retryMigFetch,
+            exec: (() => '') as ExecRunner,
+            env: {
+              VERCEL_TOKEN: 'vtok_bo_test',
+              BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev'
+            }
+          })
+        )
+        assert.equal(
+          retryMigStore.some(
+            (r) => r.key === 'BACKOFFICE_OWNER_PASSWORD_HASH' && r.target.includes('preview')
+          ),
+          false,
+          'verified Preview H0 cleanup must not be restored on transient later-key failure'
+        )
+        await runVercelWorkflow({
+          cwd: customIdColleagueWork,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: retryMigFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev'
+          }
+        })
+        assert.equal(
+          retryMigStore.filter((r) => r.key === 'BACKOFFICE_OWNER_PASSWORD_HASH').length,
+          1
+        )
       } finally {
         rmSync(customIdColleagueWork, { recursive: true, force: true })
       }
