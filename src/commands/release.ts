@@ -60,8 +60,13 @@ import {
 import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import {
   buildStandardEggyPrDescription,
+  cleanGitHubMarkdownForTerminal,
   detectInProgressGitOperation,
   detectLocalConflicts,
+  EXCLUDED_TRIGGER_BOT_LOGINS,
+  extractActionableReviewBodyForTerminal,
+  isCodeRabbitReviewTriggerBodyForSha,
+  isDraftSkippedCodeRabbitText,
   isVerifiedCodeRabbitBotUser,
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl,
@@ -1672,31 +1677,6 @@ export function sanitizeStrictFqdn(raw: unknown): string {
  * - Wraps raw `@username` / `@org/team` mentions outside inline backticks as `` `@mention` ``
  *   to prevent mass notification spam when publishing Release Notes / Issues.
  */
-function stripReviewHtmlComments(raw: unknown): string {
-  let current = String(raw ?? '')
-  while (true) {
-    const start = current.indexOf('<!--')
-    if (start === -1) break
-    const endStd = current.indexOf('-->', start + 4)
-    const endBang = current.indexOf('--!>', start + 4)
-    let endIdx = -1
-    let endLen = 0
-    if (endStd !== -1 && (endBang === -1 || endStd < endBang)) {
-      endIdx = endStd
-      endLen = 3
-    } else if (endBang !== -1) {
-      endIdx = endBang
-      endLen = 4
-    }
-    if (endIdx === -1) {
-      current = current.slice(0, start)
-      break
-    }
-    current = current.slice(0, start) + current.slice(endIdx + endLen)
-  }
-  return current
-}
-
 export function sanitizeReleaseMarkdownLine(text: string): string {
   const flat = String(text ?? '')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, ' ')
@@ -2219,10 +2199,6 @@ export interface CheckRunSummary {
   completedAtMs?: number | null
 }
 
-function isDraftSkippedCodeRabbitText(text: string): boolean {
-  return /\bdraft\b/i.test(text) && /skip|not reviewed|disabled|auto review/i.test(text)
-}
-
 function parseReleaseIsoTimestampMs(raw: unknown): number | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
   const parsed = Date.parse(raw)
@@ -2702,15 +2678,18 @@ export async function runReleaseWorkflow(
         }
         const isStaleDraftCr =
           includeCodeRabbit &&
-          releasePromotedFromDraft &&
           check.status === 'completed' &&
-          ((check.id !== undefined && preReadyCompletedReleaseCrIds.has(check.id)) ||
-            (check.completedAtMs !== undefined &&
-              check.completedAtMs !== null &&
-              check.completedAtMs < releaseReadyTransitionAtMs - 2_000) ||
-            isDraftSkippedCodeRabbitText(check.summary) ||
+          !isFailingConclusion(check.conclusion) &&
+          (isDraftSkippedCodeRabbitText(check.summary) ||
             (check.conclusion?.toLowerCase() === 'skipped' &&
-              (!check.summary || /\bdraft\b/i.test(check.summary))))
+              Boolean(check.summary) &&
+              /\bdraft\b/i.test(check.summary)) ||
+            (releasePromotedFromDraft &&
+              ((check.id !== undefined && preReadyCompletedReleaseCrIds.has(check.id)) ||
+                (check.completedAtMs !== undefined &&
+                  check.completedAtMs !== null &&
+                  check.completedAtMs < releaseReadyTransitionAtMs - 2_000) ||
+                (check.conclusion?.toLowerCase() === 'skipped' && !check.summary))))
         if (isStaleDraftCr) continue
         codeRabbitCheckSeen = true
         if (check.status !== 'completed') codeRabbitCheckDone = false
@@ -2750,10 +2729,13 @@ export async function runReleaseWorkflow(
         codeRabbitAppSeenAny = true
         const isStaleDraftStatus =
           includeCodeRabbit &&
-          releasePromotedFromDraft &&
           st.state !== 'pending' &&
-          ((st.updatedAtMs !== null && st.updatedAtMs < releaseReadyTransitionAtMs - 2_000) ||
-            isDraftSkippedCodeRabbitText(st.description))
+          st.state !== 'failure' &&
+          st.state !== 'error' &&
+          (isDraftSkippedCodeRabbitText(st.description) ||
+            (releasePromotedFromDraft &&
+              st.updatedAtMs !== null &&
+              st.updatedAtMs < releaseReadyTransitionAtMs - 2_000))
         if (isStaleDraftStatus) continue
         codeRabbitCheckSeen = true
         if (st.state === 'pending') codeRabbitCheckDone = false
@@ -4179,6 +4161,9 @@ export async function runReleaseWorkflow(
     const login =
       typeof comment.user?.login === 'string' ? comment.user.login.trim().toLowerCase() : ''
     if (!login) return false
+    if (isVerifiedCodeRabbitBotUser(comment.user) || EXCLUDED_TRIGGER_BOT_LOGINS.has(login)) {
+      return false
+    }
     if (login === identity.login.toLowerCase()) return true
     if (typeof comment.user?.type === 'string' && comment.user.type.toLowerCase() === 'bot') {
       return true
@@ -4205,8 +4190,7 @@ export async function runReleaseWorkflow(
       existingCommentsRes.ok &&
       existingCommentsRes.items.some(
         (c) =>
-          typeof c?.body === 'string' &&
-          c.body.includes(triggerMarker) &&
+          isCodeRabbitReviewTriggerBodyForSha(c?.body, releaseHeadSha) &&
           isTrustedReleaseTriggerAuthor(c)
       )
     let triggerPostedOk = false
@@ -4362,8 +4346,7 @@ export async function runReleaseWorkflow(
           const item = allComments[i]
           if (
             item &&
-            typeof item.body === 'string' &&
-            item.body.includes(triggerMarker) &&
+            isCodeRabbitReviewTriggerBodyForSha(item.body, releaseHeadSha) &&
             isTrustedReleaseTriggerAuthor(item)
           ) {
             trigIdx = i
@@ -4384,7 +4367,9 @@ export async function runReleaseWorkflow(
         if (rev.state === 'CHANGES_REQUESTED') {
           findings.push({
             author,
-            body: (rev.body.split(/\r?\n/)[0] || 'Requested changes on Release Pull Request.').slice(0, 240)
+            body:
+              extractActionableReviewBodyForTerminal(rev.body, 4000) ||
+              'Requested changes on Release Pull Request.'
           })
         } else if (
           rev.state === 'APPROVED' &&
@@ -4402,15 +4387,12 @@ export async function runReleaseWorkflow(
         if (thread.isResolved || thread.isOutdated) continue
         const firstComment = thread.comments?.nodes?.[0]
         if (!firstComment) continue
-        const firstLine = stripReviewHtmlComments(firstComment.body)
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .find(Boolean)
+        const cleanedThreadBody = cleanGitHubMarkdownForTerminal(firstComment.body, 1200)
         findings.push({
           author: firstComment.author?.login ?? 'reviewer',
           path: firstComment.path,
           line: typeof firstComment.line === 'number' ? firstComment.line : undefined,
-          body: (firstLine || 'Unresolved review thread.').slice(0, 240)
+          body: cleanedThreadBody || 'Unresolved review thread.'
         })
       }
 
@@ -4579,9 +4561,9 @@ export async function runReleaseWorkflow(
       if (rev.state === 'CHANGES_REQUESTED') {
         humanFindings.push({
           author,
-          body: (
-            rev.body.split(/\r?\n/)[0] || 'Requested changes on Release Pull Request.'
-          ).slice(0, 240)
+          body:
+            extractActionableReviewBodyForTerminal(rev.body, 4000) ||
+            'Requested changes on Release Pull Request.'
         })
       } else if (
         rev.state === 'APPROVED' &&
@@ -4599,15 +4581,12 @@ export async function runReleaseWorkflow(
       if (thread.isResolved || thread.isOutdated) continue
       const firstComment = thread.comments?.nodes?.[0]
       if (!firstComment) continue
-      const firstLine = stripReviewHtmlComments(firstComment.body)
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find(Boolean)
+      const cleanedThreadBody = cleanGitHubMarkdownForTerminal(firstComment.body, 1200)
       humanFindings.push({
         author: firstComment.author?.login ?? 'reviewer',
         path: firstComment.path,
         line: typeof firstComment.line === 'number' ? firstComment.line : undefined,
-        body: (firstLine || 'Unresolved review thread.').slice(0, 240)
+        body: cleanedThreadBody || 'Unresolved review thread.'
       })
     }
 

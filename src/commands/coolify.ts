@@ -15,7 +15,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import { buildCoolifyEnvVarPayload } from '../blueprints/secret-env-policy.js'
@@ -1203,6 +1203,115 @@ printf 'EGGY_COOLIFY_RESULT=%s|TAILSCALE_IP=%s|TAILSCALE_LOGIN_URL=%s\\n' "$COOL
 `
 }
 
+function parseCoolifyEnvScalarValue(raw: string | undefined): string {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const quote = trimmed[0]
+  if (quote === '"' || quote === "'") {
+    let end = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === '\\') {
+        i += 1
+        continue
+      }
+      if (trimmed[i] === quote) {
+        end = i
+        break
+      }
+    }
+    if (end > 0) {
+      const rest = trimmed.slice(end + 1).trim()
+      if (!rest || rest.startsWith('#')) {
+        return trimmed.slice(1, end).trim()
+      }
+    }
+    return trimmed.replace(/^['"]|['"]$/g, '').trim()
+  }
+  for (let i = 1; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
+      return trimmed.slice(0, i - 1).trim()
+    }
+  }
+  return trimmed
+}
+
+function resolveCoolifyRealWithTail(targetPath: string): string {
+  let cur = resolve(targetPath)
+  const tail: string[] = []
+  while (!existsSync(cur)) {
+    const parent = dirname(cur)
+    if (parent === cur) break
+    tail.unshift(basename(cur))
+    cur = parent
+  }
+  const realBase = existsSync(cur) ? realpathSync(cur) : cur
+  return tail.length > 0 ? join(realBase, ...tail) : realBase
+}
+
+function collectCoolifyConfiguredStaffStoreDockerignoreRelPaths(
+  cwd: string,
+  env: Record<string, string | undefined>
+): string[] {
+  const realRoot = resolveCoolifyRealWithTail(cwd)
+  const normSep = (p: string) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p)
+  const rels = new Set<string>()
+  const addLiteralCandidate = (literalVal: string | undefined): void => {
+    const cleaned = String(literalVal || '').trim()
+    if (!cleaned) return
+    const absLex = resolve(cwd, cleaned)
+    const candidates = [
+      join(resolveCoolifyRealWithTail(dirname(absLex)), basename(absLex)),
+      resolveCoolifyRealWithTail(absLex)
+    ]
+    for (const cand of candidates) {
+      const rel = normSep(relative(realRoot, cand))
+      if (rel === '' || rel === '.') {
+        throw new CliError(
+          'BACKOFFICE_STAFF_STORE_PATH must not resolve to the Docker build context root.'
+        )
+      }
+      if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) continue
+      if (
+        /[\r\n*?[\]\\]/.test(rel) ||
+        rel.startsWith('!') ||
+        rel.startsWith('#') ||
+        rel.trim() !== rel
+      ) {
+        throw new CliError(
+          `BACKOFFICE_STAFF_STORE_PATH ('${rel}') contains characters that cannot be safely represented in .dockerignore.`
+        )
+      }
+      if (rel !== '.eggy-backoffice-staff.json') {
+        rels.add(rel)
+      }
+    }
+  }
+  addLiteralCandidate(env.BACKOFFICE_STAFF_STORE_PATH)
+  for (const envFile of [
+    join(cwd, '.env'),
+    join(cwd, '.env.local'),
+    join(cwd, '.env.development'),
+    join(cwd, '.env.development.local'),
+    join(cwd, '.env.production'),
+    join(cwd, '.env.production.local'),
+    join(cwd, 'apps', 'backoffice', '.env'),
+    join(cwd, 'apps', 'backoffice', '.env.local'),
+    join(cwd, 'apps', 'backoffice', '.env.development'),
+    join(cwd, 'apps', 'backoffice', '.env.development.local'),
+    join(cwd, 'apps', 'backoffice', '.env.production'),
+    join(cwd, 'apps', 'backoffice', '.env.production.local')
+  ]) {
+    if (!existsSync(envFile)) continue
+    for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith('#')) continue
+      const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(trimmed)
+      if (m && m[1] !== undefined) addLiteralCandidate(parseCoolifyEnvScalarValue(m[1]))
+    }
+  }
+  return [...rels]
+}
+
 export function buildCoolifyScaffoldingBundle(params: {
   repoName: string
   mainBranch: string
@@ -1221,6 +1330,7 @@ export function buildCoolifyScaffoldingBundle(params: {
   sshPublicKey?: string | null
   sshUser?: string
   sshPort?: number
+  configuredStaffStoreRelPaths?: string[]
 }): CoolifyScaffoldingBundle {
   const {
     repoName,
@@ -1328,6 +1438,11 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=3 \\
 CMD ${startCmd}
 `
 
+  const customStaffStoreDockerignoreLines = (params.configuredStaffStoreRelPaths ?? [])
+    .filter((rel) => rel && rel !== '.eggy-backoffice-staff.json')
+    .map((rel) => `${rel}\n${rel}.*\n`)
+    .join('')
+
   const dockerignore = `# Never copy secrets, git internals, or local build caches into Docker images
 .git
 .github
@@ -1335,6 +1450,14 @@ CMD ${startCmd}
 .env
 .env.*
 !.env.example
+.deepsec
+.eggy-local-session.enc
+.eggy-backoffice-staff.json
+.eggy-backoffice-staff.json.*
+**/.eggy-backoffice-staff.json
+**/.eggy-backoffice-staff.json.*
+**/*.pending-owner.json
+${customStaffStoreDockerignoreLines}.eggy-platform-telemetry.json
 *.pem
 *.key
 *.p12
@@ -3194,6 +3317,11 @@ export async function runCoolifyWorkflow(
     billing: billingProvider
   }
 
+  const configuredStaffStoreRelPaths = collectCoolifyConfiguredStaffStoreDockerignoreRelPaths(
+    cwd,
+    env
+  )
+
   let bundle = buildCoolifyScaffoldingBundle({
     repoName: defaultAppSlug,
     mainBranch,
@@ -3210,7 +3338,8 @@ export async function runCoolifyWorkflow(
     instanceType: cloudInstanceType,
     instanceName: cloudInstanceName,
     sshUser: user,
-    sshPort: port
+    sshPort: port,
+    configuredStaffStoreRelPaths
   })
 
   // Dry-run mode returns the full verified execution plan with zero SSH or disk mutations
@@ -3337,7 +3466,8 @@ export async function runCoolifyWorkflow(
       instanceName: cloudInstanceName,
       sshPublicKey: keyInfo.publicKey,
       sshUser: user,
-      sshPort: port
+      sshPort: port,
+      configuredStaffStoreRelPaths
     })
 
     if (shouldProvisionVm) {
@@ -3429,7 +3559,8 @@ export async function runCoolifyWorkflow(
             instanceName: cloudInstanceName,
             sshPublicKey: keyInfo.publicKey,
             sshUser: user,
-            sshPort: port
+            sshPort: port,
+            configuredStaffStoreRelPaths
           })
         }
       } else if (!explicitValidatedCoolifyUrl && !coolifyDomain) {

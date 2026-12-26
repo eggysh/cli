@@ -31,7 +31,14 @@ import {
   validateWorkBranchForPush,
   type ExecRunner
 } from '../src/index.js'
-import { buildStandardEggyPrDescription, cleanGitHubMarkdownForTerminal } from '../src/commands/push.js'
+import {
+  buildStandardEggyPrDescription,
+  cleanGitHubMarkdownForTerminal,
+  EXCLUDED_TRIGGER_BOT_LOGINS,
+  extractActionableReviewBodyForTerminal,
+  isCodeRabbitReviewTriggerBodyForSha,
+  isDraftSkippedCodeRabbitText
+} from '../src/commands/push.js'
 import { doesCommitTitleMatchBranchSlug } from '../src/commands/commit.js'
 import { normalizeEggyPlatformUrl } from '../src/commands/login.js'
 import { resolveEggyAppSlugForUrl } from '../src/github.js'
@@ -3067,7 +3074,7 @@ test('cli buildCodeRabbitYamlContent and .coderabbit.yaml use quiet major-blocki
   })
   assert.match(generated, /profile:\s*"quiet"/)
   assert.match(generated, /min_blocking_severity:\s*"major"/)
-  assert.match(generated, /approve_on_skipped_review:\s*true/)
+  assert.match(generated, /approve_on_skipped_review:\s*false/)
   assert.doesNotMatch(generated, /request_changes_workflow/)
 
   const repoCfg = readFileSync(join(process.cwd(), '.coderabbit.yaml'), 'utf8')
@@ -3077,4 +3084,83 @@ test('cli buildCodeRabbitYamlContent and .coderabbit.yaml use quiet major-blocki
   assert.match(repoCfg, /\^hotfix\/v\.\+\$/)
   assert.doesNotMatch(repoCfg, /request_changes_workflow/)
   assert.doesNotMatch(repoCfg, /eggysh\/platform/)
+})
+
+test('extractActionableReviewBodyForTerminal preserves all Architecture Findings and Inline Comments while stripping noise blocks', () => {
+  const largeHtmlReview = [
+    '<!-- coderabbit-ai-generated:v1 -->',
+    '## Review comments',
+    '#### Architecture Findings',
+    '<dl><dd>',
+    '<details><summary>&nbsp;· Finding One Summary.</summary><dl><dd><div><strong>meets blocking threshold</strong> — Finding One Summary. ' +
+      'A'.repeat(420) +
+      '</div></dd></dl></details>',
+    '<details><summary>&nbsp;· 2</summary><dl><dd>',
+    '<sub></sub> · Finding Two Summary.',
+    '<dl><dd><div>Finding Two Summary. Phone enrollment UI only mutates React state instead of persisting verified channels to the server.</div></dd></dl>',
+    '<sub></sub> · Finding Three Summary.',
+    '<dl><dd><div>Finding Three Summary. Another bot with PR comment permission can spoof the review dedup marker without including @coderabbitai review.</div></dd></dl>',
+    '</dd></dl></details>',
+    '</dd></dl>',
+    '#### Inline Comments',
+    '<dl><dd><ol>',
+    '<li><a href="https://example.com/1">Complete the configured production Google callback.</a></li>',
+    '<li><a href="https://example.com/2">Preserve private escalation when the primary channel is rejected.</a></li>',
+    '</ol></dd></dl>',
+    '<details><summary>Prompt to fix issues</summary><pre>INTERNAL_PROMPT_NOISE_DO_NOT_SHOW</pre></details>',
+    '<details><summary>Run configuration</summary><ul><li>Review profile: QUIET</li></ul></details>',
+    '<details><summary>&nbsp;· Harden devtools fingerprints and tips handling.</summary><dl><dd><div>Harden devtools fingerprints and tips handling across session checks.</div></dd></dl></details>',
+    '<details><summary>&nbsp;· Ensure all backoffice API endpoints validate Tailscale VPN headers before reading session cookie A.</summary><dl><dd><div>Ensure all backoffice API endpoints validate Tailscale VPN headers before reading session cookie A.</div></dd></dl></details>',
+    '<details><summary>&nbsp;· Ensure all backoffice API endpoints validate Tailscale VPN headers before reading session cookie B.</summary><dl><dd><div>Ensure all backoffice API endpoints validate Tailscale VPN headers before reading session cookie B.</div></dd></dl></details>'
+  ].join('\n')
+
+  const extracted = extractActionableReviewBodyForTerminal(largeHtmlReview)
+  assert.match(extracted, /meets blocking threshold.*Finding One Summary/)
+  assert.match(extracted, /Finding Two Summary.*persisting verified channels/)
+  assert.match(extracted, /Finding Three Summary.*spoof the review dedup marker/)
+  assert.match(extracted, /Complete the configured production Google callback/)
+  assert.match(extracted, /Preserve private escalation when the primary channel is rejected/)
+  assert.match(extracted, /Harden devtools fingerprints and tips handling/)
+  assert.match(extracted, /reading session cookie A/)
+  assert.match(extracted, /reading session cookie B/)
+  assert.doesNotMatch(extracted, /INTERNAL_PROMPT_NOISE_DO_NOT_SHOW/)
+  assert.doesNotMatch(extracted, /Review profile: QUIET/)
+  assert.ok(extracted.split('\n').length >= 8, 'should keep each finding on its own readable line')
+
+  assert.equal(isDraftSkippedCodeRabbitText('Review skipped: Draft PR not reviewed'), true)
+  assert.equal(isDraftSkippedCodeRabbitText('Review skipped\nDraft PR'), true)
+  assert.equal(isDraftSkippedCodeRabbitText('Draft PR: auto-review disabled for drafts'), true)
+  assert.equal(isDraftSkippedCodeRabbitText('Auto review completed: Reviewed draft handling.'), false)
+
+  const comparisonHtml =
+    '<div>Ensure authIssued < curCutoff rejects stale sessions before calling <code>HSET</code>.</div>'
+  const comparisonExtracted = extractActionableReviewBodyForTerminal(comparisonHtml)
+  assert.match(comparisonExtracted, /Ensure authIssued < curCutoff rejects stale sessions before calling HSET\s*\./)
+
+  const nestedLtHtml = '<div>Check a<b and c < d before <code>HSET</code>.</div>'
+  const nestedLtExtracted = extractActionableReviewBodyForTerminal(nestedLtHtml)
+  assert.match(nestedLtExtracted, /Check a<b and c < d before HSET\s*\./)
+
+  const sampleSha = 'a'.repeat(40)
+  assert.equal(
+    isCodeRabbitReviewTriggerBodyForSha(`<!-- eggy-app:review:${sampleSha} -->\n@coderabbitai review`, sampleSha),
+    true
+  )
+  assert.equal(
+    isCodeRabbitReviewTriggerBodyForSha(`@coderabbitai review\n<!-- eggy-push-review:${sampleSha} -->`, sampleSha),
+    true
+  )
+  assert.equal(
+    isCodeRabbitReviewTriggerBodyForSha(`@coderabbitai review\n<!-- eggy-release-review:${sampleSha} -->`, sampleSha),
+    true
+  )
+  assert.equal(
+    isCodeRabbitReviewTriggerBodyForSha(`<!-- eggy-push-review:${sampleSha} -->`, sampleSha),
+    false
+  )
+  assert.equal(
+    isCodeRabbitReviewTriggerBodyForSha(`> @coderabbitai review\n<!-- eggy-push-review:${sampleSha} -->\nExtra`, sampleSha),
+    false
+  )
+  assert.equal(EXCLUDED_TRIGGER_BOT_LOGINS.has('coderabbitai[bot]'), true)
 })

@@ -630,7 +630,145 @@ CMD ${startCmd}
 `
 }
 
-export function buildBackendDockerignoreContent(): string {
+function parseDockerignoreEnvStylePathValue(raw: string): string {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const quote = trimmed[0]
+  if (quote === '"' || quote === "'") {
+    let end = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === '\\') {
+        i += 1
+        continue
+      }
+      if (trimmed[i] === quote) {
+        end = i
+        break
+      }
+    }
+    if (end > 0) {
+      const rest = trimmed.slice(end + 1).trim()
+      if (!rest || rest.startsWith('#')) {
+        return trimmed.slice(1, end).trim()
+      }
+    }
+    return trimmed.replace(/^['"]|['"]$/g, '').trim()
+  }
+  for (let i = 1; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
+      return trimmed.slice(0, i - 1).trim()
+    }
+  }
+  return trimmed
+}
+
+function collapseLexicalSegments(raw: string): { escapedAboveRoot: boolean; segments: string[] } {
+  const parts = raw.split('/')
+  const segments: string[] = []
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (segments.length === 0) {
+        return { escapedAboveRoot: true, segments: [] }
+      }
+      segments.pop()
+      continue
+    }
+    segments.push(seg)
+  }
+  return { escapedAboveRoot: false, segments }
+}
+
+function resolveDockerignoreConfiguredStaffStoreRelPath(
+  rawStorePath?: string,
+  contextRoot?: string
+): string | null {
+  const cleaned = parseDockerignoreEnvStylePathValue(rawStorePath || '')
+  if (!cleaned) return null
+  const isPosixAbs = (p: string) => p.startsWith('/')
+  const isWinAbs = (p: string) => /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\')
+  const cleanedPosixAbs = isPosixAbs(cleaned)
+  const cleanedWinAbs = isWinAbs(cleaned)
+  let relCandidate: string
+  if (cleanedPosixAbs || cleanedWinAbs) {
+    const cleanRoot = String(contextRoot || '').trim()
+    const rootMatchesFlavor =
+      (cleanedPosixAbs && isPosixAbs(cleanRoot)) || (cleanedWinAbs && isWinAbs(cleanRoot))
+    if (!cleanRoot || !rootMatchesFlavor) {
+      throw new Error(
+        'An absolute contextRoot matching the path format is required when backofficeStaffStorePath is an absolute path.'
+      )
+    }
+    const normForSplit = (p: string) => (cleanedWinAbs ? p.replace(/\\/g, '/') : p)
+    const rootCollapsed = collapseLexicalSegments(normForSplit(cleanRoot)).segments
+    const targetCollapsed = collapseLexicalSegments(normForSplit(cleaned)).segments
+    if (
+      targetCollapsed.length < rootCollapsed.length ||
+      rootCollapsed.some((seg, idx) => {
+        const targetSeg = targetCollapsed[idx]!
+        if (idx === 0 && cleanedWinAbs && /^[A-Za-z]:$/.test(seg)) {
+          return targetSeg.toLowerCase() !== seg.toLowerCase()
+        }
+        return targetSeg !== seg
+      })
+    ) {
+      return null
+    }
+    relCandidate = targetCollapsed.slice(rootCollapsed.length).join('/')
+    if (!relCandidate) {
+      throw new Error(
+        'BACKOFFICE_STAFF_STORE_PATH must not resolve to the Docker build context root.'
+      )
+    }
+  } else {
+    const collapsed = collapseLexicalSegments(cleaned)
+    if (collapsed.escapedAboveRoot) return null
+    relCandidate = collapsed.segments.join('/')
+    if (!relCandidate) {
+      throw new Error(
+        'BACKOFFICE_STAFF_STORE_PATH must not resolve to the Docker build context root.'
+      )
+    }
+  }
+  if (
+    /[\r\n*?[\]\\]/.test(relCandidate) ||
+    relCandidate.startsWith('!') ||
+    relCandidate.startsWith('#') ||
+    relCandidate.trim() !== relCandidate
+  ) {
+    throw new Error(
+      'BACKOFFICE_STAFF_STORE_PATH contains characters that cannot be safely represented in .dockerignore.'
+    )
+  }
+  if (relCandidate === '.eggy-backoffice-staff.json') return null
+  return relCandidate
+}
+
+export function buildBackendDockerignoreContent(
+  options?:
+    | string
+    | {
+        backofficeStaffStorePath?: string
+        backofficeStaffStorePaths?: readonly string[]
+        contextRoot?: string
+      }
+): string {
+  const rawStorePaths: string[] = []
+  if (typeof options === 'string') {
+    rawStorePaths.push(options)
+  } else if (options && typeof options === 'object') {
+    if (options.backofficeStaffStorePath) rawStorePaths.push(options.backofficeStaffStorePath)
+    if (Array.isArray(options.backofficeStaffStorePaths)) {
+      rawStorePaths.push(...options.backofficeStaffStorePaths)
+    }
+  }
+  const contextRoot = typeof options === 'object' && options !== null ? options.contextRoot : undefined
+  const configuredRels = new Set<string>()
+  for (const raw of rawStorePaths) {
+    const rel = resolveDockerignoreConfiguredStaffStoreRelPath(raw, contextRoot)
+    if (rel) configuredRels.add(rel)
+  }
+  const configuredBlock = [...configuredRels].map((rel) => `${rel}\n${rel}.*\n`).join('')
   return `.git
 .github
 .githooks
@@ -640,9 +778,16 @@ export function buildBackendDockerignoreContent(): string {
 .deepsec
 .eggy-local-session.enc
 .eggy-backoffice-staff.json
-.eggy-platform-telemetry.json
+.eggy-backoffice-staff.json.*
+**/.eggy-backoffice-staff.json
+**/.eggy-backoffice-staff.json.*
+**/*.pending-owner.json
+${configuredBlock}.eggy-platform-telemetry.json
 *.pem
 *.key
+*.p8
+*.p12
+*.pfx
 node_modules
 **/node_modules
 .next

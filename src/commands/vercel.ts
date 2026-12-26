@@ -7,16 +7,20 @@ import { spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import {
   chmodSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { isIP } from 'node:net'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
   BACKOFFICE_PLAIN_ENV_KEYS,
@@ -1673,7 +1677,11 @@ export async function runVercelWorkflow(
   }
 
   // Backoffice Zero-Trust VPN + $0 Serverless Tailscale Control-Plane + First-Time Owner Bootstrap
-  const hasBackofficeWorkspace = existsSync(join(cwd, 'apps', 'backoffice'))
+  const backofficeRoot =
+    basename(cwd) === 'backoffice' && basename(dirname(cwd)) === 'apps'
+      ? resolve(cwd, '..', '..')
+      : cwd
+  const hasBackofficeWorkspace = existsSync(join(backofficeRoot, 'apps', 'backoffice'))
   const resolvedTailscale = (() => {
     try {
       return resolveTailscaleOAuthCredentialsFromEnv(env)
@@ -1695,6 +1703,16 @@ export async function runVercelWorkflow(
 
   if (backofficeActive) {
     readiness.backofficeDetected = true
+    const existingVpnSecret = (env.BACKOFFICE_VPN_HEADER_SECRET || '').trim()
+    const vpnHeaderSecret =
+      existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
+    const vpnHeaderName =
+      (env.BACKOFFICE_VPN_HEADER_NAME || '').trim().toLowerCase() || 'x-backoffice-vpn-token'
+    runtimeEnv.set('NEXT_PUBLIC_BACKOFFICE_URL', backofficeUrl)
+    runtimeEnv.set('BACKOFFICE_REQUIRE_VPN', (env.BACKOFFICE_REQUIRE_VPN || '1').trim() || '1')
+    runtimeEnv.set('BACKOFFICE_VPN_HEADER_NAME', vpnHeaderName)
+    runtimeEnv.set('BACKOFFICE_VPN_HEADER_SECRET', vpnHeaderSecret)
+
     if (resolvedTailscale.authMode !== 'none') {
       const tsCheck = await verifyTailscaleControlPlaneAccess({
         fetchFn,
@@ -1718,20 +1736,8 @@ export async function runVercelWorkflow(
         warnings.push(msg)
         log(`⚠️  ${msg}`)
       }
+      // Restrictive Tailscale filters first, then credentials, then permissive opt-in flags last
       runtimeEnv.set('BACKOFFICE_TAILSCALE_TAILNET', resolvedTailscale.tailnet)
-      runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS', '1')
-      if (resolvedTailscale.oauthClientId) {
-        runtimeEnv.set('BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID', resolvedTailscale.oauthClientId)
-      }
-      if (resolvedTailscale.oauthClientSecret) {
-        runtimeEnv.set(
-          'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
-          resolvedTailscale.oauthClientSecret
-        )
-      }
-      if (resolvedTailscale.apiKey) {
-        runtimeEnv.set('BACKOFFICE_TAILSCALE_API_KEY', resolvedTailscale.apiKey)
-      }
       if (env.BACKOFFICE_TAILSCALE_ALLOWED_USERS?.trim()) {
         runtimeEnv.set(
           'BACKOFFICE_TAILSCALE_ALLOWED_USERS',
@@ -1744,31 +1750,32 @@ export async function runVercelWorkflow(
           env.BACKOFFICE_TAILSCALE_ALLOWED_TAGS.trim()
         )
       }
-      const allowCgnatAsn = (
-        env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ||
-        env.EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ||
-        ''
-      ).trim()
+      const rawCanonicalStrict = (env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP ?? '').trim()
+      const strictExactIp =
+        rawCanonicalStrict || (env.EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP ?? '').trim()
+      if (strictExactIp) {
+        runtimeEnv.set('BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', strictExactIp)
+      }
+      if (resolvedTailscale.oauthClientId) {
+        runtimeEnv.set('BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID', resolvedTailscale.oauthClientId)
+      }
+      if (resolvedTailscale.oauthClientSecret) {
+        runtimeEnv.set(
+          'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+          resolvedTailscale.oauthClientSecret
+        )
+      }
+      if (resolvedTailscale.apiKey) {
+        runtimeEnv.set('BACKOFFICE_TAILSCALE_API_KEY', resolvedTailscale.apiKey)
+      }
+      runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS', '1')
+      const rawCanonicalCgnat = (env.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ?? '').trim()
+      const allowCgnatAsn =
+        rawCanonicalCgnat || (env.EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN ?? '').trim()
       if (allowCgnatAsn) {
         runtimeEnv.set('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', allowCgnatAsn)
       }
-      if (env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP?.trim()) {
-        runtimeEnv.set(
-          'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
-          env.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP.trim()
-        )
-      }
     }
-
-    const existingVpnSecret = (env.BACKOFFICE_VPN_HEADER_SECRET || '').trim()
-    const vpnHeaderSecret =
-      existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
-    const vpnHeaderName =
-      (env.BACKOFFICE_VPN_HEADER_NAME || '').trim().toLowerCase() || 'x-backoffice-vpn-token'
-    runtimeEnv.set('NEXT_PUBLIC_BACKOFFICE_URL', backofficeUrl)
-    runtimeEnv.set('BACKOFFICE_REQUIRE_VPN', (env.BACKOFFICE_REQUIRE_VPN || '1').trim() || '1')
-    runtimeEnv.set('BACKOFFICE_VPN_HEADER_NAME', vpnHeaderName)
-    runtimeEnv.set('BACKOFFICE_VPN_HEADER_SECRET', vpnHeaderSecret)
 
     const ownerEmail = (
       env.BACKOFFICE_OWNER_EMAIL ||
@@ -1785,39 +1792,613 @@ export async function runVercelWorkflow(
         'BACKOFFICE_SUPERADMIN_EMAILS',
         (env.BACKOFFICE_SUPERADMIN_EMAILS || ownerEmail).trim()
       )
-      const ownerEnvPath = join(cwd, '.env.backoffice-owner.local')
-      let existingHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
-      let existingTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
-      if (!existingHash && existsSync(ownerEnvPath)) {
+      const parseEnvScalarValue = (raw: string | undefined): string => {
+        const trimmed = String(raw || '').trim()
+        if (!trimmed) return ''
+        const quote = trimmed[0]
+        if (quote === '"' || quote === "'") {
+          let end = -1
+          for (let i = 1; i < trimmed.length; i += 1) {
+            if (quote === '"' && trimmed[i] === '\\') {
+              i += 1
+              continue
+            }
+            if (trimmed[i] === quote) {
+              end = i
+              break
+            }
+          }
+          if (end > 0) {
+            const rest = trimmed.slice(end + 1).trim()
+            if (!rest || rest.startsWith('#')) {
+              return trimmed.slice(1, end).trim()
+            }
+          }
+          return trimmed.replace(/^['"]|['"]$/g, '').trim()
+        }
+        for (let i = 1; i < trimmed.length; i += 1) {
+          if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
+            return trimmed.slice(0, i - 1).trim()
+          }
+        }
+        return trimmed
+      }
+      const readDotEnvKey = (filePath: string, key: string): string => {
+        if (!existsSync(filePath)) return ''
         try {
-          const prev = readFileSync(ownerEnvPath, 'utf8')
-          const hm = /^BACKOFFICE_OWNER_PASSWORD_HASH=(.+)$/m.exec(prev)
-          const tm = /^BACKOFFICE_OWNER_TOTP_SECRET_HEX=(.+)$/m.exec(prev)
-          if (hm?.[1]?.trim().startsWith('scrypt$')) existingHash = hm[1].trim()
-          if (tm?.[1]?.trim()) existingTotpHex = tm[1].trim()
+          let found = ''
+          for (const line of readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+            const trimmed = line.trim()
+            if (!trimmed || trimmed.startsWith('#')) continue
+            const eq = trimmed.indexOf('=')
+            if (eq <= 0) continue
+            const rawKey = trimmed.slice(0, eq).trim().replace(/^export\s+/, '')
+            if (rawKey === key) {
+              found = parseEnvScalarValue(trimmed.slice(eq + 1))
+            }
+          }
+          return found
+        } catch {
+          return ''
+        }
+      }
+      const isProductionEnv = env.NODE_ENV === 'production'
+      const dotEnvFiles = isProductionEnv
+        ? [
+            join(backofficeRoot, 'apps', 'backoffice', '.env.production.local'),
+            join(backofficeRoot, '.env.production.local'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env.local'),
+            join(backofficeRoot, '.env.local'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env.production'),
+            join(backofficeRoot, '.env.production'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env'),
+            join(backofficeRoot, '.env')
+          ]
+        : [
+            join(backofficeRoot, 'apps', 'backoffice', '.env.development.local'),
+            join(backofficeRoot, '.env.development.local'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env.local'),
+            join(backofficeRoot, '.env.local'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env.development'),
+            join(backofficeRoot, '.env.development'),
+            join(backofficeRoot, 'apps', 'backoffice', '.env'),
+            join(backofficeRoot, '.env')
+          ]
+      let dotEnvStaffStorePath = ''
+      for (const candidateEnvFile of dotEnvFiles) {
+        const val = readDotEnvKey(candidateEnvFile, 'BACKOFFICE_STAFF_STORE_PATH')
+        if (val) {
+          dotEnvStaffStorePath = val
+          break
+        }
+      }
+      const configuredStaffStorePath =
+        (env.BACKOFFICE_STAFF_STORE_PATH || '').trim() ||
+        dotEnvStaffStorePath ||
+        '.eggy-backoffice-staff.json'
+      const ownerEnvPath = join(backofficeRoot, '.env.backoffice-owner.local')
+      const rawExplicitEnvHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
+      const explicitEnvHash = rawExplicitEnvHash.startsWith('scrypt$') ? rawExplicitEnvHash : ''
+      const explicitEnvTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
+      let existingHash = ''
+      let existingTotpHex = ''
+      let ownerEnvFileEmail = ''
+      let ownerEnvFileHash = ''
+      let ownerEnvFileTotpHex = ''
+      if (existsSync(ownerEnvPath)) {
+        try {
+          ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
+          if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
+            const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
+            const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+            if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
+            if (tm) ownerEnvFileTotpHex = tm
+          }
         } catch {
           // Best-effort read of existing bootstrap file
         }
       }
 
-      if (!existingHash) {
-        const tempPassword = generateBackofficeBootstrapPassword(24)
+      const staffStorePath = resolve(backofficeRoot, configuredStaffStorePath)
+      const resolveRealWithTail = (targetPath: string): string => {
+        let cur = resolve(targetPath)
+        const tail: string[] = []
+        while (!existsSync(cur)) {
+          const parent = dirname(cur)
+          if (parent === cur) break
+          tail.unshift(basename(cur))
+          cur = parent
+        }
+        const realBase = existsSync(cur) ? realpathSync(cur) : cur
+        return tail.length > 0 ? join(realBase, ...tail) : realBase
+      }
+      const hasInRepoSymlinkComponent = (rootDir: string, targetPath: string): boolean => {
+        const absRoot = resolve(rootDir)
+        const absTarget = resolve(targetPath)
+        const normSep = (p: string) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p)
+        const lexRel = normSep(relative(absRoot, absTarget))
+        if (!lexRel || lexRel === '.' || lexRel === '..' || lexRel.startsWith('../') || isAbsolute(lexRel)) {
+          return false
+        }
+        let cur = absRoot
+        for (const seg of lexRel.split('/')) {
+          if (!seg || seg === '.') continue
+          cur = join(cur, seg)
+          try {
+            if (lstatSync(cur).isSymbolicLink()) return true
+          } catch {
+            break
+          }
+        }
+        return false
+      }
+      const assertStaffStoreExcludedFromDockerContext = (rootDir: string, storePath: string): void => {
+        const dockerfilePath = join(rootDir, 'Dockerfile')
+        const dockerignorePath = join(rootDir, '.dockerignore')
+        if (!existsSync(dockerfilePath) && !existsSync(dockerignorePath)) return
+        const realRoot = resolveRealWithTail(rootDir)
+        const realParent = resolveRealWithTail(dirname(storePath))
+        const writeDest = join(realParent, basename(storePath))
+        const normSep = (p: string) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p)
+        const rel = normSep(relative(realRoot, writeDest))
+        if (rel === '' || rel === '.') {
+          throw new CliError('BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.')
+        }
+        let leafIsSymlink = false
+        try {
+          leafIsSymlink = lstatSync(storePath).isSymbolicLink()
+        } catch {
+          leafIsSymlink = false
+        }
+        const isInsideContext = rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)
+        if ((isInsideContext && leafIsSymlink) || hasInRepoSymlinkComponent(rootDir, storePath)) {
+          throw new CliError(
+            'BACKOFFICE_STAFF_STORE_PATH must not traverse or target a symbolic link inside the Docker build context; configure the real path directly.'
+          )
+        }
+        if (!isInsideContext) return
+        if (!existsSync(dockerignorePath)) {
+          throw new CliError(
+            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') without a .dockerignore excluding '${rel}' and '${rel}.*'.`
+          )
+        }
+        if (/[\r\n*?[\]\\]/.test(rel) || rel.startsWith('!') || rel.startsWith('#') || rel.trim() !== rel) {
+          throw new CliError(
+            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') because the path cannot be safely excluded in .dockerignore.`
+          )
+        }
+        const rules = readFileSync(dockerignorePath, 'utf8')
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0 && !line.startsWith('#'))
+        const isExcludedPair = (exactPat: string, sidecarPat: string): boolean => {
+          const exactIdx = rules.lastIndexOf(exactPat)
+          const sidecarIdx = rules.lastIndexOf(sidecarPat)
+          if (exactIdx < 0 || sidecarIdx < 0) return false
+          const earliest = Math.min(exactIdx, sidecarIdx)
+          for (let i = earliest + 1; i < rules.length; i += 1) {
+            if (rules[i]!.startsWith('!')) return false
+          }
+          return true
+        }
+        const covered =
+          isExcludedPair(rel, `${rel}.*`) ||
+          (basename(rel) === '.eggy-backoffice-staff.json' &&
+            (isExcludedPair('**/.eggy-backoffice-staff.json', '**/.eggy-backoffice-staff.json.*') ||
+              (rel === '.eggy-backoffice-staff.json' &&
+                isExcludedPair('.eggy-backoffice-staff.json', '.eggy-backoffice-staff.json.*'))))
+        if (!covered) {
+          throw new CliError(
+            `Refusing to write Backoffice staff store inside Docker build context ('${rel}') because .dockerignore does not exclude '${rel}' and '${rel}.*'.`
+          )
+        }
+      }
+      assertStaffStoreExcludedFromDockerContext(backofficeRoot, staffStorePath)
+      const webauthnSidecarPath = `${staffStorePath}.webauthn.json`
+      const mfaSidecarPath = `${staffStorePath}.mfa.json`
+      const commitMarkerPath = `${staffStorePath}.commit.json`
+      const writeAtomic0600 = (targetPath: string, data: string): void => {
+        const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+        try {
+          writeFileSync(tmpPath, data, { mode: 0o600 })
+          chmodSync(tmpPath, 0o600)
+          renameSync(tmpPath, targetPath)
+          chmodSync(targetPath, 0o600)
+        } catch (err) {
+          try {
+            if (existsSync(tmpPath)) unlinkSync(tmpPath)
+          } catch {
+            // ignore cleanup errors
+          }
+          throw err
+        }
+      }
+      const restoreAtomic0600 = (targetPath: string, prevContent: string | null): void => {
+        if (prevContent !== null) {
+          writeAtomic0600(targetPath, prevContent)
+        } else if (existsSync(targetPath)) {
+          unlinkSync(targetPath)
+        }
+      }
+      const acquireStaffLockSync = (
+        lockPath: string
+      ): { release: () => void; assertHeld: () => void } => {
+        const waitBuf = new Int32Array(new SharedArrayBuffer(4))
+        const lockToken = `${process.pid}:${Date.now()}:${randomUUID().slice(0, 8)}`
+        const deadline = Date.now() + 2_500
+        let acquired = false
+        while (!acquired) {
+          try {
+            const fd = openSync(lockPath, 'wx', 0o600)
+            try {
+              writeFileSync(fd, lockToken, 'utf8')
+            } finally {
+              closeSync(fd)
+            }
+            acquired = true
+          } catch (lockErr) {
+            if ((lockErr as NodeJS.ErrnoException | null)?.code === 'EEXIST') {
+              try {
+                const st = statSync(lockPath)
+                const raw = readFileSync(lockPath, 'utf8').trim()
+                const [pidPart, tsPart] = raw.split(':')
+                const ownerPid = Number.parseInt(pidPart || '', 10)
+                const createdMs = Number.parseInt(tsPart || '', 10)
+                const ageMs =
+                  Number.isFinite(createdMs) && createdMs > 0
+                    ? Date.now() - createdMs
+                    : Date.now() - st.mtimeMs
+                const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
+                let pidDead = false
+                if (hasValidOwnerPid) {
+                  try {
+                    process.kill(ownerPid, 0)
+                  } catch (killErr) {
+                    pidDead = (killErr as NodeJS.ErrnoException | null)?.code === 'ESRCH'
+                  }
+                }
+                const shouldBreakStaleLock = hasValidOwnerPid ? pidDead : ageMs > 30_000
+                if (shouldBreakStaleLock) {
+                  const stNow = statSync(lockPath)
+                  if (stNow.ino === st.ino) unlinkSync(lockPath)
+                }
+              } catch {
+                // Concurrent unlock
+              }
+              if (Date.now() >= deadline) {
+                throw new Error(`Timed out waiting for exclusive lock on ${lockPath}`, {
+                  cause: lockErr
+                })
+              }
+              Atomics.wait(waitBuf, 0, 0, 10)
+              continue
+            }
+            throw lockErr
+          }
+        }
+        return {
+          assertHeld: () => {
+            if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
+              throw new Error(`Lost exclusive lock ownership on ${lockPath}`)
+            }
+          },
+          release: () => {
+            try {
+              if (readFileSync(lockPath, 'utf8') === lockToken) unlinkSync(lockPath)
+            } catch {
+              // Lock already cleaned up
+            }
+          }
+        }
+      }
+
+      const precomputedTempPassword = generateBackofficeBootstrapPassword(24)
+      const precomputedHash = (() => {
         const saltBuf = randomBytes(16)
-        const derived = scryptSync(tempPassword, saltBuf, 64, {
+        const derived = scryptSync(precomputedTempPassword, saltBuf, 64, {
           N: 16384,
           r: 8,
           p: 1,
           maxmem: 32 * 1024 * 1024
         }).toString('hex')
-        existingHash = `scrypt$16384$8$1$${saltBuf.toString('hex')}$${derived}`
-        existingTotpHex = existingTotpHex || randomBytes(20).toString('hex')
-        const totpIssuer = `${projectName} Backoffice`
+        return `scrypt$16384$8$1$${saltBuf.toString('hex')}$${derived}`
+      })()
+      const precomputedTotpHex = randomBytes(20).toString('hex')
 
-        const staffStorePath = join(cwd, '.eggy-backoffice-staff.json')
+      const totpIssuer = `${projectName} Backoffice`
+      let tempPassword = ''
+      let ownerBootstrappedNow = false
+      const staffLock = acquireStaffLockSync(`${staffStorePath}.lock`)
+      let webauthnLock: { release: () => void; assertHeld: () => void } | null = null
+      try {
+        webauthnLock = acquireStaffLockSync(`${webauthnSidecarPath}.lock`)
+        const assertLocksHeld = (): void => {
+          staffLock.assertHeld()
+          webauthnLock!.assertHeld()
+        }
+
+        if (existsSync(commitMarkerPath)) {
+          type CommitMarkerPayload = {
+            staffRaw: string
+            mfaRaw: string
+            ownerEnvRaw: string
+            webauthnRaw: string | null
+            prunedStaffIds: string[]
+            prevStaffRaw: string | null
+            prevMfaRaw: string | null
+            prevOwnerEnvRaw: string | null
+            prevWebauthnRaw: string | null
+          }
+          let marker: CommitMarkerPayload | null = null
+          try {
+            const parsedMarker = JSON.parse(readFileSync(commitMarkerPath, 'utf8')) as Record<
+              string,
+              unknown
+            >
+            if (
+              parsedMarker &&
+              typeof parsedMarker === 'object' &&
+              !Array.isArray(parsedMarker) &&
+              typeof parsedMarker.staffRaw === 'string' &&
+              typeof parsedMarker.mfaRaw === 'string' &&
+              typeof parsedMarker.ownerEnvRaw === 'string' &&
+              (parsedMarker.webauthnRaw === null || typeof parsedMarker.webauthnRaw === 'string') &&
+              (parsedMarker.prevStaffRaw === null || typeof parsedMarker.prevStaffRaw === 'string') &&
+              (parsedMarker.prevMfaRaw === null || typeof parsedMarker.prevMfaRaw === 'string') &&
+              (parsedMarker.prevOwnerEnvRaw === null ||
+                typeof parsedMarker.prevOwnerEnvRaw === 'string') &&
+              (parsedMarker.prevWebauthnRaw === null ||
+                typeof parsedMarker.prevWebauthnRaw === 'string')
+            ) {
+              marker = {
+                staffRaw: parsedMarker.staffRaw,
+                mfaRaw: parsedMarker.mfaRaw,
+                ownerEnvRaw: parsedMarker.ownerEnvRaw,
+                webauthnRaw: parsedMarker.webauthnRaw,
+                prunedStaffIds: Array.isArray(parsedMarker.prunedStaffIds)
+                  ? parsedMarker.prunedStaffIds.filter(
+                      (id): id is string => typeof id === 'string' && id.length > 0
+                    )
+                  : [],
+                prevStaffRaw: parsedMarker.prevStaffRaw,
+                prevMfaRaw: parsedMarker.prevMfaRaw,
+                prevOwnerEnvRaw: parsedMarker.prevOwnerEnvRaw,
+                prevWebauthnRaw: parsedMarker.prevWebauthnRaw
+              }
+            }
+          } catch {
+            marker = null
+          }
+          if (!marker) {
+            throw new Error(
+              `Incomplete owner bootstrap commit marker (${commitMarkerPath}) is unreadable; reconcile ${staffStorePath} and sidecars before retrying.`
+            )
+          }
+          const parsePlainObjectOrThrow = (
+            raw: string,
+            label: string
+          ): Record<string, unknown> => {
+            let parsed: unknown
+            try {
+              parsed = JSON.parse(raw)
+            } catch (parseErr) {
+              throw new Error(
+                `Sidecar file (${label}) is unreadable during bootstrap commit recovery; reconcile manually before retrying.`,
+                { cause: parseErr }
+              )
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new Error(
+                `Sidecar file (${label}) has invalid JSON structure during bootstrap commit recovery; reconcile manually before retrying.`
+              )
+            }
+            return parsed as Record<string, unknown>
+          }
+          const mergeNumericMapsMax = (
+            baseObj: unknown,
+            liveObj: unknown
+          ): Record<string, number> => {
+            const out: Record<string, number> = {}
+            for (const src of [baseObj, liveObj]) {
+              if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+              for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+                if (typeof v === 'number' && v > (Number(out[k]) || 0)) out[k] = v
+              }
+            }
+            return out
+          }
+          const prunedSet = new Set(marker.prunedStaffIds)
+          const diskStaffRaw = existsSync(staffStorePath)
+            ? readFileSync(staffStorePath, 'utf8')
+            : null
+          const diskMfaRaw = existsSync(mfaSidecarPath)
+            ? readFileSync(mfaSidecarPath, 'utf8')
+            : null
+          const diskWebauthnRaw = existsSync(webauthnSidecarPath)
+            ? readFileSync(webauthnSidecarPath, 'utf8')
+            : null
+          const diskOwnerEnvRaw = existsSync(ownerEnvPath)
+            ? readFileSync(ownerEnvPath, 'utf8')
+            : null
+          if (diskStaffRaw === marker.staffRaw) {
+            if (diskMfaRaw === marker.mfaRaw) {
+              // Already committed and unchanged
+            } else if (diskMfaRaw === marker.prevMfaRaw) {
+              assertLocksHeld()
+              writeAtomic0600(mfaSidecarPath, marker.mfaRaw)
+            } else {
+              const targetMfa = parsePlainObjectOrThrow(marker.mfaRaw, mfaSidecarPath)
+              const liveMfa =
+                diskMfaRaw !== null ? parsePlainObjectOrThrow(diskMfaRaw, mfaSidecarPath) : {}
+              const mergedReceipts: Record<string, unknown> = {}
+              for (const src of [
+                targetMfa.consumedRecoveryReceipts,
+                liveMfa.consumedRecoveryReceipts
+              ]) {
+                if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+                for (const [chalId, rec] of Object.entries(src as Record<string, unknown>)) {
+                  if (!rec || typeof rec !== 'object') continue
+                  if (prunedSet.has(String((rec as { staffId?: unknown }).staffId || ''))) continue
+                  mergedReceipts[chalId] = rec
+                }
+              }
+              const mergedMfa = {
+                consumedMfaChallenges: mergeNumericMapsMax(
+                  targetMfa.consumedMfaChallenges,
+                  liveMfa.consumedMfaChallenges
+                ),
+                consumedRecoveryReceipts: mergedReceipts,
+                usedPasswordResetJtis: mergeNumericMapsMax(
+                  targetMfa.usedPasswordResetJtis,
+                  liveMfa.usedPasswordResetJtis
+                )
+              }
+              assertLocksHeld()
+              writeAtomic0600(mfaSidecarPath, `${JSON.stringify(mergedMfa, null, 2)}\n`)
+            }
+            const expectedPostWa =
+              marker.webauthnRaw !== null ? marker.webauthnRaw : marker.prevWebauthnRaw
+            if (diskWebauthnRaw === expectedPostWa) {
+              // Already committed and unchanged
+            } else if (diskWebauthnRaw === marker.prevWebauthnRaw) {
+              if (marker.webauthnRaw !== null) {
+                assertLocksHeld()
+                writeAtomic0600(webauthnSidecarPath, marker.webauthnRaw)
+              }
+            } else if (diskWebauthnRaw !== null) {
+              const liveWa = parsePlainObjectOrThrow(diskWebauthnRaw, webauthnSidecarPath)
+              let waChanged = false
+              for (const id of marker.prunedStaffIds) {
+                if (id in liveWa) {
+                  delete liveWa[id]
+                  waChanged = true
+                }
+              }
+              if (waChanged) {
+                assertLocksHeld()
+                writeAtomic0600(webauthnSidecarPath, `${JSON.stringify(liveWa, null, 2)}\n`)
+              }
+            }
+            if (diskOwnerEnvRaw !== marker.ownerEnvRaw) {
+              assertLocksHeld()
+              writeAtomic0600(ownerEnvPath, marker.ownerEnvRaw)
+            }
+            assertLocksHeld()
+            unlinkSync(commitMarkerPath)
+            if (existsSync(ownerEnvPath)) {
+              ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
+              ownerEnvFileHash = ''
+              ownerEnvFileTotpHex = ''
+              if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
+                const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
+                const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+                const tp = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TEMP_PASSWORD')
+                if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
+                if (tm) ownerEnvFileTotpHex = tm
+                if (tp) {
+                  tempPassword = tp
+                  ownerBootstrappedNow = true
+                  readiness.backofficeOwnerBootstrapped = true
+                }
+              }
+            }
+          } else if (diskStaffRaw === marker.prevStaffRaw) {
+            if (diskOwnerEnvRaw !== marker.prevOwnerEnvRaw) {
+              assertLocksHeld()
+              restoreAtomic0600(ownerEnvPath, marker.prevOwnerEnvRaw)
+            }
+            if (diskWebauthnRaw === marker.prevWebauthnRaw) {
+              // Untouched pre-commit sidecar
+            } else if (marker.webauthnRaw !== null && diskWebauthnRaw === marker.webauthnRaw) {
+              assertLocksHeld()
+              restoreAtomic0600(webauthnSidecarPath, marker.prevWebauthnRaw)
+            } else if (diskWebauthnRaw === null) {
+              if (marker.prevWebauthnRaw !== null) {
+                throw new Error(
+                  `Sidecar file (${webauthnSidecarPath}) is missing during bootstrap commit rollback; reconcile manually before retrying.`
+                )
+              }
+            } else {
+              const liveWa = parsePlainObjectOrThrow(diskWebauthnRaw, webauthnSidecarPath)
+              if (marker.prevWebauthnRaw !== null && marker.prunedStaffIds.length > 0) {
+                const prevWa = parsePlainObjectOrThrow(marker.prevWebauthnRaw, webauthnSidecarPath)
+                let restored = false
+                for (const id of marker.prunedStaffIds) {
+                  if (id in prevWa && !(id in liveWa)) {
+                    liveWa[id] = prevWa[id]
+                    restored = true
+                  }
+                }
+                if (restored) {
+                  assertLocksHeld()
+                  writeAtomic0600(webauthnSidecarPath, `${JSON.stringify(liveWa, null, 2)}\n`)
+                }
+              }
+            }
+            if (diskMfaRaw === marker.prevMfaRaw) {
+              // Untouched pre-commit MFA sidecar
+            } else if (diskMfaRaw === marker.mfaRaw) {
+              assertLocksHeld()
+              restoreAtomic0600(mfaSidecarPath, marker.prevMfaRaw)
+            } else {
+              const liveMfa = parsePlainObjectOrThrow(diskMfaRaw ?? '', mfaSidecarPath)
+              if (marker.prevMfaRaw !== null) {
+                const prevMfa = parsePlainObjectOrThrow(marker.prevMfaRaw, mfaSidecarPath)
+                const mergedReceipts: Record<string, unknown> = {}
+                for (const src of [
+                  prevMfa.consumedRecoveryReceipts,
+                  liveMfa.consumedRecoveryReceipts
+                ]) {
+                  if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+                  for (const [chalId, rec] of Object.entries(src as Record<string, unknown>)) {
+                    if (rec && typeof rec === 'object') mergedReceipts[chalId] = rec
+                  }
+                }
+                const mergedMfa = {
+                  consumedMfaChallenges: mergeNumericMapsMax(
+                    prevMfa.consumedMfaChallenges,
+                    liveMfa.consumedMfaChallenges
+                  ),
+                  consumedRecoveryReceipts: mergedReceipts,
+                  usedPasswordResetJtis: mergeNumericMapsMax(
+                    prevMfa.usedPasswordResetJtis,
+                    liveMfa.usedPasswordResetJtis
+                  )
+                }
+                assertLocksHeld()
+                writeAtomic0600(mfaSidecarPath, `${JSON.stringify(mergedMfa, null, 2)}\n`)
+              }
+            }
+            assertLocksHeld()
+            unlinkSync(commitMarkerPath)
+            ownerEnvFileEmail = ''
+            ownerEnvFileHash = ''
+            ownerEnvFileTotpHex = ''
+            if (existsSync(ownerEnvPath)) {
+              ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
+              if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
+                const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
+                const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+                if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
+                if (tm) ownerEnvFileTotpHex = tm
+              }
+            }
+          } else {
+            throw new Error(
+              `Detected incomplete owner bootstrap commit marker (${commitMarkerPath}) whose staff store no longer matches pre-commit or post-commit state; reconcile files manually before retrying.`
+            )
+          }
+        }
+
         let existingStaff: Array<Record<string, unknown>> = []
         let existingRemovedIds: string[] = []
         let existingRevokedBefore: Record<string, number> = {}
         let existingRevokedSids: string[] = []
+        let existingConsumedMfaChallenges: Record<string, unknown> = {}
+        let existingConsumedRecoveryReceipts: Record<string, unknown> = {}
+        let existingUsedPasswordResetJtis: Record<string, unknown> = {}
+        const usedStaffIds = new Set<string>()
+
         if (existsSync(staffStorePath)) {
           try {
             const parsed = JSON.parse(readFileSync(staffStorePath, 'utf8')) as
@@ -1836,21 +2417,50 @@ export async function runVercelWorkflow(
                 )
               }
               if (parsed.revokedStaffBefore && typeof parsed.revokedStaffBefore === 'object') {
-                existingRevokedBefore = parsed.revokedStaffBefore as Record<string, number>
+                existingRevokedBefore = {
+                  ...(parsed.revokedStaffBefore as Record<string, number>)
+                }
               }
               if (Array.isArray(parsed.revokedSessionIds)) {
                 existingRevokedSids = parsed.revokedSessionIds.filter(
                   (sid): sid is string => typeof sid === 'string' && sid.length > 0
                 )
               }
+              if (
+                parsed.consumedMfaChallenges &&
+                typeof parsed.consumedMfaChallenges === 'object'
+              ) {
+                existingConsumedMfaChallenges = {
+                  ...(parsed.consumedMfaChallenges as Record<string, unknown>)
+                }
+              }
+              if (
+                parsed.consumedRecoveryReceipts &&
+                typeof parsed.consumedRecoveryReceipts === 'object'
+              ) {
+                existingConsumedRecoveryReceipts = {
+                  ...(parsed.consumedRecoveryReceipts as Record<string, unknown>)
+                }
+              }
+              if (
+                parsed.usedPasswordResetJtis &&
+                typeof parsed.usedPasswordResetJtis === 'object'
+              ) {
+                existingUsedPasswordResetJtis = {
+                  ...(parsed.usedPasswordResetJtis as Record<string, unknown>)
+                }
+              }
             } else if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
               rawStaff = [parsed]
             }
-            const usedStaffIds = new Set(
-              rawStaff
-                .filter((item) => typeof item.id === 'string' && item.id.trim().length > 0)
-                .map((item) => String(item.id).trim())
-            )
+            for (const item of rawStaff) {
+              if (typeof item.id === 'string' && item.id.trim().length > 0) {
+                usedStaffIds.add(String(item.id).trim())
+              }
+            }
+            for (const id of existingRemovedIds) {
+              if (id.trim()) usedStaffIds.add(id.trim())
+            }
             let nextGeneratedStaffNum = 1
             existingStaff = rawStaff.map((item) => {
               if (typeof item.id === 'string' && item.id.trim().length > 0) return item
@@ -1869,64 +2479,514 @@ export async function runVercelWorkflow(
             )
           }
         }
-        const emailIdx = existingStaff.findIndex(
-          (item) => String(item.email || '').toLowerCase() === ownerEmail
-        )
-        const ownerIdx =
-          emailIdx >= 0
-            ? emailIdx
-            : existingStaff.findIndex((item) => item.id === 'bo_owner_01')
-        const resolvedOwnerId =
-          ownerIdx >= 0 &&
-          typeof existingStaff[ownerIdx]?.id === 'string' &&
-          String(existingStaff[ownerIdx]!.id).trim()
-            ? String(existingStaff[ownerIdx]!.id)
-            : 'bo_owner_01'
-        const staffRecord = {
-          id: resolvedOwnerId,
-          name: 'Project Owner',
-          username: 'owner',
-          email: ownerEmail,
-          role: 'superadmin',
-          passwordHash: existingHash,
-          mustChangePassword: true,
-          totpEnabled: false,
-          totpIssuer,
-          totpSecretHex: existingTotpHex,
-          recoveryCodeHashes: [],
-          passkeys: [],
-          phoneE164: '',
-          verifiedPhoneChannels: [],
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        }
-        const nextStaff = [...existingStaff]
-        if (ownerIdx >= 0) nextStaff[ownerIdx] = staffRecord
-        else nextStaff.unshift(staffRecord)
-        const nextSnapshot = {
-          staff: nextStaff,
-          removedStaffIds: existingRemovedIds.filter((id) => id !== staffRecord.id),
-          revokedStaffBefore: existingRevokedBefore,
-          revokedSessionIds: existingRevokedSids
-        }
-        writeFileSync(staffStorePath, `${JSON.stringify(nextSnapshot, null, 2)}\n`, { mode: 0o600 })
-        chmodSync(staffStorePath, 0o600)
 
-        const ownerPayload = [
-          '# Generated by Eggy CLI Backoffice Provisioner (chmod 0600, gitignored)',
-          '# Delete this file after completing your 4-step Backoffice security onboarding.',
-          `BACKOFFICE_URL=${backofficeUrl}`,
-          `BACKOFFICE_OWNER_EMAIL=${ownerEmail}`,
-          `BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`,
-          `BACKOFFICE_OWNER_PASSWORD_HASH=${existingHash}`,
-          `BACKOFFICE_OWNER_TOTP_SECRET_HEX=${existingTotpHex}`,
-          `BACKOFFICE_TOTP_ISSUER=${totpIssuer}`,
-          `BACKOFFICE_VPN_HEADER_SECRET=${vpnHeaderSecret}`,
-          ''
-        ].join('\n')
-        writeFileSync(ownerEnvPath, ownerPayload, { mode: 0o600 })
-        chmodSync(ownerEnvPath, 0o600)
-        readiness.backofficeOwnerBootstrapped = true
+        if (existsSync(mfaSidecarPath)) {
+          try {
+            const parsedMfa = JSON.parse(readFileSync(mfaSidecarPath, 'utf8')) as Record<
+              string,
+              unknown
+            >
+            if (parsedMfa && typeof parsedMfa === 'object' && !Array.isArray(parsedMfa)) {
+              const rawMfa = parsedMfa.consumedMfaChallenges as Record<string, unknown> | undefined
+              if (rawMfa && typeof rawMfa === 'object') {
+                for (const [k, v] of Object.entries(rawMfa)) {
+                  if (typeof v === 'number' && v > (Number(existingConsumedMfaChallenges[k]) || 0)) {
+                    existingConsumedMfaChallenges[k] = v
+                  }
+                }
+              }
+              const rawRec = parsedMfa.consumedRecoveryReceipts as
+                | Record<string, unknown>
+                | undefined
+              if (rawRec && typeof rawRec === 'object') {
+                for (const [k, v] of Object.entries(rawRec)) {
+                  if (v && typeof v === 'object' && !(k in existingConsumedRecoveryReceipts)) {
+                    existingConsumedRecoveryReceipts[k] = v
+                  }
+                }
+              }
+              const rawJti = parsedMfa.usedPasswordResetJtis as Record<string, unknown> | undefined
+              if (rawJti && typeof rawJti === 'object') {
+                for (const [k, v] of Object.entries(rawJti)) {
+                  if (typeof v === 'number' && v > (Number(existingUsedPasswordResetJtis[k]) || 0)) {
+                    existingUsedPasswordResetJtis[k] = v
+                  }
+                }
+              }
+            }
+          } catch (mfaErr) {
+            throw new Error(`Existing MFA replay store (${mfaSidecarPath}) is unreadable.`, {
+              cause: mfaErr
+            })
+          }
+        }
+
+        const emailIdx = existingStaff.findIndex(
+          (item) => String(item.email || '').trim().toLowerCase() === ownerEmail
+        )
+        const invitedStaffUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
+        const anyBootstrappedOwnerIdExists = Array.from(usedStaffIds).some((id) =>
+          /^bo_owner_\d+$/.test(id)
+        )
+        const isBootstrappedOwnerSlot = (item: Record<string, unknown> | undefined): boolean => {
+          if (!item) return false
+          const itemId = String(item.id || '').trim()
+          if (/^bo_owner_\d+$/.test(itemId)) return true
+          if (anyBootstrappedOwnerIdExists) return false
+          if (invitedStaffUuidRe.test(itemId)) return false
+          return item.role === 'superadmin'
+        }
+        const hasOtherBootstrappedOwner = existingStaff.some((item) => {
+          const itemEmail = String(item.email || '').trim().toLowerCase()
+          return isBootstrappedOwnerSlot(item) && itemEmail !== ownerEmail
+        })
+        const matchedEmailRec = emailIdx >= 0 ? existingStaff[emailIdx] : undefined
+        const matchedEmailIsBootstrappedOwner = isBootstrappedOwnerSlot(matchedEmailRec)
+        const isOwnerEmailRotation = Boolean(
+          hasOtherBootstrappedOwner ||
+            (ownerEnvFileEmail && ownerEnvFileEmail !== ownerEmail) ||
+            (matchedEmailRec && !matchedEmailIsBootstrappedOwner)
+        )
+        if (isOwnerEmailRotation) {
+          existingHash = ''
+          existingTotpHex = ''
+        } else {
+          const rawStoredHash =
+            typeof matchedEmailRec?.passwordHash === 'string'
+              ? String(matchedEmailRec.passwordHash).trim()
+              : ''
+          const storedHash = rawStoredHash.startsWith('scrypt$') ? rawStoredHash : ''
+          const storedTotpHex =
+            typeof matchedEmailRec?.totpSecretHex === 'string'
+              ? String(matchedEmailRec.totpSecretHex).trim()
+              : ''
+          const hasExistingDurableStaffState =
+            existsSync(staffStorePath) || existingRemovedIds.length > 0
+          const canUseOwnerEnvFallback = Boolean(matchedEmailRec) || !hasExistingDurableStaffState
+          if (matchedEmailRec?.mustChangePassword === false && storedHash) {
+            existingHash =
+              explicitEnvHash && explicitEnvHash !== ownerEnvFileHash
+                ? explicitEnvHash
+                : storedHash
+          } else {
+            existingHash =
+              explicitEnvHash || storedHash || (canUseOwnerEnvFallback ? ownerEnvFileHash : '')
+          }
+          if (matchedEmailRec?.totpEnabled === true && storedTotpHex) {
+            existingTotpHex = storedTotpHex
+          } else {
+            existingTotpHex =
+              explicitEnvTotpHex ||
+              storedTotpHex ||
+              (canUseOwnerEnvFallback ? ownerEnvFileTotpHex : '')
+          }
+        }
+
+        if (!existingHash) {
+          tempPassword = precomputedTempPassword
+          existingHash = precomputedHash
+          existingTotpHex = existingTotpHex || precomputedTotpHex
+
+          const ownerSlotIdx = existingStaff.findIndex((item) => isBootstrappedOwnerSlot(item))
+          const ownerIdx = emailIdx >= 0 ? emailIdx : ownerSlotIdx
+          const prevOwnerRec = ownerIdx >= 0 ? existingStaff[ownerIdx] : undefined
+          const prevOwnerEmail = String(prevOwnerRec?.email || '').trim().toLowerCase()
+          const prevIsBootstrappedOwner = isBootstrappedOwnerSlot(prevOwnerRec)
+          const preserveSameOwnerSecurity = Boolean(
+            prevOwnerRec &&
+              prevIsBootstrappedOwner &&
+              prevOwnerEmail === ownerEmail &&
+              !isOwnerEmailRotation
+          )
+          const replacedOwnerId =
+            !preserveSameOwnerSecurity &&
+            ownerIdx >= 0 &&
+            typeof prevOwnerRec?.id === 'string' &&
+            prevOwnerRec.id.trim()
+              ? prevOwnerRec.id.trim()
+              : ''
+          const priorOwnerIds = !preserveSameOwnerSecurity
+            ? existingStaff
+                .filter(
+                  (item, idx) =>
+                    idx !== ownerIdx &&
+                    (isBootstrappedOwnerSlot(item) ||
+                      String(item.email || '').trim().toLowerCase() === ownerEmail)
+                )
+                .map((item) => String(item.id || '').trim())
+                .filter(Boolean)
+            : []
+
+          let resolvedOwnerId: string
+          if (
+            preserveSameOwnerSecurity &&
+            typeof prevOwnerRec?.id === 'string' &&
+            prevOwnerRec.id.trim()
+          ) {
+            resolvedOwnerId = prevOwnerRec.id.trim()
+          } else if (!usedStaffIds.has('bo_owner_01') && !usedStaffIds.has('bo_owner_1')) {
+            resolvedOwnerId = 'bo_owner_01'
+          } else {
+            let nextOwnerNum = 2
+            resolvedOwnerId = `bo_owner_${String(nextOwnerNum).padStart(2, '0')}`
+            while (
+              usedStaffIds.has(resolvedOwnerId) ||
+              usedStaffIds.has(`bo_owner_${nextOwnerNum}`)
+            ) {
+              nextOwnerNum += 1
+              resolvedOwnerId = `bo_owner_${String(nextOwnerNum).padStart(2, '0')}`
+            }
+          }
+          if (
+            preserveSameOwnerSecurity &&
+            typeof prevOwnerRec?.totpSecretHex === 'string' &&
+            prevOwnerRec.totpSecretHex.trim()
+          ) {
+            existingTotpHex = prevOwnerRec.totpSecretHex.trim()
+          }
+          const staffRecord: Record<string, unknown> = {
+            id: resolvedOwnerId,
+            name:
+              preserveSameOwnerSecurity &&
+              typeof prevOwnerRec?.name === 'string' &&
+              prevOwnerRec.name.trim()
+                ? prevOwnerRec.name.trim()
+                : 'Project Owner',
+            username:
+              preserveSameOwnerSecurity &&
+              typeof prevOwnerRec?.username === 'string' &&
+              prevOwnerRec.username.trim()
+                ? prevOwnerRec.username.trim()
+                : 'owner',
+            email: ownerEmail,
+            role: 'superadmin',
+            passwordHash: existingHash,
+            mustChangePassword: true,
+            totpEnabled: preserveSameOwnerSecurity ? Boolean(prevOwnerRec?.totpEnabled) : false,
+            totpIssuer,
+            totpSecretHex: existingTotpHex,
+            recoveryCodeHashes:
+              preserveSameOwnerSecurity && Array.isArray(prevOwnerRec?.recoveryCodeHashes)
+                ? prevOwnerRec.recoveryCodeHashes
+                : [],
+            passkeys:
+              preserveSameOwnerSecurity && Array.isArray(prevOwnerRec?.passkeys)
+                ? prevOwnerRec.passkeys
+                : [],
+            phoneE164:
+              preserveSameOwnerSecurity && typeof prevOwnerRec?.phoneE164 === 'string'
+                ? prevOwnerRec.phoneE164
+                : '',
+            verifiedPhoneChannels:
+              preserveSameOwnerSecurity && Array.isArray(prevOwnerRec?.verifiedPhoneChannels)
+                ? prevOwnerRec.verifiedPhoneChannels
+                : [],
+            createdAt:
+              preserveSameOwnerSecurity &&
+              typeof prevOwnerRec?.createdAt === 'string' &&
+              prevOwnerRec.createdAt.trim()
+                ? prevOwnerRec.createdAt
+                : new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }
+          const retiredOwnerIds = Array.from(
+            new Set(
+              [...(replacedOwnerId ? [replacedOwnerId] : []), ...priorOwnerIds].filter(
+                (id) => id !== String(staffRecord.id)
+              )
+            )
+          )
+          const nowCutoff = Date.now()
+          for (const retiredId of retiredOwnerIds) {
+            existingRevokedBefore = {
+              ...existingRevokedBefore,
+              [retiredId]: nowCutoff
+            }
+          }
+          const ownerPayload = [
+            '# Generated by Eggy CLI Backoffice Provisioner (chmod 0600, gitignored)',
+            '# Delete this file after completing your 4-step Backoffice security onboarding.',
+            `BACKOFFICE_URL=${backofficeUrl}`,
+            `BACKOFFICE_OWNER_EMAIL=${ownerEmail}`,
+            `BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`,
+            `BACKOFFICE_OWNER_PASSWORD_HASH=${existingHash}`,
+            `BACKOFFICE_OWNER_TOTP_SECRET_HEX=${existingTotpHex}`,
+            `BACKOFFICE_TOTP_ISSUER=${totpIssuer}`,
+            `BACKOFFICE_VPN_HEADER_SECRET=${vpnHeaderSecret}`,
+            ''
+          ].join('\n')
+
+          const ownerEnvTmpPath = `${ownerEnvPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+          const staffTmpPath = `${staffStorePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+          const mfaTmpPath = `${mfaSidecarPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+          const webauthnTmpPath = `${webauthnSidecarPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+          let preparedWebauthnTmp = false
+          let preparedOwnerEnvTmp = false
+          let preparedStaffTmp = false
+          let preparedMfaTmp = false
+          const cleanupStagedTmps = (): void => {
+            if (preparedOwnerEnvTmp) {
+              try {
+                if (existsSync(ownerEnvTmpPath)) unlinkSync(ownerEnvTmpPath)
+              } catch {
+                // ignore cleanup errors
+              }
+              preparedOwnerEnvTmp = false
+            }
+            if (preparedStaffTmp) {
+              try {
+                if (existsSync(staffTmpPath)) unlinkSync(staffTmpPath)
+              } catch {
+                // ignore cleanup errors
+              }
+              preparedStaffTmp = false
+            }
+            if (preparedMfaTmp) {
+              try {
+                if (existsSync(mfaTmpPath)) unlinkSync(mfaTmpPath)
+              } catch {
+                // ignore cleanup errors
+              }
+              preparedMfaTmp = false
+            }
+            if (preparedWebauthnTmp) {
+              try {
+                if (existsSync(webauthnTmpPath)) unlinkSync(webauthnTmpPath)
+              } catch {
+                // ignore cleanup errors
+              }
+              preparedWebauthnTmp = false
+            }
+          }
+
+          const prevOwnerEnvContent = existsSync(ownerEnvPath)
+            ? readFileSync(ownerEnvPath, 'utf8')
+            : null
+          const prevStaffContent = existsSync(staffStorePath)
+            ? readFileSync(staffStorePath, 'utf8')
+            : null
+          const prevMfaContent = existsSync(mfaSidecarPath)
+            ? readFileSync(mfaSidecarPath, 'utf8')
+            : null
+          const prevWebauthnContent = existsSync(webauthnSidecarPath)
+            ? readFileSync(webauthnSidecarPath, 'utf8')
+            : null
+          let wroteCommitMarker = false
+          let wroteOwnerEnv = false
+          let wroteStaff = false
+          let wroteMfa = false
+          let wroteWebauthn = false
+
+          try {
+            const retiredSet = new Set(retiredOwnerIds)
+            const nextStaff = [...existingStaff]
+            if (ownerIdx >= 0) {
+              nextStaff[ownerIdx] = staffRecord
+            } else {
+              nextStaff.unshift(staffRecord)
+            }
+            const filteredNextStaff = nextStaff.filter(
+              (item) => !retiredSet.has(String(item.id || ''))
+            )
+            const nextRemovedIds = existingRemovedIds.filter((id) => id !== String(staffRecord.id))
+            for (const retiredId of retiredOwnerIds) {
+              if (!nextRemovedIds.includes(retiredId)) {
+                nextRemovedIds.push(retiredId)
+              }
+            }
+            const nextReceipts: Record<string, unknown> = {}
+            for (const [chalId, rec] of Object.entries(existingConsumedRecoveryReceipts)) {
+              if (!rec || typeof rec !== 'object') continue
+              const recStaffId = String((rec as { staffId?: unknown }).staffId || '')
+              if (retiredSet.has(recStaffId)) continue
+              if (!preserveSameOwnerSecurity && recStaffId === String(staffRecord.id)) continue
+              nextReceipts[chalId] = rec
+            }
+            const nextSnapshot = {
+              staff: filteredNextStaff,
+              removedStaffIds: nextRemovedIds,
+              revokedStaffBefore: existingRevokedBefore,
+              revokedSessionIds: existingRevokedSids,
+              consumedMfaChallenges: existingConsumedMfaChallenges,
+              consumedRecoveryReceipts: nextReceipts,
+              usedPasswordResetJtis: existingUsedPasswordResetJtis
+            }
+            const nextMfaSnapshot = {
+              consumedMfaChallenges: existingConsumedMfaChallenges,
+              consumedRecoveryReceipts: nextReceipts,
+              usedPasswordResetJtis: existingUsedPasswordResetJtis
+            }
+            const staffJsonPayload = `${JSON.stringify(nextSnapshot, null, 2)}\n`
+            const mfaJsonPayload = `${JSON.stringify(nextMfaSnapshot, null, 2)}\n`
+            let nextWebauthnPayload: string | null = null
+
+            if (!preserveSameOwnerSecurity && existsSync(webauthnSidecarPath)) {
+              const parsedWa = JSON.parse(readFileSync(webauthnSidecarPath, 'utf8')) as Record<
+                string,
+                unknown
+              >
+              if (!parsedWa || typeof parsedWa !== 'object' || Array.isArray(parsedWa)) {
+                throw new Error(`Invalid WebAuthn sidecar format in ${webauthnSidecarPath}`)
+              }
+              let waChanged = false
+              if (String(staffRecord.id) in parsedWa) {
+                delete parsedWa[String(staffRecord.id)]
+                waChanged = true
+              }
+              for (const retiredId of retiredOwnerIds) {
+                if (retiredId in parsedWa) {
+                  delete parsedWa[retiredId]
+                  waChanged = true
+                }
+              }
+              if (waChanged) {
+                nextWebauthnPayload = `${JSON.stringify(parsedWa, null, 2)}\n`
+                writeFileSync(webauthnTmpPath, nextWebauthnPayload, {
+                  mode: 0o600
+                })
+                chmodSync(webauthnTmpPath, 0o600)
+                preparedWebauthnTmp = true
+              }
+            }
+            writeFileSync(staffTmpPath, staffJsonPayload, {
+              mode: 0o600
+            })
+            chmodSync(staffTmpPath, 0o600)
+            preparedStaffTmp = true
+            writeFileSync(mfaTmpPath, mfaJsonPayload, {
+              mode: 0o600
+            })
+            chmodSync(mfaTmpPath, 0o600)
+            preparedMfaTmp = true
+            writeFileSync(ownerEnvTmpPath, ownerPayload, { mode: 0o600 })
+            chmodSync(ownerEnvTmpPath, 0o600)
+            preparedOwnerEnvTmp = true
+
+            assertLocksHeld()
+            writeAtomic0600(
+              commitMarkerPath,
+              `${JSON.stringify(
+                {
+                  staffRaw: staffJsonPayload,
+                  mfaRaw: mfaJsonPayload,
+                  ownerEnvRaw: ownerPayload,
+                  webauthnRaw: nextWebauthnPayload,
+                  prunedStaffIds: !preserveSameOwnerSecurity
+                    ? Array.from(new Set([String(staffRecord.id), ...retiredOwnerIds]))
+                    : [],
+                  prevStaffRaw: prevStaffContent,
+                  prevMfaRaw: prevMfaContent,
+                  prevOwnerEnvRaw: prevOwnerEnvContent,
+                  prevWebauthnRaw: prevWebauthnContent
+                },
+                null,
+                2
+              )}\n`
+            )
+            wroteCommitMarker = true
+
+            assertLocksHeld()
+            renameSync(staffTmpPath, staffStorePath)
+            preparedStaffTmp = false
+            wroteStaff = true
+            chmodSync(staffStorePath, 0o600)
+
+            assertLocksHeld()
+            renameSync(mfaTmpPath, mfaSidecarPath)
+            preparedMfaTmp = false
+            wroteMfa = true
+            chmodSync(mfaSidecarPath, 0o600)
+
+            if (preparedWebauthnTmp) {
+              assertLocksHeld()
+              renameSync(webauthnTmpPath, webauthnSidecarPath)
+              preparedWebauthnTmp = false
+              wroteWebauthn = true
+              chmodSync(webauthnSidecarPath, 0o600)
+            }
+
+            assertLocksHeld()
+            renameSync(ownerEnvTmpPath, ownerEnvPath)
+            preparedOwnerEnvTmp = false
+            wroteOwnerEnv = true
+            chmodSync(ownerEnvPath, 0o600)
+
+            assertLocksHeld()
+            if (existsSync(commitMarkerPath)) unlinkSync(commitMarkerPath)
+            wroteCommitMarker = false
+          } catch (err) {
+            cleanupStagedTmps()
+            let canRollbackSafely = false
+            try {
+              assertLocksHeld()
+              canRollbackSafely = true
+            } catch {
+              canRollbackSafely = false
+            }
+            if (canRollbackSafely) {
+              let rollbackComplete = true
+              if (wroteOwnerEnv) {
+                try {
+                  assertLocksHeld()
+                  restoreAtomic0600(ownerEnvPath, prevOwnerEnvContent)
+                } catch {
+                  rollbackComplete = false
+                }
+              }
+              if (wroteWebauthn) {
+                try {
+                  assertLocksHeld()
+                  restoreAtomic0600(webauthnSidecarPath, prevWebauthnContent)
+                } catch {
+                  rollbackComplete = false
+                }
+              }
+              if (wroteMfa) {
+                try {
+                  assertLocksHeld()
+                  restoreAtomic0600(mfaSidecarPath, prevMfaContent)
+                } catch {
+                  rollbackComplete = false
+                }
+              }
+              if (wroteStaff) {
+                try {
+                  assertLocksHeld()
+                  restoreAtomic0600(staffStorePath, prevStaffContent)
+                } catch {
+                  rollbackComplete = false
+                }
+              }
+              if (rollbackComplete && wroteCommitMarker) {
+                try {
+                  assertLocksHeld()
+                  if (existsSync(commitMarkerPath)) unlinkSync(commitMarkerPath)
+                } catch {
+                  // best-effort marker cleanup
+                }
+              }
+            }
+            throw err
+          } finally {
+            cleanupStagedTmps()
+          }
+          readiness.backofficeOwnerBootstrapped = true
+          ownerBootstrappedNow = true
+        }
+      } finally {
+        try {
+          if (webauthnLock) webauthnLock.release()
+        } catch {
+          // ignore
+        }
+        try {
+          staffLock.release()
+        } catch {
+          // ignore
+        }
+      }
+
+      if (ownerBootstrappedNow) {
 
         const resendApiKeyForOwner = (env.RESEND_API_KEY || '').trim()
         const resendFromForOwner =
@@ -1975,7 +3035,7 @@ export async function runVercelWorkflow(
           readiness.backofficeOwnerEmailDelivered = Boolean(emailRes?.ok)
         }
       } else {
-        readiness.backofficeOwnerBootstrapped = true
+        readiness.backofficeOwnerBootstrapped = existingHash.startsWith('scrypt$')
       }
 
       if (existingHash.startsWith('scrypt$')) {

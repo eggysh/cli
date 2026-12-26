@@ -1680,6 +1680,12 @@ test('Audit Regression: Starter App HMAC session/2FA/CSRF/rate-limit hardening, 
     assert.ok(sessionSrv.includes('PENDING_2FA_COOKIE_NAME'))
     assert.equal(sessionSrv.includes('starter_session_active'), false)
 
+    const coreIndex = readFileSync(join(fsDir, 'packages/core/src/index.ts'), 'utf8')
+    assert.ok(coreIndex.includes('function decodeTotpBase32(rawSecret: string): Buffer | null'))
+    assert.ok(coreIndex.includes('if (idx < 0) return null'))
+    assert.ok(coreIndex.includes('if (!keyBuf || keyBuf.length === 0)'))
+    assert.ok(coreIndex.includes('timingSafeEqual(candidateBuf, cleanBuf)'))
+
     const authRoute = readFileSync(join(fsDir, 'apps/web/app/api/auth/[action]/route.ts'), 'utf8')
     assert.ok(authRoute.includes('issuePendingTwoFactorCookie'))
     assert.ok(authRoute.includes('verifyTotpCode'))
@@ -2414,10 +2420,17 @@ test('unprotected private repo helpers, pre-push hotfix guard, and private-repo 
       description: 'Test app',
       mainBranch: 'main',
       devBranch: 'dev',
-      projectType: 'fullstack'
+      projectType: 'fullstack',
+      includeDocker: true
     })
     assert.ok(written.includes('package.json'))
     assert.match(readFileSync(join(tempRoot, '.gitignore'), 'utf8'), /\.deepsec\//)
+    const dockerIgnore = readFileSync(join(tempRoot, '.dockerignore'), 'utf8')
+    assert.match(dockerIgnore, /^\.deepsec$/m)
+    assert.match(dockerIgnore, /^\.eggy-backoffice-staff\.json$/m)
+    assert.match(dockerIgnore, /^\.eggy-backoffice-staff\.json\.\*$/m)
+    assert.match(dockerIgnore, /^\.eggy-local-session\.enc$/m)
+    assert.match(dockerIgnore, /^\.eggy-platform-telemetry\.json$/m)
     const pkg = JSON.parse(readFileSync(join(tempRoot, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>
     }

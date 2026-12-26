@@ -59,9 +59,150 @@ const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024 // 50 MiB hard guard before git c
 const MAX_EGGY_CONFIG_BYTES = 65_536 // 64 KiB cap on .github/eggy.json
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const FORBIDDEN_SECRET_BASENAME_RE =
-  /^(?:\.env(?:\..+)?|[^/]+\.env|\.dev\.vars|master\.key|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|\.eggy-backoffice-staff\.json|\.eggy-platform-telemetry\.json|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
+  /^(?:\.env(?:\.[^/]+)?|[^/]+\.env|\.dev\.vars|master\.key|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|\.eggy-backoffice-staff\.json(?:\.[^/]+)?|\.eggy-platform-telemetry\.json|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
 const ALLOWED_ENV_TEMPLATE_BASENAME_RE =
   /^(?:\.env|[^/]+\.env)\.(?:example|sample|template)$/i
+
+function parseEnvScalarValue(raw: string | undefined): string {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const quote = trimmed[0]
+  if (quote === '"' || quote === "'") {
+    let end = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === '\\') {
+        i += 1
+        continue
+      }
+      if (trimmed[i] === quote) {
+        end = i
+        break
+      }
+    }
+    if (end > 0) {
+      const rest = trimmed.slice(end + 1).trim()
+      if (!rest || rest.startsWith('#')) {
+        return trimmed.slice(1, end).trim()
+      }
+    }
+    return trimmed.replace(/^['"]|['"]$/g, '').trim()
+  }
+  for (let i = 1; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
+      return trimmed.slice(0, i - 1).trim()
+    }
+  }
+  return trimmed
+}
+
+function normPathSep(filePath: string): string {
+  return process.platform === 'win32' ? filePath.replace(/\\/g, '/') : filePath
+}
+
+function resolveRealWithTail(targetPath: string): string {
+  let cur = resolve(targetPath)
+  const tail: string[] = []
+  while (!existsSync(cur)) {
+    const parent = dirname(cur)
+    if (parent === cur) break
+    tail.unshift(basename(cur))
+    cur = parent
+  }
+  const realBase = existsSync(cur) ? realpathSync(cur) : cur
+  return tail.length > 0 ? join(realBase, ...tail) : realBase
+}
+
+function collectConfiguredStaffStoreRelPaths(
+  repoRoot: string,
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  const relPaths = new Set<string>()
+  let realRoot: string
+  try {
+    realRoot = resolveRealWithTail(repoRoot)
+  } catch (err) {
+    const detail = err instanceof Error ? ` (${err.message})` : ''
+    throw new CliError(
+      `Security check failed: unable to canonicalize repository root '${repoRoot}'${detail}.`
+    )
+  }
+  const addLiteralCandidate = (literalVal: string | undefined): void => {
+    const trimmed = String(literalVal || '').trim()
+    if (!trimmed) return
+    const absLex = resolve(repoRoot, trimmed)
+    let candidates: string[]
+    try {
+      candidates = [
+        join(resolveRealWithTail(dirname(absLex)), basename(absLex)),
+        resolveRealWithTail(absLex)
+      ]
+    } catch (err) {
+      const detail = err instanceof Error ? ` (${err.message})` : ''
+      throw new CliError(
+        `Security check failed: BACKOFFICE_STAFF_STORE_PATH ('${trimmed}') could not be safely resolved${detail}.`
+      )
+    }
+    for (const cand of candidates) {
+      const rel = normPathSep(relative(realRoot, cand))
+      if (rel === '' || rel === '.') {
+        throw new CliError(
+          'Security check failed: BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.'
+        )
+      }
+      if (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
+        relPaths.add(rel)
+      }
+    }
+  }
+  addLiteralCandidate(env.BACKOFFICE_STAFF_STORE_PATH)
+  for (const envFile of [
+    join(repoRoot, '.env'),
+    join(repoRoot, '.env.local'),
+    join(repoRoot, '.env.development'),
+    join(repoRoot, '.env.development.local'),
+    join(repoRoot, '.env.production'),
+    join(repoRoot, '.env.production.local'),
+    join(repoRoot, 'apps', 'backoffice', '.env'),
+    join(repoRoot, 'apps', 'backoffice', '.env.local'),
+    join(repoRoot, 'apps', 'backoffice', '.env.development'),
+    join(repoRoot, 'apps', 'backoffice', '.env.development.local'),
+    join(repoRoot, 'apps', 'backoffice', '.env.production'),
+    join(repoRoot, 'apps', 'backoffice', '.env.production.local')
+  ]) {
+    if (!existsSync(envFile)) continue
+    try {
+      for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed.startsWith('#')) continue
+        const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(trimmed)
+        if (m && m[1] !== undefined) {
+          addLiteralCandidate(parseEnvScalarValue(m[1]))
+        }
+      }
+    } catch (err) {
+      if (err instanceof CliError) throw err
+      const detail = err instanceof Error ? ` (${err.message})` : ''
+      throw new CliError(
+        `Security check failed: unable to read '${envFile}' while verifying BACKOFFICE_STAFF_STORE_PATH${detail}.`
+      )
+    }
+  }
+  return [...relPaths]
+}
+
+function isConfiguredStaffStoreOrSidecar(
+  filePath: string,
+  configuredRelPaths: readonly string[]
+): boolean {
+  const norm = normPathSep(filePath)
+  for (const cfgRel of configuredRelPaths) {
+    if (norm === cfgRel) return true
+    if (norm.startsWith(`${cfgRel}.`) && !norm.slice(cfgRel.length + 1).includes('/')) {
+      return true
+    }
+  }
+  return false
+}
 
 function isAllowedEnvTemplatePath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, '/')
@@ -1541,6 +1682,7 @@ export function assertSafeStagedFilesBeforeCommit(options: {
     violatingRelPathSet.add(relPath)
     violations.push(`${relPath} (${reason})`)
   }
+  const configuredStaffStorePaths = collectConfiguredStaffStoreRelPaths(repoRoot, env)
 
   for (const relPath of stagedRaw.split('\0')) {
     if (!relPath) continue
@@ -1572,7 +1714,9 @@ export function assertSafeStagedFilesBeforeCommit(options: {
 
     const isForbiddenSecretPath =
       isForbiddenSecretFilePath(normalizedPath) ||
-      isForbiddenSecretFilePath(trimmedNormalizedPath)
+      isForbiddenSecretFilePath(trimmedNormalizedPath) ||
+      isConfiguredStaffStoreOrSidecar(normalizedPath, configuredStaffStorePaths) ||
+      isConfiguredStaffStoreOrSidecar(trimmedNormalizedPath, configuredStaffStorePaths)
     if (isForbiddenSecretPath) {
       recordViolation(relPath, 'sensitive credential/private-key file')
       continue
@@ -1607,16 +1751,23 @@ export function assertSafeStagedFilesBeforeCommit(options: {
           recordViolation(relPath, 'symlink escapes repository root boundary')
           continue
         }
+        if (isConfiguredStaffStoreOrSidecar(lexicalRel.replace(/\\/g, '/'), configuredStaffStorePaths)) {
+          recordViolation(relPath, 'symlink targeting configured BACKOFFICE_STAFF_STORE_PATH')
+          continue
+        }
         if (existsSync(absPath)) {
           const targetReal = realpathSync(absPath)
           const normalizedReal = targetReal.replace(/\\/g, '/')
-          if (isForbiddenSecretFilePath(normalizedReal)) {
-            recordViolation(relPath, 'symlink resolving to sensitive credential/private-key file')
-            continue
-          }
           const relToRoot = relative(rootReal, targetReal)
           if (relToRoot.startsWith('..') || isAbsolute(relToRoot)) {
             recordViolation(relPath, 'symlink escapes repository root boundary')
+            continue
+          }
+          if (
+            isForbiddenSecretFilePath(normalizedReal) ||
+            isConfiguredStaffStoreOrSidecar(relToRoot.replace(/\\/g, '/'), configuredStaffStorePaths)
+          ) {
+            recordViolation(relPath, 'symlink resolving to sensitive credential/private-key file')
             continue
           }
         }
@@ -3172,9 +3323,13 @@ export async function runFastUncommittedFileChecks(options: {
 
     // Security scan on uncommitted files during `--check` (Trojan Source BiDi + sensitive paths)
     if (!stagedIndex) {
+      const configuredStaffStorePaths = collectConfiguredStaffStoreRelPaths(repoRoot, env)
       for (const relPath of safeExistingFiles) {
         const normRel = relPath.replace(/\\/g, '/')
-        if (isForbiddenSecretFilePath(normRel)) {
+        if (
+          isForbiddenSecretFilePath(normRel) ||
+          isConfiguredStaffStoreOrSidecar(normRel, configuredStaffStorePaths)
+        ) {
           throw new CliError(
             `Security check failed: sensitive credential/private-key file '${relPath}' detected in uncommitted changes.`
           )
