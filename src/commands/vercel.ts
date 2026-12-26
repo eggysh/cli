@@ -13,6 +13,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   statSync,
@@ -2286,15 +2287,24 @@ export async function runVercelWorkflow(
       assertStaffStoreExcludedFromDockerContext(backofficeRoot, staffStorePath)
       mkdirSync(dirname(staffStorePath), { recursive: true })
       const readCliLockHostBootId = (): string => {
+        let baseId = ''
         try {
-          const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8')
+          baseId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8')
             .trim()
-            .replace(/[:\s]/g, '_')
-          if (bootId) return bootId
+            .replace(/[:~\s]/g, '_')
         } catch {
           // Non-Linux or inaccessible /proc
         }
-        return (hostname() || 'host').replace(/[:\s]/g, '_')
+        if (!baseId) {
+          baseId = (hostname() || 'host').replace(/[:~\s]/g, '_')
+        }
+        try {
+          const pidNs = readlinkSync('/proc/self/ns/pid').trim().replace(/[:~[\]\s]/g, '_')
+          if (pidNs) return `${baseId}~${pidNs}`
+        } catch {
+          // Non-Linux or inaccessible /proc/self/ns/pid
+        }
+        return baseId
       }
       const readCliLockProcStartTicks = (pid: number): string => {
         if (!Number.isInteger(pid) || pid <= 0) return 'na'
@@ -2343,7 +2353,16 @@ export async function runVercelWorkflow(
           Number.isFinite(createdMs) && createdMs > 0
             ? Date.now() - createdMs
             : Date.now() - fallbackMtimeMs
-        if (ownerBootId && currentBootId && ownerBootId !== currentBootId) return true
+        if (ownerBootId && currentBootId && ownerBootId !== currentBootId) {
+          const [ownerHost, ownerNs = ''] = ownerBootId.split('~')
+          const [curHost, curNs = ''] = currentBootId.split('~')
+          if (ownerHost && curHost && ownerHost === curHost && ownerNs && curNs && ownerNs !== curNs) {
+            throw new CliError(
+              'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
+            )
+          }
+          return ageMs > ownerLeaseMs
+        }
         const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
         if (!hasValidOwnerPid) return ageMs > ownerLeaseMs
         let pidDead = false

@@ -447,20 +447,23 @@ async function upsertVercelEnvVarPrivateLocked(
     gitBranch?: string
     customEnvironmentIds?: string[]
     comment?: string
+    revisionConfirmed: boolean
   }> = []
   let preservedComment = ''
   let reconcileAttempted = false
 
-  const readRestorableEntryValue = async (entry: {
+  const readRestorableEntrySnapshot = async (entry: {
     id?: string
     value?: string
     type?: string
-  }): Promise<string | null> => {
+    updatedAt?: number
+  }): Promise<{ value: string | null; updatedAt: number | null; conflictDetected: boolean }> => {
+    const listUpdatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : null
     if (entry.type === 'plain' && typeof entry.value === 'string') {
-      return entry.value
+      return { value: entry.value, updatedAt: listUpdatedAt, conflictDetected: false }
     }
     if (!entry.id || entry.type === 'sensitive') {
-      return null
+      return { value: null, updatedAt: listUpdatedAt, conflictDetected: false }
     }
     const detailRes = await fetchImpl(
       `${apiBase}/v1/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
@@ -471,9 +474,27 @@ async function upsertVercelEnvVarPrivateLocked(
         signal: AbortSignal.timeout(timeoutMs),
       }
     ).catch(() => null)
-    if (!detailRes?.ok) return null
-    const detailBody = (await detailRes.json().catch(() => null)) as { value?: unknown } | null
-    return typeof detailBody?.value === 'string' ? detailBody.value : null
+    if (!detailRes?.ok) {
+      return { value: null, updatedAt: listUpdatedAt, conflictDetected: false }
+    }
+    const detailBody = (await detailRes.json().catch(() => null)) as {
+      value?: unknown
+      updatedAt?: unknown
+    } | null
+    const detailUpdatedAt =
+      typeof detailBody?.updatedAt === 'number' ? detailBody.updatedAt : null
+    if (
+      listUpdatedAt !== null &&
+      detailUpdatedAt !== null &&
+      listUpdatedAt !== detailUpdatedAt
+    ) {
+      return { value: null, updatedAt: detailUpdatedAt, conflictDetected: true }
+    }
+    return {
+      value: typeof detailBody?.value === 'string' ? detailBody.value : null,
+      updatedAt: detailUpdatedAt ?? listUpdatedAt,
+      conflictDetected: false,
+    }
   }
 
   const isAcceptedVercelPostResponse = async (
@@ -542,12 +563,14 @@ async function upsertVercelEnvVarPrivateLocked(
       if (entry.type !== envType || !exactGroupMatch) {
         const unrequestedTargets = entryTargets.filter((t) => !wantedTargetSet.has(t))
         if (unrequestedTargets.length > 0 || entryCustomIds.length > 0) {
-          const priorValue = await readRestorableEntryValue(entry)
+          const priorSnap = await readRestorableEntrySnapshot(entry)
+          const priorValue = priorSnap.value
           if (
-            priorValue === null &&
-            (unrequestedTargets.length === 0 ||
-              entryTargets.includes('production') ||
-              params.allowWriteOnlyTargetNarrowing !== true)
+            priorSnap.conflictDetected ||
+            (priorValue === null &&
+              (unrequestedTargets.length === 0 ||
+                entryTargets.includes('production') ||
+                params.allowWriteOnlyTargetNarrowing !== true))
           ) {
             await rollbackReconciledChanges(succeededTargets)
             return { ok: false, status: 409 }
@@ -602,7 +625,12 @@ async function upsertVercelEnvVarPrivateLocked(
           continue
         }
         const entryComment = typeof entry.comment === 'string' ? entry.comment : ''
-        const backupValue = await readRestorableEntryValue(entry)
+        const backupSnap = await readRestorableEntrySnapshot(entry)
+        if (backupSnap.conflictDetected) {
+          await rollbackReconciledChanges(succeededTargets)
+          return { ok: false, status: 409 }
+        }
+        const backupValue = backupSnap.value
         if (backupValue === null) {
           if (
             params.allowWriteOnlyTypeReplacement === true &&
@@ -637,6 +665,7 @@ async function upsertVercelEnvVarPrivateLocked(
           preservedComment = entryComment
         }
         reconciledDeletedIds.push(entry.id)
+        const backupIndex = deletedBackups.length
         deletedBackups.push({
           id: entry.id,
           key: entry.key,
@@ -646,6 +675,7 @@ async function upsertVercelEnvVarPrivateLocked(
           ...(entry.gitBranch ? { gitBranch: entry.gitBranch } : {}),
           ...(entryCustomIds.length > 0 ? { customEnvironmentIds: entryCustomIds } : {}),
           ...(entryComment ? { comment: entryComment } : {}),
+          revisionConfirmed: false,
         })
         const delRes = await fetchImpl(
           `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
@@ -659,6 +689,24 @@ async function upsertVercelEnvVarPrivateLocked(
         if (!delRes?.ok) {
           await rollbackReconciledChanges(succeededTargets)
           return { ok: false, status: delRes?.status ?? 502 }
+        }
+        const delBody = (await delRes.json().catch(() => null)) as {
+          updatedAt?: unknown
+          value?: unknown
+        } | null
+        const delUpdatedAtMatches =
+          backupSnap.updatedAt !== null &&
+          typeof delBody?.updatedAt === 'number' &&
+          delBody.updatedAt === backupSnap.updatedAt
+        const delRawValueMatches =
+          typeof entry.value !== 'string' ||
+          typeof delBody?.value !== 'string' ||
+          delBody.value === entry.value
+        if (delUpdatedAtMatches && delRawValueMatches && deletedBackups[backupIndex]) {
+          deletedBackups[backupIndex] = {
+            ...deletedBackups[backupIndex]!,
+            revisionConfirmed: true,
+          }
         }
       }
     }
@@ -763,6 +811,19 @@ async function upsertVercelEnvVarPrivateLocked(
         }
         continue
       }
+      const liveNarrowedEntry = sameKeyBranchLive.find((item) => item.id === p.id)
+      const liveNarrowedSnap = liveNarrowedEntry
+        ? await readRestorableEntrySnapshot(liveNarrowedEntry)
+        : null
+      if (!liveNarrowedSnap || liveNarrowedSnap.value !== p.originalValue) {
+        // Surviving entry was concurrently rotated, deleted, or changed to write-only since backup;
+        // never recreate stripped targets with an obsolete pre-rotation value.
+        rollbackFailedIds.add(p.id)
+        if (!unrecoverableReplacedIds.includes(p.id)) {
+          unrecoverableReplacedIds.push(p.id)
+        }
+        continue
+      }
       const restoreStrippedRes = await fetchImpl(
         `${apiBase}/v10/projects/${projPath}/env${teamQs}`,
         {
@@ -798,6 +859,13 @@ async function upsertVercelEnvVarPrivateLocked(
       if (b.customEnvironmentIds?.length) {
         if (remainingCustomIds.length === 0) continue
       } else if (remainingTargets.length === 0) {
+        continue
+      }
+      if (!b.revisionConfirmed) {
+        rollbackFailedIds.add(b.id)
+        if (!unrecoverableReplacedIds.includes(b.id)) {
+          unrecoverableReplacedIds.push(b.id)
+        }
         continue
       }
       const restoreRes = await fetchImpl(

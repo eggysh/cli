@@ -489,7 +489,7 @@ export function buildBackofficeOwnerBootstrapScriptMjs(params: {
   const backofficeOrigin = params.backofficeOrigin?.trim() || 'http://localhost:3005'
   const totpIssuer = `${brandName} Backoffice`
   return `import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
@@ -516,14 +516,89 @@ function isLockPidDead(pid) {
   }
 }
 
-function readLockHostBootId() {
+const SHARED_NETWORK_FS_MAGICS = new Set([
+  0x6969,
+  0xff534d42,
+  0xfe534d42,
+  0x517b,
+  0x65735546,
+  0x65735543,
+  0x00c36400,
+  0x0bd00bd0,
+  0x01021997,
+])
+const SHARED_NETWORK_FS_TYPES_RE =
+  /^(?:nfs|nfs4|cifs|smb|smb2|smb3|smbfs|efs|ceph|lustre|glusterfs|9p|afs|ncpfs|coda|ocfs2|gfs2|fuse\\.(?:sshfs|s3fs|gcsfuse|rclone|glusterfs|ceph))$/i
+
+function assertSingleHostLocalStorePath(targetPath) {
+  const dir = dirname(resolve(targetPath))
   try {
-    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim().replace(/[:\\s]/g, '_')
-    if (bootId) return bootId
+    if (typeof statfsSync === 'function' && existsSync(dir)) {
+      const info = statfsSync(dir)
+      if (info && typeof info.type === 'number' && SHARED_NETWORK_FS_MAGICS.has(info.type >>> 0)) {
+        throw new Error('ERR_SHARED_FS')
+      }
+    }
+  } catch (err) {
+    if (err && err.message === 'ERR_SHARED_FS') {
+      throw new Error(
+        'Refusing file-backed BACKOFFICE_STAFF_STORE_PATH on a shared/network filesystem. File-backed Backoffice state requires a single-host, single-PID-namespace local filesystem; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-host or multi-container deployments.'
+      )
+    }
+  }
+  try {
+    if (existsSync('/proc/self/mountinfo') && existsSync(dir)) {
+      const realDir = realpathSync(dir)
+      let bestMountLen = -1
+      let bestFsType = ''
+      for (const line of readFileSync('/proc/self/mountinfo', 'utf8').split(/\\r?\\n/)) {
+        if (!line) continue
+        const sepIdx = line.indexOf(' - ')
+        if (sepIdx <= 0) continue
+        const left = line.slice(0, sepIdx).split(' ')
+        const right = line.slice(sepIdx + 3).split(' ')
+        const mountPoint = (left[4] || '').replace(/\\\\040/g, ' ')
+        const fsType = right[0] || ''
+        if (
+          mountPoint &&
+          (realDir === mountPoint ||
+            realDir.startsWith(mountPoint === '/' ? '/' : \`\${mountPoint}/\`)) &&
+          mountPoint.length > bestMountLen
+        ) {
+          bestMountLen = mountPoint.length
+          bestFsType = fsType
+        }
+      }
+      if (bestFsType && SHARED_NETWORK_FS_TYPES_RE.test(bestFsType)) {
+        throw new Error(
+          \`Refusing file-backed BACKOFFICE_STAFF_STORE_PATH on shared mount type '\${bestFsType}'. File-backed Backoffice state requires a single-host, single-PID-namespace local filesystem; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-host or multi-container deployments.\`
+        )
+      }
+    }
+  } catch (err) {
+    if (err && String(err.message || '').startsWith('Refusing file-backed BACKOFFICE_STAFF_STORE_PATH')) {
+      throw err
+    }
+  }
+}
+
+function readLockHostBootId() {
+  let baseId = ''
+  try {
+    baseId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim().replace(/[:~\\s]/g, '_')
   } catch {
     // Non-Linux or inaccessible /proc
   }
-  return (hostname() || 'host').replace(/[:\\s]/g, '_')
+  if (!baseId) {
+    baseId = (hostname() || 'host').replace(/[:~\\s]/g, '_')
+  }
+  try {
+    const pidNs = readlinkSync('/proc/self/ns/pid').trim().replace(/[:~[\\]\\s]/g, '_')
+    if (pidNs) return \`\${baseId}~\${pidNs}\`
+  } catch {
+    // Non-Linux or inaccessible /proc/self/ns/pid
+  }
+  return baseId
 }
 
 function readLockProcStartTicks(pid) {
@@ -567,7 +642,16 @@ function isLockTokenStale(raw, fallbackMtimeMs, defaultLeaseMs, currentBootId) {
   }
   const ageMs =
     Number.isFinite(createdMs) && createdMs > 0 ? Date.now() - createdMs : Date.now() - fallbackMtimeMs
-  if (ownerBootId && currentBootId && ownerBootId !== currentBootId) return true
+  if (ownerBootId && currentBootId && ownerBootId !== currentBootId) {
+    const [ownerHost, ownerNs = ''] = ownerBootId.split('~')
+    const [curHost, curNs = ''] = currentBootId.split('~')
+    if (ownerHost && curHost && ownerHost === curHost && ownerNs && curNs && ownerNs !== curNs) {
+      throw new Error(
+        'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
+      )
+    }
+    return ageMs > ownerLeaseMs
+  }
   const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
   if (!hasValidOwnerPid) return ageMs > ownerLeaseMs
   if (isLockPidDead(ownerPid)) return true
@@ -579,6 +663,7 @@ function isLockTokenStale(raw, fallbackMtimeMs, defaultLeaseMs, currentBootId) {
 }
 
 function acquireExclusiveLockSync(lockPath) {
+  assertSingleHostLocalStorePath(lockPath)
   const waitBuf = new Int32Array(new SharedArrayBuffer(4))
   const leaseMs = 30000
   const currentBootId = readLockHostBootId()
@@ -601,6 +686,7 @@ function acquireExclusiveLockSync(lockPath) {
       acquired = true
     } catch (lockErr) {
       if (lockErr && lockErr.code === 'EEXIST') {
+        let fatalLockErr = null
         try {
           const st = statSync(lockPath)
           const raw = readFileSync(lockPath, 'utf8').trim()
@@ -649,9 +735,17 @@ function acquireExclusiveLockSync(lockPath) {
               }
             }
           }
-        } catch {
-          // Concurrent unlock
+        } catch (reapCheckErr) {
+          if (
+            reapCheckErr &&
+            String(reapCheckErr.message || '').startsWith(
+              'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH'
+            )
+          ) {
+            fatalLockErr = reapCheckErr
+          }
         }
+        if (fatalLockErr) throw fatalLockErr
         if (Date.now() >= deadline) {
           throw new Error(\`Timed out waiting for exclusive lock on \${lockPath}\`)
         }
@@ -2884,12 +2978,15 @@ function reconcileEnvOverrideInExistingFile(
   if (!effectiveVal) return
   if (!hasExplicit && legacyCount === 0 && canonicalCount <= 1) return
 
+  const liveDigests = readMirroredRootDigests(path)
+  const effectiveDigests =
+    liveDigests.size > 0 ? liveDigests : mirroredDigests instanceof Map ? mirroredDigests : null
   const hadMirroredDigest =
-    mirroredDigests instanceof Map &&
-    (mirroredDigests.has(canonicalKey) || mirroredDigests.has(legacyKey))
+    effectiveDigests instanceof Map &&
+    (effectiveDigests.has(canonicalKey) || effectiveDigests.has(legacyKey))
   if (hadMirroredDigest) {
-    mirroredDigests.delete(legacyKey)
-    mirroredDigests.set(canonicalKey, digestMirroredValue(effectiveVal))
+    effectiveDigests.delete(legacyKey)
+    effectiveDigests.set(canonicalKey, digestMirroredValue(effectiveVal))
   }
 
   let touched = false
@@ -2901,9 +2998,9 @@ function reconcileEnvOverrideInExistingFile(
     if (hadMirroredDigest && /^#\\s*eggy-mirrored-root-digests:\\s*/.test(trimmed)) {
       updatedDigestHeader = true
       touched = true
-      if (mirroredDigests.size > 0) {
+      if (effectiveDigests.size > 0) {
         nextLines.push(
-          \`# eggy-mirrored-root-digests: \${Array.from(mirroredDigests.entries())
+          \`# eggy-mirrored-root-digests: \${Array.from(effectiveDigests.entries())
             .map(([k, d]) => \`\${k}=\${d}\`)
             .join(',')}\`
         )
@@ -3628,7 +3725,7 @@ async function main() {
       '--backoffice-url',
       bootstrapBackofficeUrl,
     ]
-    if (willSyncVercel) bootArgs.push('--production')
+    if (willSyncVercel || activeLocalMode === 'production') bootArgs.push('--production')
     if (resetOwner) bootArgs.push('--reset')
     const activeBootstrapSources = willSyncVercel ? vercelProdSources : localActiveSources
     const bootstrapStaffStorePath = pickFrom(
@@ -5549,6 +5646,7 @@ Every Backoffice \`/login\` page **MUST ALWAYS** ship with all 3 default login m
   - Even if the project owner already signed up and configured 2FA/MFA or Passkeys in \`apps/web\` using the exact same email address, Backoffice requires its own separate credentials, 2FA/MFA enrollment, and Passkeys.
   - **Distinct Backoffice 2FA QR Code Issuer:** The TOTP provisioning URI (\`otpauth://totp/${encodeURIComponent(`${params.brandName} Backoffice`)}:<email>?...&issuer=${encodeURIComponent(`${params.brandName} Backoffice`)}\`) **MUST** explicitly label the account as **\`${params.brandName} Backoffice\`** when scanned in an authenticator app.
 - **First-Time Owner Secure Generated Password & 4-Step Recommended Security Onboarding:**
+  - **Storage Deployment Contract:** File-backed \`BACKOFFICE_STAFF_STORE_PATH\` (default \`.eggy-backoffice-staff.json\`) is strictly limited to a **single-host, single-PID-namespace local filesystem** (shared/network mounts and cross-container bind mounts are refused fail-closed). Multi-container, serverless, and multi-host deployments **MUST** configure \`UPSTASH_REDIS_REST_URL\` and \`UPSTASH_REDIS_REST_TOKEN\`.
   - Run \`pnpm backoffice:bootstrap-owner\` (\`node scripts/bootstrap-backoffice-owner.mjs\`) to provision the initial Superadmin Owner with a CSPRNG-generated temporary password (\`mustChangePassword: true\`), delivered securely via Resend email and gitignored \`chmod 0600\` \`.env.backoffice-owner.local\`.
   - After first login with the generated password, Backoffice guides the owner through the 4-step recommended onboarding checklist in exact order:
     1. **Change the Eggy-generated initial password**
@@ -6525,9 +6623,11 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   statSync,
+  statfsSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -8933,16 +9033,91 @@ function isLockOwnerPidDead(pid: number): boolean {
   }
 }
 
-function readRuntimeLockHostBootId(): string {
+const RUNTIME_SHARED_NETWORK_FS_MAGICS = new Set([
+  0x6969,
+  0xff534d42,
+  0xfe534d42,
+  0x517b,
+  0x65735546,
+  0x65735543,
+  0x00c36400,
+  0x0bd00bd0,
+  0x01021997,
+])
+const RUNTIME_SHARED_NETWORK_FS_TYPES_RE =
+  /^(?:nfs|nfs4|cifs|smb|smb2|smb3|smbfs|efs|ceph|lustre|glusterfs|9p|afs|ncpfs|coda|ocfs2|gfs2|fuse\\.(?:sshfs|s3fs|gcsfuse|rclone|glusterfs|ceph))$/i
+
+function assertSingleHostRuntimeStorePath(targetPath: string): void {
+  const dir = dirname(resolve(targetPath))
   try {
-    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8')
+    if (typeof statfsSync === 'function' && existsSync(dir)) {
+      const info = statfsSync(dir)
+      if (info && typeof info.type === 'number' && RUNTIME_SHARED_NETWORK_FS_MAGICS.has(info.type >>> 0)) {
+        throw new Error('ERR_SHARED_FS')
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message === 'ERR_SHARED_FS') {
+      throw new Error(
+        'Refusing file-backed BACKOFFICE_STAFF_STORE_PATH on a shared/network filesystem. File-backed Backoffice state requires a single-host, single-PID-namespace local filesystem; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-host or multi-container deployments.'
+      )
+    }
+  }
+  try {
+    if (existsSync('/proc/self/mountinfo') && existsSync(dir)) {
+      const realDir = realpathSync(dir)
+      let bestMountLen = -1
+      let bestFsType = ''
+      for (const line of readFileSync('/proc/self/mountinfo', 'utf8').split(/\\r?\\n/)) {
+        if (!line) continue
+        const sepIdx = line.indexOf(' - ')
+        if (sepIdx <= 0) continue
+        const left = line.slice(0, sepIdx).split(' ')
+        const right = line.slice(sepIdx + 3).split(' ')
+        const mountPoint = (left[4] || '').replace(/\\\\040/g, ' ')
+        const fsType = right[0] || ''
+        if (
+          mountPoint &&
+          (realDir === mountPoint ||
+            realDir.startsWith(mountPoint === '/' ? '/' : \`\${mountPoint}/\`)) &&
+          mountPoint.length > bestMountLen
+        ) {
+          bestMountLen = mountPoint.length
+          bestFsType = fsType
+        }
+      }
+      if (bestFsType && RUNTIME_SHARED_NETWORK_FS_TYPES_RE.test(bestFsType)) {
+        throw new Error(
+          \`Refusing file-backed BACKOFFICE_STAFF_STORE_PATH on shared mount type '\${bestFsType}'. File-backed Backoffice state requires a single-host, single-PID-namespace local filesystem; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-host or multi-container deployments.\`
+        )
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Refusing file-backed BACKOFFICE_STAFF_STORE_PATH')) {
+      throw err
+    }
+  }
+}
+
+function readRuntimeLockHostBootId(): string {
+  let baseId = ''
+  try {
+    baseId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8')
       .trim()
-      .replace(/[:\\s]/g, '_')
-    if (bootId) return bootId
+      .replace(/[:~\\s]/g, '_')
   } catch {
     // Non-Linux or inaccessible /proc
   }
-  return (hostname() || 'host').replace(/[:\\s]/g, '_')
+  if (!baseId) {
+    baseId = (hostname() || 'host').replace(/[:~\\s]/g, '_')
+  }
+  try {
+    const pidNs = readlinkSync('/proc/self/ns/pid').trim().replace(/[:~[\\]\\s]/g, '_')
+    if (pidNs) return \`\${baseId}~\${pidNs}\`
+  } catch {
+    // Non-Linux or inaccessible /proc/self/ns/pid
+  }
+  return baseId
 }
 
 function readRuntimeLockProcStartTicks(pid: number): string {
@@ -8993,7 +9168,16 @@ function isRuntimeLockTokenStale(
     Number.isFinite(createdMs) && createdMs > 0
       ? Date.now() - createdMs
       : Date.now() - fallbackMtimeMs
-  if (ownerBootId && currentBootId && ownerBootId !== currentBootId) return true
+  if (ownerBootId && currentBootId && ownerBootId !== currentBootId) {
+    const [ownerHost, ownerNs = ''] = ownerBootId.split('~')
+    const [curHost, curNs = ''] = currentBootId.split('~')
+    if (ownerHost && curHost && ownerHost === curHost && ownerNs && curNs && ownerNs !== curNs) {
+      throw new Error(
+        'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
+      )
+    }
+    return ageMs > ownerLeaseMs
+  }
   const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
   if (!hasValidOwnerPid) return ageMs > ownerLeaseMs
   if (isLockOwnerPidDead(ownerPid)) return true
@@ -9005,6 +9189,7 @@ function isRuntimeLockTokenStale(
 }
 
 function withExclusiveFileLockSync<T>(lockPath: string, fn: (assertHeld: () => void) => T): T {
+  assertSingleHostRuntimeStorePath(lockPath)
   const waitBuf = new Int32Array(new SharedArrayBuffer(4))
   const leaseMs = 30_000
   const currentBootId = readRuntimeLockHostBootId()
@@ -9028,6 +9213,7 @@ function withExclusiveFileLockSync<T>(lockPath: string, fn: (assertHeld: () => v
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | null)?.code
       if (code === 'EEXIST') {
+        let fatalRuntimeLockErr: Error | null = null
         try {
           const st = statSync(lockPath)
           const raw = readFileSync(lockPath, 'utf8').trim()
@@ -9078,9 +9264,17 @@ function withExclusiveFileLockSync<T>(lockPath: string, fn: (assertHeld: () => v
               }
             }
           }
-        } catch {
-          // Concurrent unlock
+        } catch (reapCheckErr) {
+          if (
+            reapCheckErr instanceof Error &&
+            reapCheckErr.message.startsWith(
+              'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH'
+            )
+          ) {
+            fatalRuntimeLockErr = reapCheckErr
+          }
         }
+        if (fatalRuntimeLockErr) throw fatalRuntimeLockErr
         if (Date.now() >= deadline) {
           throw new Error(\`Timed out waiting for exclusive file lock \${lockPath}\`)
         }
