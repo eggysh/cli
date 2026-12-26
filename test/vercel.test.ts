@@ -2245,6 +2245,146 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
           readFileSync(join(customIdColleagueWork, '.eggy-backoffice-staff.json.webauthn.json'), 'utf8')
         ) as Record<string, unknown>
         assert.ok(Array.isArray(afterTombstoneWa.bo_ceo), 'active bo_ceo passkeys must be preserved when bo_owner_01 is retired')
+
+        // Migration from separate legacy Production + Preview entries for BACKOFFICE_OWNER_PASSWORD_HASH and BACKOFFICE_OWNER_TOTP_SECRET_HEX removes Preview copies while preserving Production values
+        const migStore: Array<{ id: string; key: string; value: string; type: string; target: string[] }> = [
+          {
+            id: 'env_hash_prod',
+            key: 'BACKOFFICE_OWNER_PASSWORD_HASH',
+            value: 'scrypt$16384$8$1$oldsalt$oldhash',
+            type: 'sensitive',
+            target: ['production']
+          },
+          {
+            id: 'env_hash_prev',
+            key: 'BACKOFFICE_OWNER_PASSWORD_HASH',
+            value: 'scrypt$16384$8$1$oldsalt$oldhash',
+            type: 'sensitive',
+            target: ['preview']
+          },
+          {
+            id: 'env_totp_prod',
+            key: 'BACKOFFICE_OWNER_TOTP_SECRET_HEX',
+            value: 'a'.repeat(40),
+            type: 'sensitive',
+            target: ['production']
+          },
+          {
+            id: 'env_totp_prev',
+            key: 'BACKOFFICE_OWNER_TOTP_SECRET_HEX',
+            value: 'a'.repeat(40),
+            type: 'sensitive',
+            target: ['preview']
+          }
+        ]
+        let failFirstTotpPost = true
+        const migFetch: typeof fetch = async (input, init) => {
+          const u = String(input)
+          const m = (init?.method ?? 'GET').toUpperCase()
+          if (u === 'https://api.vercel.com/v2/user') {
+            return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
+          }
+          if (u.includes('/env/') && m === 'DELETE') {
+            const delId = decodeURIComponent(u.split('/env/')[1]?.split('?')[0] || '')
+            const idx = migStore.findIndex((e) => e.id === delId)
+            if (idx >= 0) migStore.splice(idx, 1)
+            return new Response(JSON.stringify({ deleted: delId }), { status: 200 })
+          }
+          if (u.includes('/env/') && m === 'PATCH') {
+            const patchId = decodeURIComponent(u.split('/env/')[1]?.split('?')[0] || '')
+            const body = JSON.parse(String(init?.body || '{}')) as { value?: string; target?: string[] }
+            const row = migStore.find((e) => e.id === patchId)
+            if (row) {
+              if (typeof body.value === 'string') row.value = body.value
+              if (Array.isArray(body.target)) row.target = [...body.target]
+            }
+            return new Response(JSON.stringify({ id: patchId }), { status: 200 })
+          }
+          if ((u.includes('/v10/projects/') || u.includes('/v9/projects/')) && u.includes('/env') && m === 'GET') {
+            return new Response(JSON.stringify({ envs: migStore }), { status: 200 })
+          }
+          if (u.includes('/v10/projects/') && u.includes('/env?upsert=true') && m === 'POST') {
+            const body = JSON.parse(String(init?.body || '{}')) as {
+              key: string
+              value: string
+              type: string
+              target: string[]
+            }
+            if (body.key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX' && failFirstTotpPost) {
+              failFirstTotpPost = false
+              return new Response(JSON.stringify({ error: { message: 'Conflict' } }), { status: 409 })
+            }
+            const existingProd = migStore.find(
+              (e) =>
+                e.key === body.key &&
+                e.target.length === body.target.length &&
+                body.target.every((t) => e.target.includes(t))
+            )
+            if (existingProd) {
+              existingProd.value = body.value
+              existingProd.type = body.type
+            } else {
+              migStore.push({
+                id: `env_new_${migStore.length + 1}`,
+                key: body.key,
+                value: body.value,
+                type: body.type,
+                target: [...body.target]
+              })
+            }
+            return new Response(JSON.stringify({ created: true }), { status: 200 })
+          }
+          if (u.startsWith('https://api.vercel.com/v9/projects/')) {
+            return new Response(JSON.stringify({ id: 'prj_mig_1', accountId: 'team_mig_1' }), { status: 200 })
+          }
+          return mockFetch(input, init)
+        }
+        writeFileSync(
+          join(customIdColleagueWork, '.eggy-backoffice-staff.json'),
+          JSON.stringify({
+            staff: [
+              {
+                id: 'bo_ceo',
+                email: 'ceo@acme.dev',
+                role: 'superadmin',
+                passwordHash: 'scrypt$16384$8$1$ceosalt$ceohash',
+                totpSecretHex: 'b'.repeat(40),
+                totpEnabled: true
+              }
+            ]
+          }),
+          'utf8'
+        )
+        await runVercelWorkflow({
+          cwd: customIdColleagueWork,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: migFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev'
+          }
+        })
+        for (const ownerSecretKey of [
+          'BACKOFFICE_OWNER_PASSWORD_HASH',
+          'BACKOFFICE_OWNER_TOTP_SECRET_HEX'
+        ]) {
+          const matching = migStore.filter((e) => e.key === ownerSecretKey)
+          assert.equal(matching.length, 1, `${ownerSecretKey} must retain strictly 1 entry`)
+          assert.deepEqual(matching[0]?.target, ['production'], `${ownerSecretKey} must have zero preview copies`)
+        }
+        assert.equal(
+          migStore.find((e) => e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH')?.value,
+          'scrypt$16384$8$1$ceosalt$ceohash'
+        )
+        assert.equal(
+          migStore.find((e) => e.key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')?.value,
+          'b'.repeat(40)
+        )
       } finally {
         rmSync(customIdColleagueWork, { recursive: true, force: true })
       }

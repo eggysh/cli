@@ -4319,6 +4319,106 @@ export async function runVercelWorkflow(
         `Failed to sync '${key}' to Vercel project '${projectName}' (HTTP ${upsertRes.status})${lostDetail}.`
       )
     }
+    if (
+      key === 'BACKOFFICE_OWNER_PASSWORD_HASH' ||
+      key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX' ||
+      key === 'BACKOFFICE_OWNER_ID'
+    ) {
+      const effectiveTeamId = (readiness.vercelOrgId || teamParam || '').trim()
+      const effectiveTeamQs = effectiveTeamId
+        ? `?teamId=${encodeURIComponent(effectiveTeamId)}`
+        : ''
+      const projPathEnc = encodeURIComponent(targetProjectRef)
+      const listAfterUpsert = await fetchJsonSafe(
+        fetchFn,
+        `https://api.vercel.com/v10/projects/${projPathEnc}/env${effectiveTeamQs}`,
+        {
+          headers: {
+            Authorization: `Bearer ${vercelToken}`,
+            Accept: 'application/json'
+          }
+        },
+        timeoutMs
+      )
+      if (!listAfterUpsert.ok) {
+        throw new CliError(
+          `Failed to verify production-only isolation for '${key}' on Vercel project '${projectName}' (HTTP ${listAfterUpsert.status}).`
+        )
+      }
+      const envRows = Array.isArray((listAfterUpsert.data as { envs?: unknown } | null)?.envs)
+        ? (
+            listAfterUpsert.data as {
+              envs: Array<{
+                id?: string
+                key?: string
+                target?: string[] | string
+                gitBranch?: string | null
+                customEnvironmentIds?: string[]
+              }>
+            }
+          ).envs
+        : []
+      for (const row of envRows) {
+        if (!row?.id || row.key !== key) continue
+        if (typeof row.gitBranch === 'string' && row.gitBranch.trim() !== '') continue
+        const rowTargets = Array.isArray(row.target)
+          ? row.target
+          : typeof row.target === 'string' && row.target.trim() !== ''
+            ? [row.target.trim()]
+            : []
+        const rowCustomIds = Array.isArray(row.customEnvironmentIds)
+          ? row.customEnvironmentIds.filter(
+              (cid): cid is string => typeof cid === 'string' && cid.trim().length > 0
+            )
+          : []
+        const hasNonProdTarget =
+          rowTargets.some((t) => t !== 'production') || rowCustomIds.length > 0
+        if (!hasNonProdTarget) continue
+        if (rowTargets.includes('production')) {
+          const narrowRes = await fetchJsonSafe(
+            fetchFn,
+            `https://api.vercel.com/v9/projects/${projPathEnc}/env/${encodeURIComponent(row.id)}${effectiveTeamQs}`,
+            {
+              method: 'PATCH',
+              headers: {
+                Authorization: `Bearer ${vercelToken}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
+              },
+              body: JSON.stringify({
+                value,
+                target: ['production'],
+                ...(rowCustomIds.length > 0 ? { customEnvironmentIds: [] } : {})
+              })
+            },
+            timeoutMs
+          )
+          if (!narrowRes.ok) {
+            throw new CliError(
+              `Failed to narrow legacy non-production targets from '${key}' (${row.id}) on Vercel project '${projectName}' (HTTP ${narrowRes.status}).`
+            )
+          }
+        } else {
+          const delPreviewRes = await fetchJsonSafe(
+            fetchFn,
+            `https://api.vercel.com/v9/projects/${projPathEnc}/env/${encodeURIComponent(row.id)}${effectiveTeamQs}`,
+            {
+              method: 'DELETE',
+              headers: {
+                Authorization: `Bearer ${vercelToken}`,
+                Accept: 'application/json'
+              }
+            },
+            timeoutMs
+          )
+          if (!delPreviewRes.ok && delPreviewRes.status !== 404) {
+            throw new CliError(
+              `Failed to remove legacy non-production copy of '${key}' (${row.id}) on Vercel project '${projectName}' (HTTP ${delPreviewRes.status}).`
+            )
+          }
+        }
+      }
+    }
     readiness.syncedVercelEnvKeys.push(key)
   }
 
