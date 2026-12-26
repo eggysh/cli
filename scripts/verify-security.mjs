@@ -72,6 +72,7 @@ try {
   const trackedRaw = execFileSync("git", ["ls-files", "-z"], {
     cwd: ROOT_DIR,
     encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "ignore"],
   });
   for (const rel of trackedRaw.split("\0")) {

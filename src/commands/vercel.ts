@@ -2517,8 +2517,69 @@ export async function runVercelWorkflow(
       const remoteVercelHasUpstash =
         remoteHasProdUpstash || hasScopedRemoteUpstashPair('preview')
       if (remoteHasProdUpstash && !hasExplicitProductionUpstashSource) {
-        effectiveUpstashRawUrl = ''
-        effectiveUpstashToken = ''
+        let canRecoverPendingUpstash = false
+        if (
+          ownerEnvPendingUpstash &&
+          ownerEnvUpstashTarget &&
+          effectiveUpstashRawUrl &&
+          effectiveUpstashToken
+        ) {
+          const computeTargetDigest = (rawU: string): string => {
+            try {
+              const safeU = validateSafeUpstashRestUrl(rawU)
+              const parsedU = new URL(safeU)
+              return createHash('sha256')
+                .update(`${parsedU.origin}${parsedU.pathname.replace(/\/+$/, '')}`)
+                .digest('hex')
+                .slice(0, 32)
+            } catch {
+              return ''
+            }
+          }
+          const localCandidateTarget = computeTargetDigest(effectiveUpstashRawUrl)
+          if (localCandidateTarget === ownerEnvUpstashTarget) {
+            const prodUrlEntry = remoteEnvEntries.find((entry) => {
+              if (entry?.key !== 'UPSTASH_REDIS_REST_URL') return false
+              if (typeof entry.gitBranch === 'string' && entry.gitBranch.trim() !== '') return false
+              if (Array.isArray(entry.target)) return entry.target.includes('production')
+              if (typeof entry.target === 'string' && entry.target.trim() !== '') {
+                return entry.target.trim() === 'production'
+              }
+              return !(
+                Array.isArray(entry.customEnvironmentIds) && entry.customEnvironmentIds.length > 0
+              )
+            }) as (RemoteVercelEnvEntry & { id?: unknown; value?: unknown }) | undefined
+            let remoteProdUrlVal =
+              typeof prodUrlEntry?.value === 'string' ? prodUrlEntry.value.trim() : ''
+            if (!remoteProdUrlVal && typeof prodUrlEntry?.id === 'string' && prodUrlEntry.id) {
+              const detailRes = await fetchJsonSafe(
+                fetchFn,
+                `https://api.vercel.com/v1/projects/${encodeURIComponent(earlyProjectRef)}/env/${encodeURIComponent(prodUrlEntry.id)}${teamOnlyQs}`,
+                {
+                  headers: {
+                    Authorization: `Bearer ${vercelToken}`,
+                    Accept: 'application/json'
+                  }
+                },
+                timeoutMs
+              ).catch(() => null)
+              const detailObj =
+                detailRes?.ok && detailRes.data && typeof detailRes.data === 'object'
+                  ? (detailRes.data as { value?: unknown })
+                  : null
+              if (typeof detailObj?.value === 'string') {
+                remoteProdUrlVal = detailObj.value.trim()
+              }
+            }
+            if (remoteProdUrlVal && computeTargetDigest(remoteProdUrlVal) === ownerEnvUpstashTarget) {
+              canRecoverPendingUpstash = true
+            }
+          }
+        }
+        if (!canRecoverPendingUpstash) {
+          effectiveUpstashRawUrl = ''
+          effectiveUpstashToken = ''
+        }
       }
       if (effectiveUpstashRawUrl && effectiveUpstashToken) {
         effectiveUpstashUrl =

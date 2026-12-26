@@ -754,6 +754,46 @@ function verifyPasswordScrypt(password, encodedHash) {
   }
 }
 
+function serializeEnvScalarValue(val) {
+  const str = String(val)
+  if (/[#"'\\r\\n]|^\\s|\\s$/.test(str)) {
+    const escaped = str
+      .replace(/\\\\/g, '\\\\\\\\')
+      .replace(/"/g, '\\\\"')
+      .replace(/\\$/g, '\\\\$')
+      .replace(/\\n/g, '\\\\n')
+      .replace(/\\r/g, '\\\\r')
+    return \`"\${escaped}"\`
+  }
+  return str.replace(/\\$/g, () => '\\\\$')
+}
+
+function unescapeDoubleQuotedScalar(inner) {
+  let out = ''
+  for (let i = 0; i < inner.length; i += 1) {
+    if (inner[i] === '\\\\' && i + 1 < inner.length) {
+      const nxt = inner[i + 1]
+      if (nxt === '"' || nxt === '\\\\' || nxt === '$') {
+        out += nxt
+        i += 1
+        continue
+      }
+      if (nxt === 'n') {
+        out += '\\n'
+        i += 1
+        continue
+      }
+      if (nxt === 'r') {
+        out += '\\r'
+        i += 1
+        continue
+      }
+    }
+    out += inner[i]
+  }
+  return out
+}
+
 function parseEnvScalarValue(raw) {
   const trimmed = String(raw || '').trim()
   if (!trimmed) return ''
@@ -773,13 +813,15 @@ function parseEnvScalarValue(raw) {
     if (end > 0) {
       const rest = trimmed.slice(end + 1).trim()
       if (!rest || rest.startsWith('#')) {
-        return trimmed.slice(1, end).trim()
+        const inner = trimmed.slice(1, end)
+        return quote === '"' ? unescapeDoubleQuotedScalar(inner) : inner
       }
     }
     return trimmed.replace(/^['"]|['"]$/g, '').trim()
   }
   const hashIdx = trimmed.indexOf('#')
-  return hashIdx >= 0 ? trimmed.slice(0, hashIdx).trim() : trimmed
+  const unquoted = hashIdx >= 0 ? trimmed.slice(0, hashIdx).trim() : trimmed
+  return unquoted.replace(/\\\\\\$/g, () => '$')
 }
 
 function resolveRealWithTail(targetPath) {
@@ -1198,8 +1240,8 @@ async function main() {
       \`BACKOFFICE_OWNER_TEMP_PASSWORD=\${tempPassword}\`,
       \`BACKOFFICE_OWNER_PASSWORD_HASH=\${passwordHash}\`,
       \`BACKOFFICE_OWNER_TOTP_SECRET_HEX=\${fallbackTotpSecretHex}\`,
-      \`BACKOFFICE_TOTP_ISSUER=\${TOTP_ISSUER}\`,
-      \`BACKOFFICE_VPN_HEADER_SECRET=\${vpnSecret}\`,
+      \`BACKOFFICE_TOTP_ISSUER=\${serializeEnvScalarValue(TOTP_ISSUER)}\`,
+      \`BACKOFFICE_VPN_HEADER_SECRET=\${serializeEnvScalarValue(vpnSecret)}\`,
       '',
     ].join('\\n')
 
@@ -2019,8 +2061,8 @@ async function main() {
         \`BACKOFFICE_OWNER_TEMP_PASSWORD=\${tempPassword}\`,
         \`BACKOFFICE_OWNER_PASSWORD_HASH=\${passwordHash}\`,
         \`BACKOFFICE_OWNER_TOTP_SECRET_HEX=\${totpSecretHex}\`,
-        \`BACKOFFICE_TOTP_ISSUER=\${TOTP_ISSUER}\`,
-        \`BACKOFFICE_VPN_HEADER_SECRET=\${vpnSecret}\`,
+        \`BACKOFFICE_TOTP_ISSUER=\${serializeEnvScalarValue(TOTP_ISSUER)}\`,
+        \`BACKOFFICE_VPN_HEADER_SECRET=\${serializeEnvScalarValue(vpnSecret)}\`,
         '',
       ].join('\\n')
 
@@ -2422,6 +2464,32 @@ const PLAIN_KEYS = new Set([
   'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
 ])
 
+function unescapeDoubleQuotedScalar(inner) {
+  let out = ''
+  for (let i = 0; i < inner.length; i += 1) {
+    if (inner[i] === '\\\\' && i + 1 < inner.length) {
+      const nxt = inner[i + 1]
+      if (nxt === '"' || nxt === '\\\\' || nxt === '$') {
+        out += nxt
+        i += 1
+        continue
+      }
+      if (nxt === 'n') {
+        out += '\\n'
+        i += 1
+        continue
+      }
+      if (nxt === 'r') {
+        out += '\\r'
+        i += 1
+        continue
+      }
+    }
+    out += inner[i]
+  }
+  return out
+}
+
 function parseEnvScalarValue(raw) {
   const trimmed = String(raw || '').trim()
   if (!trimmed) return ''
@@ -2441,13 +2509,15 @@ function parseEnvScalarValue(raw) {
     if (end > 0) {
       const rest = trimmed.slice(end + 1).trim()
       if (!rest || rest.startsWith('#')) {
-        return trimmed.slice(1, end).trim()
+        const inner = trimmed.slice(1, end)
+        return quote === '"' ? unescapeDoubleQuotedScalar(inner) : inner
       }
     }
     return trimmed.replace(/^['"]|['"]$/g, '').trim()
   }
   const hashIdx = trimmed.indexOf('#')
-  return hashIdx >= 0 ? trimmed.slice(0, hashIdx).trim() : trimmed
+  const unquoted = hashIdx >= 0 ? trimmed.slice(0, hashIdx).trim() : trimmed
+  return unquoted.replace(/\\\\\\$/g, () => '$')
 }
 
 function readEnvFile(path) {
@@ -2459,14 +2529,119 @@ function readEnvFile(path) {
     const eq = trimmed.indexOf('=')
     if (eq <= 0) continue
     const rawKey = trimmed.slice(0, eq).trim().replace(/^export\\s+/, '')
-    const parsedVal = parseEnvScalarValue(trimmed.slice(eq + 1)).replace(/\\\\\\$/g, () => '$')
+    const parsedVal = parseEnvScalarValue(trimmed.slice(eq + 1))
     map.set(rawKey, parsedVal)
   }
   return map
 }
 
 function serializeEnvScalarValue(val) {
-  return String(val).replace(/\\$/g, () => '\\\\$')
+  const str = String(val)
+  if (/[#"'\\r\\n]|^\\s|\\s$/.test(str)) {
+    const escaped = str
+      .replace(/\\\\/g, '\\\\\\\\')
+      .replace(/"/g, '\\\\"')
+      .replace(/\\$/g, '\\\\$')
+      .replace(/\\n/g, '\\\\n')
+      .replace(/\\r/g, '\\\\r')
+    return \`"\${escaped}"\`
+  }
+  return str.replace(/\\$/g, () => '\\\\$')
+}
+
+function digestMirroredValue(val) {
+  return createHash('sha256').update(String(val), 'utf8').digest('hex').slice(0, 16)
+}
+
+function readMirroredRootDigests(path) {
+  const digests = new Map()
+  if (!existsSync(path)) return digests
+  for (const line of readFileSync(path, 'utf8').split(/\\r?\\n/)) {
+    const m = /^#\\s*eggy-mirrored-root-digests:\\s*(.+)$/.exec(line.trim())
+    if (!m) continue
+    for (const part of m[1].split(',')) {
+      const eq = part.indexOf('=')
+      if (eq <= 0) continue
+      const k = part.slice(0, eq).trim()
+      const d = part.slice(eq + 1).trim()
+      if (k && d) digests.set(k, d)
+    }
+  }
+  return digests
+}
+
+function stripUneditedMirroredKeys(path, map) {
+  const digests = readMirroredRootDigests(path)
+  if (digests.size === 0) return digests
+  for (const [k, recordedDigest] of digests.entries()) {
+    if (
+      k === 'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN' ||
+      k === 'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN' ||
+      k === 'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP' ||
+      k === 'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP'
+    ) {
+      continue
+    }
+    if (map.has(k) && digestMirroredValue(map.get(k)) === recordedDigest) {
+      map.delete(k)
+    }
+  }
+  return digests
+}
+
+function upsertMirroredBoEnvFile(path, updates, preservedDigests) {
+  const filteredEntries = Object.entries(updates).filter(([, v]) => Boolean(v))
+  const nextDigests = new Map()
+  for (const [k, v] of filteredEntries) {
+    nextDigests.set(k, digestMirroredValue(v))
+  }
+  const rawLines = existsSync(path)
+    ? readFileSync(path, 'utf8')
+        .split(/\\r?\\n/)
+        .filter((ln) => !/^#\\s*eggy-mirrored-root-digests:/.test(ln.trim()))
+    : []
+  const remaining = new Map(filteredEntries)
+  const bodyLines = []
+  for (const line of rawLines) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) {
+      bodyLines.push(line)
+      continue
+    }
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) {
+      bodyLines.push(line)
+      continue
+    }
+    const key = trimmed.slice(0, eq).trim()
+    if (remaining.has(key)) {
+      const val = remaining.get(key)
+      remaining.delete(key)
+      bodyLines.push(\`\${key}=\${serializeEnvScalarValue(val)}\`)
+      continue
+    }
+    if (preservedDigests && preservedDigests.has(key)) {
+      const curVal = parseEnvScalarValue(trimmed.slice(eq + 1))
+      if (digestMirroredValue(curVal) === preservedDigests.get(key)) {
+        continue
+      }
+    }
+    bodyLines.push(line)
+  }
+  for (const [key, val] of remaining.entries()) {
+    bodyLines.push(\`\${key}=\${serializeEnvScalarValue(val)}\`)
+  }
+  const digestHeader =
+    nextDigests.size > 0
+      ? [
+          \`# eggy-mirrored-root-digests: \${Array.from(nextDigests.entries())
+            .map(([k, d]) => \`\${k}=\${d}\`)
+            .join(',')}\`,
+        ]
+      : []
+  const normalized = [...digestHeader, ...bodyLines].join('\\n').replace(/\\n+$/, '') + '\\n'
+  writeFileSync(path, normalized, { mode: 0o600 })
+  chmodSync(path, 0o600)
 }
 
 function upsertEnvFile(path, updates) {
@@ -2624,7 +2799,7 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
         ? [['production'], ['preview', 'development']]
         : [['production', 'preview', 'development']]
 
-  const narrowConflictingTargets = async (wantedTargets) => {
+  const narrowConflictingTargets = async (wantedTargets, narrowedBackups) => {
     const listRes = await fetch(
       \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${teamOnlyQs}\`,
       { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
@@ -2645,6 +2820,7 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
       if (exactMatch) continue
       const unrequested = entryTargets.filter((t) => !wantedSet.has(t))
       if (unrequested.length > 0) {
+        narrowedBackups.push({ id: entry.id, target: entryTargets, narrowedTo: unrequested })
         const patchRes = await fetch(
           \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
           {
@@ -2655,13 +2831,77 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
             signal: AbortSignal.timeout(10_000),
           }
         ).catch(() => null)
-        if (patchRes?.ok) narrowedAny = true
+        if (patchRes && !patchRes.ok) {
+          narrowedBackups.pop()
+        } else if (patchRes?.ok) {
+          narrowedAny = true
+        }
       }
     }
     return narrowedAny
   }
 
+  const restoreNarrowedTargets = async (narrowedBackups) => {
+    if (narrowedBackups.length === 0) return
+    const listRes = await fetch(
+      \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${teamOnlyQs}\`,
+      { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
+    ).catch(() => null)
+    const liveBody = listRes?.ok ? await listRes.json().catch(() => null) : null
+    const liveEnvs = Array.isArray(liveBody?.envs) ? liveBody.envs : null
+    for (const b of narrowedBackups) {
+      let restorable = b.target
+      if (liveEnvs) {
+        const occupiedElsewhere = new Set()
+        for (const item of liveEnvs) {
+          if (!item?.id || item.id === b.id || item.key !== key || item.gitBranch) continue
+          for (const t of Array.isArray(item.target) ? item.target : []) occupiedElsewhere.add(t)
+        }
+        restorable = b.target.filter((t) => !occupiedElsewhere.has(t))
+      }
+      if (restorable.length === 0) continue
+      await fetch(
+        \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(b.id)}\${teamOnlyQs}\`,
+        {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ target: restorable }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        }
+      ).catch(() => null)
+    }
+  }
+
+  const validateVercelUpsertResponse = async (res, wantedTargets) => {
+    if (!res) return { ok: false, status: 0 }
+    if (!res.ok) return { ok: false, status: res.status }
+    const bodyJson = await res.json().catch(() => null)
+    if (!bodyJson || typeof bodyJson !== 'object') {
+      return { ok: false, status: 502 }
+    }
+    if (Array.isArray(bodyJson.failed) && bodyJson.failed.length > 0) {
+      return { ok: false, status: 422 }
+    }
+    const createdVal = bodyJson.created
+    if (createdVal && typeof createdVal === 'object') {
+      const entries = Array.isArray(createdVal) ? createdVal : [createdVal]
+      const matched = entries.some((item) => {
+        if (!item || typeof item !== 'object') return false
+        if (typeof item.key === 'string' && item.key !== key) return false
+        if (typeof item.type === 'string' && item.type !== envType) return false
+        if (Array.isArray(item.target)) {
+          return wantedTargets.every((t) => item.target.includes(t))
+        }
+        return true
+      })
+      if (!matched) return { ok: false, status: 422 }
+    }
+    return { ok: true, status: res.status }
+  }
+
   for (const target of targetGroups) {
+    const narrowedBackups = []
     const postOnce = () =>
       fetch(
         \`https://api.vercel.com/v10/projects/\${encodeURIComponent(projectRef)}/env?upsert=true\${teamQs}\`,
@@ -2672,14 +2912,21 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
           redirect: 'error',
           signal: AbortSignal.timeout(10_000),
         }
-      )
+      ).catch(() => null)
     let res = await postOnce()
-    if (!res.ok && (res.status === 400 || res.status === 409)) {
-      const narrowed = await narrowConflictingTargets(target)
-      if (narrowed) res = await postOnce()
+    let verdict = await validateVercelUpsertResponse(res, target)
+    if (!verdict.ok && (verdict.status === 400 || verdict.status === 409)) {
+      const narrowed = await narrowConflictingTargets(target, narrowedBackups)
+      if (narrowed) {
+        res = await postOnce()
+        verdict = await validateVercelUpsertResponse(res, target)
+      }
     }
-    if (!res.ok) {
-      throw new Error(\`Failed to sync '\${key}' to Vercel project '\${projectRef}' (HTTP \${res.status}).\`)
+    if (!verdict.ok) {
+      await restoreNarrowedTargets(narrowedBackups)
+      throw new Error(
+        \`Failed to sync '\${key}' to Vercel project '\${projectRef}' (HTTP \${verdict.status || 'network'}).\`
+      )
     }
   }
   return envType
@@ -2756,6 +3003,14 @@ async function main() {
   const boLocalEnv = readEnvFile(BO_LOCAL_ENV_PATH)
   const boDevLocalEnv = readEnvFile(BO_DEV_LOCAL_ENV_PATH)
   const boProdLocalEnv = readEnvFile(BO_PROD_LOCAL_ENV_PATH)
+  const boEnvMirroredDigests = stripUneditedMirroredKeys(BO_ENV_PATH, boEnv)
+  const boDevMirroredDigests = stripUneditedMirroredKeys(BO_DEV_ENV_PATH, boDevEnv)
+  const boDevLocalMirroredDigests = stripUneditedMirroredKeys(BO_DEV_LOCAL_ENV_PATH, boDevLocalEnv)
+  const boProdMirroredDigests = stripUneditedMirroredKeys(BO_PROD_ENV_PATH, boProdEnv)
+  const boProdLocalMirroredDigests = stripUneditedMirroredKeys(
+    BO_PROD_LOCAL_ENV_PATH,
+    boProdLocalEnv
+  )
   const pickFrom = (sources, ...keys) => {
     for (const source of sources) {
       for (const k of keys) {
@@ -3159,8 +3414,14 @@ async function main() {
     Boolean(generalPickedVpnHeaderName) || !hasProdStageValue('BACKOFFICE_VPN_HEADER_NAME')
   const includeGeneralVpnSecretInShared =
     existingVpnSecret.length >= 32 || !hasProdStageValue('BACKOFFICE_VPN_HEADER_SECRET')
+  const generalStaffStorePath = pick('BACKOFFICE_STAFF_STORE_PATH')
+  const includeGeneralStaffStorePath =
+    Boolean(generalStaffStorePath) && !hasProdStageValue('BACKOFFICE_STAFF_STORE_PATH')
   const envToSync = {
     ...(includeGeneralUrlInShared ? { NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl } : {}),
+    ...(includeGeneralStaffStorePath
+      ? { BACKOFFICE_STAFF_STORE_PATH: generalStaffStorePath }
+      : {}),
     ...(includeGeneralOwnerInShared
       ? {
           BACKOFFICE_OWNER_EMAIL: ownerEmail,
@@ -3265,6 +3526,9 @@ async function main() {
     canWriteToBoLocal(false, 'BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY')
       ? { BACKOFFICE_TAILSCALE_API_KEY: envToSync.BACKOFFICE_TAILSCALE_API_KEY }
       : {}),
+    ...(generalStaffStorePath && canWriteToBoLocal(false, 'BACKOFFICE_STAFF_STORE_PATH')
+      ? { BACKOFFICE_STAFF_STORE_PATH: generalStaffStorePath }
+      : {}),
     ...(envToSync.BACKOFFICE_OWNER_PASSWORD_HASH &&
     canWriteToBoLocal(ownerBootstrapped && !willSyncVercel, 'BACKOFFICE_OWNER_PASSWORD_HASH')
       ? { BACKOFFICE_OWNER_PASSWORD_HASH: envToSync.BACKOFFICE_OWNER_PASSWORD_HASH }
@@ -3287,11 +3551,24 @@ async function main() {
   if (!dryRun) {
     upsertEnvFile(ENV_PATH, envToSync)
     if (existsSync(join(ROOT, 'apps', 'backoffice'))) {
-      upsertEnvFile(BO_ENV_PATH, envToSync)
+      const boBaseEnvToSync = {
+        ...envToSync,
+        ...(generalStaffStorePath && !boEnv.has('BACKOFFICE_STAFF_STORE_PATH')
+          ? { BACKOFFICE_STAFF_STORE_PATH: generalStaffStorePath }
+          : {}),
+      }
+      const boBaseNonOverridden = Object.fromEntries(
+        Object.entries(boBaseEnvToSync).filter(([k]) => !boEnv.has(k))
+      )
+      upsertMirroredBoEnvFile(BO_ENV_PATH, boBaseNonOverridden, boEnvMirroredDigests)
       upsertEnvFile(BO_LOCAL_ENV_PATH, boLocalEnvToSync)
-      const mirrorStageToBoApp = (rootStageMap, boStageMap, boStagePath) => {
+      const mirrorStageToBoApp = (rootStageMap, boStageMap, boStagePath, prevDigests) => {
         const hasKey = (map, ...keys) => Boolean(pickFrom([map], ...keys))
         const nextStage = {}
+        const stageStorePath = pickFrom([rootStageMap], 'BACKOFFICE_STAFF_STORE_PATH')
+        if (stageStorePath && !hasKey(boStageMap, 'BACKOFFICE_STAFF_STORE_PATH')) {
+          nextStage.BACKOFFICE_STAFF_STORE_PATH = stageStorePath
+        }
         const stageUrl = pickFrom([rootStageMap], 'NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL')
         if (stageUrl && !hasKey(boStageMap, 'NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL')) {
           nextStage.NEXT_PUBLIC_BACKOFFICE_URL = stageUrl
@@ -3389,14 +3666,24 @@ async function main() {
             nextStage.BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET = rootPair.oauthSecret
           }
         }
-        if (Object.keys(nextStage).length > 0) {
-          upsertEnvFile(boStagePath, nextStage)
+        if (Object.keys(nextStage).length > 0 || (prevDigests && prevDigests.size > 0)) {
+          upsertMirroredBoEnvFile(boStagePath, nextStage, prevDigests)
         }
       }
-      mirrorStageToBoApp(devEnv, boDevEnv, BO_DEV_ENV_PATH)
-      mirrorStageToBoApp(devLocalEnv, boDevLocalEnv, BO_DEV_LOCAL_ENV_PATH)
-      mirrorStageToBoApp(prodEnv, boProdEnv, BO_PROD_ENV_PATH)
-      mirrorStageToBoApp(prodLocalEnv, boProdLocalEnv, BO_PROD_LOCAL_ENV_PATH)
+      mirrorStageToBoApp(devEnv, boDevEnv, BO_DEV_ENV_PATH, boDevMirroredDigests)
+      mirrorStageToBoApp(
+        devLocalEnv,
+        boDevLocalEnv,
+        BO_DEV_LOCAL_ENV_PATH,
+        boDevLocalMirroredDigests
+      )
+      mirrorStageToBoApp(prodEnv, boProdEnv, BO_PROD_ENV_PATH, boProdMirroredDigests)
+      mirrorStageToBoApp(
+        prodLocalEnv,
+        boProdLocalEnv,
+        BO_PROD_LOCAL_ENV_PATH,
+        boProdLocalMirroredDigests
+      )
     }
     const scopedReconciliations = [
       {
