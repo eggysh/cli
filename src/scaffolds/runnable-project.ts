@@ -14,6 +14,7 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
+  buildBackendDockerignoreContent,
   buildStandardVercelGitDeploymentEnabled,
   type BackendConfiguration
 } from '../backend-preset.js'
@@ -246,6 +247,117 @@ export function writeProjectFile(
     chmodSync(full, targetMode)
   }
   return true
+}
+
+function resolveRunnableDockerignoreContent(rootDir: string, baseEntries: string): string {
+  const realRoot = existsSync(rootDir) ? realpathSync(rootDir) : resolve(rootDir)
+  const backofficeStaffStorePaths: string[] = []
+  const pushCandidate = (rawVal: string | undefined): void => {
+    const trimmed = String(rawVal || '').trim()
+    if (trimmed && !backofficeStaffStorePaths.includes(trimmed)) {
+      backofficeStaffStorePaths.push(trimmed)
+    }
+  }
+  const parseEnvStoreCandidate = (raw: string): string => {
+    const trimmed = raw.trim()
+    let val = ''
+    if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+      const q = trimmed[0]!
+      let end = -1
+      for (let i = 1; i < trimmed.length; i += 1) {
+        if (trimmed[i] === q && (q === "'" || trimmed[i - 1] !== '\\')) {
+          end = i
+          break
+        }
+      }
+      if (end > 0) {
+        const rest = trimmed.slice(end + 1).trim()
+        val =
+          !rest || rest.startsWith('#')
+            ? trimmed.slice(1, end).trim()
+            : trimmed.replace(/^['"]|['"]$/g, '').trim()
+      } else {
+        val = trimmed.replace(/^['"]|['"]$/g, '').trim()
+      }
+    } else {
+      let commentIdx = -1
+      for (let i = 1; i < trimmed.length; i += 1) {
+        if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
+          commentIdx = i - 1
+          break
+        }
+      }
+      val = (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim()
+    }
+    let out = ''
+    for (let i = 0; i < val.length; i += 1) {
+      if (val[i] === '$') {
+        let bs = 0
+        while (i - 1 - bs >= 0 && val[i - 1 - bs] === '\\') bs += 1
+        if (bs % 2 === 0) {
+          throw new Error(
+            "BACKOFFICE_STAFF_STORE_PATH in .env* must not contain unescaped '$' variable expansion; configure a literal path or escape '\\$'."
+          )
+        }
+        out = `${out.slice(0, -1)}$`
+        continue
+      }
+      out += val[i]
+    }
+    return out
+  }
+  pushCandidate(process.env.BACKOFFICE_STAFF_STORE_PATH)
+  for (const envFile of [
+    join(rootDir, '.env'),
+    join(rootDir, '.env.local'),
+    join(rootDir, '.env.development'),
+    join(rootDir, '.env.development.local'),
+    join(rootDir, '.env.production'),
+    join(rootDir, '.env.production.local'),
+    join(rootDir, 'apps', 'backoffice', '.env'),
+    join(rootDir, 'apps', 'backoffice', '.env.local'),
+    join(rootDir, 'apps', 'backoffice', '.env.development'),
+    join(rootDir, 'apps', 'backoffice', '.env.development.local'),
+    join(rootDir, 'apps', 'backoffice', '.env.production'),
+    join(rootDir, 'apps', 'backoffice', '.env.production.local')
+  ]) {
+    if (!existsSync(envFile)) continue
+    for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+      const s = line.trim()
+      if (!s || s.startsWith('#')) continue
+      const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(s)
+      if (m && m[1] !== undefined) pushCandidate(parseEnvStoreCandidate(m[1]))
+    }
+  }
+  const mergedLines: string[] = []
+  const seen = new Set<string>()
+  const addLines = (raw: string): void => {
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim()
+      if (!t || seen.has(t)) continue
+      seen.add(t)
+      mergedLines.push(t)
+    }
+  }
+  const existingPath = join(rootDir, '.dockerignore')
+  if (existsSync(existingPath)) {
+    try {
+      const lst = lstatSync(existingPath)
+      if (!lst.isSymbolicLink() && lst.isFile()) {
+        addLines(readFileSync(existingPath, 'utf8'))
+      }
+    } catch {
+      // Fall back to fresh generation
+    }
+  }
+  addLines(baseEntries)
+  addLines(
+    buildBackendDockerignoreContent({
+      backofficeStaffStorePaths,
+      contextRoot: realRoot
+    })
+  )
+  return `${mergedLines.join('\n')}\n`
 }
 
 let activeScaffoldLicense = 'MIT'
@@ -5246,7 +5358,10 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          resolveRunnableDockerignoreContent(
+            options.localPath,
+            `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          )
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5589,7 +5704,10 @@ test('OCI container service exposes deterministic health payload', () => {
       ],
       [
         '.dockerignore',
-        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+        resolveRunnableDockerignoreContent(
+          options.localPath,
+          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+        )
       ],
       [
         '.github/workflows/docker-publish.yml',
@@ -5724,7 +5842,10 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          resolveRunnableDockerignoreContent(
+            options.localPath,
+            `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          )
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5809,7 +5930,10 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          resolveRunnableDockerignoreContent(
+            options.localPath,
+            `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          )
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -9184,7 +9308,10 @@ fn main() {
       ],
       [
         '.dockerignore',
-        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+        resolveRunnableDockerignoreContent(
+          options.localPath,
+          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+        )
       ],
       [
         '.github/workflows/docker-publish.yml',

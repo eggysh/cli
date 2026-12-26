@@ -2657,12 +2657,36 @@ export async function runVercelWorkflow(
             }
           }
           const invitedUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
+          const validOwnerIdCheckRe = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/
+          const rawKnownUpstashOwnerId = (
+            (validOwnerIdCheckRe.test(explicitEnvOwnerId) ? explicitEnvOwnerId : '') ||
+            (validOwnerIdCheckRe.test(ownerEnvFileId) ? ownerEnvFileId : '')
+          ).trim()
+          const knownUpstashOwnerId =
+            rawKnownUpstashOwnerId && upstashAllIds.has(rawKnownUpstashOwnerId)
+              ? rawKnownUpstashOwnerId
+              : ''
           const anyUpstashOwnerId = Array.from(upstashAllIds).some((id) =>
             /^bo_owner_\d+$/.test(id)
           )
+          const ambiguousUpstashSuperadmins =
+            !knownUpstashOwnerId && !anyUpstashOwnerId
+              ? upstashStaff.filter(
+                  (rec) =>
+                    !invitedUuidRe.test(String(rec.id || '').trim()) && rec.role === 'superadmin'
+                )
+              : []
+          if (!knownUpstashOwnerId && !anyUpstashOwnerId && ambiguousUpstashSuperadmins.length > 1) {
+            throw new CliError(
+              'Ambiguous Backoffice owner identity in Upstash Redis: multiple custom-ID superadmin accounts exist without BACKOFFICE_OWNER_ID. Set BACKOFFICE_OWNER_ID explicitly before running owner provisioning.'
+            )
+          }
           const isUpstashOwnerSlot = (rec: Record<string, unknown> | undefined): boolean => {
             if (!rec) return false
             const id = String(rec.id || '').trim()
+            if (knownUpstashOwnerId) {
+              return id === knownUpstashOwnerId || /^bo_owner_\d+$/.test(id)
+            }
             if (/^bo_owner_\d+$/.test(id)) return true
             if (anyUpstashOwnerId) return false
             if (invitedUuidRe.test(id)) return false
@@ -3262,12 +3286,41 @@ export async function runVercelWorkflow(
           (item) => String(item.email || '').trim().toLowerCase() === ownerEmail
         )
         const invitedStaffUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
+        const validLocalOwnerIdRe = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/
+        const rawKnownLocalOwnerId = (
+          (validLocalOwnerIdRe.test(explicitEnvOwnerId) ? explicitEnvOwnerId : '') ||
+          (validLocalOwnerIdRe.test(ownerEnvFileId) ? ownerEnvFileId : '')
+        ).trim()
+        const knownLocalOwnerId =
+          rawKnownLocalOwnerId && usedStaffIds.has(rawKnownLocalOwnerId)
+            ? rawKnownLocalOwnerId
+            : ''
         const anyBootstrappedOwnerIdExists = Array.from(usedStaffIds).some((id) =>
           /^bo_owner_\d+$/.test(id)
         )
+        const ambiguousLocalSuperadmins =
+          !knownLocalOwnerId && !anyBootstrappedOwnerIdExists
+            ? existingStaff.filter(
+                (item) =>
+                  !invitedStaffUuidRe.test(String(item.id || '').trim()) &&
+                  item.role === 'superadmin'
+              )
+            : []
+        if (
+          !knownLocalOwnerId &&
+          !anyBootstrappedOwnerIdExists &&
+          ambiguousLocalSuperadmins.length > 1
+        ) {
+          throw new CliError(
+            'Ambiguous Backoffice owner identity: multiple custom-ID superadmin accounts exist without BACKOFFICE_OWNER_ID. Set BACKOFFICE_OWNER_ID explicitly before running owner provisioning.'
+          )
+        }
         const isBootstrappedOwnerSlot = (item: Record<string, unknown> | undefined): boolean => {
           if (!item) return false
           const itemId = String(item.id || '').trim()
+          if (knownLocalOwnerId) {
+            return itemId === knownLocalOwnerId || /^bo_owner_\d+$/.test(itemId)
+          }
           if (/^bo_owner_\d+$/.test(itemId)) return true
           if (anyBootstrappedOwnerIdExists) return false
           if (invitedStaffUuidRe.test(itemId)) return false

@@ -1976,6 +1976,107 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
         expectedRetryHash,
         'retry of interrupted empty-Upstash bootstrap must reuse pending owner credentials'
       )
+
+      // Custom owner ID (bo_ceo) + colleague superadmin (bo_cto_777): same-owner rerun must preserve BOTH accounts when owner ID is identified, and fail closed when ambiguous
+      const customIdColleagueWork = mkdtempSync(join(tmpdir(), 'eggy-vercel-custom-colleague-'))
+      try {
+        mkdirSync(join(customIdColleagueWork, 'apps', 'backoffice'), { recursive: true })
+        writeFileSync(
+          join(customIdColleagueWork, '.eggy-backoffice-staff.json'),
+          JSON.stringify(
+            {
+              staff: [
+                {
+                  id: 'bo_ceo',
+                  name: 'CEO Owner',
+                  username: 'ceo',
+                  email: 'ceo@acme.dev',
+                  role: 'superadmin',
+                  passwordHash: 'scrypt$16384$8$1$ceosalt$ceohash',
+                  mustChangePassword: false,
+                  totpEnabled: true,
+                  totpSecretHex: 'a'.repeat(40)
+                },
+                {
+                  id: 'bo_cto_777',
+                  name: 'CTO Colleague',
+                  username: 'cto',
+                  email: 'cto@acme.dev',
+                  role: 'superadmin',
+                  passwordHash: 'scrypt$16384$8$1$ctosalt$ctohash',
+                  mustChangePassword: false,
+                  totpEnabled: true,
+                  totpSecretHex: 'b'.repeat(40)
+                }
+              ],
+              removedStaffIds: []
+            },
+            null,
+            2
+          ),
+          'utf8'
+        )
+        writeFileSync(
+          join(customIdColleagueWork, '.eggy-backoffice-staff.json.webauthn.json'),
+          JSON.stringify({ bo_cto_777: [{ id: 'pk_cto', credentialId: 'pk_cto' }] }, null, 2),
+          'utf8'
+        )
+        // Without BACKOFFICE_OWNER_ID or .env.backoffice-owner.local, multiple custom-ID superadmins must reject ambiguously without deleting colleague
+        await assert.rejects(
+          () =>
+            runVercelWorkflow({
+              cwd: customIdColleagueWork,
+              repo: 'acme/acme-saas',
+              projectName: 'acme-saas',
+              dbProvider: 'none',
+              yes: true,
+              openBrowser: false,
+              fetchFn: mockFetch,
+              exec: (() => '') as ExecRunner,
+              env: {
+                VERCEL_TOKEN: 'vtok_bo_test',
+                BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev'
+              }
+            }),
+          /Ambiguous Backoffice owner identity/
+        )
+        // With owner file identifying bo_ceo, same-owner rerun must preserve both bo_ceo and colleague bo_cto_777 + passkeys
+        writeFileSync(
+          join(customIdColleagueWork, '.env.backoffice-owner.local'),
+          [
+            'BACKOFFICE_OWNER_EMAIL=ceo@acme.dev',
+            'BACKOFFICE_OWNER_ID=bo_ceo',
+            'BACKOFFICE_OWNER_PASSWORD_HASH=scrypt$16384$8$1$ceosalt$ceohash'
+          ].join('\n') + '\n',
+          'utf8'
+        )
+        await runVercelWorkflow({
+          cwd: customIdColleagueWork,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: mockFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev'
+          }
+        })
+        const afterColleagueSnap = JSON.parse(
+          readFileSync(join(customIdColleagueWork, '.eggy-backoffice-staff.json'), 'utf8')
+        ) as { staff: Array<{ id: string; passwordHash: string }> }
+        assert.equal(afterColleagueSnap.staff.length, 2, 'colleague bo_cto_777 must not be deleted on same-owner rerun')
+        assert.equal(afterColleagueSnap.staff.find((s) => s.id === 'bo_ceo')?.passwordHash, 'scrypt$16384$8$1$ceosalt$ceohash')
+        assert.ok(afterColleagueSnap.staff.find((s) => s.id === 'bo_cto_777'))
+        const afterColleagueWa = JSON.parse(
+          readFileSync(join(customIdColleagueWork, '.eggy-backoffice-staff.json.webauthn.json'), 'utf8')
+        ) as Record<string, unknown>
+        assert.ok(Array.isArray(afterColleagueWa.bo_cto_777), 'colleague passkey sidecar must remain intact')
+      } finally {
+        rmSync(customIdColleagueWork, { recursive: true, force: true })
+      }
     } finally {
       rmSync(retryUpstashWork, { recursive: true, force: true })
     }

@@ -1069,7 +1069,7 @@ async function main() {
   const cleanUpstashUrl = String(rawEnvUpstashUrl ?? '').trim().replace(/\\/+$/, '')
   const cleanUpstashToken = String(rawEnvUpstashToken ?? '').trim()
   const hasActiveUpstash = Boolean(cleanUpstashUrl && cleanUpstashToken)
-  if (hasActiveUpstash) {
+  if (hasActiveUpstash && (!isProduction || shouldReset)) {
     throw new Error(
       'Cannot run file-backed Backoffice owner bootstrap while UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are configured, because the runtime selects Upstash Redis over the local staff store. Unset UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to manage the file-backed staff store.'
     )
@@ -1080,7 +1080,9 @@ async function main() {
     normalizedDotEnvStorePath ||
     '.eggy-backoffice-staff.json'
   const STAFF_STORE_PATH = resolve(ROOT, rawConfiguredStorePath)
-  assertStaffStoreExcludedFromDockerContext(ROOT, STAFF_STORE_PATH)
+  if (!hasActiveUpstash) {
+    assertStaffStoreExcludedFromDockerContext(ROOT, STAFF_STORE_PATH)
+  }
   mkdirSync(dirname(STAFF_STORE_PATH), { recursive: true })
   const configuredEmails = String(
     process.env.BACKOFFICE_OWNER_EMAIL ||
@@ -1130,6 +1132,319 @@ async function main() {
     writeAtomic0600(targetPath, prevRaw)
   }
 
+  let shouldSendWelcomeEmail = true
+  let upstashProductionMode = false
+  let reusedExistingUpstashOwner = false
+
+  if (hasActiveUpstash) {
+    upstashProductionMode = true
+    let parsedUpstash
+    try {
+      parsedUpstash = new URL(cleanUpstashUrl)
+    } catch {
+      throw new Error(\`Invalid UPSTASH_REDIS_REST_URL '\${cleanUpstashUrl}'. Expected a valid HTTPS endpoint.\`)
+    }
+    const bareHost = parsedUpstash.hostname.replace(/^\\[|\\]$/g, '').toLowerCase()
+    const isLoopback = bareHost === 'localhost' || bareHost === '127.0.0.1' || bareHost === '::1'
+    if (parsedUpstash.protocol !== 'https:' && !(parsedUpstash.protocol === 'http:' && isLoopback)) {
+      throw new Error('Insecure UPSTASH_REDIS_REST_URL: HTTPS is strictly required.')
+    }
+    if (parsedUpstash.username || parsedUpstash.password || parsedUpstash.search || parsedUpstash.hash) {
+      throw new Error('UPSTASH_REDIS_REST_URL must not contain credentials, query parameters, or fragments.')
+    }
+
+    const upstashStaffLock = acquireExclusiveLockSync(\`\${STAFF_STORE_PATH}.lock\`)
+    let upstashWebauthnLock = null
+    let ownerEnvLock = null
+    try {
+      upstashWebauthnLock = acquireExclusiveLockSync(\`\${webauthnPath}.lock\`)
+      ownerEnvLock = acquireExclusiveLockSync(\`\${OWNER_ENV_PATH}.lock\`)
+      const assertUpstashLocksHeld = () => {
+        upstashStaffLock.assertHeld()
+        upstashWebauthnLock.assertHeld()
+        ownerEnvLock.assertHeld()
+      }
+      if (existsSync(commitMarkerPath)) {
+        throw new Error(
+          'Cannot run production Upstash Backoffice owner bootstrap while an interrupted local Backoffice commit marker (.commit.json) exists; reconcile local file-backed Backoffice state first before enabling Upstash Redis.'
+        )
+      }
+
+      let existingOwnerEnvEmail = ''
+      let existingOwnerEnvId = ''
+      const validOwnerIdRe = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/
+      if (existsSync(OWNER_ENV_PATH)) {
+        for (const line of readFileSync(OWNER_ENV_PATH, 'utf8').split(/\\r?\\n/)) {
+          const t = line.trim()
+          if (!t || t.startsWith('#')) continue
+          const eq = t.indexOf('=')
+          if (eq <= 0) continue
+          const k = t.slice(0, eq).trim()
+          const v = parseEnvScalarValue(t.slice(eq + 1))
+          if (k === 'BACKOFFICE_OWNER_EMAIL') existingOwnerEnvEmail = v.toLowerCase()
+          if (k === 'BACKOFFICE_OWNER_ID' && validOwnerIdRe.test(v)) existingOwnerEnvId = v
+        }
+        if (existingOwnerEnvEmail && existingOwnerEnvEmail !== ownerEmail) {
+          throw new Error(
+            'Cannot rotate or retire prior Backoffice owner identities while Upstash Redis is configured; manage staff accounts in the Backoffice Security console.'
+          )
+        }
+      }
+      const hasExistingLocalAuthState =
+        existsSync(STAFF_STORE_PATH) || existsSync(webauthnPath) || existsSync(mfaStatePath)
+      if (existsSync(STAFF_STORE_PATH)) {
+        let localParsed
+        try {
+          localParsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8'))
+        } catch {
+          throw new Error(
+            'Cannot run production Upstash Backoffice owner bootstrap while an unreadable local staff store exists.'
+          )
+        }
+        const localStaff = Array.isArray(localParsed)
+          ? localParsed
+          : Array.isArray(localParsed?.staff)
+            ? localParsed.staff
+            : localParsed?.email
+              ? [localParsed]
+              : []
+        const localRemoved = Array.isArray(localParsed?.removedStaffIds)
+          ? localParsed.removedStaffIds.filter((id) => typeof id === 'string' && id)
+          : []
+        const hasDifferentLocalOwner = localStaff.some(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            String(item.email || '').trim().toLowerCase() &&
+            String(item.email || '').trim().toLowerCase() !== ownerEmail &&
+            (/^bo_owner_\\d+$/.test(String(item.id || '')) || item.role === 'superadmin')
+        )
+        if (localRemoved.length > 0 || hasDifferentLocalOwner) {
+          throw new Error(
+            'Cannot rotate or retire prior Backoffice owner identities while Upstash Redis is configured; manage staff accounts in the Backoffice Security console.'
+          )
+        }
+      }
+
+      const pipeRes = await fetch(\`\${cleanUpstashUrl}/pipeline\`, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(8_000),
+        headers: {
+          Authorization: \`Bearer \${cleanUpstashToken}\`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify([
+          ['HGETALL', 'bo:staff:accounts'],
+          ['SMEMBERS', 'bo:staff:removed_ids'],
+          ['HGETALL', 'bo:staff:revoked_before'],
+          ['GET', 'bo:staff_state'],
+          ['HGETALL', 'bo:staff:webauthn_passkeys'],
+        ]),
+      })
+      if (!pipeRes.ok) {
+        throw new Error(\`Unable to inspect Upstash Redis Backoffice staff state (HTTP \${pipeRes.status}).\`)
+      }
+      const pipeSlots = await pipeRes.json().catch(() => null)
+      if (!Array.isArray(pipeSlots) || pipeSlots.length < 5 || pipeSlots.some((s) => Boolean(s?.error))) {
+        throw new Error('Unable to inspect Upstash Redis Backoffice staff state before production owner bootstrap.')
+      }
+      const parseRedisHash = (raw) => {
+        const out = {}
+        if (Array.isArray(raw)) {
+          for (let i = 0; i + 1 < raw.length; i += 2) {
+            const k = String(raw[i] ?? '').trim()
+            if (k) out[k] = String(raw[i + 1] ?? '')
+          }
+        } else if (raw && typeof raw === 'object') {
+          for (const [k, v] of Object.entries(raw)) {
+            if (k.trim()) out[k.trim()] = String(v ?? '')
+          }
+        }
+        return out
+      }
+      const accountsMap = parseRedisHash(pipeSlots[0]?.result)
+      const removedSet = new Set(
+        Array.isArray(pipeSlots[1]?.result)
+          ? pipeSlots[1].result.map((v) => String(v || '').trim()).filter(Boolean)
+          : []
+      )
+      const revokedMap = parseRedisHash(pipeSlots[2]?.result)
+      const legacyRaw =
+        typeof pipeSlots[3]?.result === 'string' && pipeSlots[3].result.trim()
+          ? pipeSlots[3].result
+          : null
+      const waMap = parseRedisHash(pipeSlots[4]?.result)
+      const upstashPopulated =
+        Object.keys(accountsMap).length > 0 ||
+        removedSet.size > 0 ||
+        Object.keys(revokedMap).length > 0 ||
+        Boolean(legacyRaw) ||
+        Object.keys(waMap).length > 0
+
+      if (upstashPopulated) {
+        const upstashStaff = []
+        const upstashAllIds = new Set(removedSet)
+        for (const [id, rawJson] of Object.entries(accountsMap)) {
+          upstashAllIds.add(id)
+          if (removedSet.has(id)) continue
+          let parsedRec
+          try {
+            parsedRec = JSON.parse(rawJson)
+          } catch {
+            throw new Error('Upstash Redis Backoffice staff store contains unreadable records.')
+          }
+          if (!parsedRec || typeof parsedRec !== 'object' || Array.isArray(parsedRec)) {
+            throw new Error('Upstash Redis Backoffice staff store contains invalid records.')
+          }
+          upstashStaff.push({ ...parsedRec, id })
+        }
+        const seenHashIds = new Set(Object.keys(accountsMap))
+        if (legacyRaw) {
+          let parsedLegacy
+          try {
+            parsedLegacy = JSON.parse(legacyRaw)
+          } catch {
+            throw new Error('Upstash Redis legacy Backoffice staff snapshot is unreadable.')
+          }
+          if (Array.isArray(parsedLegacy?.staff)) {
+            parsedLegacy.staff.forEach((item, idx) => {
+              if (!item || typeof item !== 'object') return
+              const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : \`bo_staff_\${idx + 1}\`
+              upstashAllIds.add(id)
+              if (!removedSet.has(id) && !seenHashIds.has(id)) {
+                seenHashIds.add(id)
+                upstashStaff.push({ ...item, id })
+              }
+            })
+          }
+        }
+        const invitedUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
+        const rawKnownOwnerId = String(
+          process.env.BACKOFFICE_OWNER_ID || dotEnv.BACKOFFICE_OWNER_ID || existingOwnerEnvId || ''
+        ).trim()
+        const knownOwnerId =
+          validOwnerIdRe.test(rawKnownOwnerId) && upstashAllIds.has(rawKnownOwnerId)
+            ? rawKnownOwnerId
+            : ''
+        const anyUpstashOwnerId = Array.from(upstashAllIds).some((id) => /^bo_owner_\\d+$/.test(id))
+        const customSuperadmins =
+          !knownOwnerId && !anyUpstashOwnerId
+            ? upstashStaff.filter(
+                (rec) => !invitedUuidRe.test(String(rec.id || '').trim()) && rec.role === 'superadmin'
+              )
+            : []
+        if (!knownOwnerId && !anyUpstashOwnerId && customSuperadmins.length > 1) {
+          throw new Error(
+            'Ambiguous Backoffice owner identity in Upstash Redis: multiple custom-ID superadmin accounts exist without BACKOFFICE_OWNER_ID.'
+          )
+        }
+        const isUpstashOwnerSlot = (rec) => {
+          if (!rec) return false
+          const id = String(rec.id || '').trim()
+          if (knownOwnerId) return id === knownOwnerId || /^bo_owner_\\d+$/.test(id)
+          if (/^bo_owner_\\d+$/.test(id)) return true
+          if (anyUpstashOwnerId) return false
+          if (invitedUuidRe.test(id)) return false
+          return rec.role === 'superadmin'
+        }
+        const matchedRec = upstashStaff.find(
+          (rec) => String(rec.email || '').trim().toLowerCase() === ownerEmail
+        )
+        const hasOtherOwner = upstashStaff.some(
+          (rec) => isUpstashOwnerSlot(rec) && String(rec.email || '').trim().toLowerCase() !== ownerEmail
+        )
+        const matchedIsOwner = isUpstashOwnerSlot(matchedRec)
+        const matchedHash =
+          matchedIsOwner && typeof matchedRec?.passwordHash === 'string'
+            ? matchedRec.passwordHash.trim()
+            : ''
+        if (hasOtherOwner || !matchedIsOwner || !matchedHash.startsWith('scrypt$')) {
+          throw new Error(
+            'Cannot replace Backoffice owner while Upstash Redis is already populated with prior staff state.'
+          )
+        }
+        reusedExistingUpstashOwner = true
+        shouldSendWelcomeEmail = false
+      } else if (hasExistingLocalAuthState) {
+        throw new Error(
+          'Cannot initialize an empty Upstash Redis Backoffice store while local file-backed staff or MFA state already exists; migrate or archive local Backoffice store files explicitly before switching to Upstash Redis.'
+        )
+      } else {
+        const initialUpstashOwnerRecord = {
+          id: 'bo_owner_01',
+          name: 'Project Owner',
+          username: 'owner',
+          email: ownerEmail,
+          role: 'superadmin',
+          passwordHash,
+          mustChangePassword: true,
+          totpIssuer: TOTP_ISSUER,
+          totpSecretHex: fallbackTotpSecretHex,
+          totpEnabled: false,
+          recoveryCodeHashes: [],
+          passkeys: [],
+          phoneE164: '',
+          verifiedPhoneChannels: [],
+          createdAt: new Date().toISOString(),
+        }
+        const seedLua = [
+          "if redis.call('HLEN', KEYS[1]) > 0 or redis.call('SCARD', KEYS[2]) > 0 or redis.call('HLEN', KEYS[3]) > 0 or redis.call('GET', KEYS[4]) or redis.call('HLEN', KEYS[5]) > 0 then",
+          "  return redis.error_reply('ERR_UPSTASH_NOT_EMPTY')",
+          'end',
+          "redis.call('HSET', KEYS[1], 'bo_owner_01', ARGV[1])",
+          "return 'OK'",
+        ].join('\\n')
+        const seedRes = await fetch(cleanUpstashUrl, {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(8_000),
+          headers: {
+            Authorization: \`Bearer \${cleanUpstashToken}\`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify([
+            'EVAL',
+            seedLua,
+            '5',
+            'bo:staff:accounts',
+            'bo:staff:removed_ids',
+            'bo:staff:revoked_before',
+            'bo:staff_state',
+            'bo:staff:webauthn_passkeys',
+            JSON.stringify(initialUpstashOwnerRecord),
+          ]),
+        })
+        const seedPayload = await seedRes.json().catch(() => null)
+        if (!seedRes.ok || seedPayload?.error) {
+          throw new Error(
+            \`Unable to atomically seed initial Backoffice owner into Upstash Redis (\${seedPayload?.error || \`HTTP \${seedRes.status}\`}).\`
+          )
+        }
+        const freshUpstashEnvPayload = [
+          '# Generated by Eggy Backoffice Owner Bootstrap (Upstash Redis authoritative store, chmod 0600, gitignored)',
+          '# Delete this file after completing your 4-step Backoffice security onboarding.',
+          \`BACKOFFICE_URL=\${backofficeUrl}\`,
+          \`BACKOFFICE_OWNER_EMAIL=\${ownerEmail}\`,
+          'BACKOFFICE_OWNER_ID=bo_owner_01',
+          \`BACKOFFICE_OWNER_TEMP_PASSWORD=\${tempPassword}\`,
+          \`BACKOFFICE_OWNER_PASSWORD_HASH=\${passwordHash}\`,
+          \`BACKOFFICE_OWNER_TOTP_SECRET_HEX=\${fallbackTotpSecretHex}\`,
+          \`BACKOFFICE_TOTP_ISSUER=\${TOTP_ISSUER}\`,
+          \`BACKOFFICE_VPN_HEADER_SECRET=\${vpnSecret}\`,
+          '',
+        ].join('\\n')
+        assertUpstashLocksHeld()
+        writeAtomic0600(OWNER_ENV_PATH, freshUpstashEnvPayload)
+      }
+    } finally {
+      try { if (ownerEnvLock) ownerEnvLock.release() } catch {}
+      try { if (upstashWebauthnLock) upstashWebauthnLock.release() } catch {}
+      try { upstashStaffLock.release() } catch {}
+    }
+  } else {
   const staffLock = acquireExclusiveLockSync(\`\${STAFF_STORE_PATH}.lock\`)
   let webauthnLock = null
   const staffTmpPath = \`\${STAFF_STORE_PATH}.tmp.\${process.pid}.\${randomUUID().slice(0, 8)}\`
@@ -1707,6 +2022,7 @@ async function main() {
     try { if (webauthnLock) webauthnLock.release() } catch {}
     try { staffLock.release() } catch {}
   }
+  }
 
   const resendKey = String(process.env.RESEND_API_KEY || dotEnv.RESEND_API_KEY || '').trim()
   const resendFrom = String(
@@ -1817,7 +2133,7 @@ async function main() {
 </html>\`
   }
 
-  if (resendKey && resendFrom && ownerEmail.includes('@') && !ownerEmail.endsWith('.example')) {
+  if (shouldSendWelcomeEmail && resendKey && resendFrom && ownerEmail.includes('@') && !ownerEmail.endsWith('.example')) {
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       redirect: 'error',
@@ -1873,11 +2189,12 @@ async function main() {
   console.log(
     JSON.stringify({
       ok: true,
-      mode: isProduction ? 'production' : 'local',
+      mode: upstashProductionMode ? 'production-upstash' : isProduction ? 'production' : 'local',
       totpIssuer: TOTP_ISSUER,
-      isolatedStore: '.eggy-backoffice-staff.json (chmod 0600)',
+      isolatedStore: upstashProductionMode ? 'upstash-redis' : '.eggy-backoffice-staff.json (chmod 0600)',
       credentialsFile: '.env.backoffice-owner.local (chmod 0600, gitignored)',
-      mustChangePassword: true,
+      mustChangePassword: !reusedExistingUpstashOwner,
+      ...(reusedExistingUpstashOwner ? { reusedExistingUpstashOwner: true } : {}),
       emailDelivered: emailSent,
     })
   )
@@ -2129,13 +2446,16 @@ async function verifyTailscale({ tailnet, clientId, clientSecret, apiKey }) {
   }
 }
 
-async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value }) {
+async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value, targets }) {
   const isPlain = PLAIN_KEYS.has(key) || key.startsWith('NEXT_PUBLIC_')
   const envType = isPlain ? 'plain' : 'sensitive'
   const teamQs = teamId ? \`&teamId=\${encodeURIComponent(teamId)}\` : ''
-  const targetGroups = envType === 'sensitive'
-    ? [['production'], ['preview', 'development']]
-    : [['production', 'preview', 'development']]
+  const targetGroups =
+    Array.isArray(targets) && targets.length > 0
+      ? [targets]
+      : envType === 'sensitive'
+        ? [['production'], ['preview', 'development']]
+        : [['production', 'preview', 'development']]
 
   for (const target of targetGroups) {
     const res = await fetch(
@@ -2240,8 +2560,45 @@ async function main() {
     }
     return ''
   }
+  const resolveTailscaleOAuthPair = (sources) => {
+    for (const source of sources) {
+      const secret = pickFrom(
+        [source],
+        'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+        'TAILSCALE_OAUTH_CLIENT_SECRET',
+        'TAILSCALE_OAUTH_SECRET'
+      )
+      if (!secret) continue
+      const explicitClientId = pickFrom(
+        [source],
+        'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+        'TAILSCALE_OAUTH_CLIENT_ID'
+      )
+      const derivedClientId = TAILSCALE_CLIENT_ID_RE.exec(secret)?.[1] || ''
+      if (explicitClientId && derivedClientId && explicitClientId !== derivedClientId) {
+        throw new Error('Mismatched Tailscale OAuth client ID and client secret.')
+      }
+      return {
+        oauthClientId: explicitClientId || derivedClientId,
+        oauthSecret: secret,
+      }
+    }
+    return {
+      oauthClientId: pickFrom(
+        sources,
+        'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
+        'TAILSCALE_OAUTH_CLIENT_ID'
+      ),
+      oauthSecret: '',
+    }
+  }
+  const activeLocalMode = process.env.NODE_ENV === 'production' ? 'production' : 'development'
   const generalEnvSources = [process.env, boLocalEnv, localEnv, boEnv, dotEnv]
   const localExplicitSources = [process.env, boLocalEnv, localEnv]
+  const localActiveSources =
+    activeLocalMode === 'production'
+      ? [process.env, boProdLocalEnv, prodLocalEnv, boLocalEnv, localEnv, boProdEnv, prodEnv, boEnv, dotEnv]
+      : [process.env, boDevLocalEnv, devLocalEnv, boLocalEnv, localEnv, boDevEnv, devEnv, boEnv, dotEnv]
   const prodStageOnlySources = [boProdLocalEnv, prodLocalEnv, boProdEnv, prodEnv]
   const stageOnlySources = [
     boProdLocalEnv,
@@ -2294,6 +2651,10 @@ async function main() {
   const cliBackofficeUrl = readFlag('--backoffice-url')
   const generalPickedBackofficeUrl = pick('NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL')
   const backofficeUrl = cliBackofficeUrl || generalPickedBackofficeUrl || DEFAULT_ORIGIN
+  const localActiveBackofficeUrl =
+    cliBackofficeUrl ||
+    pickFrom(localActiveSources, 'NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL') ||
+    DEFAULT_ORIGIN
   const vercelBackofficeUrl =
     cliBackofficeUrl ||
     pickFrom(vercelProdSources, 'NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL') ||
@@ -2306,6 +2667,18 @@ async function main() {
       ?.trim()
       .toLowerCase() || ''
   const ownerEmail = cliOwnerEmail || generalPickedOwnerEmail || discoverGitEmail() || 'owner@acme.example'
+  const localActivePickedOwnerEmail =
+    pickFrom(
+      localActiveSources,
+      'BACKOFFICE_OWNER_EMAIL',
+      'BACKOFFICE_SUPERADMIN_EMAILS',
+      'RESEND_INBOUND_FORWARD_TO'
+    )
+      .split(',')[0]
+      ?.trim()
+      .toLowerCase() || ''
+  const localActiveOwnerEmail =
+    cliOwnerEmail || localActivePickedOwnerEmail || discoverGitEmail() || 'owner@acme.example'
   const vercelPickedOwnerEmail =
     pickFrom(
       vercelProdSources,
@@ -2320,20 +2693,12 @@ async function main() {
 
   const generalPickedTailnet = pick('BACKOFFICE_TAILSCALE_TAILNET', 'TAILSCALE_TAILNET')
   const tailnet = generalPickedTailnet || '-'
+  const localActiveTailnet =
+    pickFrom(localActiveSources, 'BACKOFFICE_TAILSCALE_TAILNET', 'TAILSCALE_TAILNET') || '-'
   const vercelTailnet =
     pickFrom(vercelProdSources, 'BACKOFFICE_TAILSCALE_TAILNET', 'TAILSCALE_TAILNET') || '-'
 
-  const oauthSecret = pick(
-    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
-    'TAILSCALE_OAUTH_CLIENT_SECRET',
-    'TAILSCALE_OAUTH_SECRET'
-  )
-  const explicitClientId = pick('BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID', 'TAILSCALE_OAUTH_CLIENT_ID')
-  const derivedClientId = oauthSecret ? TAILSCALE_CLIENT_ID_RE.exec(oauthSecret)?.[1] || '' : ''
-  if (explicitClientId && derivedClientId && explicitClientId !== derivedClientId) {
-    throw new Error('Mismatched Tailscale OAuth client ID and client secret.')
-  }
-  const oauthClientId = explicitClientId || derivedClientId
+  const { oauthClientId, oauthSecret } = resolveTailscaleOAuthPair(generalEnvSources)
   const apiKey = pick('BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY')
   const generalPickedVpnHeaderName = pick('BACKOFFICE_VPN_HEADER_NAME').toLowerCase()
   const vpnHeaderName = generalPickedVpnHeaderName || 'x-backoffice-vpn-token'
@@ -2341,28 +2706,19 @@ async function main() {
   const vpnHeaderSecret =
     existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
 
-  const vercelOauthSecret = pickFrom(
-    vercelProdSources,
-    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
-    'TAILSCALE_OAUTH_CLIENT_SECRET',
-    'TAILSCALE_OAUTH_SECRET'
+  const { oauthClientId: localActiveOauthClientId, oauthSecret: localActiveOauthSecret } =
+    resolveTailscaleOAuthPair(localActiveSources)
+  const localActiveApiKey = pickFrom(
+    localActiveSources,
+    'BACKOFFICE_TAILSCALE_API_KEY',
+    'TAILSCALE_API_KEY'
   )
-  const vercelExplicitClientId = pickFrom(
-    vercelProdSources,
-    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
-    'TAILSCALE_OAUTH_CLIENT_ID'
-  )
-  const vercelDerivedClientId = vercelOauthSecret
-    ? TAILSCALE_CLIENT_ID_RE.exec(vercelOauthSecret)?.[1] || ''
-    : ''
-  if (
-    vercelExplicitClientId &&
-    vercelDerivedClientId &&
-    vercelExplicitClientId !== vercelDerivedClientId
-  ) {
-    throw new Error('Mismatched Tailscale OAuth client ID and client secret.')
-  }
-  const vercelOauthClientId = vercelExplicitClientId || vercelDerivedClientId
+  const localActiveExistingVpnSecret = pickFrom(localActiveSources, 'BACKOFFICE_VPN_HEADER_SECRET')
+  const localActiveVpnSecret =
+    localActiveExistingVpnSecret.length >= 32 ? localActiveExistingVpnSecret : vpnHeaderSecret
+
+  const { oauthClientId: vercelOauthClientId, oauthSecret: vercelOauthSecret } =
+    resolveTailscaleOAuthPair(vercelProdSources)
   const vercelApiKey = pickFrom(
     vercelProdSources,
     'BACKOFFICE_TAILSCALE_API_KEY',
@@ -2374,11 +2730,18 @@ async function main() {
   const vercelExistingVpnSecret = pickFrom(vercelProdSources, 'BACKOFFICE_VPN_HEADER_SECRET')
   const vercelVpnHeaderSecret =
     vercelExistingVpnSecret.length >= 32 ? vercelExistingVpnSecret : vpnHeaderSecret
+  const vercelUpstashUrl = pickFrom(vercelProdSources, 'UPSTASH_REDIS_REST_URL').replace(/\\/+$/, '')
+  const vercelUpstashToken = pickFrom(vercelProdSources, 'UPSTASH_REDIS_REST_TOKEN')
+  const hasVercelUpstash = Boolean(vercelUpstashUrl && vercelUpstashToken)
+  const localUpstashActive = Boolean(
+    pickFrom(localActiveSources, 'UPSTASH_REDIS_REST_URL').replace(/\\/+$/, '') &&
+      pickFrom(localActiveSources, 'UPSTASH_REDIS_REST_TOKEN')
+  )
 
-  const verifyTailnet = willSyncVercel ? vercelTailnet : tailnet
-  const verifyOauthClientId = willSyncVercel ? vercelOauthClientId : oauthClientId
-  const verifyOauthSecret = willSyncVercel ? vercelOauthSecret : oauthSecret
-  const verifyApiKey = willSyncVercel ? vercelApiKey : apiKey
+  const verifyTailnet = willSyncVercel ? vercelTailnet : localActiveTailnet
+  const verifyOauthClientId = willSyncVercel ? vercelOauthClientId : localActiveOauthClientId
+  const verifyOauthSecret = willSyncVercel ? vercelOauthSecret : localActiveOauthSecret
+  const verifyApiKey = willSyncVercel ? vercelApiKey : localActiveApiKey
   let tailscaleStatus = null
   if (!dryRun && (verifyOauthSecret || verifyApiKey)) {
     tailscaleStatus = await verifyTailscale({
@@ -2389,11 +2752,12 @@ async function main() {
     })
   }
 
-  const bootstrapOwnerEmail = willSyncVercel ? vercelOwnerEmail : ownerEmail
-  const bootstrapBackofficeUrl = willSyncVercel ? vercelBackofficeUrl : backofficeUrl
-  const bootstrapVpnSecret = willSyncVercel ? vercelVpnHeaderSecret : vpnHeaderSecret
+  const bootstrapOwnerEmail = willSyncVercel ? vercelOwnerEmail : localActiveOwnerEmail
+  const bootstrapBackofficeUrl = willSyncVercel ? vercelBackofficeUrl : localActiveBackofficeUrl
+  const bootstrapVpnSecret = willSyncVercel ? vercelVpnHeaderSecret : localActiveVpnSecret
   let ownerBootstrapped = false
   let ownerEmailDelivered = false
+  let reusedExistingUpstashOwner = false
   if (!dryRun && bootstrapOwner && existsSync(BOOTSTRAP_SCRIPT)) {
     const bootArgs = [
       BOOTSTRAP_SCRIPT,
@@ -2404,15 +2768,26 @@ async function main() {
     ]
     if (willSyncVercel) bootArgs.push('--production')
     if (resetOwner) bootArgs.push('--reset')
+    const bootEnv = {
+      ...process.env,
+      BACKOFFICE_VPN_HEADER_SECRET: bootstrapVpnSecret,
+      ...(willSyncVercel && hasVercelUpstash
+        ? {
+            UPSTASH_REDIS_REST_URL: vercelUpstashUrl,
+            UPSTASH_REDIS_REST_TOKEN: vercelUpstashToken,
+          }
+        : {}),
+    }
     const out = execFileSync(process.execPath, bootArgs, {
       cwd: ROOT,
-      env: { ...process.env, BACKOFFICE_VPN_HEADER_SECRET: bootstrapVpnSecret },
+      env: bootEnv,
       encoding: 'utf8',
     })
     ownerBootstrapped = true
     try {
       const parsed = JSON.parse(out.trim().split(/\\r?\\n/).pop() || '{}')
       ownerEmailDelivered = Boolean(parsed?.emailDelivered)
+      reusedExistingUpstashOwner = Boolean(parsed?.reusedExistingUpstashOwner)
     } catch {
       ownerEmailDelivered = false
     }
@@ -2511,6 +2886,7 @@ async function main() {
   const includeGeneralOwnerInShared =
     Boolean(cliOwnerEmail || generalPickedOwnerEmail) || !stageHasProdOwnerIdentity
   const includeGeneralOwnerCredsInShared =
+    !localUpstashActive &&
     includeGeneralOwnerInShared &&
     (!stageHasProdOwnerIdentity ||
       Boolean(pickedOwnerHash || pickedOwnerTotp || pickedOwnerId) ||
@@ -2722,18 +3098,19 @@ async function main() {
   const vercelPickedOwnerHash = vercelRawOwnerHash.startsWith('scrypt$') ? vercelRawOwnerHash : ''
   const vercelPickedOwnerTotp = pickFrom(vercelProdSources, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
   const vercelPickedOwnerId = pickFrom(vercelProdSources, 'BACKOFFICE_OWNER_ID')
+  const canUseOwnerEnvForVercel = !reusedExistingUpstashOwner && vercelOwnerEnv.matches
   const vercelResolvedOwnerHash =
-    ownerBootstrapped && vercelOwnerEnv.matches
+    ownerBootstrapped && canUseOwnerEnvForVercel
       ? vercelOwnerEnv.hash || vercelPickedOwnerHash
-      : vercelPickedOwnerHash || vercelOwnerEnv.hash
+      : vercelPickedOwnerHash || (canUseOwnerEnvForVercel ? vercelOwnerEnv.hash : '')
   const vercelResolvedOwnerTotp =
-    ownerBootstrapped && vercelOwnerEnv.matches
+    ownerBootstrapped && canUseOwnerEnvForVercel
       ? vercelOwnerEnv.totp || vercelPickedOwnerTotp
-      : vercelPickedOwnerTotp || vercelOwnerEnv.totp
+      : vercelPickedOwnerTotp || (canUseOwnerEnvForVercel ? vercelOwnerEnv.totp : '')
   const vercelRawOwnerId =
-    ownerBootstrapped && vercelOwnerEnv.matches
+    ownerBootstrapped && canUseOwnerEnvForVercel
       ? vercelOwnerEnv.id || vercelPickedOwnerId
-      : vercelPickedOwnerId || vercelOwnerEnv.id
+      : vercelPickedOwnerId || (canUseOwnerEnvForVercel ? vercelOwnerEnv.id : '')
   const vercelResolvedOwnerId = validOwnerIdRe.test(vercelRawOwnerId) ? vercelRawOwnerId : ''
   const vercelEnvToSync = {
     NEXT_PUBLIC_BACKOFFICE_URL: vercelBackofficeUrl,
@@ -2748,10 +3125,57 @@ async function main() {
     ...(vercelOauthClientId ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: vercelOauthClientId } : {}),
     ...(vercelOauthSecret ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: vercelOauthSecret } : {}),
     ...(vercelApiKey ? { BACKOFFICE_TAILSCALE_API_KEY: vercelApiKey } : {}),
+    ...(hasVercelUpstash
+      ? {
+          UPSTASH_REDIS_REST_URL: vercelUpstashUrl,
+          UPSTASH_REDIS_REST_TOKEN: vercelUpstashToken,
+        }
+      : {}),
     ...(vercelResolvedOwnerHash ? { BACKOFFICE_OWNER_PASSWORD_HASH: vercelResolvedOwnerHash } : {}),
     ...(vercelResolvedOwnerTotp ? { BACKOFFICE_OWNER_TOTP_SECRET_HEX: vercelResolvedOwnerTotp } : {}),
     BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
     ...(vercelAllowCgnat ? { BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: vercelAllowCgnat } : {}),
+  }
+  const vercelNonProdAllowCgnat = disallowCgnatAsnFlag
+    ? '0'
+    : allowCgnatAsnFlag
+      ? '1'
+      : explicitProcessCgnat === '0' || explicitProcessCgnat === '1'
+        ? explicitProcessCgnat
+        : generalAllowCgnat === '0' || generalAllowCgnat === '1'
+          ? generalAllowCgnat
+          : ''
+  const vercelNonProdStrictExactIp = noStrictExactIpFlag
+    ? '0'
+    : strictExactIpFlag
+      ? '1'
+      : explicitProcessStrict === '0' || explicitProcessStrict === '1'
+        ? explicitProcessStrict
+        : generalStrictExactIp === '0' || generalStrictExactIp === '1'
+          ? generalStrictExactIp
+          : ''
+  const vercelNonProdEnvToSync = {
+    ...(includeGeneralUrlInShared ? { NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl } : {}),
+    ...(includeGeneralOwnerInShared
+      ? {
+          BACKOFFICE_OWNER_EMAIL: ownerEmail,
+          BACKOFFICE_SUPERADMIN_EMAILS: ownerEmail,
+        }
+      : {}),
+    BACKOFFICE_REQUIRE_VPN: '1',
+    ...(includeGeneralVpnHeaderNameInShared ? { BACKOFFICE_VPN_HEADER_NAME: vpnHeaderName } : {}),
+    ...(includeGeneralVpnSecretInShared ? { BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret } : {}),
+    ...(includeGeneralTailnetInShared ? { BACKOFFICE_TAILSCALE_TAILNET: tailnet } : {}),
+    ...(vercelNonProdStrictExactIp
+      ? { BACKOFFICE_TAILSCALE_STRICT_EXACT_IP: vercelNonProdStrictExactIp }
+      : {}),
+    ...(oauthClientId ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: oauthClientId } : {}),
+    ...(oauthSecret ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: oauthSecret } : {}),
+    ...(apiKey ? { BACKOFFICE_TAILSCALE_API_KEY: apiKey } : {}),
+    BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
+    ...(vercelNonProdAllowCgnat
+      ? { BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: vercelNonProdAllowCgnat }
+      : {}),
   }
 
   const syncedVercelKeys = []
@@ -2769,13 +3193,31 @@ async function main() {
   if (willSyncVercel) {
     for (const [key, value] of Object.entries(vercelEnvToSync)) {
       if (!value) continue
-      await upsertVercelSensitiveEnv({ token: vercelToken, projectRef, teamId, key, value })
+      await upsertVercelSensitiveEnv({
+        token: vercelToken,
+        projectRef,
+        teamId,
+        key,
+        value,
+        targets: ['production'],
+      })
       syncedVercelKeys.push(key)
+    }
+    for (const [key, value] of Object.entries(vercelNonProdEnvToSync)) {
+      if (!value) continue
+      await upsertVercelSensitiveEnv({
+        token: vercelToken,
+        projectRef,
+        teamId,
+        key,
+        value,
+        targets: ['preview', 'development'],
+      })
     }
   }
 
-  const effectiveBackofficeUrl = willSyncVercel ? vercelBackofficeUrl : backofficeUrl
-  const effectiveOwnerEmail = willSyncVercel ? vercelOwnerEmail : ownerEmail
+  const effectiveBackofficeUrl = willSyncVercel ? vercelBackofficeUrl : localActiveBackofficeUrl
+  const effectiveOwnerEmail = willSyncVercel ? vercelOwnerEmail : localActiveOwnerEmail
   let liveProbe = null
   if (!dryRun && verifyLive && /^https?:\\/\\//i.test(effectiveBackofficeUrl)) {
     const cleanBase = effectiveBackofficeUrl.replace(/\\/+$/, '')
@@ -5904,6 +6346,20 @@ elseif op == 'upsert_account' then
     end
   end
   if patchMode == 'replace_totp' then
+    local expectedTotpSecret = ARGV[12] or ''
+    local expectedTotpFlag = ARGV[13] or ''
+    if expectedTotpFlag ~= '' then
+      local liveTotpFlag = liveRec['totpEnabled'] == true and '1' or '0'
+      if liveTotpFlag ~= expectedTotpFlag then
+        return redis.error_reply('ERR_AUTH_STALE')
+      end
+    end
+    if expectedTotpSecret ~= '' then
+      local liveTotpSecret = type(liveRec['totpSecretHex']) == 'string' and liveRec['totpSecretHex'] or ''
+      if liveTotpSecret ~= expectedTotpSecret then
+        return redis.error_reply('ERR_AUTH_STALE')
+      end
+    end
     liveRec['totpEnabled'] = incomingRec['totpEnabled']
     liveRec['totpSecretHex'] = incomingRec['totpSecretHex']
     liveRec['recoveryCodeHashes'] = incomingRec['recoveryCodeHashes']
@@ -6092,6 +6548,7 @@ elseif op == 'enroll_phone_channel' then
   local expectedTotpFlag = ARGV[12] or ''
   local expectedPasskeyFlag = ARGV[13] or ''
   local expectedVerifiedPhone = ARGV[14] or ''
+  local expectedTotpSecret = ARGV[15] or ''
   local consumedKey = KEYS[5]
   local acctFailKey = KEYS[6]
   local chalFailKey = KEYS[7]
@@ -6120,6 +6577,12 @@ elseif op == 'enroll_phone_channel' then
   if expectedTotpFlag ~= '' then
     local liveTotpFlag = liveRec['totpEnabled'] == true and '1' or '0'
     if liveTotpFlag ~= expectedTotpFlag then
+      return redis.error_reply('ERR_ENROLL_AUTH_STALE')
+    end
+  end
+  if expectedTotpFlag == '1' and expectedTotpSecret ~= '' then
+    local liveTotpSecret = type(liveRec['totpSecretHex']) == 'string' and liveRec['totpSecretHex'] or ''
+    if liveTotpSecret ~= expectedTotpSecret then
       return redis.error_reply('ERR_ENROLL_AUTH_STALE')
     end
   end
@@ -6186,6 +6649,8 @@ elseif op == 'remove_phone_channel' then
   local expectedRole = ARGV[8] or ''
   local authSid = ARGV[9] or ''
   local authIssued = tonumber(ARGV[10]) or 0
+  local expectedTotpFlag = ARGV[11] or ''
+  local expectedTotpSecret = ARGV[12] or ''
   local raw = redis.call('HGET', accountsKey, staffId)
   if (not raw or raw == '') and payload and payload ~= '' then
     raw = payload
@@ -6206,6 +6671,18 @@ elseif op == 'remove_phone_channel' then
   local curCutoff = tonumber(redis.call('HGET', revokedBeforeKey, staffId)) or 0
   if authIssued > 0 and authIssued <= curCutoff then
     return redis.error_reply('ERR_AUTH_STALE')
+  end
+  if expectedTotpFlag ~= '' then
+    local liveTotpFlag = liveRec['totpEnabled'] == true and '1' or '0'
+    if liveTotpFlag ~= expectedTotpFlag then
+      return redis.error_reply('ERR_AUTH_STALE')
+    end
+  end
+  if expectedTotpSecret ~= '' then
+    local liveTotpSecret = type(liveRec['totpSecretHex']) == 'string' and liveRec['totpSecretHex'] or ''
+    if liveTotpSecret ~= expectedTotpSecret then
+      return redis.error_reply('ERR_AUTH_STALE')
+    end
   end
   local livePhone = type(liveRec['phoneE164']) == 'string' and liveRec['phoneE164'] or ''
   if expectedPhone == '' or livePhone == expectedPhone then
@@ -6341,6 +6818,8 @@ elseif op == 'consume_totp_challenge' then
   local expectedRole = ARGV[6] or ''
   local chalIssued = tonumber(ARGV[7]) or 0
   local consumedTtl = tonumber(ARGV[8]) or 3600
+  local expectedTotpFlag = ARGV[9] or ''
+  local expectedTotpSecret = ARGV[10] or ''
   local consumedKey = KEYS[5]
   local acctFailKey = KEYS[6]
   local chalFailKey = KEYS[7]
@@ -6357,6 +6836,15 @@ elseif op == 'consume_totp_challenge' then
   end
   if expectedHash ~= '' and (liveRec['passwordHash'] ~= expectedHash or (expectedRole ~= '' and liveRec['role'] ~= expectedRole)) then
     return redis.error_reply('ERR_MFA_AUTH_STALE')
+  end
+  if expectedTotpFlag == '1' and liveRec['totpEnabled'] ~= true then
+    return redis.error_reply('ERR_MFA_AUTH_STALE')
+  end
+  if expectedTotpSecret ~= '' then
+    local liveTotpSecret = type(liveRec['totpSecretHex']) == 'string' and liveRec['totpSecretHex'] or ''
+    if liveTotpSecret ~= expectedTotpSecret then
+      return redis.error_reply('ERR_MFA_AUTH_STALE')
+    end
   end
   local curCutoff = tonumber(redis.call('HGET', revokedBeforeKey, staffId)) or 0
   if chalIssued > 0 and chalIssued <= curCutoff then
@@ -8411,6 +8899,17 @@ export interface StaffAuthGuard {
   expectedRole: StaffRole
   authorizingSid?: string
   authorizingIssuedAtMs?: number
+  expectedTotpEnabled?: boolean
+  expectedTotpSecretHex?: string
+}
+
+function computeStaffTotpFactorTag(account: StaffAccountRecord): string {
+  const cleanSecret = account.totpSecretHex.trim()
+  if (!account.totpEnabled || !cleanSecret) return '0'
+  return createHmac('sha256', resolveBackofficeSecret())
+    .update(\`bo_totp_factor:\${account.id}:\${cleanSecret}\`)
+    .digest('hex')
+    .slice(0, 16)
 }
 
 function assertLocalAuthGuardValid(current: StaffAccountRecord, authGuard?: StaffAuthGuard): void {
@@ -8418,6 +8917,19 @@ function assertLocalAuthGuardValid(current: StaffAccountRecord, authGuard?: Staf
   if (
     current.passwordHash !== authGuard.expectedPasswordHash ||
     current.role !== authGuard.expectedRole
+  ) {
+    throw new Error('ERR_AUTH_STALE')
+  }
+  if (
+    authGuard.expectedTotpEnabled !== undefined &&
+    current.totpEnabled !== authGuard.expectedTotpEnabled
+  ) {
+    throw new Error('ERR_AUTH_STALE')
+  }
+  if (
+    authGuard.expectedTotpSecretHex !== undefined &&
+    authGuard.expectedTotpSecretHex !== '' &&
+    current.totpSecretHex.trim() !== authGuard.expectedTotpSecretHex.trim()
   ) {
     throw new Error('ERR_AUTH_STALE')
   }
@@ -9257,6 +9769,8 @@ export async function enableStaffTotp(
       return null
     }
     await runMfaAttemptOp('release', liveAccount.id).catch(() => undefined)
+    const verifiedTotpEnabled = liveAccount.totpEnabled
+    const verifiedTotpSecretHex = liveAccount.totpSecretHex.trim()
     let prevEnabled = liveAccount.totpEnabled
     let prevHashes = liveAccount.recoveryCodeHashes
     let didMutateTotp = false
@@ -9281,6 +9795,8 @@ export async function enableStaffTotp(
           String(authGuard?.authorizingIssuedAtMs ?? 0),
           initialBootstrapOwnerId,
           initialBootstrapOwnerBaselineJson,
+          verifiedTotpSecretHex,
+          verifiedTotpEnabled ? '1' : '0',
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -9290,6 +9806,12 @@ export async function enableStaffTotp(
           const current = staffAccounts[liveIdx]!
           if (!hasUpstashStaffStore()) {
             assertLocalAuthGuardValid(current, authGuard)
+            if (
+              current.totpEnabled !== verifiedTotpEnabled ||
+              current.totpSecretHex.trim() !== verifiedTotpSecretHex
+            ) {
+              throw new Error('ERR_AUTH_STALE')
+            }
           }
           prevEnabled = current.totpEnabled
           prevHashes = [...current.recoveryCodeHashes]
@@ -9342,6 +9864,8 @@ export async function disableStaffTotp(
       }
       await runMfaAttemptOp('release', liveAccount.id).catch(() => undefined)
     }
+    const verifiedTotpEnabled = liveAccount.totpEnabled
+    const verifiedTotpSecretHex = liveAccount.totpSecretHex.trim()
     let prevEnabled = liveAccount.totpEnabled
     let prevSecretHex = liveAccount.totpSecretHex
     let prevHashes = liveAccount.recoveryCodeHashes
@@ -9367,6 +9891,8 @@ export async function disableStaffTotp(
           String(authGuard?.authorizingIssuedAtMs ?? 0),
           initialBootstrapOwnerId,
           initialBootstrapOwnerBaselineJson,
+          verifiedTotpSecretHex,
+          verifiedTotpEnabled ? '1' : '0',
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -9376,6 +9902,12 @@ export async function disableStaffTotp(
           const current = staffAccounts[liveIdx]!
           if (!hasUpstashStaffStore()) {
             assertLocalAuthGuardValid(current, authGuard)
+            if (
+              current.totpEnabled !== verifiedTotpEnabled ||
+              current.totpSecretHex.trim() !== verifiedTotpSecretHex
+            ) {
+              throw new Error('ERR_AUTH_STALE')
+            }
           }
           prevEnabled = current.totpEnabled
           prevSecretHex = current.totpSecretHex
@@ -10291,7 +10823,8 @@ export function setBackofficePhoneEnrollCookie(
   const expectedPasskeyFlag = listPasskeyAllowCredentials(account.id).length > 0 ? '1' : '0'
   const expectedVerifiedPhone =
     account.verifiedPhoneChannels.length > 0 ? account.phoneE164.trim() : ''
-  const payload = \`enroll|\${encodeURIComponent(account.id)}|\${credTag}|\${channel}|\${encodeURIComponent(phoneE164)}|\${otpTag}|\${challengeId}|\${expectedTotpFlag}|\${expectedPasskeyFlag}|\${encodeURIComponent(expectedVerifiedPhone)}\`
+  const expectedTotpFactorTag = computeStaffTotpFactorTag(account)
+  const payload = \`enroll|\${encodeURIComponent(account.id)}|\${credTag}|\${channel}|\${encodeURIComponent(phoneE164)}|\${otpTag}|\${challengeId}|\${expectedTotpFlag}|\${expectedPasskeyFlag}|\${encodeURIComponent(expectedVerifiedPhone)}|\${expectedTotpFactorTag}\`
   const token = signHmacSessionToken(payload, resolveBackofficeSecret(), Date.now() + 5 * 60_000)
   res.cookies.set(BACKOFFICE_PHONE_ENROLL_COOKIE, token, {
     httpOnly: true,
@@ -10322,12 +10855,13 @@ function parsePendingPhoneEnrollPayload(rawCookie: string | undefined): {
   expectedTotpFlag: '0' | '1'
   expectedPasskeyFlag: '0' | '1'
   expectedVerifiedPhone: string
+  expectedTotpFactorTag: string
 } | null {
   if (!rawCookie) return null
   const payload = verifyHmacSessionToken(rawCookie, resolveBackofficeSecret())
   if (!payload || !payload.startsWith('enroll|')) return null
   const parts = payload.split('|')
-  if (parts.length !== 10) return null
+  if (parts.length !== 11) return null
   const [
     ,
     encStaffId = '',
@@ -10339,6 +10873,7 @@ function parsePendingPhoneEnrollPayload(rawCookie: string | undefined): {
     rawExpectedTotp = '',
     rawExpectedPasskey = '',
     encExpectedVerifiedPhone = '',
+    expectedTotpFactorTag = '',
   ] = parts
   if (
     !encStaffId ||
@@ -10347,7 +10882,10 @@ function parsePendingPhoneEnrollPayload(rawCookie: string | undefined): {
     !/^[a-f0-9]{32}$/i.test(otpTag) ||
     !/^[a-z0-9_-]{6,32}$/i.test(challengeId) ||
     (rawExpectedTotp !== '0' && rawExpectedTotp !== '1') ||
-    (rawExpectedPasskey !== '0' && rawExpectedPasskey !== '1')
+    (rawExpectedPasskey !== '0' && rawExpectedPasskey !== '1') ||
+    (rawExpectedTotp === '0'
+      ? expectedTotpFactorTag !== '0'
+      : !/^[a-f0-9]{16}$/i.test(expectedTotpFactorTag))
   ) {
     return null
   }
@@ -10376,6 +10914,7 @@ function parsePendingPhoneEnrollPayload(rawCookie: string | undefined): {
     expectedTotpFlag: rawExpectedTotp,
     expectedPasskeyFlag: rawExpectedPasskey,
     expectedVerifiedPhone,
+    expectedTotpFactorTag,
   }
 }
 
@@ -10384,7 +10923,10 @@ export async function authorizeStaffPhoneFactorMutation(params: {
   totpCode?: string
   currentPassword?: string
   proposedPhoneE164?: string
-}): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+}): Promise<
+  | { ok: true; verifiedTotpEnabled: boolean; verifiedTotpSecretHex: string }
+  | { ok: false; status: number; error: string }
+> {
   if (params.account.mustChangePassword) {
     return {
       ok: false,
@@ -10446,7 +10988,11 @@ export async function authorizeStaffPhoneFactorMutation(params: {
           }
     }
     await runMfaAttemptOp('release', params.account.id, stepupChallengeId).catch(() => undefined)
-    return { ok: true }
+    return {
+      ok: true,
+      verifiedTotpEnabled: true,
+      verifiedTotpSecretHex: params.account.totpSecretHex.trim(),
+    }
   }
 
   if (hasPasskeys || isReplacingVerifiedPhone) {
@@ -10493,7 +11039,7 @@ export async function authorizeStaffPhoneFactorMutation(params: {
         }
   }
   await runMfaAttemptOp('release', params.account.id, pwChallengeId).catch(() => undefined)
-  return { ok: true }
+  return { ok: true, verifiedTotpEnabled: false, verifiedTotpSecretHex: '' }
 }
 
 export async function sendBackofficePhoneEnrollmentOtp(
@@ -10571,13 +11117,17 @@ export async function confirmBackofficePhoneEnrollment(
     const livePasskeyFlagInit = listPasskeyAllowCredentials(liveAccount.id).length > 0 ? '1' : '0'
     const liveVerifiedPhoneInit =
       liveAccount.verifiedPhoneChannels.length > 0 ? liveAccount.phoneE164.trim() : ''
+    const liveTotpFactorTagInit = computeStaffTotpFactorTag(liveAccount)
     if (
       liveTotpFlagInit !== parsed.expectedTotpFlag ||
       livePasskeyFlagInit !== parsed.expectedPasskeyFlag ||
-      liveVerifiedPhoneInit !== parsed.expectedVerifiedPhone
+      liveVerifiedPhoneInit !== parsed.expectedVerifiedPhone ||
+      liveTotpFactorTagInit !== parsed.expectedTotpFactorTag
     ) {
       return { status: 'auth_stale' }
     }
+    const verifiedTotpSecretForEnroll =
+      parsed.expectedTotpFlag === '1' ? liveAccount.totpSecretHex.trim() : ''
     const reservation = await runMfaAttemptOp('reserve', liveAccount.id, parsed.challengeId)
     if (reservation === 'LOCKED') {
       return { status: 'locked' }
@@ -10620,6 +11170,7 @@ export async function confirmBackofficePhoneEnrollment(
           parsed.expectedTotpFlag,
           parsed.expectedPasskeyFlag,
           parsed.expectedVerifiedPhone,
+          verifiedTotpSecretForEnroll,
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -10636,6 +11187,7 @@ export async function confirmBackofficePhoneEnrollment(
             const currentPasskeyFlag = listPasskeyAllowCredentials(current.id).length > 0 ? '1' : '0'
             const currentVerifiedPhone =
               current.verifiedPhoneChannels.length > 0 ? current.phoneE164.trim() : ''
+            const currentTotpFactorTag = computeStaffTotpFactorTag(current)
             if (
               removedStaffIds.has(current.id) ||
               current.passwordHash !== expectedHash ||
@@ -10643,6 +11195,7 @@ export async function confirmBackofficePhoneEnrollment(
               currentTotpFlag !== parsed.expectedTotpFlag ||
               currentPasskeyFlag !== parsed.expectedPasskeyFlag ||
               currentVerifiedPhone !== parsed.expectedVerifiedPhone ||
+              currentTotpFactorTag !== parsed.expectedTotpFactorTag ||
               (authGuard?.authorizingSid && revokedSessionIds.has(authGuard.authorizingSid)) ||
               ((authGuard?.authorizingIssuedAtMs ?? 0) > 0 &&
                 (authGuard?.authorizingIssuedAtMs ?? 0) <= cutoff)
@@ -10755,6 +11308,12 @@ export async function removeBackofficePhoneChannel(
           authGuard?.expectedRole ?? '',
           authGuard?.authorizingSid ?? '',
           String(authGuard?.authorizingIssuedAtMs ?? 0),
+          authGuard?.expectedTotpEnabled === undefined
+            ? ''
+            : authGuard.expectedTotpEnabled
+              ? '1'
+              : '0',
+          authGuard?.expectedTotpSecretHex ?? '',
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -11004,6 +11563,7 @@ export async function verifyAndCompleteStaffMfaChallenge(
     const chalIssuedAtMs = pending.issuedAtMs ?? receiptPending.issuedAtMs ?? 0
 
     if (derivedTotpSecret && verifyTotpCode({ secret: derivedTotpSecret, code: cleanCode }).valid) {
+      const verifiedTotpSecretHex = liveAccount.totpSecretHex.trim()
       let prevTotpConsumedExp = consumedMfaChallenges.get(pending.challengeId)
       let didMutateTotpChallenge = false
       try {
@@ -11017,6 +11577,8 @@ export async function verifyAndCompleteStaffMfaChallenge(
             liveAccount.role,
             String(chalIssuedAtMs),
             String(MFA_CHALLENGE_CONSUMED_TTL_SEC),
+            '1',
+            verifiedTotpSecretHex,
           ],
           () => {
             if (!hasUpstashStaffStore()) {
@@ -11025,7 +11587,9 @@ export async function verifyAndCompleteStaffMfaChallenge(
                 !current ||
                 removedStaffIds.has(current.id) ||
                 current.passwordHash !== liveAccount.passwordHash ||
-                current.role !== liveAccount.role
+                current.role !== liveAccount.role ||
+                !current.totpEnabled ||
+                current.totpSecretHex.trim() !== verifiedTotpSecretHex
               ) {
                 throw new Error('ERR_MFA_AUTH_STALE')
               }
@@ -17914,6 +18478,8 @@ export async function POST(
         expectedRole: targetStaff.role,
         authorizingSid: authSession.sid,
         authorizingIssuedAtMs: authSession.issuedAtMs,
+        expectedTotpEnabled: stepUp.verifiedTotpEnabled,
+        expectedTotpSecretHex: stepUp.verifiedTotpSecretHex,
       })
       if (!updated) {
         return NextResponse.json({ ok: false, error: 'Staff account not found.' }, { status: 404 })

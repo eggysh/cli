@@ -2467,6 +2467,42 @@ test('unprotected private repo helpers, pre-push hotfix guard, and private-repo 
       assert.match(literalDockerIgnore, /^package\.json #staff\.\*$/m)
       assert.doesNotMatch(literalDockerIgnore, /^package\.json$/m)
 
+      // Runnable project writer with preserveExisting=false and includeDocker=true must preserve custom BACKOFFICE_STAFF_STORE_PATH exclusions in .dockerignore
+      writeFileSync(
+        join(coolifyTmp, '.env'),
+        'BACKOFFICE_STAFF_STORE_PATH=secrets/custom-bo.json\n',
+        'utf8'
+      )
+      writeCommonScaffoldingFiles({
+        localPath: coolifyTmp,
+        owner: 'mnrendra',
+        repoName: 'acme-deepsec-app',
+        description: 'Test app',
+        mainBranch: 'main',
+        devBranch: 'dev',
+        botReviewer: 'coderabbit',
+        mode: 'actions',
+        projectType: 'fullstack',
+        backend: {
+          ...createDefaultBackendConfiguration(),
+          deployment: 'coolify'
+        }
+      })
+      writeRunnableProjectFiles({
+        localPath: coolifyTmp,
+        owner: 'mnrendra',
+        repoName: 'acme-deepsec-app',
+        description: 'Test app',
+        mainBranch: 'main',
+        devBranch: 'dev',
+        projectType: 'fullstack',
+        includeDocker: true,
+        preserveExisting: false
+      })
+      const runnableDockerIgnore = readFileSync(join(coolifyTmp, '.dockerignore'), 'utf8')
+      assert.match(runnableDockerIgnore, /^secrets\/custom-bo\.json$/m)
+      assert.match(runnableDockerIgnore, /^secrets\/custom-bo\.json\.\*$/m)
+
       // Unescaped $VAR interpolation in .env BACKOFFICE_STAFF_STORE_PATH must fail closed
       writeFileSync(
         join(coolifyTmp, '.env'),
