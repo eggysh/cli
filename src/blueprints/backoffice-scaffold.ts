@@ -4627,16 +4627,29 @@ async function main() {
               : \` Failed to restore rescoped target binding(s): \${rest.failedKeys.join(', ')}.\`
         let phaseCreatedTokId = ''
         let phaseCreatedTokUpdatedAt = null
+        let phaseAdoptedTokBinding = false
         let phaseMutatedUrlId = ''
         let phaseMutatedUrlUpdatedAt = null
+        let companionWriteIndeterminate = false
+        let attemptedCompanionTokWrite = false
+        let hadIndeterminateTokWrite = false
         const ensureForwardBudgetOrRecoverPhase = async (remainingRequests = 1) => {
           if (vercelDestLease.hasForwardWriteBudget(remainingRequests)) return
           const baseBudgetMsg = \`Exhausted Vercel destination Upstash sync lease write budget on project '\${projectRef}'; refusing further mutations so in-flight requests cannot cross lease expiry.\`
-          if (rescopedApplied.length === 0 && !phaseCreatedTokId && !phaseMutatedUrlId) {
+          if (
+            rescopedApplied.length === 0 &&
+            !phaseCreatedTokId &&
+            !phaseAdoptedTokBinding &&
+            !phaseMutatedUrlId &&
+            !companionWriteIndeterminate
+          ) {
             throw new Error(baseBudgetMsg)
           }
           let phaseNote =
             ' Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.'
+          if (companionWriteIndeterminate || phaseAdoptedTokBinding) {
+            throw new Error(\`\${baseBudgetMsg}\${phaseNote}\`)
+          }
           if (phaseCreatedTokId) {
             if (
               vercelDestLease.hasRecoveryWriteBudget(1 + rescopedApplied.length) &&
@@ -4710,7 +4723,7 @@ async function main() {
                   liveTok.id === priorTokEntry.id &&
                   (priorTokUpdatedAt !== null
                     ? typeof liveTok.updatedAt === 'number' && liveTok.updatedAt === priorTokUpdatedAt
-                    : true)
+                    : !attemptedCompanionTokWrite)
               )
               if (urlOwned && tokUnchanged) {
                 const delRes = await fetch(
@@ -4809,13 +4822,12 @@ async function main() {
             targets,
             ''
           )
+          let tokCreatedDirectlyByThisRun = Boolean(tokWrite.ok && tokWrite.recordId)
           if (!tokWrite.ok && !tokWrite.confirmedRejected) {
             const afterIndetTok = await listAllVercelEnvs().catch(() => null)
             const liveTok = afterIndetTok ? findSingleTargetBinding(afterIndetTok, 'UPSTASH_REDIS_REST_TOKEN') : null
             if (liveTok?.id) {
-              phaseCreatedTokId = liveTok.id
-              phaseCreatedTokUpdatedAt =
-                typeof liveTok.updatedAt === 'number' ? liveTok.updatedAt : null
+              phaseAdoptedTokBinding = true
               await ensureForwardBudgetOrRecoverPhase(2)
               tokWrite = await writeSingleVercelEnv(
                 'UPSTASH_REDIS_REST_TOKEN',
@@ -4824,12 +4836,18 @@ async function main() {
                 targets,
                 liveTok.id
               )
+              tokCreatedDirectlyByThisRun = false
             }
           }
           if (!tokWrite.ok) {
-            const rescopeRest = await restoreRescopedTargetsIfOwned()
+            const rescopeRest =
+              tokWrite.confirmedRejected && !phaseAdoptedTokBinding
+                ? await restoreRescopedTargetsIfOwned()
+                : { attempted: false, ok: false, failedKeys: [] }
             const withholdTokNote =
-              !tokWrite.confirmedRejected || (rescopeRest.attempted && !rescopeRest.ok)
+              !tokWrite.confirmedRejected ||
+              phaseAdoptedTokBinding ||
+              (rescopeRest.attempted && !rescopeRest.ok)
                 ? ' Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.'
                 : ''
             throw new Error(
@@ -4838,8 +4856,10 @@ async function main() {
           }
           committedTokId = tokWrite.recordId
           committedTokUpdatedAt = tokWrite.updatedAt
-          phaseCreatedTokId = tokWrite.recordId
-          phaseCreatedTokUpdatedAt = tokWrite.updatedAt
+          if (tokCreatedDirectlyByThisRun) {
+            phaseCreatedTokId = tokWrite.recordId
+            phaseCreatedTokUpdatedAt = tokWrite.updatedAt
+          }
           await ensureForwardBudgetOrRecoverPhase(1)
           let urlWrite = await writeSingleVercelEnv(
             'UPSTASH_REDIS_REST_URL',
@@ -4849,6 +4869,7 @@ async function main() {
             priorUrlEntry?.id || ''
           )
           if (!urlWrite.ok && !urlWrite.confirmedRejected) {
+            companionWriteIndeterminate = true
             const afterIndetUrl = await listAllVercelEnvs().catch(() => null)
             const liveUrl = afterIndetUrl ? findSingleTargetBinding(afterIndetUrl, 'UPSTASH_REDIS_REST_URL') : null
             const liveUrlVal = liveUrl ? await readReadableVercelEnv(liveUrl) : null
@@ -4860,6 +4881,7 @@ async function main() {
                 updatedAt: typeof liveUrl.updatedAt === 'number' ? liveUrl.updatedAt : null,
                 confirmedRejected: false,
               }
+              companionWriteIndeterminate = false
             } else {
               await ensureForwardBudgetOrRecoverPhase(1)
               urlWrite = await writeSingleVercelEnv(
@@ -4869,6 +4891,9 @@ async function main() {
                 targets,
                 liveUrl?.id || priorUrlEntry?.id || ''
               )
+              if (urlWrite.ok || urlWrite.confirmedRejected) {
+                companionWriteIndeterminate = false
+              }
             }
           }
           if (!urlWrite.ok) {
@@ -4876,6 +4901,9 @@ async function main() {
             let rescopeRest = null
             if (
               urlWrite.confirmedRejected &&
+              !companionWriteIndeterminate &&
+              tokCreatedDirectlyByThisRun &&
+              !phaseAdoptedTokBinding &&
               tokWrite.recordId &&
               (await canSafelyMutateRollback())
             ) {
@@ -4990,6 +5018,7 @@ async function main() {
           committedUrlUpdatedAt = writtenUrlUpdatedAt
 
           await ensureForwardBudgetOrRecoverPhase(1)
+          attemptedCompanionTokWrite = true
           let tokWrite = await writeSingleVercelEnv(
             'UPSTASH_REDIS_REST_TOKEN',
             tokVal,
@@ -5000,6 +5029,8 @@ async function main() {
           if (!tokWrite.ok && !tokWrite.confirmedRejected) {
             // Indeterminate token write: Vercel may have already committed Token B.
             // Reconcile the (URL B, Token B) pair forward rather than restoring URL A over Token B.
+            companionWriteIndeterminate = true
+            hadIndeterminateTokWrite = true
             await ensureForwardBudgetOrRecoverPhase(1)
             tokWrite = await writeSingleVercelEnv(
               'UPSTASH_REDIS_REST_TOKEN',
@@ -5008,13 +5039,18 @@ async function main() {
               targets,
               priorTokEntry.id
             )
+            if (tokWrite.ok || tokWrite.confirmedRejected) {
+              companionWriteIndeterminate = false
+            }
           }
           if (!tokWrite.ok) {
             let rollbackNote =
               ' Withhold deployment until UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are verified together on Vercel.'
-            if (tokWrite.confirmedRejected) {
+            if (tokWrite.confirmedRejected && !companionWriteIndeterminate) {
               if (!urlChanged) {
-                const rescopeRest = await restoreRescopedTargetsIfOwned()
+                const rescopeRest = !hadIndeterminateTokWrite
+                  ? await restoreRescopedTargetsIfOwned()
+                  : { attempted: false, ok: false, failedKeys: [] }
                 if (rescopeRest.attempted) {
                   rollbackNote = rescopeRest.ok
                     ? ' Restored rescoped target bindings.'
@@ -5036,7 +5072,7 @@ async function main() {
                 const tokUnchangedSinceSnapshot = Boolean(
                   liveTok &&
                     liveTok.id === priorTokEntry.id &&
-                    (targetUrlEnvType === 'sensitive'
+                    (targetUrlEnvType === 'sensitive' || hadIndeterminateTokWrite
                       ? priorTokUpdatedAt !== null &&
                         typeof liveTok.updatedAt === 'number' &&
                         liveTok.updatedAt === priorTokUpdatedAt
