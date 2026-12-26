@@ -630,7 +630,11 @@ async function syncCloudflareVercelCname(params: {
 export async function runVercelWorkflow(
   options: VercelWorkflowOptions = {}
 ): Promise<VercelWorkflowResult> {
-  const cwd = resolve(options.cwd ?? process.cwd())
+  const rawCwd = resolve(options.cwd ?? process.cwd())
+  const cwd =
+    basename(rawCwd) === 'backoffice' && basename(dirname(rawCwd)) === 'apps'
+      ? resolve(rawCwd, '..', '..')
+      : rawCwd
   const env = options.env ?? process.env
   const exec = options.exec ?? defaultExecRunner
   const fetchFn = options.fetchFn ?? globalThis.fetch
@@ -1678,10 +1682,7 @@ export async function runVercelWorkflow(
   }
 
   // Backoffice Zero-Trust VPN + $0 Serverless Tailscale Control-Plane + First-Time Owner Bootstrap
-  const backofficeRoot =
-    basename(cwd) === 'backoffice' && basename(dirname(cwd)) === 'apps'
-      ? resolve(cwd, '..', '..')
-      : cwd
+  const backofficeRoot = cwd
   const hasBackofficeWorkspace = existsSync(join(backofficeRoot, 'apps', 'backoffice'))
   const resolvedTailscale = (() => {
     try {
@@ -4213,10 +4214,9 @@ export async function runVercelWorkflow(
   for (const [key, value] of runtimeEnv.entries()) {
     backofficeProvisionLock?.assertHeld()
     const isProductionOnlySecret =
-      (hasAuthoritativeUpstash &&
-        (key === 'BACKOFFICE_OWNER_PASSWORD_HASH' ||
-          key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX' ||
-          key === 'BACKOFFICE_OWNER_ID')) ||
+      key === 'BACKOFFICE_OWNER_PASSWORD_HASH' ||
+      key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX' ||
+      key === 'BACKOFFICE_OWNER_ID' ||
       (upstashPairFromExplicitProdDotEnv &&
         (key === 'UPSTASH_REDIS_REST_URL' || key === 'UPSTASH_REDIS_REST_TOKEN'))
     const upsertRes = await upsertVercelEnvVarPrivate({
@@ -4789,7 +4789,8 @@ export async function runVercelEnvSetWorkflow(
     forcePlain: Boolean(options.plain),
     timeoutMs,
     reconcileExisting: true,
-    allowWriteOnlyTypeReplacement: true
+    allowWriteOnlyTypeReplacement: true,
+    allowWriteOnlyTargetNarrowing: true
   })
 
   if (!res.ok) {

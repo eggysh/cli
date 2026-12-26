@@ -1373,17 +1373,24 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
       }),
       'utf8'
     )
-    const customPathUpserts: Array<{ key: string; value: string }> = []
+    const customPathUpserts: Array<{ key: string; value: string; target?: string[] }> = []
     const customPathFetch: typeof fetch = async (input, init) => {
       const url = String(input)
       const method = (init?.method ?? 'GET').toUpperCase()
       if (url.includes('/env?upsert=true') && method === 'POST') {
-        const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
-        customPathUpserts.push({ key: parsed.key, value: parsed.value })
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          key: string
+          value: string
+          target?: string[]
+        }
+        customPathUpserts.push({ key: parsed.key, value: parsed.value, target: parsed.target })
         return new Response(JSON.stringify({ created: true }), { status: 200 })
       }
       return mockFetch(input, init)
     }
+    const existingBoVercelJson = join(workDir, 'apps', 'backoffice', 'vercel.json')
+    const boVercelSeed = '{\n  "framework": "nextjs"\n}\n'
+    writeFileSync(existingBoVercelJson, boVercelSeed, 'utf8')
     await runVercelWorkflow({
       cwd: join(workDir, 'apps', 'backoffice'),
       repo: 'acme/acme-saas',
@@ -1401,9 +1408,29 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
     })
     assert.ok(
       customPathUpserts.some(
-        (e) => e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH' && e.value === customPermanentHash
+        (e) =>
+          e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH' &&
+          e.value === customPermanentHash &&
+          Array.isArray(e.target) &&
+          e.target.length === 1 &&
+          e.target[0] === 'production'
       ),
-      'runVercelWorkflow invoked from apps/backoffice must normalize workspace root and honor BACKOFFICE_STAFF_STORE_PATH'
+      'runVercelWorkflow invoked from apps/backoffice must normalize workspace root, honor BACKOFFICE_STAFF_STORE_PATH, and scope owner credentials strictly to production'
+    )
+    assert.equal(
+      readFileSync(existingBoVercelJson, 'utf8'),
+      boVercelSeed,
+      'invoking runVercelWorkflow from apps/backoffice must preserve apps/backoffice/vercel.json untouched'
+    )
+    assert.equal(
+      existsSync(join(workDir, '.github', 'workflows', 'vercel-deploy.yml')),
+      true,
+      'invoking runVercelWorkflow from apps/backoffice must scaffold deployment files at the repository root'
+    )
+    assert.equal(
+      existsSync(join(workDir, 'apps', 'backoffice', '.github')),
+      false,
+      'invoking runVercelWorkflow from apps/backoffice must not write .github inside apps/backoffice'
     )
 
     // Nested BACKOFFICE_STAFF_STORE_PATH must auto-create parent directory before acquiring lock (without pre-existing data/ dir)

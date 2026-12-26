@@ -71,6 +71,7 @@ export interface UpsertVercelEnvPrivateParams {
   readonly timeoutMs?: number
   readonly reconcileExisting?: boolean
   readonly allowWriteOnlyTypeReplacement?: boolean
+  readonly allowWriteOnlyTargetNarrowing?: boolean
 }
 
 export interface UpsertVercelEnvPrivateResult {
@@ -544,7 +545,9 @@ async function upsertVercelEnvVarPrivateLocked(
           const priorValue = await readRestorableEntryValue(entry)
           if (
             priorValue === null &&
-            (unrequestedTargets.length === 0 || entryTargets.includes('production'))
+            (unrequestedTargets.length === 0 ||
+              entryTargets.includes('production') ||
+              params.allowWriteOnlyTargetNarrowing !== true)
           ) {
             await rollbackReconciledChanges(succeededTargets)
             return { ok: false, status: 409 }
