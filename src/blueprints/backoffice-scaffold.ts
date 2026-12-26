@@ -967,19 +967,32 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
     const { patSegs } = parsed
     const pLen = patSegs.length
     const segDp = buildSegDp(patSegs, relSegs)
+    const lastPat = patSegs[pLen - 1]
+    const isTrailingGlobstar = lastPat === '**'
     let matchesAncestorDir = false
-    for (let b = 1; b < m; b += 1) {
-      if (segDp[pLen][b]) {
+    if (isTrailingGlobstar) {
+      if (pLen === 1) {
         matchesAncestorDir = true
-        break
+      } else {
+        for (let b = 1; b < m; b += 1) {
+          if (segDp[pLen - 1][b]) {
+            matchesAncestorDir = true
+            break
+          }
+        }
+      }
+    } else {
+      for (let b = 1; b < m; b += 1) {
+        if (segDp[pLen][b]) {
+          matchesAncestorDir = true
+          break
+        }
       }
     }
-    const lastPat = patSegs[pLen - 1]
-    const coversStore = matchesAncestorDir || segDp[pLen][m]
+    const coversStore = matchesAncestorDir || (!isTrailingGlobstar && segDp[pLen][m])
     const coversAllSidecars =
       matchesAncestorDir ||
-      (lastPat === '**' && segDp[pLen][m]) ||
-      (lastPat !== '**' && segDp[pLen - 1][m - 1] && matchSegAllSidecars(lastPat, \`\${relSegs[m - 1]}.\`))
+      (!isTrailingGlobstar && segDp[pLen - 1][m - 1] && matchSegAllSidecars(lastPat, \`\${relSegs[m - 1]}.\`))
     if (coversStore) storeExcluded = true
     if (coversAllSidecars) sidecarsExcluded = true
   }
@@ -5124,19 +5137,32 @@ function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: s
     const { patSegs } = parsed
     const pLen = patSegs.length
     const segDp = buildSegDp(patSegs, relSegs)
+    const lastPat = patSegs[pLen - 1]!
+    const isTrailingGlobstar = lastPat === '**'
     let matchesAncestorDir = false
-    for (let b = 1; b < m; b += 1) {
-      if (segDp[pLen]![b]) {
+    if (isTrailingGlobstar) {
+      if (pLen === 1) {
         matchesAncestorDir = true
-        break
+      } else {
+        for (let b = 1; b < m; b += 1) {
+          if (segDp[pLen - 1]![b]) {
+            matchesAncestorDir = true
+            break
+          }
+        }
+      }
+    } else {
+      for (let b = 1; b < m; b += 1) {
+        if (segDp[pLen]![b]) {
+          matchesAncestorDir = true
+          break
+        }
       }
     }
-    const lastPat = patSegs[pLen - 1]!
-    const coversStore = matchesAncestorDir || Boolean(segDp[pLen]![m])
+    const coversStore = matchesAncestorDir || (!isTrailingGlobstar && Boolean(segDp[pLen]![m]))
     const coversAllSidecars =
       matchesAncestorDir ||
-      (lastPat === '**' && Boolean(segDp[pLen]![m])) ||
-      (lastPat !== '**' && Boolean(segDp[pLen - 1]![m - 1]) && matchSegAllSidecars(lastPat, \`\${relSegs[m - 1]!}.\`))
+      (!isTrailingGlobstar && Boolean(segDp[pLen - 1]![m - 1]) && matchSegAllSidecars(lastPat, \`\${relSegs[m - 1]!}.\`))
     if (coversStore) storeExcluded = true
     if (coversAllSidecars) sidecarsExcluded = true
   }

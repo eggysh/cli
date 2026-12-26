@@ -1879,26 +1879,28 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
         }
       })
       assert.equal(existsSync(join(dirIgnoreWork, 'private', 'staff.json')), true)
-      writeFileSync(join(dirIgnoreWork, '.dockerignore'), 'private/\n!private/staff.json.mfa.json\n', 'utf8')
-      await assert.rejects(
-        () =>
-          runVercelWorkflow({
-            cwd: dirIgnoreWork,
-            repo: 'acme/acme-saas',
-            projectName: 'acme-saas',
-            dbProvider: 'none',
-            yes: true,
-            openBrowser: false,
-            fetchFn: mockFetch,
-            exec: (() => '') as ExecRunner,
-            env: {
-              VERCEL_TOKEN: 'vtok_bo_test',
-              BACKOFFICE_OWNER_EMAIL: 'dir-ignore@acme.dev',
-              BACKOFFICE_STAFF_STORE_PATH: 'private/staff.json'
-            }
-          }),
-        /does not exclude 'private\/staff\.json'/
-      )
+      for (const badDirRule of ['private/staff.json/**\n', 'private/\n!private/staff.json.mfa.json\n']) {
+        writeFileSync(join(dirIgnoreWork, '.dockerignore'), badDirRule, 'utf8')
+        await assert.rejects(
+          () =>
+            runVercelWorkflow({
+              cwd: dirIgnoreWork,
+              repo: 'acme/acme-saas',
+              projectName: 'acme-saas',
+              dbProvider: 'none',
+              yes: true,
+              openBrowser: false,
+              fetchFn: mockFetch,
+              exec: (() => '') as ExecRunner,
+              env: {
+                VERCEL_TOKEN: 'vtok_bo_test',
+                BACKOFFICE_OWNER_EMAIL: 'dir-ignore@acme.dev',
+                BACKOFFICE_STAFF_STORE_PATH: 'private/staff.json'
+              }
+            }),
+          /does not exclude 'private\/staff\.json'/
+        )
+      }
     } finally {
       rmSync(dirIgnoreWork, { recursive: true, force: true })
     }
