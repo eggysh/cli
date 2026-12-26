@@ -1160,8 +1160,8 @@ async function main() {
             }
             if (inner[i] === '\\\\' && i + 1 < inner.length) {
               const nxt = inner[i + 1]
-              if (nxt === '"' || nxt === '\\\\' || nxt === '$') {
-                out += nxt
+              if (nxt === '$') {
+                out += '$'
                 i += 1
                 continue
               }
@@ -1170,6 +1170,9 @@ async function main() {
                   'BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return characters.'
                 )
               }
+              out += '\\\\' + nxt
+              i += 1
+              continue
             }
             out += inner[i]
           }
@@ -2674,10 +2677,47 @@ function readEnvFile(path) {
     if (eq <= 0) continue
     const rawKey = trimmed.slice(0, eq).trim().replace(/^export\\s+/, '')
     const rawScalar = trimmed.slice(eq + 1)
-    if (rawKey === 'BACKOFFICE_STAFF_STORE_PATH' && rawScalar.trim().startsWith('\`')) {
-      throw new Error(
-        'BACKOFFICE_STAFF_STORE_PATH in .env* must not use backtick quotes; configure a plain, single-quoted, or double-quoted literal path.'
-      )
+    if (rawKey === 'BACKOFFICE_STAFF_STORE_PATH') {
+      const ts = rawScalar.trim()
+      if (ts.startsWith('\`')) {
+        throw new Error(
+          'BACKOFFICE_STAFF_STORE_PATH in .env* must not use backtick quotes; configure a plain, single-quoted, or double-quoted literal path.'
+        )
+      }
+      if (ts.startsWith('"')) {
+        let end = -1
+        for (let i = 1; i < ts.length; i += 1) {
+          if (ts[i] === '\\\\') { i += 1; continue }
+          if (ts[i] === '"') { end = i; break }
+        }
+        if (end > 0) {
+          const rest = ts.slice(end + 1).trim()
+          if (!rest || rest.startsWith('#')) {
+            const inner = ts.slice(1, end)
+            let out = ''
+            for (let i = 0; i < inner.length; i += 1) {
+              if (inner[i] === '$') {
+                throw new Error(
+                  "BACKOFFICE_STAFF_STORE_PATH in .env* must not contain unescaped '$' variable expansion; configure a literal path or escape '\\\\$'."
+                )
+              }
+              if (inner[i] === '\\\\' && i + 1 < inner.length) {
+                const nxt = inner[i + 1]
+                if (nxt === '$') { out += '$'; i += 1; continue }
+                if (nxt === 'n' || nxt === 'r') {
+                  throw new Error('BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return characters.')
+                }
+                out += '\\\\' + nxt
+                i += 1
+                continue
+              }
+              out += inner[i]
+            }
+            map.set(rawKey, out.trim())
+            continue
+          }
+        }
+      }
     }
     const parsedVal = parseEnvScalarValue(rawScalar)
     map.set(rawKey, parsedVal)
@@ -3072,7 +3112,7 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
       }
       if (entry.type !== envType) {
         const priorValue = await readPriorRestorableValue(entry)
-        if (priorValue === null && !(entry.type === 'sensitive' && envType === 'plain')) {
+        if (priorValue === null) {
           continue
         }
         deletedBackups.push({
@@ -4254,6 +4294,9 @@ async function main() {
         : devStrictExactIp === '0' || devStrictExactIp === '1'
           ? devStrictExactIp
           : ''
+  // Explicit general-only contract (verified in test/core.test.ts): local .env.development* values
+  // are local-only and never uploaded to hosted Vercel preview/development; only general shared
+  // values configure non-production Vercel targets.
   const vercelNonProdEnvToSync = {
     ...(includeGeneralUrlInShared ? { NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl } : {}),
     ...(includeGeneralOwnerInShared
@@ -7552,6 +7595,7 @@ elseif op == 'append_passkey' then
   local expTotpHex = ARGV[11] or ''
   local expPkCount = tonumber(ARGV[12])
   local expPhone = ARGV[13] or ''
+  local expLegacyPkCount = tonumber(ARGV[14])
   if expectedHash ~= '' and (liveRec['passwordHash'] ~= expectedHash or (expectedRole ~= '' and liveRec['role'] ~= expectedRole)) then
     return redis.error_reply('ERR_PASSKEY_AUTH_STALE')
   end
@@ -7560,7 +7604,11 @@ elseif op == 'append_passkey' then
     local liveTotpHex = (liveRec['totpEnabled'] == true and type(liveRec['totpSecretHex']) == 'string') and liveRec['totpSecretHex'] or ''
     local liveChans = type(liveRec['verifiedPhoneChannels']) == 'table' and #liveRec['verifiedPhoneChannels'] or 0
     local livePhone = (liveChans > 0 and type(liveRec['phoneE164']) == 'string') and liveRec['phoneE164'] or ''
+    local liveLegacyPkCount = type(liveRec['passkeys']) == 'table' and #liveRec['passkeys'] or 0
     if liveTotpFlag ~= expTotpFlag or liveTotpHex ~= expTotpHex or livePhone ~= expPhone then
+      return redis.error_reply('ERR_PASSKEY_AUTH_STALE')
+    end
+    if expLegacyPkCount ~= nil and liveLegacyPkCount ~= expLegacyPkCount then
       return redis.error_reply('ERR_PASSKEY_AUTH_STALE')
     end
   end
@@ -13553,7 +13601,10 @@ export async function registerStaffPasskey(params: {
       Boolean(liveAccount.phoneE164.trim()) && liveAccount.verifiedPhoneChannels.length > 0
     const observedTotpFlag = liveAccount.totpEnabled ? '1' : '0'
     const observedTotpHex = liveAccount.totpEnabled ? liveAccount.totpSecretHex.trim() : ''
-    const observedPasskeyCount = existingPasskeys.length
+    const observedSidecarPasskeyCount = (staffWebauthnPasskeys.get(liveAccount.id) ?? []).length
+    const observedLegacyPasskeyCount = Array.isArray(liveAccount.passkeys)
+      ? liveAccount.passkeys.length
+      : 0
     const observedPhone = hasVerifiedPhone ? liveAccount.phoneE164.trim() : ''
     if (liveAccount.totpEnabled || existingPasskeys.length > 0 || hasVerifiedPhone) {
       if (await isStaffMfaAccountLocked(liveAccount.id)) {
@@ -13727,8 +13778,9 @@ export async function registerStaffPasskey(params: {
           String(params.authorizingIssuedAtMs ?? 0),
           observedTotpFlag,
           observedTotpHex,
-          String(observedPasskeyCount),
+          String(observedSidecarPasskeyCount),
           observedPhone,
+          String(observedLegacyPasskeyCount),
         ],
         () => {
           if (!hasUpstashStaffStore()) {
@@ -13750,10 +13802,14 @@ export async function registerStaffPasskey(params: {
             const curTotpHex = currentStaff.totpEnabled ? currentStaff.totpSecretHex.trim() : ''
             const curPhone =
               currentStaff.verifiedPhoneChannels.length > 0 ? currentStaff.phoneE164.trim() : ''
+            const curLegacyPkCount = Array.isArray(currentStaff.passkeys)
+              ? currentStaff.passkeys.length
+              : 0
             if (
               curTotpFlag !== observedTotpFlag ||
               curTotpHex !== observedTotpHex ||
-              curPhone !== observedPhone
+              curPhone !== observedPhone ||
+              curLegacyPkCount !== observedLegacyPasskeyCount
             ) {
               throw new Error('ERR_PASSKEY_AUTH_STALE')
             }
@@ -13776,7 +13832,7 @@ export async function registerStaffPasskey(params: {
               throw new Error('ERR_DUPLICATE_PASSKEY')
             }
             const currentList = staffWebauthnPasskeys.get(currentStaff.id) ?? []
-            if (currentList.length !== observedPasskeyCount) {
+            if (currentList.length !== observedSidecarPasskeyCount) {
               throw new Error('ERR_PASSKEY_AUTH_STALE')
             }
             prevWebauthn = [...currentList]

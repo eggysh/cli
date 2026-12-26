@@ -273,8 +273,8 @@ function collectConfiguredStaffStorePaths() {
             }
             if (inner[i] === "\\\\" && i + 1 < inner.length) {
               const nxt = inner[i + 1];
-              if (nxt === '"' || nxt === "\\\\" || nxt === "$") {
-                out += nxt;
+              if (nxt === "$") {
+                out += "$";
                 i += 1;
                 continue;
               }
@@ -282,6 +282,9 @@ function collectConfiguredStaffStorePaths() {
                 fail(\`\${envFileRel}: BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return escape sequences.\`);
                 return "";
               }
+              out += "\\\\" + nxt;
+              i += 1;
+              continue;
             }
             out += inner[i];
           }
