@@ -308,7 +308,7 @@ export function isDraftSkippedCodeRabbitText(text: string): boolean {
     return false
   }
   const preSkipRe =
-    /(?:review\s+skipped|skipped\s+(?:auto[- ]?)?review|skipping\s+(?:auto[- ]?)?review|not\s+reviewed|disabled\s+for\s+drafts?)/i
+    /(?:review\s+skipped|skipped\s+(?:auto[- ]?)?review|skipping\s+(?:auto[- ]?)?review|not\s+reviewed|(?:auto[- ]?review\s+)?disabled(?:\s+for)?)/i
   const draftRe = /\bdraft(?:s|\s+pr|\s+pull\s+requests?|\s+mode)?\b/i
   const postSkipRe =
     /(?:review\s+skipped|skipped\s+(?:auto[- ]?)?review|not\s+reviewed|auto[- ]?review\s+disabled|disabled\s+for\s+drafts?)/i

@@ -20,6 +20,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { isIP } from 'node:net'
+import { hostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
@@ -1903,32 +1904,44 @@ export async function runVercelWorkflow(
         (env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
         dotEnvStaffStorePath ||
         '.eggy-backoffice-staff.json'
-      const dotEnvUpstashUrl = resolveFirstDotEnvKey('UPSTASH_REDIS_REST_URL')
-      const dotEnvUpstashToken = resolveFirstDotEnvKey('UPSTASH_REDIS_REST_TOKEN')
-      const effectiveUpstashRawUrl =
+      const deploymentDotEnvEntries: Array<{ path: string; explicitProd: boolean }> = [
+        { path: join(backofficeRoot, 'apps', 'backoffice', '.env.production.local'), explicitProd: true },
+        { path: join(backofficeRoot, '.env.production.local'), explicitProd: true },
+        { path: join(backofficeRoot, 'apps', 'backoffice', '.env.production'), explicitProd: true },
+        { path: join(backofficeRoot, '.env.production'), explicitProd: true },
+        { path: join(backofficeRoot, 'apps', 'backoffice', '.env.local'), explicitProd: false },
+        { path: join(backofficeRoot, '.env.local'), explicitProd: false },
+        { path: join(backofficeRoot, 'apps', 'backoffice', '.env'), explicitProd: false },
+        { path: join(backofficeRoot, '.env'), explicitProd: false }
+      ]
+      const resolveDeploymentDotEnvKey = (
+        key: string
+      ): { value: string | undefined; explicitProd: boolean } => {
+        for (const candidate of deploymentDotEnvEntries) {
+          const val = readDotEnvKeyOptional(candidate.path, key)
+          if (val !== undefined) {
+            return { value: val.trim(), explicitProd: candidate.explicitProd }
+          }
+        }
+        return { value: undefined, explicitProd: false }
+      }
+      const dotEnvUpstashUrlRes = resolveDeploymentDotEnvKey('UPSTASH_REDIS_REST_URL')
+      const dotEnvUpstashTokenRes = resolveDeploymentDotEnvKey('UPSTASH_REDIS_REST_TOKEN')
+      const hasExplicitProcessUpstash =
+        env.UPSTASH_REDIS_REST_URL !== undefined && env.UPSTASH_REDIS_REST_TOKEN !== undefined
+      const hasExplicitProductionUpstashSource =
+        hasExplicitProcessUpstash ||
+        ((env.UPSTASH_REDIS_REST_URL !== undefined || dotEnvUpstashUrlRes.explicitProd) &&
+          (env.UPSTASH_REDIS_REST_TOKEN !== undefined || dotEnvUpstashTokenRes.explicitProd))
+      let effectiveUpstashRawUrl =
         env.UPSTASH_REDIS_REST_URL !== undefined
           ? env.UPSTASH_REDIS_REST_URL.trim()
-          : (dotEnvUpstashUrl ?? '')
-      const effectiveUpstashToken =
+          : (dotEnvUpstashUrlRes.value ?? '')
+      let effectiveUpstashToken =
         env.UPSTASH_REDIS_REST_TOKEN !== undefined
           ? env.UPSTASH_REDIS_REST_TOKEN.trim()
-          : (dotEnvUpstashToken ?? '')
+          : (dotEnvUpstashTokenRes.value ?? '')
       let effectiveUpstashUrl = ''
-      if (effectiveUpstashRawUrl && effectiveUpstashToken) {
-        effectiveUpstashUrl =
-          runtimeEnv.get('UPSTASH_REDIS_REST_URL') ||
-          validateSafeUpstashRestUrl(effectiveUpstashRawUrl)
-        if (!runtimeEnv.has('UPSTASH_REDIS_REST_URL')) {
-          const dotEnvUpstashHost = new URL(effectiveUpstashUrl).hostname
-          if (!isLoopbackHostname(dotEnvUpstashHost) && !options.fetchFn && fetchFn === NATIVE_FETCH) {
-            await assertPublicDnsResolution(dotEnvUpstashHost, 'UPSTASH_REDIS_REST_URL')
-          }
-          runtimeEnv.set('UPSTASH_REDIS_REST_URL', effectiveUpstashUrl)
-        }
-        if (!runtimeEnv.has('UPSTASH_REDIS_REST_TOKEN')) {
-          runtimeEnv.set('UPSTASH_REDIS_REST_TOKEN', effectiveUpstashToken)
-        }
-      }
       const staffStorePath = resolve(backofficeRoot, configuredStaffStorePath)
       const resolveRealWithTail = (targetPath: string): string => {
         let cur = resolve(targetPath)
@@ -2014,53 +2027,83 @@ export async function runVercelWorkflow(
           .split(/\r?\n/)
           .map((line) => line.trim())
           .filter((line) => line.length > 0 && !line.startsWith('#'))
-        const dockerignoreExceptionMatchesStoreOrSidecar = (negRule: string, storeRel: string): boolean => {
-          const rawNeg = negRule.slice(1).trim()
-          if (!rawNeg) return false
-          if (rawNeg.includes('[') || rawNeg.includes(']') || rawNeg.includes('\\')) return true
+        const buildGlobDp = (
+          p: string,
+          s: string
+        ): { dp: boolean[][]; pChars: string[]; sChars: string[] } => {
+          const pChars = Array.from(p)
+          const sChars = Array.from(s)
+          const dp: boolean[][] = Array.from({ length: pChars.length + 1 }, () =>
+            new Array<boolean>(sChars.length + 1).fill(false)
+          )
+          dp[0]![0] = true
+          for (let i = 1; i <= pChars.length; i += 1) {
+            if (pChars[i - 1] === '*') dp[i]![0] = dp[i - 1]![0]!
+          }
+          for (let i = 1; i <= pChars.length; i += 1) {
+            for (let j = 1; j <= sChars.length; j += 1) {
+              if (pChars[i - 1] === '*') {
+                dp[i]![j] = dp[i - 1]![j]! || dp[i]![j - 1]!
+              } else if (pChars[i - 1] === '?' || pChars[i - 1] === sChars[j - 1]) {
+                dp[i]![j] = dp[i - 1]![j - 1]!
+              }
+            }
+          }
+          return { dp, pChars, sChars }
+        }
+        const matchSegExact = (p: string, s: string): boolean => {
+          const { dp, pChars, sChars } = buildGlobDp(p, s)
+          return dp[pChars.length]![sChars.length]!
+        }
+        const matchSegAnySidecar = (p: string, prefix: string): boolean => {
+          const { dp, pChars, sChars } = buildGlobDp(p, prefix)
+          for (let k = 0; k < pChars.length; k += 1) {
+            if (dp[k]![sChars.length]) return true
+          }
+          return Boolean(dp[pChars.length]![sChars.length] && pChars[pChars.length - 1] === '*')
+        }
+        const matchSegAllSidecars = (p: string, prefix: string): boolean => {
+          const { dp, pChars, sChars } = buildGlobDp(p, prefix)
+          for (let k = 1; k <= pChars.length; k += 1) {
+            if (pChars[k - 1] === '*' && dp[k]![sChars.length]) {
+              let restAllStars = true
+              for (let r = k; r < pChars.length; r += 1) {
+                if (pChars[r] !== '*') {
+                  restAllStars = false
+                  break
+                }
+              }
+              if (restAllStars) return true
+            }
+          }
+          return false
+        }
+        const parseDockerignoreRuleSegments = (
+          rawPat: string
+        ): { status: 'empty' | 'unsupported' | 'ok'; patSegs: string[] } => {
+          if (!rawPat) return { status: 'empty', patSegs: [] }
+          if (rawPat.includes('[') || rawPat.includes(']') || rawPat.includes('\\')) {
+            return { status: 'unsupported', patSegs: [] }
+          }
           const patSegs: string[] = []
-          for (const seg of rawNeg.replace(/^\/+|\/+$/g, '').split('/')) {
+          for (const seg of rawPat.replace(/^\/+|\/+$/g, '').split('/')) {
             if (!seg || seg === '.') continue
             if (seg === '..') {
-              if (patSegs.length === 0) return true
+              if (patSegs.length === 0) return { status: 'unsupported', patSegs: [] }
               patSegs.pop()
               continue
             }
             patSegs.push(seg)
           }
-          if (patSegs.length === 0) return true
-          if (patSegs.some((seg) => seg.includes('**') && seg !== '**')) return true
-          const relSegs = storeRel.split('/').filter(Boolean)
-          const m = relSegs.length
-          if (m === 0) return true
-          const buildGlobDp = (p: string, s: string): boolean[][] => {
-            const dp: boolean[][] = Array.from({ length: p.length + 1 }, () =>
-              new Array<boolean>(s.length + 1).fill(false)
-            )
-            dp[0]![0] = true
-            for (let i = 1; i <= p.length; i += 1) {
-              if (p[i - 1] === '*') dp[i]![0] = dp[i - 1]![0]!
-            }
-            for (let i = 1; i <= p.length; i += 1) {
-              for (let j = 1; j <= s.length; j += 1) {
-                if (p[i - 1] === '*') {
-                  dp[i]![j] = dp[i - 1]![j]! || dp[i]![j - 1]!
-                } else if (p[i - 1] === '?' || p[i - 1] === s[j - 1]) {
-                  dp[i]![j] = dp[i - 1]![j - 1]!
-                }
-              }
-            }
-            return dp
+          if (patSegs.length === 0) return { status: 'unsupported', patSegs: [] }
+          if (patSegs.some((seg) => seg.includes('**') && seg !== '**')) {
+            return { status: 'unsupported', patSegs: [] }
           }
-          const matchSegExact = (p: string, s: string): boolean => buildGlobDp(p, s)[p.length]![s.length]!
-          const matchSegSidecar = (p: string, prefix: string): boolean => {
-            const dp = buildGlobDp(p, prefix)
-            for (let k = 0; k < p.length; k += 1) {
-              if (dp[k]![prefix.length]) return true
-            }
-            return Boolean(dp[p.length]![prefix.length] && p.endsWith('*'))
-          }
+          return { status: 'ok', patSegs }
+        }
+        const buildSegDp = (patSegs: string[], relSegs: string[]): boolean[][] => {
           const pLen = patSegs.length
+          const m = relSegs.length
           const segDp: boolean[][] = Array.from({ length: pLen + 1 }, () =>
             new Array<boolean>(m + 1).fill(false)
           )
@@ -2074,33 +2117,65 @@ export async function runVercelWorkflow(
               }
             }
           }
-          for (let b = 1; b <= m; b += 1) {
-            if (segDp[pLen]![b]) return true
-          }
-          const lastPat = patSegs[pLen - 1]!
-          if (lastPat !== '**' && segDp[pLen - 1]![m - 1] && matchSegSidecar(lastPat, `${relSegs[m - 1]!}.`)) {
-            return true
-          }
-          return false
+          return segDp
         }
-        const isExcludedPair = (exactPat: string, sidecarPat: string): boolean => {
-          const exactIdx = rules.lastIndexOf(exactPat)
-          const sidecarIdx = rules.lastIndexOf(sidecarPat)
-          if (exactIdx < 0 || sidecarIdx < 0) return false
-          const earliest = Math.min(exactIdx, sidecarIdx)
-          for (let i = earliest + 1; i < rules.length; i += 1) {
-            if (rules[i]!.startsWith('!') && dockerignoreExceptionMatchesStoreOrSidecar(rules[i]!, rel)) {
-              return false
+        const relSegs = rel.split('/').filter(Boolean)
+        const m = relSegs.length
+        let storeExcluded = false
+        let sidecarsExcluded = false
+        for (const rule of rules) {
+          if (rule.startsWith('!')) {
+            const parsed = parseDockerignoreRuleSegments(rule.slice(1).trim())
+            if (parsed.status === 'empty') continue
+            if (parsed.status === 'unsupported') {
+              storeExcluded = false
+              sidecarsExcluded = false
+              continue
+            }
+            const { patSegs } = parsed
+            const pLen = patSegs.length
+            const segDp = buildSegDp(patSegs, relSegs)
+            let matchesException = false
+            for (let b = 1; b <= m; b += 1) {
+              if (segDp[pLen]![b]) {
+                matchesException = true
+                break
+              }
+            }
+            if (!matchesException) {
+              const lastPat = patSegs[pLen - 1]!
+              if (lastPat !== '**' && segDp[pLen - 1]![m - 1] && matchSegAnySidecar(lastPat, `${relSegs[m - 1]!}.`)) {
+                matchesException = true
+              }
+            }
+            if (matchesException) {
+              storeExcluded = false
+              sidecarsExcluded = false
+            }
+            continue
+          }
+          const parsed = parseDockerignoreRuleSegments(rule)
+          if (parsed.status !== 'ok') continue
+          const { patSegs } = parsed
+          const pLen = patSegs.length
+          const segDp = buildSegDp(patSegs, relSegs)
+          let matchesAncestorDir = false
+          for (let b = 1; b < m; b += 1) {
+            if (segDp[pLen]![b]) {
+              matchesAncestorDir = true
+              break
             }
           }
-          return true
+          const lastPat = patSegs[pLen - 1]!
+          const coversStore = matchesAncestorDir || Boolean(segDp[pLen]![m])
+          const coversAllSidecars =
+            matchesAncestorDir ||
+            (lastPat === '**' && Boolean(segDp[pLen]![m])) ||
+            (lastPat !== '**' && Boolean(segDp[pLen - 1]![m - 1]) && matchSegAllSidecars(lastPat, `${relSegs[m - 1]!}.`))
+          if (coversStore) storeExcluded = true
+          if (coversAllSidecars) sidecarsExcluded = true
         }
-        const covered =
-          isExcludedPair(rel, `${rel}.*`) ||
-          (basename(rel) === '.eggy-backoffice-staff.json' &&
-            (isExcludedPair('**/.eggy-backoffice-staff.json', '**/.eggy-backoffice-staff.json.*') ||
-              (rel === '.eggy-backoffice-staff.json' &&
-                isExcludedPair('.eggy-backoffice-staff.json', '.eggy-backoffice-staff.json.*'))))
+        const covered = m > 0 && storeExcluded && sidecarsExcluded
         if (!covered) {
           throw new CliError(
             `Refusing to write Backoffice staff store inside Docker build context ('${rel}') because ${dockerignoreLabel} does not exclude '${rel}' and '${rel}.*'.`
@@ -2109,14 +2184,140 @@ export async function runVercelWorkflow(
       }
       assertStaffStoreExcludedFromDockerContext(backofficeRoot, staffStorePath)
       mkdirSync(dirname(staffStorePath), { recursive: true })
+      const readCliLockHostBootId = (): string => {
+        try {
+          const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8')
+            .trim()
+            .replace(/[:\s]/g, '_')
+          if (bootId) return bootId
+        } catch {
+          // Non-Linux or inaccessible /proc
+        }
+        return (hostname() || 'host').replace(/[:\s]/g, '_')
+      }
+      const readCliLockProcStartTicks = (pid: number): string => {
+        if (!Number.isInteger(pid) || pid <= 0) return 'na'
+        try {
+          const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+          const closeIdx = stat.lastIndexOf(') ')
+          if (closeIdx < 0) return 'na'
+          const fields = stat.slice(closeIdx + 2).trim().split(/\s+/)
+          const startTicks = fields[19]
+          return startTicks && /^\d+$/.test(startTicks) ? startTicks : 'na'
+        } catch {
+          return 'na'
+        }
+      }
+      const isCliLockTokenStale = (
+        raw: string,
+        fallbackMtimeMs: number,
+        defaultLeaseMs: number,
+        currentBootId: string
+      ): boolean => {
+        const parts = String(raw || '').trim().split(':')
+        let ownerPid = Number.NaN
+        let createdMs = Number.NaN
+        let ownerLeaseMs = defaultLeaseMs
+        let ownerBootId = ''
+        let ownerProcStart = 'na'
+        if (parts[0] === 'v2' && parts.length >= 7) {
+          ownerPid = Number.parseInt(parts[1] || '', 10)
+          createdMs = Number.parseInt(parts[2] || '', 10)
+          const parsedLease = Number.parseInt(parts[3] || '', 10)
+          if (Number.isFinite(parsedLease) && parsedLease > 0) ownerLeaseMs = parsedLease
+          ownerBootId = parts[4] || ''
+          ownerProcStart = parts[5] || 'na'
+        } else {
+          ownerPid = Number.parseInt(parts[0] || '', 10)
+          createdMs = Number.parseInt(parts[1] || '', 10)
+        }
+        const ageMs =
+          Number.isFinite(createdMs) && createdMs > 0
+            ? Date.now() - createdMs
+            : Date.now() - fallbackMtimeMs
+        if (ageMs > ownerLeaseMs) return true
+        if (ownerBootId && currentBootId && ownerBootId !== currentBootId) return true
+        const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
+        if (!hasValidOwnerPid) return ageMs > defaultLeaseMs
+        let pidDead = false
+        try {
+          process.kill(ownerPid, 0)
+        } catch (killErr) {
+          pidDead = (killErr as NodeJS.ErrnoException | null)?.code === 'ESRCH'
+        }
+        if (pidDead) return true
+        if (ownerProcStart !== 'na') {
+          const liveProcStart = readCliLockProcStartTicks(ownerPid)
+          if (liveProcStart !== 'na' && liveProcStart !== ownerProcStart) return true
+        }
+        return false
+      }
+      const reapStaleCliLockIfMatch = (
+        lockPath: string,
+        expectedIno: number,
+        expectedRaw: string,
+        currentBootId: string,
+        selfProcStart: string
+      ): void => {
+        const reapPath = `${lockPath}.reap`
+        const reapToken = `v2:${process.pid}:${Date.now()}:5000:${currentBootId}:${selfProcStart}:${randomUUID().slice(0, 8)}`
+        let reapAcquired = false
+        try {
+          const rfd = openSync(reapPath, 'wx', 0o600)
+          try {
+            writeFileSync(rfd, reapToken, 'utf8')
+          } finally {
+            closeSync(rfd)
+          }
+          reapAcquired = true
+        } catch (reapErr) {
+          if ((reapErr as NodeJS.ErrnoException | null)?.code === 'EEXIST') {
+            try {
+              const rst = statSync(reapPath)
+              const rraw = readFileSync(reapPath, 'utf8').trim()
+              if (isCliLockTokenStale(rraw, rst.mtimeMs, 5_000, currentBootId)) {
+                const rstNow = statSync(reapPath)
+                if (rstNow.ino === rst.ino && readFileSync(reapPath, 'utf8').trim() === rraw) {
+                  unlinkSync(reapPath)
+                }
+              }
+            } catch {
+              // Concurrent reaper release
+            }
+          }
+        }
+        if (reapAcquired) {
+          try {
+            const stNow = statSync(lockPath)
+            const rawNow = readFileSync(lockPath, 'utf8').trim()
+            if (stNow.ino === expectedIno && rawNow === expectedRaw) {
+              unlinkSync(lockPath)
+            }
+          } catch {
+            // Concurrent unlock
+          } finally {
+            try {
+              if (readFileSync(reapPath, 'utf8').trim() === reapToken) unlinkSync(reapPath)
+            } catch {
+              // Reaper lock already cleaned up
+            }
+          }
+        }
+      }
       const acquireBackofficeProvisionLockAsync = async (
         lockPath: string,
         maxWaitMs: number
       ): Promise<{ release: () => void; assertHeld: () => void }> => {
-        const lockToken = `${process.pid}:${Date.now()}:${randomUUID().slice(0, 8)}`
+        const leaseMs = 180_000
+        const currentBootId = readCliLockHostBootId()
+        const selfProcStart = readCliLockProcStartTicks(process.pid)
         const deadline = Date.now() + maxWaitMs
         let acquired = false
+        let acquiredAtMs = 0
+        let lockToken = ''
         while (!acquired) {
+          acquiredAtMs = Date.now()
+          lockToken = `v2:${process.pid}:${acquiredAtMs}:${leaseMs}:${currentBootId}:${selfProcStart}:${randomUUID().slice(0, 8)}`
           try {
             const fd = openSync(lockPath, 'wx', 0o600)
             try {
@@ -2130,26 +2331,8 @@ export async function runVercelWorkflow(
               try {
                 const st = statSync(lockPath)
                 const raw = readFileSync(lockPath, 'utf8').trim()
-                const [pidPart, tsPart] = raw.split(':')
-                const ownerPid = Number.parseInt(pidPart || '', 10)
-                const createdMs = Number.parseInt(tsPart || '', 10)
-                const ageMs =
-                  Number.isFinite(createdMs) && createdMs > 0
-                    ? Date.now() - createdMs
-                    : Date.now() - st.mtimeMs
-                const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
-                let pidDead = false
-                if (hasValidOwnerPid) {
-                  try {
-                    process.kill(ownerPid, 0)
-                  } catch (killErr) {
-                    pidDead = (killErr as NodeJS.ErrnoException | null)?.code === 'ESRCH'
-                  }
-                }
-                const shouldBreakStaleLock = hasValidOwnerPid ? pidDead : ageMs > 120_000
-                if (shouldBreakStaleLock) {
-                  const stNow = statSync(lockPath)
-                  if (stNow.ino === st.ino) unlinkSync(lockPath)
+                if (isCliLockTokenStale(raw, st.mtimeMs, leaseMs, currentBootId)) {
+                  reapStaleCliLockIfMatch(lockPath, st.ino, raw, currentBootId, selfProcStart)
                 }
               } catch {
                 // Concurrent unlock
@@ -2165,6 +2348,9 @@ export async function runVercelWorkflow(
         }
         return {
           assertHeld: () => {
+            if (Date.now() - acquiredAtMs >= leaseMs - 10_000) {
+              throw new CliError(`Backoffice provisioning lock lease expired (${lockPath}).`)
+            }
             if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
               throw new CliError(`Lost Backoffice provisioning lock ownership (${lockPath}).`)
             }
@@ -2282,8 +2468,28 @@ export async function runVercelWorkflow(
           )
         )
       }
+      const remoteHasProdUpstash = hasScopedRemoteUpstashPair('production')
       const remoteVercelHasUpstash =
-        hasScopedRemoteUpstashPair('production') || hasScopedRemoteUpstashPair('preview')
+        remoteHasProdUpstash || hasScopedRemoteUpstashPair('preview')
+      if (remoteHasProdUpstash && !hasExplicitProductionUpstashSource) {
+        effectiveUpstashRawUrl = ''
+        effectiveUpstashToken = ''
+      }
+      if (effectiveUpstashRawUrl && effectiveUpstashToken) {
+        effectiveUpstashUrl =
+          runtimeEnv.get('UPSTASH_REDIS_REST_URL') ||
+          validateSafeUpstashRestUrl(effectiveUpstashRawUrl)
+        if (!runtimeEnv.has('UPSTASH_REDIS_REST_URL')) {
+          const dotEnvUpstashHost = new URL(effectiveUpstashUrl).hostname
+          if (!isLoopbackHostname(dotEnvUpstashHost) && !options.fetchFn && fetchFn === NATIVE_FETCH) {
+            await assertPublicDnsResolution(dotEnvUpstashHost, 'UPSTASH_REDIS_REST_URL')
+          }
+          runtimeEnv.set('UPSTASH_REDIS_REST_URL', effectiveUpstashUrl)
+        }
+        if (!runtimeEnv.has('UPSTASH_REDIS_REST_TOKEN')) {
+          runtimeEnv.set('UPSTASH_REDIS_REST_TOKEN', effectiveUpstashToken)
+        }
+      }
 
       let skipLocalFileBootstrap = false
       let skipOwnerEnvSync = false
@@ -2448,6 +2654,15 @@ export async function runVercelWorkflow(
           existingOwnerId = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(upstashOwnerId) ? upstashOwnerId : ''
           readiness.backofficeOwnerBootstrapped = true
           skipLocalFileBootstrap = true
+        } else if (
+          existsSync(staffStorePath) ||
+          existsSync(`${staffStorePath}.webauthn.json`) ||
+          existsSync(`${staffStorePath}.mfa.json`) ||
+          existsSync(`${staffStorePath}.commit.json`)
+        ) {
+          throw new CliError(
+            `Cannot switch Backoffice to an empty Upstash Redis store while local file-backed staff or MFA state already exists; migrate or remove local Backoffice store files explicitly before provisioning an empty Upstash store.`
+          )
         }
       } else if (remoteVercelHasUpstash) {
         hasAuthoritativeUpstash = true
@@ -2501,10 +2716,16 @@ export async function runVercelWorkflow(
         lockPath: string
       ): { release: () => void; assertHeld: () => void } => {
         const waitBuf = new Int32Array(new SharedArrayBuffer(4))
-        const lockToken = `${process.pid}:${Date.now()}:${randomUUID().slice(0, 8)}`
-        const deadline = Date.now() + 2_500
+        const leaseMs = 30_000
+        const currentBootId = readCliLockHostBootId()
+        const selfProcStart = readCliLockProcStartTicks(process.pid)
+        const deadline = Date.now() + 5_000
         let acquired = false
+        let acquiredAtMs = 0
+        let lockToken = ''
         while (!acquired) {
+          acquiredAtMs = Date.now()
+          lockToken = `v2:${process.pid}:${acquiredAtMs}:${leaseMs}:${currentBootId}:${selfProcStart}:${randomUUID().slice(0, 8)}`
           try {
             const fd = openSync(lockPath, 'wx', 0o600)
             try {
@@ -2518,26 +2739,8 @@ export async function runVercelWorkflow(
               try {
                 const st = statSync(lockPath)
                 const raw = readFileSync(lockPath, 'utf8').trim()
-                const [pidPart, tsPart] = raw.split(':')
-                const ownerPid = Number.parseInt(pidPart || '', 10)
-                const createdMs = Number.parseInt(tsPart || '', 10)
-                const ageMs =
-                  Number.isFinite(createdMs) && createdMs > 0
-                    ? Date.now() - createdMs
-                    : Date.now() - st.mtimeMs
-                const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
-                let pidDead = false
-                if (hasValidOwnerPid) {
-                  try {
-                    process.kill(ownerPid, 0)
-                  } catch (killErr) {
-                    pidDead = (killErr as NodeJS.ErrnoException | null)?.code === 'ESRCH'
-                  }
-                }
-                const shouldBreakStaleLock = hasValidOwnerPid ? pidDead : ageMs > 30_000
-                if (shouldBreakStaleLock) {
-                  const stNow = statSync(lockPath)
-                  if (stNow.ino === st.ino) unlinkSync(lockPath)
+                if (isCliLockTokenStale(raw, st.mtimeMs, leaseMs, currentBootId)) {
+                  reapStaleCliLockIfMatch(lockPath, st.ino, raw, currentBootId, selfProcStart)
                 }
               } catch {
                 // Concurrent unlock
@@ -2555,6 +2758,9 @@ export async function runVercelWorkflow(
         }
         return {
           assertHeld: () => {
+            if (Date.now() - acquiredAtMs >= leaseMs - 5_000) {
+              throw new Error(`Exclusive lock lease expired on ${lockPath}`)
+            }
             if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
               throw new Error(`Lost exclusive lock ownership on ${lockPath}`)
             }

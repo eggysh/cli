@@ -1528,6 +1528,126 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
       'Upstash owner ID bo_owner_04 must be synced via BACKOFFICE_OWNER_ID'
     )
 
+    // .env.development.local Redis credentials must NEVER be synced to Vercel production/preview when NODE_ENV is unset; .env.production.local takes precedence
+    rmSync(join(workDir, '.env.local'), { force: true })
+    rmSync(join(workDir, '.env.backoffice-owner.local'), { force: true })
+    rmSync(storePath, { force: true })
+    const devOnlyUpstashUrl = 'https://dev-only-redis.upstash.io'
+    const prodDotEnvUpstashUrl = 'https://prod-dotenv-redis.upstash.io'
+    writeFileSync(
+      join(workDir, '.env.development.local'),
+      `UPSTASH_REDIS_REST_URL=${devOnlyUpstashUrl}\nUPSTASH_REDIS_REST_TOKEN=dev_tok_never_prod\n`,
+      'utf8'
+    )
+    writeFileSync(
+      join(workDir, '.env.production.local'),
+      `UPSTASH_REDIS_REST_URL=${prodDotEnvUpstashUrl}\nUPSTASH_REDIS_REST_TOKEN=prod_tok_ok\n`,
+      'utf8'
+    )
+    const prodDotEnvUpserts: Array<{ key: string; value: string }> = []
+    let sawDevUpstashCall = false
+    const prodDotEnvFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.startsWith(devOnlyUpstashUrl)) {
+        sawDevUpstashCall = true
+      }
+      if (url === `${prodDotEnvUpstashUrl}/pipeline` && method === 'POST') {
+        return new Response(
+          JSON.stringify([
+            {
+              result: [
+                'bo_owner_09',
+                JSON.stringify({
+                  id: 'bo_owner_09',
+                  email: 'prod-dotenv@acme.dev',
+                  role: 'superadmin',
+                  passwordHash: permanentHash,
+                  totpSecretHex: 'd'.repeat(40)
+                })
+              ]
+            },
+            { result: [] },
+            { result: [] },
+            { result: null },
+            { result: [] }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      if (url.includes('/env?upsert=true') && method === 'POST') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
+        prodDotEnvUpserts.push({ key: parsed.key, value: parsed.value })
+        return new Response(JSON.stringify({ created: true }), { status: 200 })
+      }
+      return mockFetch(input, init)
+    }
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: prodDotEnvFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'prod-dotenv@acme.dev'
+      }
+    })
+    assert.equal(sawDevUpstashCall, false, '.env.development.local Upstash must never be contacted for Vercel deployment')
+    assert.ok(
+      prodDotEnvUpserts.some((e) => e.key === 'UPSTASH_REDIS_REST_URL' && e.value === prodDotEnvUpstashUrl),
+      '.env.production.local Upstash URL must be synced when NODE_ENV is unset'
+    )
+    assert.ok(
+      !prodDotEnvUpserts.some((e) => e.value === devOnlyUpstashUrl),
+      'development-only Upstash URL must never be synced to Vercel'
+    )
+    rmSync(join(workDir, '.env.development.local'), { force: true })
+    rmSync(join(workDir, '.env.production.local'), { force: true })
+
+    // Generic .env.local Upstash credentials must NOT overwrite Vercel's already-configured production Upstash connection
+    writeFileSync(
+      join(workDir, '.env.local'),
+      `UPSTASH_REDIS_REST_URL=${devOnlyUpstashUrl}\nUPSTASH_REDIS_REST_TOKEN=local_tok\n`,
+      'utf8'
+    )
+    const remoteProdUpstashFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.includes('/v10/projects/') && url.includes('/env') && method === 'GET') {
+        return new Response(
+          JSON.stringify([
+            { id: 'env_p1', key: 'UPSTASH_REDIS_REST_URL', target: ['production'] },
+            { id: 'env_p2', key: 'UPSTASH_REDIS_REST_TOKEN', target: ['production'] }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      return mockFetch(input, init)
+    }
+    await assert.rejects(
+      () =>
+        runVercelWorkflow({
+          cwd: workDir,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: remoteProdUpstashFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            BACKOFFICE_OWNER_EMAIL: 'cannot-override-prod@acme.dev'
+          }
+        }),
+      /already has UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN configured/
+    )
+    rmSync(join(workDir, '.env.local'), { force: true })
+
     // Dockerfile.dockerignore override without exclusion must fail closed even if .dockerignore excludes the store
     rmSync(join(workDir, '.env.local'), { force: true })
     writeFileSync(join(workDir, 'Dockerfile'), 'FROM node:24-alpine\nCOPY . .\n', 'utf8')
@@ -1735,6 +1855,53 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
       finalDiskSnap.staff[0]?.passwordHash,
       'serialized provisioning lock must keep hosted BACKOFFICE_OWNER_PASSWORD_HASH aligned with latest committed owner'
     )
+
+    // Directory-level .dockerignore exclusion (private/ + unrelated !README.md) covers private/staff.json and sidecars, while !private/staff.json.mfa.json fails closed
+    const dirIgnoreWork = mkdtempSync(join(tmpdir(), 'eggy-cli-vercel-dir-ignore-'))
+    try {
+      mkdirSync(join(dirIgnoreWork, 'apps', 'backoffice'), { recursive: true })
+      mkdirSync(join(dirIgnoreWork, 'private'), { recursive: true })
+      writeFileSync(join(dirIgnoreWork, 'Dockerfile'), 'FROM node:24-alpine\nCOPY . .\n', 'utf8')
+      writeFileSync(join(dirIgnoreWork, '.dockerignore'), 'private/\n!README.md\n', 'utf8')
+      await runVercelWorkflow({
+        cwd: dirIgnoreWork,
+        repo: 'acme/acme-saas',
+        projectName: 'acme-saas',
+        dbProvider: 'none',
+        yes: true,
+        openBrowser: false,
+        fetchFn: mockFetch,
+        exec: (() => '') as ExecRunner,
+        env: {
+          VERCEL_TOKEN: 'vtok_bo_test',
+          BACKOFFICE_OWNER_EMAIL: 'dir-ignore@acme.dev',
+          BACKOFFICE_STAFF_STORE_PATH: 'private/staff.json'
+        }
+      })
+      assert.equal(existsSync(join(dirIgnoreWork, 'private', 'staff.json')), true)
+      writeFileSync(join(dirIgnoreWork, '.dockerignore'), 'private/\n!private/staff.json.mfa.json\n', 'utf8')
+      await assert.rejects(
+        () =>
+          runVercelWorkflow({
+            cwd: dirIgnoreWork,
+            repo: 'acme/acme-saas',
+            projectName: 'acme-saas',
+            dbProvider: 'none',
+            yes: true,
+            openBrowser: false,
+            fetchFn: mockFetch,
+            exec: (() => '') as ExecRunner,
+            env: {
+              VERCEL_TOKEN: 'vtok_bo_test',
+              BACKOFFICE_OWNER_EMAIL: 'dir-ignore@acme.dev',
+              BACKOFFICE_STAFF_STORE_PATH: 'private/staff.json'
+            }
+          }),
+        /does not exclude 'private\/staff\.json'/
+      )
+    } finally {
+      rmSync(dirIgnoreWork, { recursive: true, force: true })
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

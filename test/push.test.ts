@@ -3130,6 +3130,7 @@ test('extractActionableReviewBodyForTerminal preserves all Architecture Findings
   assert.equal(isDraftSkippedCodeRabbitText('Review skipped: Draft PR not reviewed'), true)
   assert.equal(isDraftSkippedCodeRabbitText('Review skipped\nDraft PR'), true)
   assert.equal(isDraftSkippedCodeRabbitText('Draft PR: auto-review disabled for drafts'), true)
+  assert.equal(isDraftSkippedCodeRabbitText('Auto-review disabled for drafts'), true)
   assert.equal(isDraftSkippedCodeRabbitText('Auto review completed: Reviewed draft handling.'), false)
 
   const comparisonHtml =

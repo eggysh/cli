@@ -490,7 +490,7 @@ export function buildBackofficeOwnerBootstrapScriptMjs(params: {
   const totpIssuer = `${brandName} Backoffice`
   return `import { randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 function resolveWorkspaceRoot(startDir) {
@@ -516,12 +516,75 @@ function isLockPidDead(pid) {
   }
 }
 
+function readLockHostBootId() {
+  try {
+    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim().replace(/[:\\s]/g, '_')
+    if (bootId) return bootId
+  } catch {
+    // Non-Linux or inaccessible /proc
+  }
+  return (hostname() || 'host').replace(/[:\\s]/g, '_')
+}
+
+function readLockProcStartTicks(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return 'na'
+  try {
+    const stat = readFileSync(\`/proc/\${pid}/stat\`, 'utf8')
+    const closeIdx = stat.lastIndexOf(') ')
+    if (closeIdx < 0) return 'na'
+    const fields = stat.slice(closeIdx + 2).trim().split(/\\s+/)
+    const startTicks = fields[19]
+    return startTicks && /^\\d+$/.test(startTicks) ? startTicks : 'na'
+  } catch {
+    return 'na'
+  }
+}
+
+function isLockTokenStale(raw, fallbackMtimeMs, defaultLeaseMs, currentBootId) {
+  const parts = String(raw || '').trim().split(':')
+  let ownerPid = Number.NaN
+  let createdMs = Number.NaN
+  let ownerLeaseMs = defaultLeaseMs
+  let ownerBootId = ''
+  let ownerProcStart = 'na'
+  if (parts[0] === 'v2' && parts.length >= 7) {
+    ownerPid = Number.parseInt(parts[1] || '', 10)
+    createdMs = Number.parseInt(parts[2] || '', 10)
+    const parsedLease = Number.parseInt(parts[3] || '', 10)
+    if (Number.isFinite(parsedLease) && parsedLease > 0) ownerLeaseMs = parsedLease
+    ownerBootId = parts[4] || ''
+    ownerProcStart = parts[5] || 'na'
+  } else {
+    ownerPid = Number.parseInt(parts[0] || '', 10)
+    createdMs = Number.parseInt(parts[1] || '', 10)
+  }
+  const ageMs =
+    Number.isFinite(createdMs) && createdMs > 0 ? Date.now() - createdMs : Date.now() - fallbackMtimeMs
+  if (ageMs > ownerLeaseMs) return true
+  if (ownerBootId && currentBootId && ownerBootId !== currentBootId) return true
+  const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
+  if (!hasValidOwnerPid) return ageMs > defaultLeaseMs
+  if (isLockPidDead(ownerPid)) return true
+  if (ownerProcStart !== 'na') {
+    const liveProcStart = readLockProcStartTicks(ownerPid)
+    if (liveProcStart !== 'na' && liveProcStart !== ownerProcStart) return true
+  }
+  return false
+}
+
 function acquireExclusiveLockSync(lockPath) {
   const waitBuf = new Int32Array(new SharedArrayBuffer(4))
-  const lockToken = \`\${process.pid}:\${Date.now()}:\${randomUUID().slice(0, 8)}\`
-  const deadline = Date.now() + 2500
+  const leaseMs = 30000
+  const currentBootId = readLockHostBootId()
+  const selfProcStart = readLockProcStartTicks(process.pid)
+  const reapPath = \`\${lockPath}.reap\`
+  const deadline = Date.now() + 5000
   let acquired = false
+  let acquiredAtMs = 0
+  let lockToken = ''
   while (!acquired) {
+    acquiredAtMs = Date.now()
+    lockToken = \`v2:\${process.pid}:\${acquiredAtMs}:\${leaseMs}:\${currentBootId}:\${selfProcStart}:\${randomUUID().slice(0, 8)}\`
     try {
       const fd = openSync(lockPath, 'wx', 0o600)
       try {
@@ -535,15 +598,50 @@ function acquireExclusiveLockSync(lockPath) {
         try {
           const st = statSync(lockPath)
           const raw = readFileSync(lockPath, 'utf8').trim()
-          const [pidPart, tsPart] = raw.split(':')
-          const ownerPid = Number.parseInt(pidPart || '', 10)
-          const createdMs = Number.parseInt(tsPart || '', 10)
-          const ageMs = Number.isFinite(createdMs) && createdMs > 0 ? Date.now() - createdMs : Date.now() - st.mtimeMs
-          const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
-          const shouldBreakStaleLock = hasValidOwnerPid ? isLockPidDead(ownerPid) : ageMs > 30000
-          if (shouldBreakStaleLock) {
-            const stNow = statSync(lockPath)
-            if (stNow.ino === st.ino) unlinkSync(lockPath)
+          if (isLockTokenStale(raw, st.mtimeMs, leaseMs, currentBootId)) {
+            const reapToken = \`v2:\${process.pid}:\${Date.now()}:5000:\${currentBootId}:\${selfProcStart}:\${randomUUID().slice(0, 8)}\`
+            let reapAcquired = false
+            try {
+              const rfd = openSync(reapPath, 'wx', 0o600)
+              try {
+                writeFileSync(rfd, reapToken, 'utf8')
+              } finally {
+                closeSync(rfd)
+              }
+              reapAcquired = true
+            } catch (reapErr) {
+              if (reapErr && reapErr.code === 'EEXIST') {
+                try {
+                  const rst = statSync(reapPath)
+                  const rraw = readFileSync(reapPath, 'utf8').trim()
+                  if (isLockTokenStale(rraw, rst.mtimeMs, 5000, currentBootId)) {
+                    const rstNow = statSync(reapPath)
+                    if (rstNow.ino === rst.ino && readFileSync(reapPath, 'utf8').trim() === rraw) {
+                      unlinkSync(reapPath)
+                    }
+                  }
+                } catch {
+                  // Concurrent reaper release
+                }
+              }
+            }
+            if (reapAcquired) {
+              try {
+                const stNow = statSync(lockPath)
+                const rawNow = readFileSync(lockPath, 'utf8').trim()
+                if (stNow.ino === st.ino && rawNow === raw) {
+                  unlinkSync(lockPath)
+                }
+              } catch {
+                // Concurrent unlock
+              } finally {
+                try {
+                  if (readFileSync(reapPath, 'utf8').trim() === reapToken) unlinkSync(reapPath)
+                } catch {
+                  // Reaper lock already cleaned up
+                }
+              }
+            }
           }
         } catch {
           // Concurrent unlock
@@ -559,6 +657,9 @@ function acquireExclusiveLockSync(lockPath) {
   }
   return {
     assertHeld: () => {
+      if (Date.now() - acquiredAtMs >= leaseMs - 5000) {
+        throw new Error(\`Exclusive lock lease expired on \${lockPath}\`)
+      }
       if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
         throw new Error(\`Lost exclusive lock ownership on \${lockPath}\`)
       }
@@ -743,51 +844,76 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
     .split(/\\r?\\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('#'))
-  const dockerignoreExceptionMatchesStoreOrSidecar = (negRule, storeRel) => {
-    const rawNeg = negRule.slice(1).trim()
-    if (!rawNeg) return false
-    if (rawNeg.includes('[') || rawNeg.includes(']') || rawNeg.includes('\\\\')) return true
+  const buildGlobDp = (p, s) => {
+    const pChars = Array.from(p)
+    const sChars = Array.from(s)
+    const dp = Array.from({ length: pChars.length + 1 }, () => new Array(sChars.length + 1).fill(false))
+    dp[0][0] = true
+    for (let i = 1; i <= pChars.length; i += 1) {
+      if (pChars[i - 1] === '*') dp[i][0] = dp[i - 1][0]
+    }
+    for (let i = 1; i <= pChars.length; i += 1) {
+      for (let j = 1; j <= sChars.length; j += 1) {
+        if (pChars[i - 1] === '*') {
+          dp[i][j] = dp[i - 1][j] || dp[i][j - 1]
+        } else if (pChars[i - 1] === '?' || pChars[i - 1] === sChars[j - 1]) {
+          dp[i][j] = dp[i - 1][j - 1]
+        }
+      }
+    }
+    return { dp, pChars, sChars }
+  }
+  const matchSegExact = (p, s) => {
+    const { dp, pChars, sChars } = buildGlobDp(p, s)
+    return dp[pChars.length][sChars.length]
+  }
+  const matchSegAnySidecar = (p, prefix) => {
+    const { dp, pChars, sChars } = buildGlobDp(p, prefix)
+    for (let k = 0; k < pChars.length; k += 1) {
+      if (dp[k][sChars.length]) return true
+    }
+    return Boolean(dp[pChars.length][sChars.length] && pChars[pChars.length - 1] === '*')
+  }
+  const matchSegAllSidecars = (p, prefix) => {
+    const { dp, pChars, sChars } = buildGlobDp(p, prefix)
+    for (let k = 1; k <= pChars.length; k += 1) {
+      if (pChars[k - 1] === '*' && dp[k][sChars.length]) {
+        let restAllStars = true
+        for (let r = k; r < pChars.length; r += 1) {
+          if (pChars[r] !== '*') {
+            restAllStars = false
+            break
+          }
+        }
+        if (restAllStars) return true
+      }
+    }
+    return false
+  }
+  const parseDockerignoreRuleSegments = (rawPat) => {
+    if (!rawPat) return { status: 'empty', patSegs: [] }
+    if (rawPat.includes('[') || rawPat.includes(']') || rawPat.includes('\\\\')) {
+      return { status: 'unsupported', patSegs: [] }
+    }
     const patSegs = []
-    for (const seg of rawNeg.replace(/^\\/+|\\/+$/g, '').split('/')) {
+    for (const seg of rawPat.replace(/^\\/+|\\/+$/g, '').split('/')) {
       if (!seg || seg === '.') continue
       if (seg === '..') {
-        if (patSegs.length === 0) return true
+        if (patSegs.length === 0) return { status: 'unsupported', patSegs: [] }
         patSegs.pop()
         continue
       }
       patSegs.push(seg)
     }
-    if (patSegs.length === 0) return true
-    if (patSegs.some((seg) => seg.includes('**') && seg !== '**')) return true
-    const relSegs = storeRel.split('/').filter(Boolean)
-    const m = relSegs.length
-    if (m === 0) return true
-    const buildGlobDp = (p, s) => {
-      const dp = Array.from({ length: p.length + 1 }, () => new Array(s.length + 1).fill(false))
-      dp[0][0] = true
-      for (let i = 1; i <= p.length; i += 1) {
-        if (p[i - 1] === '*') dp[i][0] = dp[i - 1][0]
-      }
-      for (let i = 1; i <= p.length; i += 1) {
-        for (let j = 1; j <= s.length; j += 1) {
-          if (p[i - 1] === '*') {
-            dp[i][j] = dp[i - 1][j] || dp[i][j - 1]
-          } else if (p[i - 1] === '?' || p[i - 1] === s[j - 1]) {
-            dp[i][j] = dp[i - 1][j - 1]
-          }
-        }
-      }
-      return dp
+    if (patSegs.length === 0) return { status: 'unsupported', patSegs: [] }
+    if (patSegs.some((seg) => seg.includes('**') && seg !== '**')) {
+      return { status: 'unsupported', patSegs: [] }
     }
-    const matchSegExact = (p, s) => buildGlobDp(p, s)[p.length][s.length]
-    const matchSegSidecar = (p, prefix) => {
-      const dp = buildGlobDp(p, prefix)
-      for (let k = 0; k < p.length; k += 1) {
-        if (dp[k][prefix.length]) return true
-      }
-      return Boolean(dp[p.length][prefix.length] && p.endsWith('*'))
-    }
+    return { status: 'ok', patSegs }
+  }
+  const buildSegDp = (patSegs, relSegs) => {
     const pLen = patSegs.length
+    const m = relSegs.length
     const segDp = Array.from({ length: pLen + 1 }, () => new Array(m + 1).fill(false))
     segDp[0][0] = true
     for (let a = 1; a <= pLen; a += 1) {
@@ -799,33 +925,65 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
         }
       }
     }
-    for (let b = 1; b <= m; b += 1) {
-      if (segDp[pLen][b]) return true
-    }
-    const lastPat = patSegs[pLen - 1]
-    if (lastPat !== '**' && segDp[pLen - 1][m - 1] && matchSegSidecar(lastPat, \`\${relSegs[m - 1]}.\`)) {
-      return true
-    }
-    return false
+    return segDp
   }
-  const isExcludedPair = (exactPat, sidecarPat) => {
-    const exactIdx = rules.lastIndexOf(exactPat)
-    const sidecarIdx = rules.lastIndexOf(sidecarPat)
-    if (exactIdx < 0 || sidecarIdx < 0) return false
-    const earliest = Math.min(exactIdx, sidecarIdx)
-    for (let i = earliest + 1; i < rules.length; i += 1) {
-      if (rules[i].startsWith('!') && dockerignoreExceptionMatchesStoreOrSidecar(rules[i], rel)) {
-        return false
+  const relSegs = rel.split('/').filter(Boolean)
+  const m = relSegs.length
+  let storeExcluded = false
+  let sidecarsExcluded = false
+  for (const rule of rules) {
+    if (rule.startsWith('!')) {
+      const parsed = parseDockerignoreRuleSegments(rule.slice(1).trim())
+      if (parsed.status === 'empty') continue
+      if (parsed.status === 'unsupported') {
+        storeExcluded = false
+        sidecarsExcluded = false
+        continue
+      }
+      const { patSegs } = parsed
+      const pLen = patSegs.length
+      const segDp = buildSegDp(patSegs, relSegs)
+      let matchesException = false
+      for (let b = 1; b <= m; b += 1) {
+        if (segDp[pLen][b]) {
+          matchesException = true
+          break
+        }
+      }
+      if (!matchesException) {
+        const lastPat = patSegs[pLen - 1]
+        if (lastPat !== '**' && segDp[pLen - 1][m - 1] && matchSegAnySidecar(lastPat, \`\${relSegs[m - 1]}.\`)) {
+          matchesException = true
+        }
+      }
+      if (matchesException) {
+        storeExcluded = false
+        sidecarsExcluded = false
+      }
+      continue
+    }
+    const parsed = parseDockerignoreRuleSegments(rule)
+    if (parsed.status !== 'ok') continue
+    const { patSegs } = parsed
+    const pLen = patSegs.length
+    const segDp = buildSegDp(patSegs, relSegs)
+    let matchesAncestorDir = false
+    for (let b = 1; b < m; b += 1) {
+      if (segDp[pLen][b]) {
+        matchesAncestorDir = true
+        break
       }
     }
-    return true
+    const lastPat = patSegs[pLen - 1]
+    const coversStore = matchesAncestorDir || segDp[pLen][m]
+    const coversAllSidecars =
+      matchesAncestorDir ||
+      (lastPat === '**' && segDp[pLen][m]) ||
+      (lastPat !== '**' && segDp[pLen - 1][m - 1] && matchSegAllSidecars(lastPat, \`\${relSegs[m - 1]}.\`))
+    if (coversStore) storeExcluded = true
+    if (coversAllSidecars) sidecarsExcluded = true
   }
-  const covered =
-    isExcludedPair(rel, \`\${rel}.*\`) ||
-    (basename(rel) === '.eggy-backoffice-staff.json' &&
-      (isExcludedPair('**/.eggy-backoffice-staff.json', '**/.eggy-backoffice-staff.json.*') ||
-        (rel === '.eggy-backoffice-staff.json' &&
-          isExcludedPair('.eggy-backoffice-staff.json', '.eggy-backoffice-staff.json.*'))))
+  const covered = m > 0 && storeExcluded && sidecarsExcluded
   if (!covered) {
     throw new Error(
       \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because \${dockerignoreLabel} does not exclude '\${rel}' and '\${rel}.*'.\`
@@ -985,7 +1143,14 @@ async function main() {
     if (parsedUpstash.username || parsedUpstash.password || parsedUpstash.search || parsedUpstash.hash) {
       throw new Error('UPSTASH_REDIS_REST_URL must not contain credentials, query parameters, or fragments.')
     }
+    if (existsSync(commitMarkerPath)) {
+      throw new Error(
+        'Cannot run production Upstash Backoffice owner bootstrap while an interrupted local Backoffice commit marker (.commit.json) exists; reconcile local file-backed Backoffice state first before enabling Upstash Redis.'
+      )
+    }
 
+    const ownerEnvLock = acquireExclusiveLockSync(\`\${OWNER_ENV_PATH}.lock\`)
+    try {
     let existingOwnerEnvEmail = ''
     let existingOwnerEnvHash = ''
     let existingOwnerEnvTotp = ''
@@ -1010,9 +1175,8 @@ async function main() {
         )
       }
     }
-    let existingLocalOwnerHash = ''
-    let existingLocalOwnerTotp = ''
-    let existingLocalOwnerId = ''
+    const hasExistingLocalAuthState =
+      existsSync(STAFF_STORE_PATH) || existsSync(webauthnPath) || existsSync(mfaStatePath)
     if (existsSync(STAFF_STORE_PATH)) {
       try {
         const localParsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8'))
@@ -1038,25 +1202,6 @@ async function main() {
           throw new Error(
             'Cannot rotate or retire prior Backoffice owner identities while Upstash Redis is configured; manage staff accounts in the Backoffice Security console.'
           )
-        }
-        const matchedLocalOwner = localStaff.find(
-          (item) =>
-            item &&
-            typeof item === 'object' &&
-            String(item.email || '').trim().toLowerCase() === ownerEmail &&
-            typeof item.passwordHash === 'string' &&
-            item.passwordHash.trim().startsWith('scrypt$') &&
-            (/^bo_owner_\\d+$/.test(String(item.id || '')) || item.role === 'superadmin')
-        )
-        if (matchedLocalOwner) {
-          existingLocalOwnerHash = matchedLocalOwner.passwordHash.trim()
-          if (typeof matchedLocalOwner.totpSecretHex === 'string' && matchedLocalOwner.totpSecretHex.trim()) {
-            existingLocalOwnerTotp = matchedLocalOwner.totpSecretHex.trim()
-          }
-          const candId = typeof matchedLocalOwner.id === 'string' ? matchedLocalOwner.id.trim() : ''
-          if (validOwnerIdRe.test(candId)) {
-            existingLocalOwnerId = candId
-          }
         }
       } catch (localErr) {
         if (localErr instanceof Error && localErr.message.includes('Cannot rotate or retire')) {
@@ -1212,30 +1357,18 @@ async function main() {
         \`BACKOFFICE_VPN_HEADER_SECRET=\${vpnSecret}\`,
         '',
       ].join('\\n')
+      ownerEnvLock.assertHeld()
       writeAtomic0600(OWNER_ENV_PATH, reuseOwnerEnvPayload)
+    } else if (hasExistingLocalAuthState) {
+      throw new Error(
+        'Cannot initialize an empty Upstash Redis Backoffice store while local file-backed staff or MFA state already exists; migrate or archive local Backoffice store files explicitly before switching to Upstash Redis.'
+      )
     } else if (existingOwnerEnvHash) {
       finalHash = existingOwnerEnvHash
       finalTotp = existingOwnerEnvTotp || fallbackTotpSecretHex
       reusedExistingUpstashOwner = true
       shouldSendWelcomeEmail = false
       void existingOwnerEnvId
-    } else if (existingLocalOwnerHash) {
-      finalHash = existingLocalOwnerHash
-      finalTotp = existingLocalOwnerTotp || fallbackTotpSecretHex
-      reusedExistingUpstashOwner = true
-      shouldSendWelcomeEmail = false
-      const reusedLocalOwnerEnvPayload = [
-        '# Generated by Eggy Backoffice Owner Bootstrap (Upstash Redis authoritative store, chmod 0600, gitignored)',
-        \`BACKOFFICE_URL=\${backofficeUrl}\`,
-        \`BACKOFFICE_OWNER_EMAIL=\${ownerEmail}\`,
-        \`BACKOFFICE_OWNER_ID=\${existingLocalOwnerId || 'bo_owner_01'}\`,
-        \`BACKOFFICE_OWNER_PASSWORD_HASH=\${finalHash}\`,
-        \`BACKOFFICE_OWNER_TOTP_SECRET_HEX=\${finalTotp}\`,
-        \`BACKOFFICE_TOTP_ISSUER=\${TOTP_ISSUER}\`,
-        \`BACKOFFICE_VPN_HEADER_SECRET=\${vpnSecret}\`,
-        '',
-      ].join('\\n')
-      writeAtomic0600(OWNER_ENV_PATH, reusedLocalOwnerEnvPayload)
     } else {
       const freshUpstashEnvPayload = [
         '# Generated by Eggy Backoffice Owner Bootstrap (Upstash Redis authoritative store, chmod 0600, gitignored)',
@@ -1250,7 +1383,11 @@ async function main() {
         \`BACKOFFICE_VPN_HEADER_SECRET=\${vpnSecret}\`,
         '',
       ].join('\\n')
+      ownerEnvLock.assertHeld()
       writeAtomic0600(OWNER_ENV_PATH, freshUpstashEnvPayload)
+    }
+    } finally {
+      ownerEnvLock.release()
     }
   } else {
   const staffLock = acquireExclusiveLockSync(\`\${STAFF_STORE_PATH}.lock\`)
@@ -2482,6 +2619,9 @@ async function main() {
 
   if (!dryRun) {
     upsertEnvFile(ENV_PATH, envToSync)
+    if (existsSync(join(ROOT, 'apps', 'backoffice'))) {
+      upsertEnvFile(BO_LOCAL_ENV_PATH, envToSync)
+    }
     const envFilesToReconcile = [ENV_PATH, LOCAL_ENV_PATH, BO_ENV_PATH, BO_LOCAL_ENV_PATH]
     if (allowCgnatAsn === '0' || allowCgnatAsn === '1') {
       for (const filePath of envFilesToReconcile) {
@@ -4716,6 +4856,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { hostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { cache } from 'react'
 import { cookies } from 'next/headers'
@@ -4851,53 +4992,83 @@ function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: s
     .split(/\\r?\\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('#'))
-  const dockerignoreExceptionMatchesStoreOrSidecar = (negRule: string, storeRel: string): boolean => {
-    const rawNeg = negRule.slice(1).trim()
-    if (!rawNeg) return false
-    if (rawNeg.includes('[') || rawNeg.includes(']') || rawNeg.includes('\\\\')) return true
+  const buildGlobDp = (
+    p: string,
+    s: string
+  ): { dp: boolean[][]; pChars: string[]; sChars: string[] } => {
+    const pChars = Array.from(p)
+    const sChars = Array.from(s)
+    const dp: boolean[][] = Array.from({ length: pChars.length + 1 }, () =>
+      new Array<boolean>(sChars.length + 1).fill(false)
+    )
+    dp[0]![0] = true
+    for (let i = 1; i <= pChars.length; i += 1) {
+      if (pChars[i - 1] === '*') dp[i]![0] = dp[i - 1]![0]!
+    }
+    for (let i = 1; i <= pChars.length; i += 1) {
+      for (let j = 1; j <= sChars.length; j += 1) {
+        if (pChars[i - 1] === '*') {
+          dp[i]![j] = dp[i - 1]![j]! || dp[i]![j - 1]!
+        } else if (pChars[i - 1] === '?' || pChars[i - 1] === sChars[j - 1]) {
+          dp[i]![j] = dp[i - 1]![j - 1]!
+        }
+      }
+    }
+    return { dp, pChars, sChars }
+  }
+  const matchSegExact = (p: string, s: string): boolean => {
+    const { dp, pChars, sChars } = buildGlobDp(p, s)
+    return dp[pChars.length]![sChars.length]!
+  }
+  const matchSegAnySidecar = (p: string, prefix: string): boolean => {
+    const { dp, pChars, sChars } = buildGlobDp(p, prefix)
+    for (let k = 0; k < pChars.length; k += 1) {
+      if (dp[k]![sChars.length]) return true
+    }
+    return Boolean(dp[pChars.length]![sChars.length] && pChars[pChars.length - 1] === '*')
+  }
+  const matchSegAllSidecars = (p: string, prefix: string): boolean => {
+    const { dp, pChars, sChars } = buildGlobDp(p, prefix)
+    for (let k = 1; k <= pChars.length; k += 1) {
+      if (pChars[k - 1] === '*' && dp[k]![sChars.length]) {
+        let restAllStars = true
+        for (let r = k; r < pChars.length; r += 1) {
+          if (pChars[r] !== '*') {
+            restAllStars = false
+            break
+          }
+        }
+        if (restAllStars) return true
+      }
+    }
+    return false
+  }
+  const parseDockerignoreRuleSegments = (
+    rawPat: string
+  ): { status: 'empty' | 'unsupported' | 'ok'; patSegs: string[] } => {
+    if (!rawPat) return { status: 'empty', patSegs: [] }
+    if (rawPat.includes('[') || rawPat.includes(']') || rawPat.includes('\\\\')) {
+      return { status: 'unsupported', patSegs: [] }
+    }
     const patSegs: string[] = []
-    for (const seg of rawNeg.replace(/^\\/+|\\/+$/g, '').split('/')) {
+    for (const seg of rawPat.replace(/^\\/+|\\/+$/g, '').split('/')) {
       if (!seg || seg === '.') continue
       if (seg === '..') {
-        if (patSegs.length === 0) return true
+        if (patSegs.length === 0) return { status: 'unsupported', patSegs: [] }
         patSegs.pop()
         continue
       }
       patSegs.push(seg)
     }
-    if (patSegs.length === 0) return true
-    if (patSegs.some((seg) => seg.includes('**') && seg !== '**')) return true
-    const relSegs = storeRel.split('/').filter(Boolean)
-    const m = relSegs.length
-    if (m === 0) return true
-    const buildGlobDp = (p: string, s: string): boolean[][] => {
-      const dp: boolean[][] = Array.from({ length: p.length + 1 }, () =>
-        new Array<boolean>(s.length + 1).fill(false)
-      )
-      dp[0]![0] = true
-      for (let i = 1; i <= p.length; i += 1) {
-        if (p[i - 1] === '*') dp[i]![0] = dp[i - 1]![0]!
-      }
-      for (let i = 1; i <= p.length; i += 1) {
-        for (let j = 1; j <= s.length; j += 1) {
-          if (p[i - 1] === '*') {
-            dp[i]![j] = dp[i - 1]![j]! || dp[i]![j - 1]!
-          } else if (p[i - 1] === '?' || p[i - 1] === s[j - 1]) {
-            dp[i]![j] = dp[i - 1]![j - 1]!
-          }
-        }
-      }
-      return dp
+    if (patSegs.length === 0) return { status: 'unsupported', patSegs: [] }
+    if (patSegs.some((seg) => seg.includes('**') && seg !== '**')) {
+      return { status: 'unsupported', patSegs: [] }
     }
-    const matchSegExact = (p: string, s: string): boolean => buildGlobDp(p, s)[p.length]![s.length]!
-    const matchSegSidecar = (p: string, prefix: string): boolean => {
-      const dp = buildGlobDp(p, prefix)
-      for (let k = 0; k < p.length; k += 1) {
-        if (dp[k]![prefix.length]) return true
-      }
-      return Boolean(dp[p.length]![prefix.length] && p.endsWith('*'))
-    }
+    return { status: 'ok', patSegs }
+  }
+  const buildSegDp = (patSegs: string[], relSegs: string[]): boolean[][] => {
     const pLen = patSegs.length
+    const m = relSegs.length
     const segDp: boolean[][] = Array.from({ length: pLen + 1 }, () =>
       new Array<boolean>(m + 1).fill(false)
     )
@@ -4911,33 +5082,65 @@ function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: s
         }
       }
     }
-    for (let b = 1; b <= m; b += 1) {
-      if (segDp[pLen]![b]) return true
-    }
-    const lastPat = patSegs[pLen - 1]!
-    if (lastPat !== '**' && segDp[pLen - 1]![m - 1] && matchSegSidecar(lastPat, \`\${relSegs[m - 1]!}.\`)) {
-      return true
-    }
-    return false
+    return segDp
   }
-  const isExcludedPair = (exactPat: string, sidecarPat: string): boolean => {
-    const exactIdx = rules.lastIndexOf(exactPat)
-    const sidecarIdx = rules.lastIndexOf(sidecarPat)
-    if (exactIdx < 0 || sidecarIdx < 0) return false
-    const earliest = Math.min(exactIdx, sidecarIdx)
-    for (let i = earliest + 1; i < rules.length; i += 1) {
-      if (rules[i]!.startsWith('!') && dockerignoreExceptionMatchesStoreOrSidecar(rules[i]!, rel)) {
-        return false
+  const relSegs = rel.split('/').filter(Boolean)
+  const m = relSegs.length
+  let storeExcluded = false
+  let sidecarsExcluded = false
+  for (const rule of rules) {
+    if (rule.startsWith('!')) {
+      const parsed = parseDockerignoreRuleSegments(rule.slice(1).trim())
+      if (parsed.status === 'empty') continue
+      if (parsed.status === 'unsupported') {
+        storeExcluded = false
+        sidecarsExcluded = false
+        continue
+      }
+      const { patSegs } = parsed
+      const pLen = patSegs.length
+      const segDp = buildSegDp(patSegs, relSegs)
+      let matchesException = false
+      for (let b = 1; b <= m; b += 1) {
+        if (segDp[pLen]![b]) {
+          matchesException = true
+          break
+        }
+      }
+      if (!matchesException) {
+        const lastPat = patSegs[pLen - 1]!
+        if (lastPat !== '**' && segDp[pLen - 1]![m - 1] && matchSegAnySidecar(lastPat, \`\${relSegs[m - 1]!}.\`)) {
+          matchesException = true
+        }
+      }
+      if (matchesException) {
+        storeExcluded = false
+        sidecarsExcluded = false
+      }
+      continue
+    }
+    const parsed = parseDockerignoreRuleSegments(rule)
+    if (parsed.status !== 'ok') continue
+    const { patSegs } = parsed
+    const pLen = patSegs.length
+    const segDp = buildSegDp(patSegs, relSegs)
+    let matchesAncestorDir = false
+    for (let b = 1; b < m; b += 1) {
+      if (segDp[pLen]![b]) {
+        matchesAncestorDir = true
+        break
       }
     }
-    return true
+    const lastPat = patSegs[pLen - 1]!
+    const coversStore = matchesAncestorDir || Boolean(segDp[pLen]![m])
+    const coversAllSidecars =
+      matchesAncestorDir ||
+      (lastPat === '**' && Boolean(segDp[pLen]![m])) ||
+      (lastPat !== '**' && Boolean(segDp[pLen - 1]![m - 1]) && matchSegAllSidecars(lastPat, \`\${relSegs[m - 1]!}.\`))
+    if (coversStore) storeExcluded = true
+    if (coversAllSidecars) sidecarsExcluded = true
   }
-  const covered =
-    isExcludedPair(rel, \`\${rel}.*\`) ||
-    (basename(rel) === '.eggy-backoffice-staff.json' &&
-      (isExcludedPair('**/.eggy-backoffice-staff.json', '**/.eggy-backoffice-staff.json.*') ||
-        (rel === '.eggy-backoffice-staff.json' &&
-          isExcludedPair('.eggy-backoffice-staff.json', '.eggy-backoffice-staff.json.*'))))
+  const covered = m > 0 && storeExcluded && sidecarsExcluded
   if (!covered) {
     throw new Error(
       \`Refusing to write Backoffice staff store inside Docker build context ('\${rel}') because \${dockerignoreLabel} does not exclude '\${rel}' and '\${rel}.*'.\`
@@ -6658,13 +6861,15 @@ export async function ensureStaffStateHydrated(): Promise<void> {
     }
   }
   if (loadedRedisStaff.length > 0) {
-    const hasRedisOwner = loadedRedisStaff.some((r) => /^bo_owner_\\d+$/.test(r.id))
+    const hasRedisOwner = loadedRedisStaff.some(
+      (r) => /^bo_owner_\\d+$/.test(r.id) || r.role === 'superadmin'
+    )
     const redisEmails = new Set(loadedRedisStaff.map((r) => r.email.toLowerCase()))
     const retained = staffAccounts.filter((s) => {
       if (removedStaffIds.has(s.id)) return false
       if (loadedRedisIds.has(s.id)) return false
       if (redisEmails.has(s.email.toLowerCase())) return false
-      if (hasRedisOwner && /^bo_owner_\\d+$/.test(s.id)) return false
+      if (hasRedisOwner && (/^bo_owner_\\d+$/.test(s.id) || s.role === 'superadmin')) return false
       return true
     })
     staffAccounts.splice(0, staffAccounts.length, ...retained, ...loadedRedisStaff)
@@ -6825,12 +7030,84 @@ function isLockOwnerPidDead(pid: number): boolean {
   }
 }
 
+function readRuntimeLockHostBootId(): string {
+  try {
+    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8')
+      .trim()
+      .replace(/[:\\s]/g, '_')
+    if (bootId) return bootId
+  } catch {
+    // Non-Linux or inaccessible /proc
+  }
+  return (hostname() || 'host').replace(/[:\\s]/g, '_')
+}
+
+function readRuntimeLockProcStartTicks(pid: number): string {
+  if (!Number.isInteger(pid) || pid <= 0) return 'na'
+  try {
+    const stat = readFileSync(\`/proc/\${pid}/stat\`, 'utf8')
+    const closeIdx = stat.lastIndexOf(') ')
+    if (closeIdx < 0) return 'na'
+    const fields = stat.slice(closeIdx + 2).trim().split(/\\s+/)
+    const startTicks = fields[19]
+    return startTicks && /^\\d+$/.test(startTicks) ? startTicks : 'na'
+  } catch {
+    return 'na'
+  }
+}
+
+function isRuntimeLockTokenStale(
+  raw: string,
+  fallbackMtimeMs: number,
+  defaultLeaseMs: number,
+  currentBootId: string
+): boolean {
+  const parts = String(raw || '').trim().split(':')
+  let ownerPid = Number.NaN
+  let createdMs = Number.NaN
+  let ownerLeaseMs = defaultLeaseMs
+  let ownerBootId = ''
+  let ownerProcStart = 'na'
+  if (parts[0] === 'v2' && parts.length >= 7) {
+    ownerPid = Number.parseInt(parts[1] || '', 10)
+    createdMs = Number.parseInt(parts[2] || '', 10)
+    const parsedLease = Number.parseInt(parts[3] || '', 10)
+    if (Number.isFinite(parsedLease) && parsedLease > 0) ownerLeaseMs = parsedLease
+    ownerBootId = parts[4] || ''
+    ownerProcStart = parts[5] || 'na'
+  } else {
+    ownerPid = Number.parseInt(parts[0] || '', 10)
+    createdMs = Number.parseInt(parts[1] || '', 10)
+  }
+  const ageMs =
+    Number.isFinite(createdMs) && createdMs > 0
+      ? Date.now() - createdMs
+      : Date.now() - fallbackMtimeMs
+  if (ageMs > ownerLeaseMs) return true
+  if (ownerBootId && currentBootId && ownerBootId !== currentBootId) return true
+  const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
+  if (!hasValidOwnerPid) return ageMs > defaultLeaseMs
+  if (isLockOwnerPidDead(ownerPid)) return true
+  if (ownerProcStart !== 'na') {
+    const liveProcStart = readRuntimeLockProcStartTicks(ownerPid)
+    if (liveProcStart !== 'na' && liveProcStart !== ownerProcStart) return true
+  }
+  return false
+}
+
 function withExclusiveFileLockSync<T>(lockPath: string, fn: (assertHeld: () => void) => T): T {
   const waitBuf = new Int32Array(new SharedArrayBuffer(4))
-  const lockToken = \`\${process.pid}:\${Date.now()}:\${randomUUID().slice(0, 8)}\`
-  const deadline = Date.now() + 2_500
+  const leaseMs = 30_000
+  const currentBootId = readRuntimeLockHostBootId()
+  const selfProcStart = readRuntimeLockProcStartTicks(process.pid)
+  const reapPath = \`\${lockPath}.reap\`
+  const deadline = Date.now() + 5_000
   let acquired = false
+  let acquiredAtMs = 0
+  let lockToken = ''
   while (!acquired) {
+    acquiredAtMs = Date.now()
+    lockToken = \`v2:\${process.pid}:\${acquiredAtMs}:\${leaseMs}:\${currentBootId}:\${selfProcStart}:\${randomUUID().slice(0, 8)}\`
     try {
       const fd = openSync(lockPath, 'wx', 0o600)
       try {
@@ -6845,20 +7122,52 @@ function withExclusiveFileLockSync<T>(lockPath: string, fn: (assertHeld: () => v
         try {
           const st = statSync(lockPath)
           const raw = readFileSync(lockPath, 'utf8').trim()
-          const [pidPart, tsPart] = raw.split(':')
-          const ownerPid = Number.parseInt(pidPart || '', 10)
-          const createdMs = Number.parseInt(tsPart || '', 10)
-          const ageMs =
-            Number.isFinite(createdMs) && createdMs > 0
-              ? Date.now() - createdMs
-              : Date.now() - st.mtimeMs
-          const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
-          const shouldBreakStaleLock = hasValidOwnerPid
-            ? isLockOwnerPidDead(ownerPid)
-            : ageMs > 30_000
-          if (shouldBreakStaleLock) {
-            const stNow = statSync(lockPath)
-            if (stNow.ino === st.ino) unlinkSync(lockPath)
+          if (isRuntimeLockTokenStale(raw, st.mtimeMs, leaseMs, currentBootId)) {
+            const reapToken = \`v2:\${process.pid}:\${Date.now()}:5000:\${currentBootId}:\${selfProcStart}:\${randomUUID().slice(0, 8)}\`
+            let reapAcquired = false
+            try {
+              const rfd = openSync(reapPath, 'wx', 0o600)
+              try {
+                writeFileSync(rfd, reapToken, 'utf8')
+              } finally {
+                closeSync(rfd)
+              }
+              reapAcquired = true
+            } catch (reapErr) {
+              if ((reapErr as NodeJS.ErrnoException | null)?.code === 'EEXIST') {
+                try {
+                  const rst = statSync(reapPath)
+                  const rraw = readFileSync(reapPath, 'utf8').trim()
+                  if (isRuntimeLockTokenStale(rraw, rst.mtimeMs, 5_000, currentBootId)) {
+                    const rstNow = statSync(reapPath)
+                    if (rstNow.ino === rst.ino && readFileSync(reapPath, 'utf8').trim() === rraw) {
+                      unlinkSync(reapPath)
+                    }
+                  }
+                } catch {
+                  // Concurrent reaper release
+                }
+              }
+            }
+            if (reapAcquired) {
+              try {
+                const stNow = statSync(lockPath)
+                const rawNow = readFileSync(lockPath, 'utf8').trim()
+                if (stNow.ino === st.ino && rawNow === raw) {
+                  unlinkSync(lockPath)
+                }
+              } catch {
+                // Concurrent unlock
+              } finally {
+                try {
+                  if (readFileSync(reapPath, 'utf8').trim() === reapToken) {
+                    unlinkSync(reapPath)
+                  }
+                } catch {
+                  // Reaper lock already cleaned up
+                }
+              }
+            }
           }
         } catch {
           // Concurrent unlock
@@ -6873,6 +7182,9 @@ function withExclusiveFileLockSync<T>(lockPath: string, fn: (assertHeld: () => v
     }
   }
   const assertHeld = (): void => {
+    if (Date.now() - acquiredAtMs >= leaseMs - 5_000) {
+      throw new Error(\`Exclusive file lock lease expired on \${lockPath}\`)
+    }
     if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
       throw new Error(\`Lost exclusive file lock ownership on \${lockPath}\`)
     }
@@ -11402,7 +11714,8 @@ export async function getServerAuthorizingSessionMeta(): Promise<{
   return { sid, issuedAtMs: parsed.issuedAtMs }
 }
 
-export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewer> => {
+const resolveServerBackofficeViewerCached = cache(
+  async (vpnReason: string): Promise<BackofficeViewer> => {
   try {
     await ensureStaffStateHydrated()
   } catch {
@@ -11457,6 +11770,14 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
     activeSessions.delete(sid)
     return { authenticated: false, authorized: false, role: 'user', user: null }
   }
+  if (vpnReason === 'tailscale_control_plane_cgnat_asn') {
+    const hasVerifiedPasskey = listVerifiedStaffWebAuthnPasskeys(staffAccount).length > 0
+    const hasVerifiedPhoneMfa =
+      Boolean(staffAccount.phoneE164.trim()) && staffAccount.verifiedPhoneChannels.length > 0
+    if (!staffAccount.totpEnabled && !hasVerifiedPasskey && !hasVerifiedPhoneMfa) {
+      return { authenticated: false, authorized: false, role: 'user', user: null }
+    }
+  }
   const allowlist = String(process.env.BACKOFFICE_SUPERADMIN_EMAILS ?? '')
     .split(',')
     .map((s) => s.trim().toLowerCase())
@@ -11497,7 +11818,14 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
       verifiedPhoneChannels: staffAccount.verifiedPhoneChannels,
     },
   }
-})
+}
+)
+
+export async function getServerBackofficeViewer(options?: {
+  vpnReason?: string
+}): Promise<BackofficeViewer> {
+  return resolveServerBackofficeViewerCached(options?.vpnReason ?? '')
+}
 `,
     ],
     [
@@ -16124,7 +16452,7 @@ export default async function BackofficeHomePage() {
     return <BackofficeVpnRequiredCard maskedClientIp={vpn.maskedClientIp} />
   }
 
-  const viewer = await getServerBackofficeViewer()
+  const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
   if (!viewer.authenticated || !viewer.authorized) {
     redirect('/login')
   }
@@ -16579,7 +16907,7 @@ export async function POST(
   }
 
   if (action === 'passkey-register-options') {
-    const viewer = await getServerBackofficeViewer()
+    const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
     if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
@@ -16616,7 +16944,7 @@ export async function POST(
   }
 
   if (action === 'passkey-register') {
-    const viewer = await getServerBackofficeViewer()
+    const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
     if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
@@ -17036,7 +17364,7 @@ export async function POST(
   }
 
   if (action === 'change-password') {
-    const viewer = await getServerBackofficeViewer()
+    const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
     if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
@@ -17086,7 +17414,7 @@ export async function POST(
   }
 
   if (action === 'enable-totp') {
-    const viewer = await getServerBackofficeViewer()
+    const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
     if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
@@ -17144,7 +17472,7 @@ export async function POST(
   }
 
   if (action === 'disable-totp') {
-    const viewer = await getServerBackofficeViewer()
+    const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
     if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
@@ -17202,7 +17530,7 @@ export async function POST(
   }
 
   if (action === 'enroll-phone-send') {
-    const viewer = await getServerBackofficeViewer()
+    const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
     if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
@@ -17250,7 +17578,7 @@ export async function POST(
   }
 
   if (action === 'enroll-phone-verify') {
-    const viewer = await getServerBackofficeViewer()
+    const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
     if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
@@ -17318,7 +17646,7 @@ export async function POST(
   }
 
   if (action === 'unenroll-phone-channel') {
-    const viewer = await getServerBackofficeViewer()
+    const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
     if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
@@ -17616,7 +17944,7 @@ export async function GET(
   if (!vpn.allowed) {
     return NextResponse.json({ ok: false, error: 'vpn_required' }, { status: 403 })
   }
-  const viewer = await getServerBackofficeViewer()
+  const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
   if (!viewer.authenticated || !viewer.authorized) {
     return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
   }
@@ -17657,7 +17985,7 @@ export async function POST(
   if (!vpn.allowed) {
     return NextResponse.json({ ok: false, error: 'vpn_required' }, { status: 403 })
   }
-  const viewer = await getServerBackofficeViewer()
+  const viewer = await getServerBackofficeViewer({ vpnReason: vpn.reason })
   if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
     return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
   }
