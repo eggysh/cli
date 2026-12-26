@@ -1926,19 +1926,24 @@ export async function runVercelWorkflow(
       const rawExplicitEnvHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
       const explicitEnvHash = rawExplicitEnvHash.startsWith('scrypt$') ? rawExplicitEnvHash : ''
       const explicitEnvTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
+      const explicitEnvOwnerId = (env.BACKOFFICE_OWNER_ID || '').trim()
       let existingHash = ''
       let existingTotpHex = ''
+      let existingOwnerId = ''
       let ownerEnvFileEmail = ''
       let ownerEnvFileHash = ''
       let ownerEnvFileTotpHex = ''
+      let ownerEnvFileId = ''
       if (existsSync(ownerEnvPath)) {
         try {
           ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
           if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
             const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
             const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+            const im = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_ID')
             if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
             if (tm) ownerEnvFileTotpHex = tm
+            if (/^bo_[A-Za-z0-9_-]{1,64}$/.test(im)) ownerEnvFileId = im
           }
         } catch {
           // Best-effort read of existing bootstrap file
@@ -2205,6 +2210,10 @@ export async function runVercelWorkflow(
             upstashEmailIsOwner && typeof upstashEmailRec?.totpSecretHex === 'string'
               ? upstashEmailRec.totpSecretHex.trim()
               : ''
+          const upstashOwnerId =
+            upstashEmailIsOwner && typeof upstashEmailRec?.id === 'string'
+              ? upstashEmailRec.id.trim()
+              : ''
           const localOwnerMismatch = Boolean(ownerEnvFileEmail && ownerEnvFileEmail !== ownerEmail)
           if (
             upstashHasOtherOwner ||
@@ -2218,6 +2227,7 @@ export async function runVercelWorkflow(
           }
           existingHash = upstashOwnerHash
           existingTotpHex = upstashOwnerTotp || explicitEnvTotpHex || ownerEnvFileTotpHex
+          existingOwnerId = /^bo_[A-Za-z0-9_-]{1,64}$/.test(upstashOwnerId) ? upstashOwnerId : ''
           readiness.backofficeOwnerBootstrapped = true
           skipLocalFileBootstrap = true
         }
@@ -2239,6 +2249,7 @@ export async function runVercelWorkflow(
         skipLocalFileBootstrap = true
         skipOwnerEnvSync = true
         runtimeEnv.delete('BACKOFFICE_OWNER_EMAIL')
+        runtimeEnv.delete('BACKOFFICE_OWNER_ID')
         runtimeEnv.delete('BACKOFFICE_SUPERADMIN_EMAILS')
       }
 
@@ -2515,7 +2526,12 @@ export async function runVercelWorkflow(
                 assertLocksHeld()
                 writeAtomic0600(webauthnSidecarPath, marker.webauthnRaw)
               }
-            } else if (diskWebauthnRaw !== null) {
+            } else if (diskWebauthnRaw === null) {
+              if (expectedPostWa !== null) {
+                assertLocksHeld()
+                writeAtomic0600(webauthnSidecarPath, expectedPostWa)
+              }
+            } else {
               const liveWa = parsePlainObjectOrThrow(diskWebauthnRaw, webauthnSidecarPath)
               let waChanged = false
               for (const id of marker.prunedStaffIds) {
@@ -2539,12 +2555,15 @@ export async function runVercelWorkflow(
               ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
               ownerEnvFileHash = ''
               ownerEnvFileTotpHex = ''
+              ownerEnvFileId = ''
               if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
                 const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
                 const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+                const im = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_ID')
                 const tp = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TEMP_PASSWORD')
                 if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
                 if (tm) ownerEnvFileTotpHex = tm
+                if (/^bo_[A-Za-z0-9_-]{1,64}$/.test(im)) ownerEnvFileId = im
                 if (tp) {
                   tempPassword = tp
                   ownerBootstrappedNow = true
@@ -2800,6 +2819,7 @@ export async function runVercelWorkflow(
         if (isOwnerEmailRotation) {
           existingHash = ''
           existingTotpHex = ''
+          existingOwnerId = ''
         } else {
           const rawStoredHash =
             typeof matchedEmailRec?.passwordHash === 'string'
@@ -2809,6 +2829,11 @@ export async function runVercelWorkflow(
           const storedTotpHex =
             typeof matchedEmailRec?.totpSecretHex === 'string'
               ? String(matchedEmailRec.totpSecretHex).trim()
+              : ''
+          const storedOwnerId =
+            typeof matchedEmailRec?.id === 'string' &&
+            /^bo_[A-Za-z0-9_-]{1,64}$/.test(String(matchedEmailRec.id).trim())
+              ? String(matchedEmailRec.id).trim()
               : ''
           const hasExistingDurableStaffState =
             existsSync(staffStorePath) || existingRemovedIds.length > 0
@@ -2830,6 +2855,10 @@ export async function runVercelWorkflow(
               storedTotpHex ||
               (canUseOwnerEnvFallback ? ownerEnvFileTotpHex : '')
           }
+          existingOwnerId =
+            storedOwnerId ||
+            (/^bo_[A-Za-z0-9_-]{1,64}$/.test(explicitEnvOwnerId) ? explicitEnvOwnerId : '') ||
+            (canUseOwnerEnvFallback ? ownerEnvFileId : '')
         }
 
         if (!existingHash) {
@@ -2961,11 +2990,13 @@ export async function runVercelWorkflow(
               [retiredId]: nowCutoff
             }
           }
+          existingOwnerId = resolvedOwnerId
           const ownerPayload = [
             '# Generated by Eggy CLI Backoffice Provisioner (chmod 0600, gitignored)',
             '# Delete this file after completing your 4-step Backoffice security onboarding.',
             `BACKOFFICE_URL=${backofficeUrl}`,
             `BACKOFFICE_OWNER_EMAIL=${ownerEmail}`,
+            `BACKOFFICE_OWNER_ID=${resolvedOwnerId}`,
             `BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`,
             `BACKOFFICE_OWNER_PASSWORD_HASH=${existingHash}`,
             `BACKOFFICE_OWNER_TOTP_SECRET_HEX=${existingTotpHex}`,
@@ -3299,6 +3330,9 @@ export async function runVercelWorkflow(
 
       if (!skipOwnerEnvSync && existingHash.startsWith('scrypt$')) {
         runtimeEnv.set('BACKOFFICE_OWNER_PASSWORD_HASH', existingHash)
+      }
+      if (!skipOwnerEnvSync && /^bo_[A-Za-z0-9_-]{1,64}$/.test(existingOwnerId)) {
+        runtimeEnv.set('BACKOFFICE_OWNER_ID', existingOwnerId)
       }
       if (!skipOwnerEnvSync && existingTotpHex) {
         runtimeEnv.set('BACKOFFICE_OWNER_TOTP_SECRET_HEX', existingTotpHex)

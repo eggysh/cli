@@ -1332,6 +1332,10 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
       ),
       'permanent passwordHash from local store must override stale .env.backoffice-owner.local temp hash and invalid non-scrypt$ env placeholder'
     )
+    assert.ok(
+      upsertedOnRerun.some((e) => e.key === 'BACKOFFICE_OWNER_ID' && e.value === 'bo_owner_03'),
+      'rotated owner ID bo_owner_03 from durable store must be synced via BACKOFFICE_OWNER_ID'
+    )
 
     // Custom BACKOFFICE_STAFF_STORE_PATH and <repo>/apps/backoffice cwd normalization + inline # comment stripping in .env
     rmSync(join(workDir, '.env.backoffice-owner.local'), { force: true })
