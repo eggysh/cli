@@ -425,12 +425,13 @@ async function upsertVercelEnvVarPrivateLocked(
 
   const reconciledDeletedIds: string[] = []
   const unrecoverableReplacedIds: string[] = []
+  const writeOnlyDeletedIds: string[] = []
   const rollbackFailedIds = new Set<string>()
   const succeededTargets = new Set<string>()
   const patchedBackups: Array<{
     id: string
     key: string
-    originalValue: string
+    originalValue: string | null
     type: string
     strippedTargets: string[]
     gitBranch?: string
@@ -541,7 +542,10 @@ async function upsertVercelEnvVarPrivateLocked(
         const unrequestedTargets = entryTargets.filter((t) => !wantedTargetSet.has(t))
         if (unrequestedTargets.length > 0 || entryCustomIds.length > 0) {
           const priorValue = await readRestorableEntryValue(entry)
-          if (priorValue === null) {
+          if (
+            priorValue === null &&
+            (unrequestedTargets.length === 0 || entryTargets.includes('production'))
+          ) {
             await rollbackReconciledChanges(succeededTargets)
             return { ok: false, status: 409 }
           }
@@ -554,7 +558,7 @@ async function upsertVercelEnvVarPrivateLocked(
           const backupItem: {
             id: string
             key: string
-            originalValue: string
+            originalValue: string | null
             type: string
             strippedTargets: string[]
             gitBranch?: string
@@ -580,9 +584,6 @@ async function upsertVercelEnvVarPrivateLocked(
             }
           ).catch(() => null)
           if (!patchRes?.ok) {
-            if (patchRes) {
-              patchedBackups.pop()
-            }
             await rollbackReconciledChanges(succeededTargets)
             return { ok: false, status: patchRes?.status ?? 502 }
           }
@@ -608,6 +609,9 @@ async function upsertVercelEnvVarPrivateLocked(
             if (entryComment && !preservedComment) {
               preservedComment = entryComment
             }
+            writeOnlyDeletedIds.push(entry.id)
+            reconciledDeletedIds.push(entry.id)
+            unrecoverableReplacedIds.push(entry.id)
             const writeOnlyDelRes = await fetchImpl(
               `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
               {
@@ -621,8 +625,6 @@ async function upsertVercelEnvVarPrivateLocked(
               await rollbackReconciledChanges(succeededTargets)
               return { ok: false, status: writeOnlyDelRes?.status ?? 502 }
             }
-            reconciledDeletedIds.push(entry.id)
-            unrecoverableReplacedIds.push(entry.id)
             continue
           }
           await rollbackReconciledChanges(succeededTargets)
@@ -652,10 +654,6 @@ async function upsertVercelEnvVarPrivateLocked(
           }
         ).catch(() => null)
         if (!delRes?.ok) {
-          if (delRes) {
-            deletedBackups.pop()
-            reconciledDeletedIds.pop()
-          }
           await rollbackReconciledChanges(succeededTargets)
           return { ok: false, status: delRes?.status ?? 502 }
         }
@@ -667,17 +665,29 @@ async function upsertVercelEnvVarPrivateLocked(
   const rollbackReconciledChanges = async (
     succeededTargets: ReadonlySet<string>
   ): Promise<void> => {
-    if (patchedBackups.length === 0 && deletedBackups.length === 0) return
+    if (
+      patchedBackups.length === 0 &&
+      deletedBackups.length === 0 &&
+      writeOnlyDeletedIds.length === 0
+    ) {
+      return
+    }
     const recordPendingRollbackFailures = (): void => {
       for (const p of patchedBackups) {
         if (p.strippedTargets.some((t) => !succeededTargets.has(t))) {
           rollbackFailedIds.add(p.id)
+          if (p.originalValue === null && !unrecoverableReplacedIds.includes(p.id)) {
+            unrecoverableReplacedIds.push(p.id)
+          }
         }
       }
       for (const b of deletedBackups) {
         if (b.target.some((t) => !succeededTargets.has(t)) || (b.customEnvironmentIds?.length ?? 0) > 0) {
           rollbackFailedIds.add(b.id)
         }
+      }
+      for (const wid of writeOnlyDeletedIds) {
+        rollbackFailedIds.add(wid)
       }
     }
     const liveRes = await fetchImpl(`${apiBase}/v9/projects/${projPath}/env${teamQs}`, {
@@ -709,6 +719,22 @@ async function upsertVercelEnvVarPrivateLocked(
     const sameKeyBranchLive = liveEnvs.filter(
       (e) => Boolean(e?.id) && e?.key === params.key && (e?.gitBranch || null) === wantedBranch
     )
+    const liveIds = new Set<string>(sameKeyBranchLive.map((e) => String(e.id)))
+    for (let i = reconciledDeletedIds.length - 1; i >= 0; i -= 1) {
+      if (liveIds.has(reconciledDeletedIds[i]!)) {
+        reconciledDeletedIds.splice(i, 1)
+      }
+    }
+    for (let i = unrecoverableReplacedIds.length - 1; i >= 0; i -= 1) {
+      if (liveIds.has(unrecoverableReplacedIds[i]!)) {
+        unrecoverableReplacedIds.splice(i, 1)
+      }
+    }
+    for (const wid of writeOnlyDeletedIds) {
+      if (!liveIds.has(wid)) {
+        rollbackFailedIds.add(wid)
+      }
+    }
     const allOccupiedTargets = new Set<string>()
     const allOccupiedCustomIds = new Set<string>()
     for (const item of sameKeyBranchLive) {
@@ -725,6 +751,15 @@ async function upsertVercelEnvVarPrivateLocked(
         (t) => !succeededTargets.has(t) && !allOccupiedTargets.has(t)
       )
       if (remainingStripped.length === 0) continue
+      if (p.originalValue === null) {
+        // Vercel v9 PATCH does not support conditional If-Match/version CAS on write-only sensitive entries;
+        // report rollback failure rather than non-atomically widening an entry that may have changed since read.
+        rollbackFailedIds.add(p.id)
+        if (!unrecoverableReplacedIds.includes(p.id)) {
+          unrecoverableReplacedIds.push(p.id)
+        }
+        continue
+      }
       const restoreStrippedRes = await fetchImpl(
         `${apiBase}/v10/projects/${projPath}/env${teamQs}`,
         {
@@ -750,6 +785,7 @@ async function upsertVercelEnvVarPrivateLocked(
       }
     }
     for (const b of deletedBackups) {
+      if (liveIds.has(b.id)) continue
       const remainingTargets = b.target.filter(
         (t) => !succeededTargets.has(t) && !allOccupiedTargets.has(t)
       )

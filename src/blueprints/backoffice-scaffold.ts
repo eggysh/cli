@@ -3065,11 +3065,7 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
             signal: AbortSignal.timeout(10_000),
           }
         ).catch(() => null)
-        if (!patchRes?.ok) {
-          if (patchRes) {
-            narrowedBackups.pop()
-          }
-        } else {
+        if (patchRes?.ok) {
           reconciledAny = true
         }
         continue
@@ -3090,11 +3086,7 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
           \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
           { method: 'DELETE', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
         ).catch(() => null)
-        if (!delRes?.ok) {
-          if (delRes) {
-            deletedBackups.pop()
-          }
-        } else {
+        if (delRes?.ok) {
           reconciledAny = true
         }
       }
@@ -3957,9 +3949,36 @@ async function main() {
         boLocalMirroredDigests,
         cliExplicitLocalOverrideKeys
       )
-      const mirrorStageToBoApp = (rootStageMap, boStageMap, boStagePath, prevDigests) => {
+      const mirrorStageToBoApp = (
+        rootStageMap,
+        boStageMap,
+        boStagePath,
+        prevDigests,
+        stageAllowCgnat,
+        stageStrictExactIp
+      ) => {
         const hasKey = (map, ...keys) => Boolean(pickFrom([map], ...keys))
         const nextStage = {}
+        if (
+          stageAllowCgnat &&
+          !hasKey(
+            boStageMap,
+            'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
+            'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN'
+          )
+        ) {
+          nextStage.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN = stageAllowCgnat
+        }
+        if (
+          stageStrictExactIp &&
+          !hasKey(
+            boStageMap,
+            'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+            'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP'
+          )
+        ) {
+          nextStage.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP = stageStrictExactIp
+        }
         const stageStorePath = pickFrom([rootStageMap], 'BACKOFFICE_STAFF_STORE_PATH')
         if (stageStorePath && !hasKey(boStageMap, 'BACKOFFICE_STAFF_STORE_PATH')) {
           nextStage.BACKOFFICE_STAFF_STORE_PATH = stageStorePath
@@ -4065,19 +4084,37 @@ async function main() {
           upsertMirroredBoEnvFile(boStagePath, nextStage, prevDigests)
         }
       }
-      mirrorStageToBoApp(devEnv, boDevEnv, BO_DEV_ENV_PATH, boDevMirroredDigests)
+      mirrorStageToBoApp(
+        devEnv,
+        boDevEnv,
+        BO_DEV_ENV_PATH,
+        boDevMirroredDigests,
+        devAllowCgnat,
+        devStrictExactIp
+      )
       mirrorStageToBoApp(
         devLocalEnv,
         boDevLocalEnv,
         BO_DEV_LOCAL_ENV_PATH,
-        boDevLocalMirroredDigests
+        boDevLocalMirroredDigests,
+        devAllowCgnat,
+        devStrictExactIp
       )
-      mirrorStageToBoApp(prodEnv, boProdEnv, BO_PROD_ENV_PATH, boProdMirroredDigests)
+      mirrorStageToBoApp(
+        prodEnv,
+        boProdEnv,
+        BO_PROD_ENV_PATH,
+        boProdMirroredDigests,
+        prodAllowCgnat,
+        prodStrictExactIp
+      )
       mirrorStageToBoApp(
         prodLocalEnv,
         boProdLocalEnv,
         BO_PROD_LOCAL_ENV_PATH,
-        boProdLocalMirroredDigests
+        boProdLocalMirroredDigests,
+        prodAllowCgnat,
+        prodStrictExactIp
       )
     }
     const explicitCliAllowCgnat = disallowCgnatAsnFlag ? '0' : allowCgnatAsnFlag ? '1' : ''
@@ -4205,8 +4242,8 @@ async function main() {
       ? '1'
       : explicitProcessCgnat === '0' || explicitProcessCgnat === '1'
         ? explicitProcessCgnat
-        : generalAllowCgnat === '0' || generalAllowCgnat === '1'
-          ? generalAllowCgnat
+        : devAllowCgnat === '0' || devAllowCgnat === '1'
+          ? devAllowCgnat
           : ''
   const vercelNonProdStrictExactIp = noStrictExactIpFlag
     ? '0'
@@ -4214,8 +4251,8 @@ async function main() {
       ? '1'
       : explicitProcessStrict === '0' || explicitProcessStrict === '1'
         ? explicitProcessStrict
-        : generalStrictExactIp === '0' || generalStrictExactIp === '1'
-          ? generalStrictExactIp
+        : devStrictExactIp === '0' || devStrictExactIp === '1'
+          ? devStrictExactIp
           : ''
   const vercelNonProdEnvToSync = {
     ...(includeGeneralUrlInShared ? { NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl } : {}),
@@ -7511,8 +7548,21 @@ elseif op == 'append_passkey' then
   local expectedRole = ARGV[7] or ''
   local authSid = ARGV[8] or ''
   local authIssued = tonumber(ARGV[9]) or 0
+  local expTotpFlag = ARGV[10] or ''
+  local expTotpHex = ARGV[11] or ''
+  local expPkCount = tonumber(ARGV[12])
+  local expPhone = ARGV[13] or ''
   if expectedHash ~= '' and (liveRec['passwordHash'] ~= expectedHash or (expectedRole ~= '' and liveRec['role'] ~= expectedRole)) then
     return redis.error_reply('ERR_PASSKEY_AUTH_STALE')
+  end
+  if expTotpFlag ~= '' then
+    local liveTotpFlag = liveRec['totpEnabled'] == true and '1' or '0'
+    local liveTotpHex = (liveRec['totpEnabled'] == true and type(liveRec['totpSecretHex']) == 'string') and liveRec['totpSecretHex'] or ''
+    local liveChans = type(liveRec['verifiedPhoneChannels']) == 'table' and #liveRec['verifiedPhoneChannels'] or 0
+    local livePhone = (liveChans > 0 and type(liveRec['phoneE164']) == 'string') and liveRec['phoneE164'] or ''
+    if liveTotpFlag ~= expTotpFlag or liveTotpHex ~= expTotpHex or livePhone ~= expPhone then
+      return redis.error_reply('ERR_PASSKEY_AUTH_STALE')
+    end
   end
   if authSid ~= '' and redis.call('SISMEMBER', revokedSidsKey, authSid) == 1 then
     return redis.error_reply('ERR_PASSKEY_AUTH_STALE')
@@ -7561,6 +7611,9 @@ elseif op == 'append_passkey' then
     if okWa and type(parsedWa) == 'table' then
       liveWebauthn = parsedWa
     end
+  end
+  if expPkCount ~= nil and #liveWebauthn ~= expPkCount then
+    return redis.error_reply('ERR_PASSKEY_AUTH_STALE')
   end
   table.insert(liveWebauthn, newEntry)
   local encodedWa = encodeCleanArray(liveWebauthn, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
@@ -13498,6 +13551,10 @@ export async function registerStaffPasskey(params: {
     const existingPasskeys = listVerifiedStaffWebAuthnPasskeys(liveAccount)
     const hasVerifiedPhone =
       Boolean(liveAccount.phoneE164.trim()) && liveAccount.verifiedPhoneChannels.length > 0
+    const observedTotpFlag = liveAccount.totpEnabled ? '1' : '0'
+    const observedTotpHex = liveAccount.totpEnabled ? liveAccount.totpSecretHex.trim() : ''
+    const observedPasskeyCount = existingPasskeys.length
+    const observedPhone = hasVerifiedPhone ? liveAccount.phoneE164.trim() : ''
     if (liveAccount.totpEnabled || existingPasskeys.length > 0 || hasVerifiedPhone) {
       if (await isStaffMfaAccountLocked(liveAccount.id)) {
         throw new Error('ERR_PASSKEY_STEPUP_LOCKED')
@@ -13668,6 +13725,10 @@ export async function registerStaffPasskey(params: {
           params.expectedRole ?? '',
           params.authorizingSid ?? '',
           String(params.authorizingIssuedAtMs ?? 0),
+          observedTotpFlag,
+          observedTotpHex,
+          String(observedPasskeyCount),
+          observedPhone,
         ],
         () => {
           if (!hasUpstashStaffStore()) {
@@ -13682,6 +13743,17 @@ export async function registerStaffPasskey(params: {
               params.expectedPasswordHash &&
               (currentStaff.passwordHash !== params.expectedPasswordHash ||
                 (params.expectedRole && currentStaff.role !== params.expectedRole))
+            ) {
+              throw new Error('ERR_PASSKEY_AUTH_STALE')
+            }
+            const curTotpFlag = currentStaff.totpEnabled ? '1' : '0'
+            const curTotpHex = currentStaff.totpEnabled ? currentStaff.totpSecretHex.trim() : ''
+            const curPhone =
+              currentStaff.verifiedPhoneChannels.length > 0 ? currentStaff.phoneE164.trim() : ''
+            if (
+              curTotpFlag !== observedTotpFlag ||
+              curTotpHex !== observedTotpHex ||
+              curPhone !== observedPhone
             ) {
               throw new Error('ERR_PASSKEY_AUTH_STALE')
             }
@@ -13704,6 +13776,9 @@ export async function registerStaffPasskey(params: {
               throw new Error('ERR_DUPLICATE_PASSKEY')
             }
             const currentList = staffWebauthnPasskeys.get(currentStaff.id) ?? []
+            if (currentList.length !== observedPasskeyCount) {
+              throw new Error('ERR_PASSKEY_AUTH_STALE')
+            }
             prevWebauthn = [...currentList]
             finalWebauthn = [...currentList.filter((p) => p.credentialId !== cleanCredId), entry]
             didMutatePasskey = true
@@ -19689,7 +19764,7 @@ export async function POST(
         { status: 403 }
       )
     }
-    if (staff.totpEnabled || isCoarseCgnatAdmission) {
+    if (hasEnrolledSecondFactor || isCoarseCgnatAdmission) {
       try {
         if (await isStaffMfaAccountLocked(staff.id)) {
           return NextResponse.json(
@@ -20459,7 +20534,7 @@ export async function GET(request: Request) {
   if (isCoarseCgnatAdmission && !hasEnrolledSecondFactor) {
     return redirectError('cgnat_mfa_enrollment_required')
   }
-  if (staff.totpEnabled || isCoarseCgnatAdmission) {
+  if (hasEnrolledSecondFactor || isCoarseCgnatAdmission) {
     try {
       if (await isStaffMfaAccountLocked(staff.id)) {
         return redirectError('mfa_locked')
