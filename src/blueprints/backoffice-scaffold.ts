@@ -9343,11 +9343,14 @@ export async function disableStaffTotp(
       await runMfaAttemptOp('release', liveAccount.id).catch(() => undefined)
     }
     let prevEnabled = liveAccount.totpEnabled
+    let prevSecretHex = liveAccount.totpSecretHex
     let prevHashes = liveAccount.recoveryCodeHashes
     let didMutateDisable = false
+    const rotatedTotpSecretHex = randomBytes(20).toString('hex')
     const nextRecord: StaffAccountRecord = {
       ...liveAccount,
       totpEnabled: false,
+      totpSecretHex: rotatedTotpSecretHex,
       recoveryCodeHashes: [],
     }
     try {
@@ -9375,10 +9378,12 @@ export async function disableStaffTotp(
             assertLocalAuthGuardValid(current, authGuard)
           }
           prevEnabled = current.totpEnabled
+          prevSecretHex = current.totpSecretHex
           prevHashes = [...current.recoveryCodeHashes]
           staffAccounts[liveIdx] = {
             ...current,
             totpEnabled: false,
+            totpSecretHex: rotatedTotpSecretHex,
             recoveryCodeHashes: [],
           }
           didMutateDisable = true
@@ -9390,6 +9395,7 @@ export async function disableStaffTotp(
         const live = staffAccounts.find((s) => s.id === liveAccount.id)
         if (live) {
           live.totpEnabled = prevEnabled
+          live.totpSecretHex = prevSecretHex
           live.recoveryCodeHashes = prevHashes
         }
       }
@@ -14461,6 +14467,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
   )
   const [passkeys, setPasskeys] = React.useState(viewer.user?.passkeys ?? [])
   const [totpEnabled, setTotpEnabled] = React.useState(Boolean(viewer.user?.totpEnabled))
+  const [totpOtpAuthUri, setTotpOtpAuthUri] = React.useState(viewer.user?.totpOtpAuthUri ?? '')
   const [phoneNumber, setPhoneNumber] = React.useState(viewer.user?.phoneE164 ?? '')
   const [verifiedChannels, setVerifiedChannels] = React.useState<PhoneOtpChannel[]>(
     viewer.user?.verifiedPhoneChannels ?? []
@@ -14846,9 +14853,9 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
             <div className="rounded-xl border border-border bg-muted/40 p-3 text-xs">
               <p className="font-medium text-foreground">QR Issuer Label: {totpIssuer}</p>
               <p className="mt-1 break-all font-mono text-muted-foreground">
-                {totpEnabled || !viewer.user?.totpOtpAuthUri
+                {totpEnabled || !totpOtpAuthUri
                   ? '2FA Authenticator secret is provisioned and hidden after enrollment. Disable 2FA with a live 6-digit code to re-enroll.'
-                  : viewer.user.totpOtpAuthUri}
+                  : totpOtpAuthUri}
               </p>
             </div>
             <div className="grid max-w-xs gap-1.5">
@@ -14876,11 +14883,19 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                     body: JSON.stringify({ code: totpCode.trim() }),
                   })
                   if (res.ok) {
+                    const disableData = (await res.json().catch(() => ({}))) as {
+                      totpOtpAuthUri?: string
+                    }
                     setTotpEnabled(false)
+                    setTotpOtpAuthUri(
+                      typeof disableData.totpOtpAuthUri === 'string'
+                        ? disableData.totpOtpAuthUri
+                        : ''
+                    )
                     setTotpCode('')
                     setRecoveryCodes([])
                     setHasSavedRecoveryCodes(false)
-                    setNotice('Disabled Backoffice 2FA TOTP.')
+                    setNotice('Disabled Backoffice 2FA TOTP and rotated authenticator secret.')
                   } else {
                     const errData = (await res.json().catch(() => ({}))) as { error?: string }
                     setNotice(
@@ -14908,6 +14923,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                   return
                 }
                 setTotpEnabled(true)
+                setTotpOtpAuthUri('')
                 setTotpCode('')
                 setRecoveryCodes(data.recoveryCodes)
                 setHasSavedRecoveryCodes(false)
@@ -17712,7 +17728,12 @@ export async function POST(
           { status: 400 }
         )
       }
-      return NextResponse.json({ ok: true, totpEnabled: false })
+      const refreshedStaff = getStaffAccountRecord(targetStaff.id)
+      return NextResponse.json({
+        ok: true,
+        totpEnabled: false,
+        totpOtpAuthUri: refreshedStaff ? buildBackofficeTotpUri(refreshedStaff) : '',
+      })
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to disable 2FA.'
       if (msg.includes('ERR_AUTH_STALE')) {
