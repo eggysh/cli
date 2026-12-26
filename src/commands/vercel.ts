@@ -2651,6 +2651,8 @@ export async function runVercelWorkflow(
             }
             if (remoteProdUrlVal && computeTargetDigest(remoteProdUrlVal) === ownerEnvUpstashTarget) {
               canRecoverPendingUpstash = true
+              upstashUrlFromExplicitProdDotEnv = true
+              upstashTokenFromExplicitProdDotEnv = true
             }
           }
         }
@@ -2860,6 +2862,28 @@ export async function runVercelWorkflow(
           Object.keys(upstashWebauthnMap).length > 0
 
         if (upstashPopulated) {
+          let parsedLegacySnapshot: {
+            staff?: Array<Record<string, unknown>>
+            removedStaffIds?: unknown[]
+          } | null = null
+          if (upstashLegacyRaw) {
+            try {
+              parsedLegacySnapshot = JSON.parse(upstashLegacyRaw) as {
+                staff?: Array<Record<string, unknown>>
+                removedStaffIds?: unknown[]
+              }
+              if (Array.isArray(parsedLegacySnapshot?.removedStaffIds)) {
+                for (const rid of parsedLegacySnapshot.removedStaffIds) {
+                  const cleanRid = typeof rid === 'string' ? rid.trim() : ''
+                  if (cleanRid) upstashRemovedIds.add(cleanRid)
+                }
+              }
+            } catch {
+              throw new CliError(
+                'Authoritative Upstash Redis legacy Backoffice staff snapshot is unreadable; reconcile Upstash state before running owner provisioning.'
+              )
+            }
+          }
           const upstashStaff: Array<Record<string, unknown>> = []
           const upstashAllIds = new Set<string>(upstashRemovedIds)
           for (const [id, rawJson] of Object.entries(upstashAccountsMap)) {
@@ -2878,30 +2902,19 @@ export async function runVercelWorkflow(
             }
           }
           const seenUpstashIds = new Set<string>(Object.keys(upstashAccountsMap))
-          if (upstashLegacyRaw) {
-            try {
-              const parsedLegacy = JSON.parse(upstashLegacyRaw) as {
-                staff?: Array<Record<string, unknown>>
+          if (parsedLegacySnapshot && Array.isArray(parsedLegacySnapshot.staff)) {
+            parsedLegacySnapshot.staff.forEach((item, idx) => {
+              if (!item || typeof item !== 'object') return
+              const id =
+                typeof item.id === 'string' && item.id.trim()
+                  ? item.id.trim()
+                  : `bo_staff_${idx + 1}`
+              upstashAllIds.add(id)
+              if (!upstashRemovedIds.has(id) && !seenUpstashIds.has(id)) {
+                seenUpstashIds.add(id)
+                upstashStaff.push({ ...item, id })
               }
-              if (Array.isArray(parsedLegacy?.staff)) {
-                parsedLegacy.staff.forEach((item, idx) => {
-                  if (!item || typeof item !== 'object') return
-                  const id =
-                    typeof item.id === 'string' && item.id.trim()
-                      ? item.id.trim()
-                      : `bo_staff_${idx + 1}`
-                  upstashAllIds.add(id)
-                  if (!upstashRemovedIds.has(id) && !seenUpstashIds.has(id)) {
-                    seenUpstashIds.add(id)
-                    upstashStaff.push({ ...item, id })
-                  }
-                })
-              }
-            } catch {
-              throw new CliError(
-                'Authoritative Upstash Redis legacy Backoffice staff snapshot is unreadable; reconcile Upstash state before running owner provisioning.'
-              )
-            }
+            })
           }
           const invitedUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
           const validOwnerIdCheckRe = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/
@@ -4211,8 +4224,12 @@ export async function runVercelWorkflow(
       timeoutMs
     })
     if (!upsertRes.ok) {
-      const lostDetail = upsertRes.unrecoverableReplacedIds?.length
-        ? `; previous write-only entry ID(s) could not be restored: ${upsertRes.unrecoverableReplacedIds.join(', ')}`
+      const unrecoveredIds = [
+        ...(upsertRes.unrecoverableReplacedIds ?? []),
+        ...(upsertRes.rollbackFailedIds ?? [])
+      ]
+      const lostDetail = unrecoveredIds.length
+        ? `; previous entry ID(s) could not be restored: ${unrecoveredIds.join(', ')}`
         : ''
       throw new CliError(
         `Failed to sync '${key}' to Vercel project '${projectName}' (HTTP ${upsertRes.status})${lostDetail}.`
@@ -4768,8 +4785,12 @@ export async function runVercelEnvSetWorkflow(
   })
 
   if (!res.ok) {
-    const lostDetail = res.unrecoverableReplacedIds?.length
-      ? `; previous write-only entry ID(s) could not be restored: ${res.unrecoverableReplacedIds.join(', ')}`
+    const unrecoveredIds = [
+      ...(res.unrecoverableReplacedIds ?? []),
+      ...(res.rollbackFailedIds ?? [])
+    ]
+    const lostDetail = unrecoveredIds.length
+      ? `; previous entry ID(s) could not be restored: ${unrecoveredIds.join(', ')}`
       : ''
     throw new CliError(
       `Failed to set '${key}' on Vercel project '${projectRef}' (HTTP ${res.status})${lostDetail}.`

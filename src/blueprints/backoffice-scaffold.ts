@@ -1532,6 +1532,20 @@ async function main() {
 
       if (upstashPopulated) {
         const upstashStaff = []
+        if (legacyRaw) {
+          let parsedLegacy
+          try {
+            parsedLegacy = JSON.parse(legacyRaw)
+          } catch {
+            throw new Error('Upstash Redis legacy Backoffice staff snapshot is unreadable.')
+          }
+          if (Array.isArray(parsedLegacy?.removedStaffIds)) {
+            for (const rid of parsedLegacy.removedStaffIds) {
+              const cleanRid = typeof rid === 'string' ? rid.trim() : ''
+              if (cleanRid) removedSet.add(cleanRid)
+            }
+          }
+        }
         const upstashAllIds = new Set(removedSet)
         for (const [id, rawJson] of Object.entries(accountsMap)) {
           upstashAllIds.add(id)
@@ -1549,12 +1563,7 @@ async function main() {
         }
         const seenHashIds = new Set(Object.keys(accountsMap))
         if (legacyRaw) {
-          let parsedLegacy
-          try {
-            parsedLegacy = JSON.parse(legacyRaw)
-          } catch {
-            throw new Error('Upstash Redis legacy Backoffice staff snapshot is unreadable.')
-          }
+          const parsedLegacy = JSON.parse(legacyRaw)
           if (Array.isArray(parsedLegacy?.staff)) {
             parsedLegacy.staff.forEach((item, idx) => {
               if (!item || typeof item !== 'object') return
@@ -2933,7 +2942,7 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
         wantedTargets.every((t) => entryTargets.includes(t))
       if (exactMatch) continue
       const unrequested = entryTargets.filter((t) => !wantedSet.has(t))
-      if (unrequested.length > 0) {
+      if (unrequested.length > 0 || entryCustomIds.length > 0) {
         const priorValue = await readPriorRestorableValue(entry)
         if (priorValue === null) continue
         const strippedTargets = entryTargets.filter((t) => !unrequested.includes(t))
@@ -2959,7 +2968,9 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
           }
         ).catch(() => null)
         if (!patchRes?.ok) {
-          narrowedBackups.pop()
+          if (patchRes) {
+            narrowedBackups.pop()
+          }
         } else {
           reconciledAny = true
         }
@@ -2982,13 +2993,50 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
           { method: 'DELETE', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
         ).catch(() => null)
         if (!delRes?.ok) {
-          deletedBackups.pop()
+          if (delRes) {
+            deletedBackups.pop()
+          }
         } else {
           reconciledAny = true
         }
       }
     }
     return reconciledAny
+  }
+
+  const validateVercelUpsertResponse = async (res, wantedTargets) => {
+    if (!res) return { ok: false, status: 0 }
+    if (!res.ok) return { ok: false, status: res.status }
+    const bodyJson = await res.json().catch(() => null)
+    if (!bodyJson || typeof bodyJson !== 'object') {
+      return { ok: false, status: 502 }
+    }
+    if (Array.isArray(bodyJson.failed) && bodyJson.failed.length > 0) {
+      return { ok: false, status: 422 }
+    }
+    const createdVal = bodyJson.created
+    if (createdVal && typeof createdVal === 'object') {
+      const entries = Array.isArray(createdVal) ? createdVal : [createdVal]
+      const matched = entries.some((item) => {
+        if (!item || typeof item !== 'object') return false
+        if (typeof item.key === 'string' && item.key !== key) return false
+        if (typeof item.type === 'string' && item.type !== envType) return false
+        if (Array.isArray(item.target)) {
+          return wantedTargets.every((t) => item.target.includes(t))
+        }
+        return true
+      })
+      if (!matched) return { ok: false, status: 422 }
+    }
+    return { ok: true, status: res.status }
+  }
+
+  const isAcceptedVercelRestoreResponse = async (res) => {
+    if (!res || !res.ok) return false
+    const bodyJson = await res.json().catch(() => null)
+    if (!bodyJson || typeof bodyJson !== 'object') return false
+    if (Array.isArray(bodyJson.failed) && bodyJson.failed.length > 0) return false
+    return true
   }
 
   const restoreReconciledTargets = async (narrowedBackups, deletedBackups, succeededTargets) => {
@@ -3028,7 +3076,7 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
           signal: AbortSignal.timeout(10_000),
         }
       ).catch(() => null)
-      if (restoreNarrowRes?.ok) {
+      if (await isAcceptedVercelRestoreResponse(restoreNarrowRes)) {
         for (const t of remainingStripped) allOccupied.add(t)
       } else {
         unrestoredIds.push(b.id)
@@ -3057,38 +3105,13 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
           signal: AbortSignal.timeout(10_000),
         }
       ).catch(() => null)
-      if (!restoreRes?.ok) {
+      if (await isAcceptedVercelRestoreResponse(restoreRes)) {
+        for (const t of remainingTargets) allOccupied.add(t)
+      } else {
         unrestoredIds.push(d.id)
       }
     }
     return unrestoredIds
-  }
-
-  const validateVercelUpsertResponse = async (res, wantedTargets) => {
-    if (!res) return { ok: false, status: 0 }
-    if (!res.ok) return { ok: false, status: res.status }
-    const bodyJson = await res.json().catch(() => null)
-    if (!bodyJson || typeof bodyJson !== 'object') {
-      return { ok: false, status: 502 }
-    }
-    if (Array.isArray(bodyJson.failed) && bodyJson.failed.length > 0) {
-      return { ok: false, status: 422 }
-    }
-    const createdVal = bodyJson.created
-    if (createdVal && typeof createdVal === 'object') {
-      const entries = Array.isArray(createdVal) ? createdVal : [createdVal]
-      const matched = entries.some((item) => {
-        if (!item || typeof item !== 'object') return false
-        if (typeof item.key === 'string' && item.key !== key) return false
-        if (typeof item.type === 'string' && item.type !== envType) return false
-        if (Array.isArray(item.target)) {
-          return wantedTargets.every((t) => item.target.includes(t))
-        }
-        return true
-      })
-      if (!matched) return { ok: false, status: 422 }
-    }
-    return { ok: true, status: res.status }
   }
 
   const allNarrowedBackups = []
@@ -3432,9 +3455,14 @@ async function main() {
     ]
     if (willSyncVercel) bootArgs.push('--production')
     if (resetOwner) bootArgs.push('--reset')
+    const bootstrapStaffStorePath = pickFrom(
+      willSyncVercel ? vercelProdSources : localActiveSources,
+      'BACKOFFICE_STAFF_STORE_PATH'
+    )
     const bootEnv = {
       ...process.env,
       BACKOFFICE_VPN_HEADER_SECRET: bootstrapVpnSecret,
+      BACKOFFICE_STAFF_STORE_PATH: bootstrapStaffStorePath || '.eggy-backoffice-staff.json',
       ...(willSyncVercel && hasVercelUpstash
         ? {
             UPSTASH_REDIS_REST_URL: vercelUpstashUrl,
@@ -6656,6 +6684,7 @@ interface StaffAccountRecord {
   }>
   totpEnabled: boolean
   totpSecretHex: string
+  totpLastUsedStep?: number | null
   recoveryCodeHashes: string[]
   phoneE164: string
   verifiedPhoneChannels: PhoneOtpChannel[]
@@ -6723,6 +6752,10 @@ function normalizeStaffRecord(
     passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
     totpEnabled: Boolean(parsed.totpEnabled),
     totpSecretHex: parsed.totpSecretHex || generateTotpSecretHex(),
+    totpLastUsedStep:
+      typeof parsed.totpLastUsedStep === 'number' && Number.isInteger(parsed.totpLastUsedStep)
+        ? parsed.totpLastUsedStep
+        : null,
     recoveryCodeHashes: Array.isArray(parsed.recoveryCodeHashes)
       ? parsed.recoveryCodeHashes
       : [],
@@ -7270,9 +7303,21 @@ elseif op == 'upsert_account' then
         return redis.error_reply('ERR_AUTH_STALE')
       end
     end
+    local matchedTotpStep = tonumber(ARGV[14])
+    if matchedTotpStep then
+      local prevTotpStep = tonumber(liveRec['totpLastUsedStep'])
+      if prevTotpStep and matchedTotpStep <= prevTotpStep then
+        return redis.error_reply('ERR_TOTP_STEP_REPLAY')
+      end
+    end
     liveRec['totpEnabled'] = incomingRec['totpEnabled']
     liveRec['totpSecretHex'] = incomingRec['totpSecretHex']
     liveRec['recoveryCodeHashes'] = incomingRec['recoveryCodeHashes']
+    if incomingRec['totpEnabled'] == true and matchedTotpStep then
+      liveRec['totpLastUsedStep'] = matchedTotpStep
+    else
+      liveRec['totpLastUsedStep'] = cjson.null
+    end
   elseif patchMode == 'replace_password' then
     liveRec['passwordHash'] = incomingRec['passwordHash']
     liveRec['mustChangePassword'] = incomingRec['mustChangePassword']
@@ -7778,8 +7823,20 @@ elseif op == 'consume_totp_challenge' then
   if (chalIssued > 0 and chalIssued <= curCutoff) or (sessionIssued > 0 and sessionIssued <= curCutoff) then
     return redis.error_reply('ERR_MFA_AUTH_STALE')
   end
+  local matchedTotpStep = tonumber(ARGV[12])
+  if matchedTotpStep then
+    local prevTotpStep = tonumber(liveRec['totpLastUsedStep'])
+    if prevTotpStep and matchedTotpStep <= prevTotpStep then
+      return redis.error_reply('ERR_TOTP_STEP_REPLAY')
+    end
+  end
   if not consumedKey or consumedKey == '' or not redis.call('SET', consumedKey, '1', 'EX', consumedTtl, 'NX') then
     return redis.error_reply('ERR_CHALLENGE_REPLAY')
+  end
+  if matchedTotpStep then
+    liveRec['totpLastUsedStep'] = matchedTotpStep
+    local cleanJson = encodeCleanStaffRecord(liveRec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
+    redis.call('HSET', accountsKey, staffId, cleanJson)
   end
   releaseMfaAttemptKeys(acctFailKey, chalFailKey)
   return 'OK'
@@ -9190,6 +9247,9 @@ async function commitDurableStaffMutation(
       }
       if (res.error?.includes('ERR_CHALLENGE_REPLAY')) {
         throw new Error('ERR_CHALLENGE_REPLAY')
+      }
+      if (res.error?.includes('ERR_TOTP_STEP_REPLAY')) {
+        throw new Error('ERR_TOTP_STEP_REPLAY')
       }
       throw new Error(\`Failed to commit Backoffice staff mutation to Upstash Redis (\${res.error || 'unknown'}).\`)
     }
@@ -10740,21 +10800,31 @@ export async function enableStaffTotp(
     if (reservation === 'LOCKED') {
       throw new Error('ERR_MFA_RATE_LIMITED')
     }
-    if (!verifyTotpCode({ secret: deriveStaffTotpBase32Secret(liveAccount.totpSecretHex), code }).valid) {
+    const totpCheck = verifyTotpCode({
+      secret: deriveStaffTotpBase32Secret(liveAccount.totpSecretHex),
+      code,
+      lastUsedStep: liveAccount.totpLastUsedStep ?? null,
+    })
+    if (!totpCheck.valid) {
       if (reservation === 'RESERVED_LAST') throw new Error('ERR_MFA_RATE_LIMITED')
       return null
     }
-    await runMfaAttemptOp('release', liveAccount.id).catch(() => undefined)
+    const matchedStep =
+      typeof totpCheck.matchedStep === 'number' && Number.isInteger(totpCheck.matchedStep)
+        ? totpCheck.matchedStep
+        : null
     const verifiedTotpEnabled = liveAccount.totpEnabled
     const verifiedTotpSecretHex = liveAccount.totpSecretHex.trim()
     let prevEnabled = liveAccount.totpEnabled
     let prevHashes = liveAccount.recoveryCodeHashes
+    let prevLastStep = liveAccount.totpLastUsedStep ?? null
     let didMutateTotp = false
     const codes = generateRecoveryCodes(10)
     const nextHashes = codes.map((c) => hashRecoveryCode(c, resolveBackofficeSecret()))
     const nextRecord: StaffAccountRecord = {
       ...liveAccount,
       totpEnabled: true,
+      totpLastUsedStep: matchedStep ?? liveAccount.totpLastUsedStep ?? null,
       recoveryCodeHashes: nextHashes,
     }
     try {
@@ -10773,6 +10843,7 @@ export async function enableStaffTotp(
           initialBootstrapOwnerBaselineJson,
           verifiedTotpSecretHex,
           verifiedTotpEnabled ? '1' : '0',
+          matchedStep !== null ? String(matchedStep) : '',
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -10788,12 +10859,21 @@ export async function enableStaffTotp(
             ) {
               throw new Error('ERR_AUTH_STALE')
             }
+            if (
+              matchedStep !== null &&
+              typeof current.totpLastUsedStep === 'number' &&
+              matchedStep <= current.totpLastUsedStep
+            ) {
+              throw new Error('ERR_TOTP_STEP_REPLAY')
+            }
           }
           prevEnabled = current.totpEnabled
           prevHashes = [...current.recoveryCodeHashes]
+          prevLastStep = current.totpLastUsedStep ?? null
           staffAccounts[liveIdx] = {
             ...current,
             totpEnabled: true,
+            totpLastUsedStep: matchedStep ?? current.totpLastUsedStep ?? null,
             recoveryCodeHashes: nextHashes,
           }
           didMutateTotp = true
@@ -10806,10 +10886,16 @@ export async function enableStaffTotp(
         if (live) {
           live.totpEnabled = prevEnabled
           live.recoveryCodeHashes = prevHashes
+          live.totpLastUsedStep = prevLastStep
         }
+      }
+      if (err instanceof Error && err.message.includes('ERR_TOTP_STEP_REPLAY')) {
+        if (reservation === 'RESERVED_LAST') throw new Error('ERR_MFA_RATE_LIMITED')
+        return null
       }
       throw err
     }
+    await runMfaAttemptOp('release', liveAccount.id).catch(() => undefined)
     return codes
   })
 }
@@ -10826,31 +10912,43 @@ export async function disableStaffTotp(
     const liveAccount = staffAccounts.find((s) => s.id === requestedId)
     if (!liveAccount || removedStaffIds.has(liveAccount.id)) return false
     assertLocalAuthGuardValid(liveAccount, authGuard)
+    let disableMatchedStep: number | null = null
+    let disableReservation: string | null = null
     if (liveAccount.totpEnabled) {
       if (!deriveStaffTotpBase32Secret(liveAccount.totpSecretHex)) {
         throw new Error('ERR_TOTP_SECRET_INVALID')
       }
-      const reservation = await runMfaAttemptOp('reserve', liveAccount.id)
-      if (reservation === 'LOCKED') {
+      disableReservation = await runMfaAttemptOp('reserve', liveAccount.id)
+      if (disableReservation === 'LOCKED') {
         throw new Error('ERR_MFA_RATE_LIMITED')
       }
-      if (!verifyTotpCode({ secret: deriveStaffTotpBase32Secret(liveAccount.totpSecretHex), code }).valid) {
-        if (reservation === 'RESERVED_LAST') throw new Error('ERR_MFA_RATE_LIMITED')
+      const totpCheck = verifyTotpCode({
+        secret: deriveStaffTotpBase32Secret(liveAccount.totpSecretHex),
+        code,
+        lastUsedStep: liveAccount.totpLastUsedStep ?? null,
+      })
+      if (!totpCheck.valid) {
+        if (disableReservation === 'RESERVED_LAST') throw new Error('ERR_MFA_RATE_LIMITED')
         return false
       }
-      await runMfaAttemptOp('release', liveAccount.id).catch(() => undefined)
+      disableMatchedStep =
+        typeof totpCheck.matchedStep === 'number' && Number.isInteger(totpCheck.matchedStep)
+          ? totpCheck.matchedStep
+          : null
     }
     const verifiedTotpEnabled = liveAccount.totpEnabled
     const verifiedTotpSecretHex = liveAccount.totpSecretHex.trim()
     let prevEnabled = liveAccount.totpEnabled
     let prevSecretHex = liveAccount.totpSecretHex
     let prevHashes = liveAccount.recoveryCodeHashes
+    let prevLastStep = liveAccount.totpLastUsedStep ?? null
     let didMutateDisable = false
     const rotatedTotpSecretHex = randomBytes(20).toString('hex')
     const nextRecord: StaffAccountRecord = {
       ...liveAccount,
       totpEnabled: false,
       totpSecretHex: rotatedTotpSecretHex,
+      totpLastUsedStep: null,
       recoveryCodeHashes: [],
     }
     try {
@@ -10869,6 +10967,7 @@ export async function disableStaffTotp(
           initialBootstrapOwnerBaselineJson,
           verifiedTotpSecretHex,
           verifiedTotpEnabled ? '1' : '0',
+          disableMatchedStep !== null ? String(disableMatchedStep) : '',
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -10884,14 +10983,23 @@ export async function disableStaffTotp(
             ) {
               throw new Error('ERR_AUTH_STALE')
             }
+            if (
+              disableMatchedStep !== null &&
+              typeof current.totpLastUsedStep === 'number' &&
+              disableMatchedStep <= current.totpLastUsedStep
+            ) {
+              throw new Error('ERR_TOTP_STEP_REPLAY')
+            }
           }
           prevEnabled = current.totpEnabled
           prevSecretHex = current.totpSecretHex
           prevHashes = [...current.recoveryCodeHashes]
+          prevLastStep = current.totpLastUsedStep ?? null
           staffAccounts[liveIdx] = {
             ...current,
             totpEnabled: false,
             totpSecretHex: rotatedTotpSecretHex,
+            totpLastUsedStep: null,
             recoveryCodeHashes: [],
           }
           didMutateDisable = true
@@ -10905,9 +11013,17 @@ export async function disableStaffTotp(
           live.totpEnabled = prevEnabled
           live.totpSecretHex = prevSecretHex
           live.recoveryCodeHashes = prevHashes
+          live.totpLastUsedStep = prevLastStep
         }
       }
+      if (err instanceof Error && err.message.includes('ERR_TOTP_STEP_REPLAY')) {
+        if (disableReservation === 'RESERVED_LAST') throw new Error('ERR_MFA_RATE_LIMITED')
+        return false
+      }
       throw err
+    }
+    if (disableReservation) {
+      await runMfaAttemptOp('release', liveAccount.id).catch(() => undefined)
     }
     return true
   })
@@ -11936,39 +12052,159 @@ export async function authorizeStaffPhoneFactorMutation(params: {
         error: 'Enter your current 6-digit Authenticator code to authorize phone MFA changes.',
       }
     }
-    const stepupChallengeId = \`phone_stepup_\${randomUUID().slice(0, 8)}\`
-    const resv = await runMfaAttemptOp(
-      'reserve',
-      params.account.id,
-      stepupChallengeId
-    )
-    if (resv === 'LOCKED') {
-      return {
-        ok: false,
-        status: 429,
-        error: 'Too many failed verification attempts. Temporarily locked for 15 minutes.',
+    return runSerializedStaffMutation(async () => {
+      await ensureStaffStateHydrated()
+      const liveAccount = staffAccounts.find((s) => s.id === params.account.id)
+      const effectiveAccount = liveAccount ?? params.account
+      const stepupChallengeId = \`phone_stepup_\${randomUUID().slice(0, 8)}\`
+      const resv = await runMfaAttemptOp('reserve', effectiveAccount.id, stepupChallengeId)
+      if (resv === 'LOCKED') {
+        return {
+          ok: false as const,
+          status: 429,
+          error: 'Too many failed verification attempts. Temporarily locked for 15 minutes.',
+        }
       }
-    }
-    const secret = deriveStaffTotpBase32Secret(params.account.totpSecretHex)
-    if (!secret || !verifyTotpCode({ secret, code: cleanTotp }).valid) {
-      return resv === 'RESERVED_LAST'
-        ? {
-            ok: false,
-            status: 429,
-            error: 'Too many failed verification attempts. Temporarily locked for 15 minutes.',
+      const secret = deriveStaffTotpBase32Secret(effectiveAccount.totpSecretHex)
+      const totpCheck = secret
+        ? verifyTotpCode({
+            secret,
+            code: cleanTotp,
+            lastUsedStep: effectiveAccount.totpLastUsedStep ?? null,
+          })
+        : { valid: false, matchedStep: null }
+      if (!totpCheck.valid) {
+        return resv === 'RESERVED_LAST'
+          ? {
+              ok: false as const,
+              status: 429,
+              error: 'Too many failed verification attempts. Temporarily locked for 15 minutes.',
+            }
+          : {
+              ok: false as const,
+              status: 401,
+              error: 'Invalid 6-digit Authenticator code.',
+            }
+      }
+      const matchedStep =
+        typeof totpCheck.matchedStep === 'number' && Number.isInteger(totpCheck.matchedStep)
+          ? totpCheck.matchedStep
+          : null
+      if (liveAccount && !removedStaffIds.has(liveAccount.id)) {
+        const verifiedSecretHex = liveAccount.totpSecretHex.trim()
+        let prevConsumedExp = consumedMfaChallenges.get(stepupChallengeId)
+        let prevLastStep = liveAccount.totpLastUsedStep ?? null
+        let didMutateStepUp = false
+        try {
+          await commitDurableStaffMutation(
+            [
+              'consume_totp_challenge',
+              liveAccount.id,
+              JSON.stringify(liveAccount),
+              '',
+              liveAccount.passwordHash,
+              liveAccount.role,
+              '0',
+              String(MFA_CHALLENGE_CONSUMED_TTL_SEC),
+              liveAccount.totpEnabled ? '1' : '0',
+              verifiedSecretHex,
+              '0',
+              matchedStep !== null ? String(matchedStep) : '',
+            ],
+            () => {
+              const current = staffAccounts.find((s) => s.id === liveAccount.id)
+              if (!current || removedStaffIds.has(current.id)) {
+                throw new Error('ERR_MFA_AUTH_STALE')
+              }
+              if (!hasUpstashStaffStore()) {
+                if (
+                  current.passwordHash !== liveAccount.passwordHash ||
+                  current.role !== liveAccount.role ||
+                  current.totpSecretHex.trim() !== verifiedSecretHex
+                ) {
+                  throw new Error('ERR_MFA_AUTH_STALE')
+                }
+                if (
+                  matchedStep !== null &&
+                  typeof current.totpLastUsedStep === 'number' &&
+                  matchedStep <= current.totpLastUsedStep
+                ) {
+                  throw new Error('ERR_TOTP_STEP_REPLAY')
+                }
+                const nowMs = Date.now()
+                for (const [k, exp] of consumedMfaChallenges.entries()) {
+                  if (exp <= nowMs) consumedMfaChallenges.delete(k)
+                }
+                if (consumedMfaChallenges.has(stepupChallengeId)) {
+                  throw new Error('ERR_CHALLENGE_REPLAY')
+                }
+                prevConsumedExp = consumedMfaChallenges.get(stepupChallengeId)
+                consumedMfaChallenges.set(
+                  stepupChallengeId,
+                  nowMs + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000
+                )
+              }
+              prevLastStep = current.totpLastUsedStep ?? null
+              if (matchedStep !== null) {
+                current.totpLastUsedStep = matchedStep
+              }
+              didMutateStepUp = true
+            },
+            {
+              strict: true,
+              extraKeys: [
+                \`bo:staff:mfa_consumed:\${stepupChallengeId}\`,
+                \`bo:staff:mfa_acct_fails:\${liveAccount.id}\`,
+                \`bo:staff:mfa_chal_fails:\${stepupChallengeId}\`,
+              ],
+            }
+          )
+          if (!hasUpstashStaffStore()) {
+            const nowMs = Date.now()
+            decrementLocalFailureCount(mfaAccountFailures, liveAccount.id, nowMs)
+            decrementLocalFailureCount(mfaChallengeFailures, stepupChallengeId, nowMs)
           }
-        : {
-            ok: false,
-            status: 401,
-            error: 'Invalid 6-digit Authenticator code.',
+        } catch (err) {
+          if (!hasUpstashStaffStore() && didMutateStepUp) {
+            if (prevConsumedExp === undefined) consumedMfaChallenges.delete(stepupChallengeId)
+            else consumedMfaChallenges.set(stepupChallengeId, prevConsumedExp)
+            const cur = staffAccounts.find((s) => s.id === liveAccount.id)
+            if (cur) cur.totpLastUsedStep = prevLastStep
           }
-    }
-    await runMfaAttemptOp('release', params.account.id, stepupChallengeId).catch(() => undefined)
-    return {
-      ok: true,
-      verifiedTotpEnabled: true,
-      verifiedTotpSecretHex: params.account.totpSecretHex.trim(),
-    }
+          if (
+            err instanceof Error &&
+            (err.message.includes('ERR_TOTP_STEP_REPLAY') ||
+              err.message.includes('ERR_CHALLENGE_REPLAY') ||
+              err.message.includes('ERR_MFA_AUTH_STALE'))
+          ) {
+            return resv === 'RESERVED_LAST'
+              ? {
+                  ok: false as const,
+                  status: 429,
+                  error: 'Too many failed verification attempts. Temporarily locked for 15 minutes.',
+                }
+              : {
+                  ok: false as const,
+                  status: 401,
+                  error: 'Invalid 6-digit Authenticator code.',
+                }
+          }
+          throw err
+        }
+      } else {
+        if (matchedStep !== null) {
+          params.account.totpLastUsedStep = matchedStep
+        }
+        await runMfaAttemptOp('release', effectiveAccount.id, stepupChallengeId).catch(
+          () => undefined
+        )
+      }
+      return {
+        ok: true as const,
+        verifiedTotpEnabled: true,
+        verifiedTotpSecretHex: effectiveAccount.totpSecretHex.trim(),
+      }
+    })
   }
 
   if (hasPasskeys || isReplacingVerifiedPhone || (!params.proposedPhoneE164 && hasVerifiedPhone)) {
@@ -12550,9 +12786,22 @@ export async function verifyAndCompleteStaffMfaChallenge(
       mfaVerified: true,
     })
 
-    if (derivedTotpSecret && verifyTotpCode({ secret: derivedTotpSecret, code: cleanCode }).valid) {
+    const signInTotpCheck = derivedTotpSecret
+      ? verifyTotpCode({
+          secret: derivedTotpSecret,
+          code: cleanCode,
+          lastUsedStep: liveAccount.totpLastUsedStep ?? null,
+        })
+      : { valid: false, matchedStep: null }
+    if (signInTotpCheck.valid) {
+      const signInMatchedStep =
+        typeof signInTotpCheck.matchedStep === 'number' &&
+        Number.isInteger(signInTotpCheck.matchedStep)
+          ? signInTotpCheck.matchedStep
+          : null
       const verifiedTotpSecretHex = liveAccount.totpSecretHex.trim()
       let prevTotpConsumedExp = consumedMfaChallenges.get(pending.challengeId)
+      let prevSignInLastStep = liveAccount.totpLastUsedStep ?? null
       let didMutateTotpChallenge = false
       try {
         await commitDurableStaffMutation(
@@ -12568,10 +12817,11 @@ export async function verifyAndCompleteStaffMfaChallenge(
             '1',
             verifiedTotpSecretHex,
             String(verifiedIssuedAtMs),
+            signInMatchedStep !== null ? String(signInMatchedStep) : '',
           ],
           () => {
+            const current = staffAccounts.find((s) => s.id === liveAccount.id)
             if (!hasUpstashStaffStore()) {
-              const current = staffAccounts.find((s) => s.id === liveAccount.id)
               if (
                 !current ||
                 removedStaffIds.has(current.id) ||
@@ -12581,6 +12831,13 @@ export async function verifyAndCompleteStaffMfaChallenge(
                 current.totpSecretHex.trim() !== verifiedTotpSecretHex
               ) {
                 throw new Error('ERR_MFA_AUTH_STALE')
+              }
+              if (
+                signInMatchedStep !== null &&
+                typeof current.totpLastUsedStep === 'number' &&
+                signInMatchedStep <= current.totpLastUsedStep
+              ) {
+                throw new Error('ERR_TOTP_STEP_REPLAY')
               }
               const cutoff = revokedStaffBeforeMs.get(current.id) ?? 0
               if ((chalIssuedAtMs > 0 && chalIssuedAtMs <= cutoff) || verifiedIssuedAtMs <= cutoff) {
@@ -12598,8 +12855,14 @@ export async function verifyAndCompleteStaffMfaChallenge(
                 pending.challengeId,
                 nowMs + MFA_CHALLENGE_CONSUMED_TTL_SEC * 1000
               )
-              didMutateTotpChallenge = true
             }
+            if (current) {
+              prevSignInLastStep = current.totpLastUsedStep ?? null
+              if (signInMatchedStep !== null) {
+                current.totpLastUsedStep = signInMatchedStep
+              }
+            }
+            didMutateTotpChallenge = true
           },
           {
             strict: true,
@@ -12628,10 +12891,14 @@ export async function verifyAndCompleteStaffMfaChallenge(
         if (!hasUpstashStaffStore() && didMutateTotpChallenge) {
           if (prevTotpConsumedExp === undefined) consumedMfaChallenges.delete(pending.challengeId)
           else consumedMfaChallenges.set(pending.challengeId, prevTotpConsumedExp)
+          const cur = staffAccounts.find((s) => s.id === liveAccount.id)
+          if (cur) cur.totpLastUsedStep = prevSignInLastStep
         }
         if (
           err instanceof Error &&
-          (err.message.includes('ERR_MFA_AUTH_STALE') || err.message.includes('ERR_CHALLENGE_REPLAY'))
+          (err.message.includes('ERR_MFA_AUTH_STALE') ||
+            err.message.includes('ERR_CHALLENGE_REPLAY') ||
+            err.message.includes('ERR_TOTP_STEP_REPLAY'))
         ) {
           return reservation === 'RESERVED_LAST' ? { status: 'locked' } : { status: 'invalid' }
         }
