@@ -2008,6 +2008,38 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
         'retry of interrupted empty-Upstash bootstrap must reuse pending owner credentials'
       )
 
+      // Incomplete Upstash /pipeline slots (missing result field) must fail closed instead of treating Redis as empty
+      await assert.rejects(
+        () =>
+          runVercelWorkflow({
+            cwd: retryUpstashWork,
+            repo: 'acme/acme-saas',
+            projectName: 'acme-saas',
+            dbProvider: 'none',
+            yes: true,
+            openBrowser: false,
+            fetchFn: async (input, init) => {
+              const url = String(input)
+              const method = (init?.method ?? 'GET').toUpperCase()
+              if (url === 'https://empty-retry.upstash.io/pipeline' && method === 'POST') {
+                return new Response(JSON.stringify([{}, {}, {}, {}, {}]), {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' }
+                })
+              }
+              return emptyUpstashRetryFetch(input, init)
+            },
+            exec: (() => '') as ExecRunner,
+            env: {
+              VERCEL_TOKEN: 'vtok_bo_test',
+              BACKOFFICE_OWNER_EMAIL: 'upstash-retry@acme.dev',
+              UPSTASH_REDIS_REST_URL: 'https://empty-retry.upstash.io',
+              UPSTASH_REDIS_REST_TOKEN: 'tok_empty_retry'
+            }
+          }),
+        /Unable to verify authoritative Upstash Redis Backoffice staff state/
+      )
+
       // Custom owner ID (bo_ceo) + colleague superadmin (bo_cto_777): same-owner rerun must preserve BOTH accounts when owner ID is identified, and fail closed when ambiguous
       const customIdColleagueWork = mkdtempSync(join(tmpdir(), 'eggy-vercel-custom-colleague-'))
       try {

@@ -491,7 +491,7 @@ if [ "$git_diff_rc" -gt 1 ]; then
 fi
 if [ "$git_diff_rc" -eq 1 ]; then
   if command -v node >/dev/null 2>&1; then
-    if ! git diff --cached -z --name-only --diff-filter=ACMRT | node -e 'const fs=require("node:fs"),path=require("node:path");const normSep=(p)=>process.platform==="win32"?p.replace(/\\\\/g,"/"):p;const parseVal=(raw)=>{const s=String(raw||"").trim();if(!s)return"";const q=s[0];let val=s;if(q==="\\""||q==="\\x27"){let end=-1;for(let i=1;i<s.length;i+=1){if(q==="\\""&&s[i]==="\\\\"){i+=1;continue;}if(s[i]===q){end=i;break;}}if(end>0){const rest=s.slice(end+1).trim();val=(!rest||rest.startsWith("#"))?s.slice(1,end).trim():s.replace(/^["\\x27]|["\\x27]$/g,"").trim();}else{val=s.replace(/^["\\x27]|["\\x27]$/g,"").trim();}}else{const hi=s.indexOf("#");if(hi>=0)val=s.slice(0,hi).trim();}let out="";for(let i=0;i<val.length;i+=1){if(val[i]==="$"){let bs=0;while(i-1-bs>=0&&val[i-1-bs]==="\\\\")bs+=1;if(bs%2===0){console.error("eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH in .env* contains unescaped $ variable expansion; configure a literal path or escape \\\\$.");process.exit(1);}out=out.slice(0,-1)+"$";continue;}out+=val[i];}return out;};const resolveReal=(p)=>{let cur=path.resolve(p);const tail=[];while(!fs.existsSync(cur)){const parent=path.dirname(cur);if(parent===cur)break;tail.unshift(path.basename(cur));cur=parent;}const realBase=fs.existsSync(cur)?fs.realpathSync(cur):cur;return tail.length?path.join(realBase,...tail):realBase;};const staged=fs.readFileSync(0,"utf8").split("\\0").filter(Boolean);if(!staged.length){console.error("eggy: unable to read staged file list.");process.exit(1);}const sensRe=/^(\\.env(\\.[^/]+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(\\.[^/]+)?|\\.eggy-platform-telemetry\\.json|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;const allowRe=/^(\\.env|[^/]+\\.env)\\.(example|sample|template)$/i;const badSens=staged.filter((f)=>{const n=normSep(f);const base=n.slice(n.lastIndexOf("/")+1);return sensRe.test(base)&&!allowRe.test(base);});if(badSens.length){process.stderr.write("eggy: refusing to commit sensitive files:\\n"+badSens.join("\\n")+"\\n");process.exit(1);}const root=process.cwd(),realRoot=resolveReal(root),rels=new Set();const addLiteral=(v)=>{const t=String(v||"").trim();if(!t)return;const absLex=path.resolve(root,t);const cands=[path.join(resolveReal(path.dirname(absLex)),path.basename(absLex)),resolveReal(absLex)];for(const cand of cands){const r=normSep(path.relative(realRoot,cand));if(r===""||r==="."){console.error("eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH resolves to repository root.");process.exit(1);}if(r!==".."&&!r.startsWith("../")&&!path.isAbsolute(r))rels.add(r);}};addLiteral(process.env.BACKOFFICE_STAFF_STORE_PATH);for(const f of [".env",".env.local",".env.development",".env.development.local",".env.production",".env.production.local","apps/backoffice/.env","apps/backoffice/.env.local","apps/backoffice/.env.development","apps/backoffice/.env.development.local","apps/backoffice/.env.production","apps/backoffice/.env.production.local"]){const p=path.join(root,f);if(!fs.existsSync(p))continue;for(const line of fs.readFileSync(p,"utf8").split(/\\r?\\n/)){const s=line.trim();if(!s||s.startsWith("#"))continue;const m=/^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(s);if(m)addLiteral(parseVal(m[1]));}}if(rels.size===0)process.exit(0);const hits=staged.filter((f)=>{const n=normSep(f);for(const c of rels){if(n===c||(n.startsWith(c+".")&&!n.slice(c.length+1).includes("/")))return true;}return false;});if(hits.length){process.stderr.write("eggy: refusing to commit configured BACKOFFICE_STAFF_STORE_PATH or sidecar files:\\n"+hits.join("\\n")+"\\n");process.exit(1);}'; then
+    if ! git diff --cached -z --name-only --diff-filter=ACMRT | node -e 'const fs=require("node:fs"),path=require("node:path");const normSep=(p)=>process.platform==="win32"?p.replace(/\\\\/g,"/"):p;const parseVal=(raw)=>{const s=String(raw||"").trim();if(!s)return"";const q=s[0];if(q==="\\""){let end=-1;for(let i=1;i<s.length;i+=1){if(s[i]==="\\\\"){i+=1;continue;}if(s[i]==="\\""){end=i;break;}}if(end>0){const rest=s.slice(end+1).trim();if(!rest||rest.startsWith("#")){const inner=s.slice(1,end);let out="";for(let i=0;i<inner.length;i+=1){if(inner[i]==="$"){console.error("eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH in .env* contains unescaped $ variable expansion; configure a literal path or escape \\\\$.");process.exit(1);}if(inner[i]==="\\\\"&&i+1<inner.length){const nx=inner[i+1];if(nx==="\\""||nx==="\\\\"||nx==="$"){out+=nx;i+=1;continue;}if(nx==="n"){out+="\\n";i+=1;continue;}if(nx==="r"){out+="\\r";i+=1;continue;}}out+=inner[i];}return out.trim();}}}let val=s;if(q==="\\x27"){const end=s.indexOf("\\x27",1);if(end>0){const rest=s.slice(end+1).trim();val=(!rest||rest.startsWith("#"))?s.slice(1,end).trim():s.replace(/^["\\x27]|["\\x27]$/g,"").trim();}else{val=s.replace(/^["\\x27]|["\\x27]$/g,"").trim();}}else if(q==="\\""){val=s.replace(/^["\\x27]|["\\x27]$/g,"").trim();}else{const hi=s.indexOf("#");if(hi>=0)val=s.slice(0,hi).trim();}let out="";for(let i=0;i<val.length;i+=1){if(val[i]==="$"){let bs=0;while(i-1-bs>=0&&val[i-1-bs]==="\\\\")bs+=1;if(bs%2===0){console.error("eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH in .env* contains unescaped $ variable expansion; configure a literal path or escape \\\\$.");process.exit(1);}out=out.slice(0,-1)+"$";continue;}out+=val[i];}return out;};const resolveReal=(p)=>{let cur=path.resolve(p);const tail=[];while(!fs.existsSync(cur)){const parent=path.dirname(cur);if(parent===cur)break;tail.unshift(path.basename(cur));cur=parent;}const realBase=fs.existsSync(cur)?fs.realpathSync(cur):cur;return tail.length?path.join(realBase,...tail):realBase;};const staged=fs.readFileSync(0,"utf8").split("\\0").filter(Boolean);if(!staged.length){console.error("eggy: unable to read staged file list.");process.exit(1);}const sensRe=/^(\\.env(\\.[^/]+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(\\.[^/]+)?|\\.eggy-platform-telemetry\\.json|(credentials|auth)\\.json|[^/]*(service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\\.tfstate\\.backup|id_(rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;const allowRe=/^(\\.env|[^/]+\\.env)\\.(example|sample|template)$/i;const badSens=staged.filter((f)=>{const n=normSep(f);const base=n.slice(n.lastIndexOf("/")+1);return sensRe.test(base)&&!allowRe.test(base);});if(badSens.length){process.stderr.write("eggy: refusing to commit sensitive files:\\n"+badSens.join("\\n")+"\\n");process.exit(1);}const root=process.cwd(),realRoot=resolveReal(root),rels=new Set();const addLiteral=(v)=>{const t=String(v||"").trim();if(!t)return;const absLex=path.resolve(root,t);const cands=[path.join(resolveReal(path.dirname(absLex)),path.basename(absLex)),resolveReal(absLex)];for(const cand of cands){const r=normSep(path.relative(realRoot,cand));if(r===""||r==="."){console.error("eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH resolves to repository root.");process.exit(1);}if(r!==".."&&!r.startsWith("../")&&!path.isAbsolute(r))rels.add(r);}};addLiteral(process.env.BACKOFFICE_STAFF_STORE_PATH);for(const f of [".env",".env.local",".env.development",".env.development.local",".env.production",".env.production.local","apps/backoffice/.env","apps/backoffice/.env.local","apps/backoffice/.env.development","apps/backoffice/.env.development.local","apps/backoffice/.env.production","apps/backoffice/.env.production.local"]){const p=path.join(root,f);if(!fs.existsSync(p))continue;for(const line of fs.readFileSync(p,"utf8").split(/\\r?\\n/)){const s=line.trim();if(!s||s.startsWith("#"))continue;const m=/^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(s);if(m)addLiteral(parseVal(m[1]));}}if(rels.size===0)process.exit(0);const hits=staged.filter((f)=>{const n=normSep(f);for(const c of rels){if(n===c||(n.startsWith(c+".")&&!n.slice(c.length+1).includes("/")))return true;}return false;});if(hits.length){process.stderr.write("eggy: refusing to commit configured BACKOFFICE_STAFF_STORE_PATH or sidecar files:\\n"+hits.join("\\n")+"\\n");process.exit(1);}'; then
       exit 1
     fi
   else
@@ -526,27 +526,75 @@ if [ "$git_diff_rc" -eq 1 ]; then
       exit 1
     fi
     parse_bo_env_val() {
-      raw_v=$(printf '%s' "$1" | tr -d '\\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
-      case "$raw_v" in
-        \\"*\\") parsed_v="\${raw_v#\\"}"; parsed_v="\${parsed_v%\\"}" ;;
-        \\"*\\"#*|\\"*\\"[[:space:]]*#*) parsed_v="\${raw_v#\\"}"; parsed_v="\${parsed_v%%\\"*}" ;;
-        \\'*\\') parsed_v="\${raw_v#\\'}"; parsed_v="\${parsed_v%\\'}" ;;
-        \\'*\\'#*|\\'*\\'[[:space:]]*#*) parsed_v="\${raw_v#\\'}"; parsed_v="\${parsed_v%%\\'*}" ;;
-        *) parsed_v=$(printf '%s' "$raw_v" | sed -E 's/#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//') ;;
-      esac
-      case "$parsed_v" in
-        *\\$*)
-          no_bs2=$(printf '%s' "$parsed_v" | sed 's/\\\\\\\\/__EGGY_BS2__/g')
-          no_esc_dlr=$(printf '%s' "$no_bs2" | sed 's/\\\\\\$/__EGGY_ESC_DLR__/g')
-          case "$no_esc_dlr" in
-            *\\$*)
-              echo "eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH in .env* contains unescaped '$' variable expansion; configure a literal path or escape '\\\\$'." >&2
-              return 1
-              ;;
-          esac
-          parsed_v=$(printf '%s' "$no_esc_dlr" | sed 's/__EGGY_ESC_DLR__/$/g; s/__EGGY_BS2__/\\\\\\\\/g')
-          ;;
-      esac
+      parsed_v=$(printf '%s\\n' "$1" | tr -d '\\r' | awk -v sq="'" '
+        function trim(v) { sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v); return v }
+        function strip_edge_quotes(v,   fc, lc) { fc = substr(v, 1, 1); if (fc == "\\"" || fc == sq) v = substr(v, 2); lc = (length(v) > 0) ? substr(v, length(v), 1) : ""; if (lc == "\\"" || lc == sq) v = substr(v, 1, length(v) - 1); return trim(v) }
+        {
+          s = trim($0);
+          if (s == "") { printf ""; exit 0 }
+          q = substr(s, 1, 1);
+          if (q == "\\"") {
+            endq = 0; n = length(s);
+            for (i = 2; i <= n; i++) {
+              c = substr(s, i, 1);
+              if (c == "\\\\") { i++; continue }
+              if (c == "\\"") { endq = i; break }
+            }
+            if (endq > 0) {
+              rest = trim(substr(s, endq + 1));
+              if (rest == "" || substr(rest, 1, 1) == "#") {
+                inner = substr(s, 2, endq - 2);
+                out = ""; m = length(inner);
+                for (i = 1; i <= m; i++) {
+                  c = substr(inner, i, 1);
+                  if (c == "$") { exit 2 }
+                  if (c == "\\\\" && i < m) {
+                    nx = substr(inner, i + 1, 1);
+                    if (nx == "\\"" || nx == "\\\\" || nx == "$") { out = out nx; i++; continue }
+                    if (nx == "n") { out = out "\\n"; i++; continue }
+                    if (nx == "r") { out = out "\\r"; i++; continue }
+                  }
+                  out = out c;
+                }
+                printf "%s", trim(out);
+                exit 0;
+              }
+            }
+          }
+          plain = s;
+          if (q == sq) {
+            rest_s = substr(s, 2);
+            idx = index(rest_s, sq);
+            if (idx > 0) {
+              after = trim(substr(rest_s, idx + 1));
+              plain = (after == "" || substr(after, 1, 1) == "#") ? trim(substr(rest_s, 1, idx - 1)) : strip_edge_quotes(s);
+            } else {
+              plain = strip_edge_quotes(s);
+            }
+          } else if (q == "\\"") {
+            plain = strip_edge_quotes(s);
+          } else {
+            h = index(s, "#");
+            plain = (h > 0) ? trim(substr(s, 1, h - 1)) : s;
+          }
+          out = ""; m = length(plain);
+          for (i = 1; i <= m; i++) {
+            c = substr(plain, i, 1);
+            if (c == "$") {
+              bs = 0; j = i - 1;
+              while (j >= 1 && substr(plain, j, 1) == "\\\\") { bs++; j-- }
+              if (bs % 2 == 0) { exit 2 }
+              out = substr(out, 1, length(out) - 1) "$";
+            } else {
+              out = out c;
+            }
+          }
+          printf "%s", out;
+        }
+      ') || {
+        echo "eggy: refusing commit because BACKOFFICE_STAFF_STORE_PATH in .env* contains unescaped '$' variable expansion; configure a literal path or escape '\\\\$'." >&2
+        return 1
+      }
       printf '%s' "$parsed_v"
     }
     normalize_phys_abs() {
@@ -3126,19 +3174,56 @@ ${ciPresetBlock}
         const trimmed = String(rawVal || '').trim()
         if (!trimmed) return ''
         const quote = trimmed[0]
-        let val = trimmed
-        if (quote === '"' || quote === "'") {
+        if (quote === '"') {
           let end = -1
           for (let i = 1; i < trimmed.length; i += 1) {
-            if (quote === '"' && trimmed[i] === '\\') {
+            if (trimmed[i] === '\\') {
               i += 1
               continue
             }
-            if (trimmed[i] === quote) {
+            if (trimmed[i] === '"') {
               end = i
               break
             }
           }
+          if (end > 0) {
+            const rest = trimmed.slice(end + 1).trim()
+            if (!rest || rest.startsWith('#')) {
+              const inner = trimmed.slice(1, end)
+              let out = ''
+              for (let i = 0; i < inner.length; i += 1) {
+                if (inner[i] === '$') {
+                  throw new Error(
+                    "BACKOFFICE_STAFF_STORE_PATH in .env* must not contain unescaped '$' variable expansion; configure a literal path or escape '\\$'."
+                  )
+                }
+                if (inner[i] === '\\' && i + 1 < inner.length) {
+                  const nxt = inner[i + 1]
+                  if (nxt === '"' || nxt === '\\' || nxt === '$') {
+                    out += nxt
+                    i += 1
+                    continue
+                  }
+                  if (nxt === 'n') {
+                    out += '\n'
+                    i += 1
+                    continue
+                  }
+                  if (nxt === 'r') {
+                    out += '\r'
+                    i += 1
+                    continue
+                  }
+                }
+                out += inner[i]
+              }
+              return out.trim()
+            }
+          }
+        }
+        let val = trimmed
+        if (quote === "'") {
+          const end = trimmed.indexOf("'", 1)
           if (end > 0) {
             const rest = trimmed.slice(end + 1).trim()
             val =
@@ -3148,6 +3233,8 @@ ${ciPresetBlock}
           } else {
             val = trimmed.replace(/^['"]|['"]$/g, '').trim()
           }
+        } else if (quote === '"') {
+          val = trimmed.replace(/^['"]|['"]$/g, '').trim()
         } else {
           const hashIdx = trimmed.indexOf('#')
           val = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).trim()

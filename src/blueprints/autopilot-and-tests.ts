@@ -238,6 +238,55 @@ function collectConfiguredStaffStorePaths() {
     }
   };
   const parseDotEnvStorePathScalar = (rawValue, envFileRel) => {
+    const trimmed = String(rawValue || "").trim();
+    if (!trimmed) return "";
+    const quote = trimmed[0];
+    if (quote === '"') {
+      let end = -1;
+      for (let i = 1; i < trimmed.length; i += 1) {
+        if (trimmed[i] === "\\\\") {
+          i += 1;
+          continue;
+        }
+        if (trimmed[i] === '"') {
+          end = i;
+          break;
+        }
+      }
+      if (end > 0) {
+        const rest = trimmed.slice(end + 1).trim();
+        if (!rest || rest.startsWith("#")) {
+          const inner = trimmed.slice(1, end);
+          let out = "";
+          for (let i = 0; i < inner.length; i += 1) {
+            if (inner[i] === "$") {
+              fail(\`\${envFileRel}: BACKOFFICE_STAFF_STORE_PATH must not contain unescaped '$' variable expansion; configure a literal path or escape '\\\\$'.\`);
+              return "";
+            }
+            if (inner[i] === "\\\\" && i + 1 < inner.length) {
+              const nxt = inner[i + 1];
+              if (nxt === '"' || nxt === "\\\\" || nxt === "$") {
+                out += nxt;
+                i += 1;
+                continue;
+              }
+              if (nxt === "n") {
+                out += "\\n";
+                i += 1;
+                continue;
+              }
+              if (nxt === "r") {
+                out += "\\r";
+                i += 1;
+                continue;
+              }
+            }
+            out += inner[i];
+          }
+          return out.trim();
+        }
+      }
+    }
     const parsed = parseEnvScalarValue(rawValue);
     if (!parsed) return "";
     let out = "";
@@ -417,9 +466,26 @@ function verifyDockerignoreCoversConfiguredStores(configured) {
     if (m === 0) return false;
     let storeExcluded = false;
     let sidecarsExcluded = false;
-    for (const rule of rules) {
-      if (rule.startsWith("!")) {
-        const parsed = parseDockerignoreRuleSegments(rule.slice(1).trim());
+    for (const rawRule of rules) {
+      let invert = false;
+      let body = rawRule.trim();
+      if (body.startsWith("!")) {
+        invert = true;
+        body = body.slice(1).trim();
+      }
+      if (!body) continue;
+      const preParsed = parseDockerignoreRuleSegments(body);
+      if (preParsed.status === "empty") continue;
+      if (preParsed.status === "unsupported") {
+        if (invert || body.includes("!")) {
+          storeExcluded = false;
+          sidecarsExcluded = false;
+        }
+        continue;
+      }
+      const effectiveRule = invert ? \`!\${preParsed.patSegs.join("/")}\` : preParsed.patSegs.join("/");
+      if (effectiveRule.startsWith("!")) {
+        const parsed = parseDockerignoreRuleSegments(effectiveRule.slice(1).trim());
         if (parsed.status === "empty") continue;
         if (parsed.status === "unsupported") {
           storeExcluded = false;
@@ -448,9 +514,7 @@ function verifyDockerignoreCoversConfiguredStores(configured) {
         }
         continue;
       }
-      const parsed = parseDockerignoreRuleSegments(rule);
-      if (parsed.status !== "ok") continue;
-      const { patSegs } = parsed;
+      const { patSegs } = preParsed;
       const pLen = patSegs.length;
       const segDp = buildSegDp(patSegs, relSegs);
       const lastPat = patSegs[pLen - 1];

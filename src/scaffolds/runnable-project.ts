@@ -279,20 +279,57 @@ function resolveRunnableDockerignoreContent(rootDir: string, baseEntries: string
   }
   const parseEnvStoreCandidate = (raw: string): string => {
     const trimmed = raw.trim()
-    let val = ''
-    if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
-      const q = trimmed[0]!
+    if (!trimmed) return ''
+    if (trimmed.startsWith('"')) {
       let end = -1
       for (let i = 1; i < trimmed.length; i += 1) {
-        if (q === '"' && trimmed[i] === '\\') {
+        if (trimmed[i] === '\\') {
           i += 1
           continue
         }
-        if (trimmed[i] === q) {
+        if (trimmed[i] === '"') {
           end = i
           break
         }
       }
+      if (end > 0) {
+        const rest = trimmed.slice(end + 1).trim()
+        if (!rest || rest.startsWith('#')) {
+          const inner = trimmed.slice(1, end)
+          let out = ''
+          for (let i = 0; i < inner.length; i += 1) {
+            if (inner[i] === '$') {
+              throw new Error(
+                "BACKOFFICE_STAFF_STORE_PATH in .env* must not contain unescaped '$' variable expansion; configure a literal path or escape '\\$'."
+              )
+            }
+            if (inner[i] === '\\' && i + 1 < inner.length) {
+              const nxt = inner[i + 1]
+              if (nxt === '"' || nxt === '\\' || nxt === '$') {
+                out += nxt
+                i += 1
+                continue
+              }
+              if (nxt === 'n') {
+                out += '\n'
+                i += 1
+                continue
+              }
+              if (nxt === 'r') {
+                out += '\r'
+                i += 1
+                continue
+              }
+            }
+            out += inner[i]
+          }
+          return out.trim()
+        }
+      }
+    }
+    let val = ''
+    if (trimmed.startsWith("'")) {
+      const end = trimmed.indexOf("'", 1)
       if (end > 0) {
         const rest = trimmed.slice(end + 1).trim()
         val =
@@ -302,6 +339,8 @@ function resolveRunnableDockerignoreContent(rootDir: string, baseEntries: string
       } else {
         val = trimmed.replace(/^['"]|['"]$/g, '').trim()
       }
+    } else if (trimmed.startsWith('"')) {
+      val = trimmed.replace(/^['"]|['"]$/g, '').trim()
     } else {
       const hashIdx = trimmed.indexOf('#')
       val = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).trim()

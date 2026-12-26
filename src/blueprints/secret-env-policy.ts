@@ -523,10 +523,7 @@ export async function upsertVercelEnvVarPrivate(
           }
           continue
         }
-        let backupValue = await readRestorableEntryValue(entry)
-        if (backupValue === null && envType === 'plain') {
-          backupValue = params.value
-        }
+        const backupValue = await readRestorableEntryValue(entry)
         if (backupValue === null) {
           continue
         }

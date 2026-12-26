@@ -997,9 +997,26 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
   const m = relSegs.length
   let storeExcluded = false
   let sidecarsExcluded = false
-  for (const rule of rules) {
-    if (rule.startsWith('!')) {
-      const parsed = parseDockerignoreRuleSegments(rule.slice(1).trim())
+  for (const rawRule of rules) {
+    let invert = false
+    let body = rawRule.trim()
+    if (body.startsWith('!')) {
+      invert = true
+      body = body.slice(1).trim()
+    }
+    if (!body) continue
+    const preParsed = parseDockerignoreRuleSegments(body)
+    if (preParsed.status === 'empty') continue
+    if (preParsed.status === 'unsupported') {
+      if (invert || body.includes('!')) {
+        storeExcluded = false
+        sidecarsExcluded = false
+      }
+      continue
+    }
+    const effectiveRule = invert ? \`!\${preParsed.patSegs.join('/')}\` : preParsed.patSegs.join('/')
+    if (effectiveRule.startsWith('!')) {
+      const parsed = parseDockerignoreRuleSegments(effectiveRule.slice(1).trim())
       if (parsed.status === 'empty') continue
       if (parsed.status === 'unsupported') {
         storeExcluded = false
@@ -1028,9 +1045,7 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
       }
       continue
     }
-    const parsed = parseDockerignoreRuleSegments(rule)
-    if (parsed.status !== 'ok') continue
-    const { patSegs } = parsed
+    const { patSegs } = preParsed
     const pLen = patSegs.length
     const segDp = buildSegDp(patSegs, relSegs)
     const lastPat = patSegs[pLen - 1]
@@ -1091,6 +1106,9 @@ function readDotEnv(isProdMode = false) {
       const eq = trimmed.indexOf('=')
       if (eq <= 0) continue
       const rawKey = trimmed.slice(0, eq).trim().replace(/^export\\s+/, '')
+      if (rawKey === 'BACKOFFICE_STAFF_STORE_PATH') {
+        out.__RAW_BACKOFFICE_STAFF_STORE_PATH = trimmed.slice(eq + 1)
+      }
       out[rawKey] = parseEnvScalarValue(trimmed.slice(eq + 1))
     }
   }
@@ -1109,13 +1127,76 @@ async function main() {
   const shouldReset = args.includes('--reset')
   const dotEnv = readDotEnv(isProduction)
   const normalizeDotEnvStorePathOrThrow = (rawVal) => {
-    const s = String(rawVal ?? '').trim()
-    if (!s) return ''
+    const trimmed = String(rawVal ?? '').trim()
+    if (!trimmed) return ''
+    const quote = trimmed[0]
+    if (quote === '"') {
+      let end = -1
+      for (let i = 1; i < trimmed.length; i += 1) {
+        if (trimmed[i] === '\\\\') {
+          i += 1
+          continue
+        }
+        if (trimmed[i] === '"') {
+          end = i
+          break
+        }
+      }
+      if (end > 0) {
+        const rest = trimmed.slice(end + 1).trim()
+        if (!rest || rest.startsWith('#')) {
+          const inner = trimmed.slice(1, end)
+          let out = ''
+          for (let i = 0; i < inner.length; i += 1) {
+            if (inner[i] === '$') {
+              throw new Error(
+                "BACKOFFICE_STAFF_STORE_PATH in .env* must not contain unescaped '$' variable expansion; configure a literal path or escape '\\\\$'."
+              )
+            }
+            if (inner[i] === '\\\\' && i + 1 < inner.length) {
+              const nxt = inner[i + 1]
+              if (nxt === '"' || nxt === '\\\\' || nxt === '$') {
+                out += nxt
+                i += 1
+                continue
+              }
+              if (nxt === 'n') {
+                out += '\\n'
+                i += 1
+                continue
+              }
+              if (nxt === 'r') {
+                out += '\\r'
+                i += 1
+                continue
+              }
+            }
+            out += inner[i]
+          }
+          return out.trim()
+        }
+      }
+    }
+    let plain = trimmed
+    if (quote === "'") {
+      const end = trimmed.indexOf("'", 1)
+      if (end > 0) {
+        const rest = trimmed.slice(end + 1).trim()
+        plain = !rest || rest.startsWith('#') ? trimmed.slice(1, end).trim() : trimmed.replace(/^['"]|['"]$/g, '').trim()
+      } else {
+        plain = trimmed.replace(/^['"]|['"]$/g, '').trim()
+      }
+    } else if (quote === '"') {
+      plain = trimmed.replace(/^['"]|['"]$/g, '').trim()
+    } else {
+      const hashIdx = trimmed.indexOf('#')
+      plain = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).trim()
+    }
     let out = ''
-    for (let i = 0; i < s.length; i += 1) {
-      if (s[i] === '$') {
+    for (let i = 0; i < plain.length; i += 1) {
+      if (plain[i] === '$') {
         let bs = 0
-        while (i - 1 - bs >= 0 && s[i - 1 - bs] === '\\\\') bs += 1
+        while (i - 1 - bs >= 0 && plain[i - 1 - bs] === '\\\\') bs += 1
         if (bs % 2 === 0) {
           throw new Error(
             "BACKOFFICE_STAFF_STORE_PATH in .env* must not contain unescaped '$' variable expansion; configure a literal path or escape '\\\\$'."
@@ -1124,7 +1205,7 @@ async function main() {
         out = out.slice(0, -1) + '$'
         continue
       }
-      out += s[i]
+      out += plain[i]
     }
     return out
   }
@@ -1144,7 +1225,7 @@ async function main() {
       'Cannot run file-backed Backoffice owner bootstrap while UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are configured, because the runtime selects Upstash Redis over the local staff store. Unset UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to manage the file-backed staff store.'
     )
   }
-  const normalizedDotEnvStorePath = normalizeDotEnvStorePathOrThrow(dotEnv.BACKOFFICE_STAFF_STORE_PATH)
+  const normalizedDotEnvStorePath = normalizeDotEnvStorePathOrThrow(dotEnv.__RAW_BACKOFFICE_STAFF_STORE_PATH)
   const rawConfiguredStorePath =
     (process.env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
     normalizedDotEnvStorePath ||
@@ -1392,7 +1473,30 @@ async function main() {
         throw new Error(\`Unable to inspect Upstash Redis Backoffice staff state (HTTP \${pipeRes.status}).\`)
       }
       const pipeSlots = await pipeRes.json().catch(() => null)
-      if (!Array.isArray(pipeSlots) || pipeSlots.length < 5 || pipeSlots.some((s) => Boolean(s?.error))) {
+      const isValidHashResult = (val) =>
+        (Array.isArray(val) && val.length % 2 === 0 && val.every((v) => typeof v === 'string')) ||
+        (val !== null && typeof val === 'object' && !Array.isArray(val))
+      const isValidSetResult = (val) => Array.isArray(val) && val.every((v) => typeof v === 'string')
+      const isValidGetResult = (val) => val === null || typeof val === 'string'
+      const hasValidSlotResult = (idx, validator) => {
+        const slot = Array.isArray(pipeSlots) ? pipeSlots[idx] : null
+        return Boolean(
+          slot &&
+            typeof slot === 'object' &&
+            !slot.error &&
+            Object.prototype.hasOwnProperty.call(slot, 'result') &&
+            validator(slot.result)
+        )
+      }
+      if (
+        !Array.isArray(pipeSlots) ||
+        pipeSlots.length < 5 ||
+        !hasValidSlotResult(0, isValidHashResult) ||
+        !hasValidSlotResult(1, isValidSetResult) ||
+        !hasValidSlotResult(2, isValidHashResult) ||
+        !hasValidSlotResult(3, isValidGetResult) ||
+        !hasValidSlotResult(4, isValidHashResult)
+      ) {
         throw new Error('Unable to inspect Upstash Redis Backoffice staff state before production owner bootstrap.')
       }
       const parseRedisHash = (raw) => {
@@ -2799,7 +2903,7 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
         ? [['production'], ['preview', 'development']]
         : [['production', 'preview', 'development']]
 
-  const narrowConflictingTargets = async (wantedTargets, narrowedBackups) => {
+  const reconcileConflictingTargets = async (wantedTargets, narrowedBackups, deletedBackups) => {
     const listRes = await fetch(
       \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${teamOnlyQs}\`,
       { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
@@ -2808,69 +2912,153 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
     const listBody = await listRes.json().catch(() => ({}))
     const existing = Array.isArray(listBody?.envs) ? listBody.envs : []
     const wantedSet = new Set(wantedTargets)
-    let narrowedAny = false
+    let reconciledAny = false
     for (const entry of existing) {
       if (!entry?.id || entry.key !== key || entry.gitBranch) continue
       const entryTargets = Array.isArray(entry.target) ? entry.target : []
+      const entryCustomIds = Array.isArray(entry.customEnvironmentIds)
+        ? entry.customEnvironmentIds.filter((id) => typeof id === 'string' && id.trim().length > 0)
+        : []
       if (!wantedTargets.some((t) => entryTargets.includes(t))) continue
       const exactMatch =
+        entryCustomIds.length === 0 &&
         entry.type === envType &&
         entryTargets.length === wantedTargets.length &&
         wantedTargets.every((t) => entryTargets.includes(t))
       if (exactMatch) continue
       const unrequested = entryTargets.filter((t) => !wantedSet.has(t))
-      if (unrequested.length > 0) {
-        narrowedBackups.push({ id: entry.id, target: entryTargets, narrowedTo: unrequested })
+      if (unrequested.length > 0 || entryCustomIds.length > 0) {
+        const patchBody = {
+          target: unrequested,
+          ...(entryCustomIds.length > 0 ? { customEnvironmentIds: entryCustomIds } : {}),
+        }
+        narrowedBackups.push({
+          id: entry.id,
+          target: entryTargets,
+          narrowedTo: unrequested,
+          ...(entryCustomIds.length > 0 ? { customEnvironmentIds: entryCustomIds } : {}),
+        })
         const patchRes = await fetch(
           \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
           {
             method: 'PATCH',
             headers,
-            body: JSON.stringify({ target: unrequested }),
+            body: JSON.stringify(patchBody),
             redirect: 'error',
             signal: AbortSignal.timeout(10_000),
           }
         ).catch(() => null)
-        if (patchRes && !patchRes.ok) {
+        if (!patchRes?.ok) {
           narrowedBackups.pop()
-        } else if (patchRes?.ok) {
-          narrowedAny = true
+        } else {
+          reconciledAny = true
+        }
+        continue
+      }
+      if (entry.type !== envType) {
+        let priorValue = null
+        if (entry.type === 'plain' && typeof entry.value === 'string') {
+          priorValue = entry.value
+        } else if (entry.type !== 'sensitive') {
+          const detailRes = await fetch(
+            \`https://api.vercel.com/v1/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
+            { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
+          ).catch(() => null)
+          if (detailRes?.ok) {
+            const detailBody = await detailRes.json().catch(() => null)
+            if (typeof detailBody?.value === 'string') priorValue = detailBody.value
+          }
+        }
+        deletedBackups.push({
+          id: entry.id,
+          type: entry.type || 'encrypted',
+          target: entryTargets,
+          value: priorValue,
+          comment: typeof entry.comment === 'string' ? entry.comment : '',
+        })
+        const delRes = await fetch(
+          \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${teamOnlyQs}\`,
+          { method: 'DELETE', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
+        ).catch(() => null)
+        if (!delRes?.ok) {
+          deletedBackups.pop()
+        } else {
+          reconciledAny = true
         }
       }
     }
-    return narrowedAny
+    return reconciledAny
   }
 
-  const restoreNarrowedTargets = async (narrowedBackups) => {
-    if (narrowedBackups.length === 0) return
+  const restoreReconciledTargets = async (narrowedBackups, deletedBackups, succeededTargets) => {
+    const unrestoredIds = []
+    if (narrowedBackups.length === 0 && deletedBackups.length === 0) return unrestoredIds
     const listRes = await fetch(
       \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${teamOnlyQs}\`,
       { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) }
     ).catch(() => null)
     const liveBody = listRes?.ok ? await listRes.json().catch(() => null) : null
     const liveEnvs = Array.isArray(liveBody?.envs) ? liveBody.envs : null
+    const allOccupied = new Set()
+    if (liveEnvs) {
+      for (const item of liveEnvs) {
+        if (!item?.id || item.key !== key || item.gitBranch) continue
+        for (const t of Array.isArray(item.target) ? item.target : []) allOccupied.add(t)
+      }
+    }
     for (const b of narrowedBackups) {
-      let restorable = b.target
+      let restorable = b.target.filter((t) => !succeededTargets.has(t))
       if (liveEnvs) {
         const occupiedElsewhere = new Set()
         for (const item of liveEnvs) {
           if (!item?.id || item.id === b.id || item.key !== key || item.gitBranch) continue
           for (const t of Array.isArray(item.target) ? item.target : []) occupiedElsewhere.add(t)
         }
-        restorable = b.target.filter((t) => !occupiedElsewhere.has(t))
+        restorable = restorable.filter((t) => !occupiedElsewhere.has(t))
       }
-      if (restorable.length === 0) continue
+      if (restorable.length === 0 && !(b.customEnvironmentIds && b.customEnvironmentIds.length > 0)) continue
       await fetch(
         \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(b.id)}\${teamOnlyQs}\`,
         {
           method: 'PATCH',
           headers,
-          body: JSON.stringify({ target: restorable }),
+          body: JSON.stringify({
+            target: restorable,
+            ...(b.customEnvironmentIds?.length ? { customEnvironmentIds: b.customEnvironmentIds } : {}),
+          }),
           redirect: 'error',
           signal: AbortSignal.timeout(10_000),
         }
       ).catch(() => null)
     }
+    for (const d of deletedBackups) {
+      const remainingTargets = d.target.filter((t) => !succeededTargets.has(t) && !allOccupied.has(t))
+      if (remainingTargets.length === 0) continue
+      if (d.value === null) {
+        unrestoredIds.push(d.id)
+        continue
+      }
+      const restoreRes = await fetch(
+        \`https://api.vercel.com/v10/projects/\${encodeURIComponent(projectRef)}/env\${teamOnlyQs}\`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            key,
+            value: d.value,
+            type: d.type,
+            target: remainingTargets,
+            ...(d.comment ? { comment: d.comment } : {}),
+          }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        }
+      ).catch(() => null)
+      if (!restoreRes?.ok) {
+        unrestoredIds.push(d.id)
+      }
+    }
+    return unrestoredIds
   }
 
   const validateVercelUpsertResponse = async (res, wantedTargets) => {
@@ -2900,8 +3088,10 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
     return { ok: true, status: res.status }
   }
 
+  const allNarrowedBackups = []
+  const allDeletedBackups = []
+  const succeededTargets = new Set()
   for (const target of targetGroups) {
-    const narrowedBackups = []
     const postOnce = () =>
       fetch(
         \`https://api.vercel.com/v10/projects/\${encodeURIComponent(projectRef)}/env?upsert=true\${teamQs}\`,
@@ -2916,18 +3106,27 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value,
     let res = await postOnce()
     let verdict = await validateVercelUpsertResponse(res, target)
     if (!verdict.ok && (verdict.status === 400 || verdict.status === 409)) {
-      const narrowed = await narrowConflictingTargets(target, narrowedBackups)
-      if (narrowed) {
+      const reconciled = await reconcileConflictingTargets(target, allNarrowedBackups, allDeletedBackups)
+      if (reconciled) {
         res = await postOnce()
         verdict = await validateVercelUpsertResponse(res, target)
       }
     }
     if (!verdict.ok) {
-      await restoreNarrowedTargets(narrowedBackups)
+      const unrestoredIds = await restoreReconciledTargets(
+        allNarrowedBackups,
+        allDeletedBackups,
+        succeededTargets
+      )
+      const unrestoredDetail =
+        unrestoredIds.length > 0
+          ? \`; previous value could not be restored for replaced entry ID(s): \${unrestoredIds.join(', ')}\`
+          : ''
       throw new Error(
-        \`Failed to sync '\${key}' to Vercel project '\${projectRef}' (HTTP \${verdict.status || 'network'}).\`
+        \`Failed to sync '\${key}' to Vercel project '\${projectRef}' (HTTP \${verdict.status || 'network'})\${unrestoredDetail}.\`
       )
     }
+    for (const t of target) succeededTargets.add(t)
   }
   return envType
 }
@@ -6291,9 +6490,26 @@ function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: s
   const m = relSegs.length
   let storeExcluded = false
   let sidecarsExcluded = false
-  for (const rule of rules) {
-    if (rule.startsWith('!')) {
-      const parsed = parseDockerignoreRuleSegments(rule.slice(1).trim())
+  for (const rawRule of rules) {
+    let invert = false
+    let body = rawRule.trim()
+    if (body.startsWith('!')) {
+      invert = true
+      body = body.slice(1).trim()
+    }
+    if (!body) continue
+    const preParsed = parseDockerignoreRuleSegments(body)
+    if (preParsed.status === 'empty') continue
+    if (preParsed.status === 'unsupported') {
+      if (invert || body.includes('!')) {
+        storeExcluded = false
+        sidecarsExcluded = false
+      }
+      continue
+    }
+    const effectiveRule = invert ? \`!\${preParsed.patSegs.join('/')}\` : preParsed.patSegs.join('/')
+    if (effectiveRule.startsWith('!')) {
+      const parsed = parseDockerignoreRuleSegments(effectiveRule.slice(1).trim())
       if (parsed.status === 'empty') continue
       if (parsed.status === 'unsupported') {
         storeExcluded = false
@@ -6322,9 +6538,7 @@ function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: s
       }
       continue
     }
-    const parsed = parseDockerignoreRuleSegments(rule)
-    if (parsed.status !== 'ok') continue
-    const { patSegs } = parsed
+    const { patSegs } = preParsed
     const pLen = patSegs.length
     const segDp = buildSegDp(patSegs, relSegs)
     const lastPat = patSegs[pLen - 1]!

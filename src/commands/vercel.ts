@@ -1856,6 +1856,25 @@ export async function runVercelWorkflow(
           return undefined
         }
       }
+      const readDotEnvRawKeyOptional = (filePath: string, key: string): string | undefined => {
+        if (!existsSync(filePath)) return undefined
+        try {
+          let found: string | undefined
+          for (const line of readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+            const trimmed = line.trim()
+            if (!trimmed || trimmed.startsWith('#')) continue
+            const eq = trimmed.indexOf('=')
+            if (eq <= 0) continue
+            const rawKey = trimmed.slice(0, eq).trim().replace(/^export\s+/, '')
+            if (rawKey === key) {
+              found = trimmed.slice(eq + 1)
+            }
+          }
+          return found
+        } catch {
+          return undefined
+        }
+      }
       const readDotEnvKey = (filePath: string, key: string): string =>
         readDotEnvKeyOptional(filePath, key) ?? ''
       const deploymentDotEnvEntries: Array<{ path: string; explicitProd: boolean }> = [
@@ -1880,7 +1899,56 @@ export async function runVercelWorkflow(
         return { value: undefined, explicitProd: false }
       }
       const normalizeDotEnvStorePathOrThrow = (rawVal: string | undefined): string => {
-        const s = String(rawVal ?? '').trim()
+        const trimmed = String(rawVal ?? '').trim()
+        if (!trimmed) return ''
+        if (trimmed[0] === '"') {
+          let end = -1
+          for (let i = 1; i < trimmed.length; i += 1) {
+            if (trimmed[i] === '\\') {
+              i += 1
+              continue
+            }
+            if (trimmed[i] === '"') {
+              end = i
+              break
+            }
+          }
+          if (end > 0) {
+            const rest = trimmed.slice(end + 1).trim()
+            if (!rest || rest.startsWith('#')) {
+              const inner = trimmed.slice(1, end)
+              let out = ''
+              for (let i = 0; i < inner.length; i += 1) {
+                if (inner[i] === '$') {
+                  throw new CliError(
+                    "BACKOFFICE_STAFF_STORE_PATH in .env* must not contain unescaped '$' variable expansion; configure a literal path or escape '\\$'."
+                  )
+                }
+                if (inner[i] === '\\' && i + 1 < inner.length) {
+                  const nxt = inner[i + 1]
+                  if (nxt === '"' || nxt === '\\' || nxt === '$') {
+                    out += nxt
+                    i += 1
+                    continue
+                  }
+                  if (nxt === 'n') {
+                    out += '\n'
+                    i += 1
+                    continue
+                  }
+                  if (nxt === 'r') {
+                    out += '\r'
+                    i += 1
+                    continue
+                  }
+                }
+                out += inner[i]
+              }
+              return out.trim()
+            }
+          }
+        }
+        const s = parseEnvScalarValue(rawVal)
         if (!s) return ''
         let out = ''
         for (let i = 0; i < s.length; i += 1) {
@@ -1911,9 +1979,9 @@ export async function runVercelWorkflow(
       ]
       let rawDotEnvStaffStoreVal: string | undefined
       for (const candidatePath of staffStoreDotEnvPaths) {
-        const val = readDotEnvKeyOptional(candidatePath, 'BACKOFFICE_STAFF_STORE_PATH')
+        const val = readDotEnvRawKeyOptional(candidatePath, 'BACKOFFICE_STAFF_STORE_PATH')
         if (val !== undefined) {
-          rawDotEnvStaffStoreVal = val.trim()
+          rawDotEnvStaffStoreVal = val
           break
         }
       }
@@ -2124,9 +2192,26 @@ export async function runVercelWorkflow(
         const m = relSegs.length
         let storeExcluded = false
         let sidecarsExcluded = false
-        for (const rule of rules) {
-          if (rule.startsWith('!')) {
-            const parsed = parseDockerignoreRuleSegments(rule.slice(1).trim())
+        for (const rawRule of rules) {
+          let invert = false
+          let body = rawRule.trim()
+          if (body.startsWith('!')) {
+            invert = true
+            body = body.slice(1).trim()
+          }
+          if (!body) continue
+          const preParsed = parseDockerignoreRuleSegments(body)
+          if (preParsed.status === 'empty') continue
+          if (preParsed.status === 'unsupported') {
+            if (invert || body.includes('!')) {
+              storeExcluded = false
+              sidecarsExcluded = false
+            }
+            continue
+          }
+          const effectiveRule = invert ? `!${preParsed.patSegs.join('/')}` : preParsed.patSegs.join('/')
+          if (effectiveRule.startsWith('!')) {
+            const parsed = parseDockerignoreRuleSegments(effectiveRule.slice(1).trim())
             if (parsed.status === 'empty') continue
             if (parsed.status === 'unsupported') {
               storeExcluded = false
@@ -2155,9 +2240,7 @@ export async function runVercelWorkflow(
             }
             continue
           }
-          const parsed = parseDockerignoreRuleSegments(rule)
-          if (parsed.status !== 'ok') continue
-          const { patSegs } = parsed
+          const { patSegs } = preParsed
           const pLen = patSegs.length
           const segDp = buildSegDp(patSegs, relSegs)
           const lastPat = patSegs[pLen - 1]!
@@ -2716,7 +2799,34 @@ export async function runVercelWorkflow(
           )
         }
         const pipeSlots = upstashPipeRes.data as Array<{ result?: unknown; error?: unknown }>
-        if (pipeSlots.length < 5 || pipeSlots.some((slot) => Boolean(slot?.error))) {
+        const isValidRedisHashResult = (val: unknown): boolean =>
+          (Array.isArray(val) && val.length % 2 === 0 && val.every((v) => typeof v === 'string')) ||
+          (val !== null && typeof val === 'object' && !Array.isArray(val))
+        const isValidRedisSetResult = (val: unknown): boolean =>
+          Array.isArray(val) && val.every((v) => typeof v === 'string')
+        const isValidRedisGetResult = (val: unknown): boolean =>
+          val === null || typeof val === 'string'
+        const hasValidPipeSlotResult = (
+          idx: number,
+          validator: (val: unknown) => boolean
+        ): boolean => {
+          const slot = pipeSlots[idx]
+          return Boolean(
+            slot &&
+              typeof slot === 'object' &&
+              !slot.error &&
+              Object.prototype.hasOwnProperty.call(slot, 'result') &&
+              validator(slot.result)
+          )
+        }
+        if (
+          pipeSlots.length < 5 ||
+          !hasValidPipeSlotResult(0, isValidRedisHashResult) ||
+          !hasValidPipeSlotResult(1, isValidRedisSetResult) ||
+          !hasValidPipeSlotResult(2, isValidRedisHashResult) ||
+          !hasValidPipeSlotResult(3, isValidRedisGetResult) ||
+          !hasValidPipeSlotResult(4, isValidRedisHashResult)
+        ) {
           throw new CliError(
             'Unable to verify authoritative Upstash Redis Backoffice staff state before owner provisioning.'
           )

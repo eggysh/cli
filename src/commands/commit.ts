@@ -138,6 +138,55 @@ function collectConfiguredStaffStoreRelPaths(
     return out
   }
   const parseDotEnvStorePathScalar = (rawValue: string, envFilePath: string): string => {
+    const trimmed = String(rawValue || '').trim()
+    if (!trimmed) return ''
+    if (trimmed[0] === '"') {
+      let end = -1
+      for (let i = 1; i < trimmed.length; i += 1) {
+        if (trimmed[i] === '\\') {
+          i += 1
+          continue
+        }
+        if (trimmed[i] === '"') {
+          end = i
+          break
+        }
+      }
+      if (end > 0) {
+        const rest = trimmed.slice(end + 1).trim()
+        if (!rest || rest.startsWith('#')) {
+          const inner = trimmed.slice(1, end)
+          let out = ''
+          for (let i = 0; i < inner.length; i += 1) {
+            if (inner[i] === '$') {
+              throw new CliError(
+                `Security check failed: '${envFilePath}' BACKOFFICE_STAFF_STORE_PATH must not contain unescaped '$' variable expansion; configure a literal path or escape '\\$'.`
+              )
+            }
+            if (inner[i] === '\\' && i + 1 < inner.length) {
+              const nxt = inner[i + 1]
+              if (nxt === '"' || nxt === '\\' || nxt === '$') {
+                out += nxt
+                i += 1
+                continue
+              }
+              if (nxt === 'n') {
+                out += '\n'
+                i += 1
+                continue
+              }
+              if (nxt === 'r') {
+                out += '\r'
+                i += 1
+                continue
+              }
+            }
+            out += inner[i]
+          }
+          return out.trim()
+        }
+      }
+    }
     const parsed = parseEnvScalarValue(rawValue)
     if (!parsed) return ''
     let out = ''
