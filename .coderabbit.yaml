@@ -3,7 +3,7 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 # Managed by Eggy (https://eggy.sh) — CodeRabbit
 language: "en-US"
-tone_instructions: "Focus strictly on high-impact security, data-loss, race-condition, and runtime bugs. Respect Eggy AGENTS.md architectural invariants; skip minor style or prose nitpicks."
+tone_instructions: "Reserve Critical/Major strictly for real security vulnerabilities, auth/VPN bypasses, secret leaks, data loss, race/deadlock bugs, or runtime crashes; classify medium/low/style items as Minor/Trivial."
 early_access: false
 reviews:
   profile: "quiet"
@@ -11,6 +11,13 @@ reviews:
     enabled: true
     min_blocking_severity: "major"
     approve_on_skipped_review: false
+  pre_merge_checks:
+    title:
+      mode: "off"
+    description:
+      mode: "off"
+    issue_assessment:
+      mode: "off"
   high_level_summary: true
   poem: false
   review_status: true
@@ -23,6 +30,10 @@ reviews:
     - "!**/pnpm-lock.yaml"
     - "!**/package-lock.json"
     - "!**/yarn.lock"
+    - "!src/blueprints/**"
+    - "!src/enums/**"
+    - "!src/eggy-blueprint.ts"
+    - "!src/presets/public-suffix-list.ts"
   path_instructions:
     - path: "**/*"
       instructions: >-

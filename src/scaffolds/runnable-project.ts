@@ -12,7 +12,7 @@ import {
   realpathSync,
   writeFileSync
 } from 'node:fs'
-import { dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import {
   buildBackendDockerignoreContent,
   buildStandardVercelGitDeploymentEnabled,
@@ -250,12 +250,31 @@ export function writeProjectFile(
 }
 
 function resolveRunnableDockerignoreContent(rootDir: string, baseEntries: string): string {
-  const realRoot = existsSync(rootDir) ? realpathSync(rootDir) : resolve(rootDir)
+  const resolveRealWithTail = (targetPath: string): string => {
+    let cur = resolve(targetPath)
+    const tail: string[] = []
+    while (!existsSync(cur)) {
+      const parent = dirname(cur)
+      if (parent === cur) break
+      tail.unshift(basename(cur))
+      cur = parent
+    }
+    const realBase = existsSync(cur) ? realpathSync(cur) : cur
+    return tail.length > 0 ? join(realBase, ...tail) : realBase
+  }
+  const realRoot = resolveRealWithTail(rootDir)
   const backofficeStaffStorePaths: string[] = []
   const pushCandidate = (rawVal: string | undefined): void => {
     const trimmed = String(rawVal || '').trim()
-    if (trimmed && !backofficeStaffStorePaths.includes(trimmed)) {
-      backofficeStaffStorePaths.push(trimmed)
+    if (!trimmed) return
+    const absLex = resolve(rootDir, trimmed)
+    for (const cand of [
+      join(resolveRealWithTail(dirname(absLex)), basename(absLex)),
+      resolveRealWithTail(absLex)
+    ]) {
+      if (!backofficeStaffStorePaths.includes(cand)) {
+        backofficeStaffStorePaths.push(cand)
+      }
     }
   }
   const parseEnvStoreCandidate = (raw: string): string => {
@@ -265,7 +284,11 @@ function resolveRunnableDockerignoreContent(rootDir: string, baseEntries: string
       const q = trimmed[0]!
       let end = -1
       for (let i = 1; i < trimmed.length; i += 1) {
-        if (trimmed[i] === q && (q === "'" || trimmed[i - 1] !== '\\')) {
+        if (q === '"' && trimmed[i] === '\\') {
+          i += 1
+          continue
+        }
+        if (trimmed[i] === q) {
           end = i
           break
         }
@@ -5579,7 +5602,10 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          resolveRunnableDockerignoreContent(
+            options.localPath,
+            `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n.eggy-backoffice-staff.json\n.eggy-backoffice-staff.json.*\n**/.eggy-backoffice-staff.json\n**/.eggy-backoffice-staff.json.*\n**/*.pending-owner.json\n.eggy-local-session.enc\n.eggy-platform-telemetry.json\n`
+          )
         ]
       )
       if (options.includeDocker) {

@@ -1272,7 +1272,7 @@ function collectCoolifyConfiguredStaffStoreDockerignoreRelPaths(
       }
       if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) continue
       if (
-        /[\r\n*?[\]\\]/.test(rel) ||
+        /[\r\n*?[\]\\^]/.test(rel) ||
         rel.startsWith('!') ||
         rel.startsWith('#') ||
         rel.trim() !== rel

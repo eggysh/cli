@@ -4,7 +4,7 @@
  * @license MIT
  */
 import { spawnSync } from 'node:child_process'
-import { randomBytes, randomUUID, scryptSync } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
@@ -1704,6 +1704,19 @@ export async function runVercelWorkflow(
 
   const targetProjectRef = readiness.vercelProjectId || projectName
   let backofficeProvisionLock: { release: () => void; assertHeld: () => void } | null = null
+  let hasAuthoritativeUpstash = false
+  let upstashUrlFromExplicitProdDotEnv = false
+  let upstashTokenFromExplicitProdDotEnv = false
+  let pendingOwnerWelcomeEmail: {
+    ownerEmail: string
+    backofficeUrl: string
+    tempPassword: string
+    ownerEnvPath: string
+    totpIssuer: string
+    finalizeUpstashPending: boolean
+    upstashTargetId: string
+    expectedHash: string
+  } | null = null
   try {
   if (backofficeActive) {
     readiness.backofficeDetected = true
@@ -1889,15 +1902,35 @@ export async function runVercelWorkflow(
         }
         return out
       }
-      const dotEnvStaffStorePath = normalizeDotEnvStorePathOrThrow(
-        resolveDeploymentDotEnvKey('BACKOFFICE_STAFF_STORE_PATH').value
-      )
+      const staffStoreDotEnvPaths: string[] = [
+        join(backofficeRoot, 'apps', 'backoffice', '.env.production.local'),
+        join(backofficeRoot, '.env.production.local'),
+        join(backofficeRoot, 'apps', 'backoffice', '.env.local'),
+        join(backofficeRoot, '.env.local'),
+        join(backofficeRoot, 'apps', 'backoffice', '.env.production'),
+        join(backofficeRoot, '.env.production'),
+        join(backofficeRoot, 'apps', 'backoffice', '.env'),
+        join(backofficeRoot, '.env')
+      ]
+      let rawDotEnvStaffStoreVal: string | undefined
+      for (const candidatePath of staffStoreDotEnvPaths) {
+        const val = readDotEnvKeyOptional(candidatePath, 'BACKOFFICE_STAFF_STORE_PATH')
+        if (val !== undefined) {
+          rawDotEnvStaffStoreVal = val.trim()
+          break
+        }
+      }
+      const dotEnvStaffStorePath = normalizeDotEnvStorePathOrThrow(rawDotEnvStaffStoreVal)
       const configuredStaffStorePath =
         (env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
         dotEnvStaffStorePath ||
         '.eggy-backoffice-staff.json'
       const dotEnvUpstashUrlRes = resolveDeploymentDotEnvKey('UPSTASH_REDIS_REST_URL')
       const dotEnvUpstashTokenRes = resolveDeploymentDotEnvKey('UPSTASH_REDIS_REST_TOKEN')
+      upstashUrlFromExplicitProdDotEnv =
+        env.UPSTASH_REDIS_REST_URL === undefined && dotEnvUpstashUrlRes.explicitProd
+      upstashTokenFromExplicitProdDotEnv =
+        env.UPSTASH_REDIS_REST_TOKEN === undefined && dotEnvUpstashTokenRes.explicitProd
       const hasExplicitProcessUpstash =
         env.UPSTASH_REDIS_REST_URL !== undefined && env.UPSTASH_REDIS_REST_TOKEN !== undefined
       const hasExplicitProductionUpstashSource =
@@ -2368,16 +2401,32 @@ export async function runVercelWorkflow(
       let ownerEnvFileHash = ''
       let ownerEnvFileTotpHex = ''
       let ownerEnvFileId = ''
+      let ownerEnvFileTempPassword = ''
+      let ownerEnvRawContent = ''
+      let ownerEnvPendingUpstash = false
+      let ownerEnvUpstashTarget = ''
+      let ownerEnvIsUpstashFile = false
       if (existsSync(ownerEnvPath)) {
         try {
+          ownerEnvRawContent = readFileSync(ownerEnvPath, 'utf8')
+          ownerEnvPendingUpstash =
+            /^#\s*eggy-upstash-bootstrap-state:\s*pending\s*$/m.test(ownerEnvRawContent)
+          ownerEnvUpstashTarget =
+            /^#\s*eggy-upstash-bootstrap-target:\s*([a-f0-9]{16,64})\s*$/m.exec(ownerEnvRawContent)?.[1] ||
+            ''
+          ownerEnvIsUpstashFile =
+            /Upstash Redis authoritative store/i.test(ownerEnvRawContent) ||
+            Boolean(ownerEnvUpstashTarget)
           ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
           if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
             const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
             const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
             const im = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_ID')
+            const pm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TEMP_PASSWORD')
             if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
             if (tm) ownerEnvFileTotpHex = tm
             if (/^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(im)) ownerEnvFileId = im
+            if (pm) ownerEnvFileTempPassword = pm
           }
         } catch {
           // Best-effort read of existing bootstrap file
@@ -2522,10 +2571,48 @@ export async function runVercelWorkflow(
 
       let skipLocalFileBootstrap = false
       let skipOwnerEnvSync = false
-      let hasAuthoritativeUpstash = Boolean(
+      let shouldFinalizeUpstashOwnerEnv = false
+      let activeUpstashTargetId = ''
+      hasAuthoritativeUpstash = Boolean(
         (effectiveUpstashUrl && effectiveUpstashToken) || remoteVercelHasUpstash
       )
+      if (!hasAuthoritativeUpstash && ownerEnvPendingUpstash) {
+        throw new CliError(
+          `Cannot overwrite '.env.backoffice-owner.local' while an unfinished production Upstash Backoffice owner bootstrap is still pending; complete production Upstash onboarding first.`
+        )
+      }
       if (effectiveUpstashUrl && effectiveUpstashToken) {
+        activeUpstashTargetId = (() => {
+          try {
+            const u = new URL(effectiveUpstashUrl)
+            return createHash('sha256')
+              .update(`${u.origin}${u.pathname.replace(/\/+$/, '')}`)
+              .digest('hex')
+              .slice(0, 32)
+          } catch {
+            return createHash('sha256')
+              .update(effectiveUpstashUrl.replace(/\/+$/, ''))
+              .digest('hex')
+              .slice(0, 32)
+          }
+        })()
+        if (
+          ownerEnvPendingUpstash &&
+          (!ownerEnvUpstashTarget || ownerEnvUpstashTarget !== activeUpstashTargetId)
+        ) {
+          throw new CliError(
+            `Cannot run Upstash Backoffice owner provisioning while an unfinished pending bootstrap (.env.backoffice-owner.local) targets a different Upstash Redis endpoint; complete or remove the pending setup file before provisioning another deployment.`
+          )
+        }
+        if (
+          (ownerEnvUpstashTarget && ownerEnvUpstashTarget !== activeUpstashTargetId) ||
+          !ownerEnvIsUpstashFile
+        ) {
+          ownerEnvFileHash = ''
+          ownerEnvFileTotpHex = ''
+          ownerEnvFileId = ''
+          ownerEnvFileTempPassword = ''
+        }
         const upstashPipeRes = await fetchJsonSafe(
           fetchFn,
           `${effectiveUpstashUrl}/pipeline`,
@@ -2726,7 +2813,39 @@ export async function runVercelWorkflow(
             )
           }
           skipLocalFileBootstrap = true
-          if (explicitEnvHash || ownerEnvFileHash) {
+          const buildCliUpstashOwnerPayload = (pending: boolean): string =>
+            [
+              '# Generated by Eggy Backoffice Owner Bootstrap (Upstash Redis authoritative store, chmod 0600, gitignored)',
+              '# Delete this file after completing your 4-step Backoffice security onboarding.',
+              ...(pending ? ['# eggy-upstash-bootstrap-state: pending'] : []),
+              ...(activeUpstashTargetId
+                ? [`# eggy-upstash-bootstrap-target: ${activeUpstashTargetId}`]
+                : []),
+              `BACKOFFICE_URL=${backofficeUrl}`,
+              `BACKOFFICE_OWNER_EMAIL=${ownerEmail}`,
+              `BACKOFFICE_OWNER_ID=${existingOwnerId}`,
+              `BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`,
+              `BACKOFFICE_OWNER_PASSWORD_HASH=${existingHash}`,
+              `BACKOFFICE_OWNER_TOTP_SECRET_HEX=${existingTotpHex}`,
+              `BACKOFFICE_TOTP_ISSUER=${totpIssuer}`,
+              `BACKOFFICE_VPN_HEADER_SECRET=${vpnHeaderSecret}`,
+              ''
+            ].join('\n')
+          if (
+            !explicitEnvHash &&
+            ownerEnvPendingUpstash &&
+            ownerEnvUpstashTarget === activeUpstashTargetId &&
+            ownerEnvFileHash &&
+            ownerEnvFileTempPassword
+          ) {
+            tempPassword = ownerEnvFileTempPassword
+            existingHash = ownerEnvFileHash
+            existingTotpHex = ownerEnvFileTotpHex || precomputedTotpHex
+            existingOwnerId = ownerEnvFileId || 'bo_owner_01'
+            readiness.backofficeOwnerBootstrapped = true
+            ownerBootstrappedNow = true
+            shouldFinalizeUpstashOwnerEnv = true
+          } else if (explicitEnvHash || ownerEnvFileHash) {
             existingHash = explicitEnvHash || ownerEnvFileHash
             existingTotpHex = explicitEnvTotpHex || ownerEnvFileTotpHex || precomputedTotpHex
             existingOwnerId =
@@ -2739,23 +2858,11 @@ export async function runVercelWorkflow(
             existingHash = precomputedHash
             existingTotpHex = precomputedTotpHex
             existingOwnerId = 'bo_owner_01'
-            const upstashOwnerPayload = [
-              '# Generated by Eggy Backoffice Owner Bootstrap (Upstash Redis authoritative store, chmod 0600, gitignored)',
-              '# Delete this file after completing your 4-step Backoffice security onboarding.',
-              `BACKOFFICE_URL=${backofficeUrl}`,
-              `BACKOFFICE_OWNER_EMAIL=${ownerEmail}`,
-              `BACKOFFICE_OWNER_ID=${existingOwnerId}`,
-              `BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`,
-              `BACKOFFICE_OWNER_PASSWORD_HASH=${existingHash}`,
-              `BACKOFFICE_OWNER_TOTP_SECRET_HEX=${existingTotpHex}`,
-              `BACKOFFICE_TOTP_ISSUER=${totpIssuer}`,
-              `BACKOFFICE_VPN_HEADER_SECRET=${vpnHeaderSecret}`,
-              ''
-            ].join('\n')
             backofficeProvisionLock?.assertHeld()
-            writeAtomic0600(ownerEnvPath, upstashOwnerPayload)
+            writeAtomic0600(ownerEnvPath, buildCliUpstashOwnerPayload(true))
             readiness.backofficeOwnerBootstrapped = true
             ownerBootstrappedNow = true
+            shouldFinalizeUpstashOwnerEnv = true
           }
         }
       } else if (remoteVercelHasUpstash) {
@@ -3781,55 +3888,18 @@ export async function runVercelWorkflow(
         }
       }
 
-      if (ownerBootstrappedNow) {
-
-        const resendApiKeyForOwner = (env.RESEND_API_KEY || '').trim()
-        const resendFromForOwner =
-          (env.RESEND_FROM_EMAIL || env.AUTH_EMAIL_FROM || '').trim() ||
-          runtimeEnv.get('RESEND_FROM_EMAIL') ||
-          ''
-        if (resendApiKeyForOwner && resendFromForOwner && !ownerEmail.endsWith('.example')) {
-          const setupUrl = buildBackofficeOwnerSetupLoginUrl(
-            backofficeUrl,
-            ownerEmail,
-            tempPassword
-          )
-          const emailRes = await fetchJsonSafe(
-            fetchFn,
-            'https://api.resend.com/emails',
-            {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${resendApiKeyForOwner}`,
-                'Content-Type': 'application/json',
-                Accept: 'application/json'
-              },
-              body: JSON.stringify({
-                from: resendFromForOwner,
-                to: [ownerEmail],
-                subject: `[Action Required] ${totpIssuer} — First-Time Owner Access & 4-Step Security Setup`,
-                headers: {
-                  Importance: 'high',
-                  Priority: 'urgent',
-                  'X-Priority': '1 (Highest)',
-                  'X-MSMail-Priority': 'High',
-                  'X-Entity-Ref-ID': randomUUID()
-                },
-                text: [
-                  `${totpIssuer} — First-Time Owner Access`,
-                  `Login URL (VPN Required): ${stripTrailingSlashes(backofficeUrl)}/login`,
-                  `1-Click Auto-Fill Login : ${setupUrl}`,
-                  `Owner Email             : ${ownerEmail}`,
-                  `Temporary Password      : ${tempPassword}`,
-                  'Connect Tailscale before signing in, then complete the 4-step security setup (Change Password -> 3-Channel Phone OTP -> 2FA TOTP -> Passkey).'
-                ].join('\n')
-              })
-            },
-            timeoutMs
-          ).catch(() => null)
-          readiness.backofficeOwnerEmailDelivered = Boolean(emailRes?.ok)
+      if (ownerBootstrappedNow && tempPassword) {
+        pendingOwnerWelcomeEmail = {
+          ownerEmail,
+          backofficeUrl,
+          tempPassword,
+          ownerEnvPath,
+          totpIssuer,
+          finalizeUpstashPending: shouldFinalizeUpstashOwnerEnv,
+          upstashTargetId: activeUpstashTargetId,
+          expectedHash: existingHash
         }
-      } else if (!skipOwnerEnvSync) {
+      } else if (!ownerBootstrappedNow && !skipOwnerEnvSync) {
         readiness.backofficeOwnerBootstrapped = existingHash.startsWith('scrypt$')
       }
 
@@ -3865,6 +3935,13 @@ export async function runVercelWorkflow(
   ])
   for (const [key, value] of runtimeEnv.entries()) {
     backofficeProvisionLock?.assertHeld()
+    const isProductionOnlySecret =
+      (hasAuthoritativeUpstash &&
+        (key === 'BACKOFFICE_OWNER_PASSWORD_HASH' ||
+          key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX' ||
+          key === 'BACKOFFICE_OWNER_ID')) ||
+      (upstashUrlFromExplicitProdDotEnv && key === 'UPSTASH_REDIS_REST_URL') ||
+      (upstashTokenFromExplicitProdDotEnv && key === 'UPSTASH_REDIS_REST_TOKEN')
     const upsertRes = await upsertVercelEnvVarPrivate({
       fetchFn,
       token: vercelToken,
@@ -3872,7 +3949,7 @@ export async function runVercelWorkflow(
       teamId: readiness.vercelOrgId || teamParam || undefined,
       key,
       value,
-      targets: ['production', 'preview'],
+      targets: isProductionOnlySecret ? ['production'] : ['production', 'preview'],
       explicitPlainKeys: mergedExplicitPlainKeys,
       timeoutMs
     })
@@ -3882,6 +3959,85 @@ export async function runVercelWorkflow(
       )
     }
     readiness.syncedVercelEnvKeys.push(key)
+  }
+
+  if (pendingOwnerWelcomeEmail) {
+    const resendApiKeyForOwner = (env.RESEND_API_KEY || '').trim()
+    const resendFromForOwner =
+      (env.RESEND_FROM_EMAIL || env.AUTH_EMAIL_FROM || '').trim() ||
+      runtimeEnv.get('RESEND_FROM_EMAIL') ||
+      ''
+    const canSendEmail = Boolean(
+      resendApiKeyForOwner &&
+        resendFromForOwner &&
+        !pendingOwnerWelcomeEmail.ownerEmail.endsWith('.example')
+    )
+    if (canSendEmail) {
+      const setupUrl = buildBackofficeOwnerSetupLoginUrl(
+        pendingOwnerWelcomeEmail.backofficeUrl,
+        pendingOwnerWelcomeEmail.ownerEmail,
+        pendingOwnerWelcomeEmail.tempPassword
+      )
+      const emailRes = await fetchJsonSafe(
+        fetchFn,
+        'https://api.resend.com/emails',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${resendApiKeyForOwner}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify({
+            from: resendFromForOwner,
+            to: [pendingOwnerWelcomeEmail.ownerEmail],
+            subject: `[Action Required] ${pendingOwnerWelcomeEmail.totpIssuer} — First-Time Owner Access & 4-Step Security Setup`,
+            headers: {
+              Importance: 'high',
+              Priority: 'urgent',
+              'X-Priority': '1 (Highest)',
+              'X-MSMail-Priority': 'High',
+              'X-Entity-Ref-ID': randomUUID()
+            },
+            text: [
+              `${pendingOwnerWelcomeEmail.totpIssuer} — First-Time Owner Access`,
+              `Login URL (VPN Required): ${stripTrailingSlashes(pendingOwnerWelcomeEmail.backofficeUrl)}/login`,
+              `1-Click Auto-Fill Login : ${setupUrl}`,
+              `Owner Email             : ${pendingOwnerWelcomeEmail.ownerEmail}`,
+              `Temporary Password      : ${pendingOwnerWelcomeEmail.tempPassword}`,
+              'Connect Tailscale before signing in, then complete the 4-step security setup (Change Password -> 3-Channel Phone OTP -> 2FA TOTP -> Passkey).'
+            ].join('\n')
+          })
+        },
+        timeoutMs
+      ).catch(() => null)
+      readiness.backofficeOwnerEmailDelivered = Boolean(emailRes?.ok)
+    }
+    if (
+      pendingOwnerWelcomeEmail.finalizeUpstashPending &&
+      (!canSendEmail || readiness.backofficeOwnerEmailDelivered) &&
+      existsSync(pendingOwnerWelcomeEmail.ownerEnvPath)
+    ) {
+      backofficeProvisionLock?.assertHeld()
+      const curRaw = readFileSync(pendingOwnerWelcomeEmail.ownerEnvPath, 'utf8')
+      const curTarget =
+        /^#\s*eggy-upstash-bootstrap-target:\s*([a-f0-9]{16,64})\s*$/m.exec(curRaw)?.[1] || ''
+      if (
+        /^#\s*eggy-upstash-bootstrap-state:\s*pending\s*$/m.test(curRaw) &&
+        curTarget === pendingOwnerWelcomeEmail.upstashTargetId &&
+        curRaw.includes(`BACKOFFICE_OWNER_PASSWORD_HASH=${pendingOwnerWelcomeEmail.expectedHash}`)
+      ) {
+        const finalized = curRaw
+          .split(/\r?\n/)
+          .filter((ln) => !/^#\s*eggy-upstash-bootstrap-state:\s*pending\s*$/.test(ln))
+          .join('\n')
+        const tmpP = `${pendingOwnerWelcomeEmail.ownerEnvPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+        writeFileSync(tmpP, finalized, { mode: 0o600 })
+        chmodSync(tmpP, 0o600)
+        renameSync(tmpP, pendingOwnerWelcomeEmail.ownerEnvPath)
+        chmodSync(pendingOwnerWelcomeEmail.ownerEnvPath, 0o600)
+      }
+    }
   }
   } finally {
     backofficeProvisionLock?.release()
