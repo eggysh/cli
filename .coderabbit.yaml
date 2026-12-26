@@ -3,7 +3,7 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 # Managed by Eggy (https://eggy.sh) — CodeRabbit
 language: "en-US"
-tone_instructions: "Reserve Critical/Major strictly for real security vulnerabilities, auth/VPN bypasses, secret leaks, data loss, race/deadlock bugs, or runtime crashes; classify medium/low/style items as Minor/Trivial."
+tone_instructions: "Focus strictly on high-impact security, data-loss, race-condition, and runtime bugs. Respect Eggy AGENTS.md architectural invariants; skip minor style or prose nitpicks."
 early_access: false
 reviews:
   profile: "quiet"
