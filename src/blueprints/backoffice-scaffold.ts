@@ -17002,6 +17002,7 @@ import {
   BACKOFFICE_PASSKEY_CHALLENGE_COOKIE,
   BACKOFFICE_PHONE_ENROLL_COOKIE,
   BACKOFFICE_SESSION_COOKIE,
+  buildBackofficeTotpUri,
   clearBackofficeMfaChallengeCookie,
   clearBackofficePasskeyChallengeCookie,
   checkPendingMfaChallengeAvailable,
