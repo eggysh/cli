@@ -3573,21 +3573,12 @@ async function main() {
     devEnv,
   ]
   const generalVpnSources = generalEnvSources
-  const devVpnSources = [
-    process.env,
-    boDevLocalEnv,
-    devLocalEnv,
-    boDevEnv,
-    devEnv,
-    boLocalEnv,
-    localEnv,
-    boEnv,
-    dotEnv,
-  ]
   const prodVpnSources = [
     process.env,
     boProdLocalEnv,
     prodLocalEnv,
+    boLocalEnv,
+    localEnv,
     boProdEnv,
     prodEnv,
     boEnv,
@@ -3787,13 +3778,6 @@ async function main() {
     'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
     'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN'
   )
-  const devAllowCgnat = resolveScopedVpnFlag(
-    devVpnSources,
-    disallowCgnatAsnFlag,
-    allowCgnatAsnFlag,
-    'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
-    'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN'
-  )
   const prodAllowCgnat = resolveScopedVpnFlag(
     prodVpnSources,
     disallowCgnatAsnFlag,
@@ -3803,13 +3787,6 @@ async function main() {
   )
   const generalStrictExactIp = resolveScopedVpnFlag(
     generalVpnSources,
-    noStrictExactIpFlag,
-    strictExactIpFlag,
-    'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
-    'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP'
-  )
-  const devStrictExactIp = resolveScopedVpnFlag(
-    devVpnSources,
     noStrictExactIpFlag,
     strictExactIpFlag,
     'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
@@ -4096,12 +4073,36 @@ async function main() {
         rootStageMap,
         boStageMap,
         boStagePath,
-        prevDigests,
-        stageAllowCgnat,
-        stageStrictExactIp
+        prevDigests
       ) => {
         const hasKey = (map, ...keys) => Boolean(pickFrom([map], ...keys))
         const nextStage = {}
+        const rawStageCgnat = pickFrom(
+          [rootStageMap],
+          'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
+          'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN'
+        )
+        const stageAllowCgnat =
+          rawStageCgnat === '0' || rawStageCgnat === '1'
+            ? disallowCgnatAsnFlag
+              ? '0'
+              : allowCgnatAsnFlag
+                ? '1'
+                : rawStageCgnat
+            : ''
+        const rawStageStrict = pickFrom(
+          [rootStageMap],
+          'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+          'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP'
+        )
+        const stageStrictExactIp =
+          rawStageStrict === '0' || rawStageStrict === '1'
+            ? noStrictExactIpFlag
+              ? '0'
+              : strictExactIpFlag
+                ? '1'
+                : rawStageStrict
+            : ''
         if (
           stageAllowCgnat &&
           !hasKey(
@@ -4231,33 +4232,25 @@ async function main() {
         devEnv,
         boDevEnv,
         BO_DEV_ENV_PATH,
-        boDevMirroredDigests,
-        devAllowCgnat,
-        devStrictExactIp
+        boDevMirroredDigests
       )
       mirrorStageToBoApp(
         devLocalEnv,
         boDevLocalEnv,
         BO_DEV_LOCAL_ENV_PATH,
-        boDevLocalMirroredDigests,
-        devAllowCgnat,
-        devStrictExactIp
+        boDevLocalMirroredDigests
       )
       mirrorStageToBoApp(
         prodEnv,
         boProdEnv,
         BO_PROD_ENV_PATH,
-        boProdMirroredDigests,
-        prodAllowCgnat,
-        prodStrictExactIp
+        boProdMirroredDigests
       )
       mirrorStageToBoApp(
         prodLocalEnv,
         boProdLocalEnv,
         BO_PROD_LOCAL_ENV_PATH,
-        boProdLocalMirroredDigests,
-        prodAllowCgnat,
-        prodStrictExactIp
+        boProdLocalMirroredDigests
       )
     }
     const explicitCliAllowCgnat = disallowCgnatAsnFlag ? '0' : allowCgnatAsnFlag ? '1' : ''
@@ -10178,16 +10171,48 @@ function extractBareEmail(raw: string): string | null {
   return m?.[1] ? m[1].trim().toLowerCase() : null
 }
 
-async function addressUsesGmail(email: string | null): Promise<boolean> {
-  if (!email) return false
-  const domain = email.split('@')[1]?.toLowerCase() || ''
-  if (!domain) return false
+const GMAIL_MX_CACHE_TTL_MS = 10 * 60 * 1_000
+const GMAIL_MX_MAX_CACHE_ENTRIES = 512
+const GMAIL_MX_PER_DOMAIN_TIMEOUT_MS = 750
+const GMAIL_MX_ENRICHMENT_BUDGET_MS = 1_500
+const GMAIL_MX_CONCURRENCY = 4
+const gmailMxCache = new Map<string, { usesGmail: boolean; expiresAt: number }>()
+
+async function domainUsesGmailWithTimeout(domain: string, remainingBudgetMs: number): Promise<boolean> {
   if (domain === 'gmail.com' || domain === 'googlemail.com') return true
-  try {
-    const mx = await dnsResolveMx(domain)
-    return mx.some((r) => /google\\.com$|googlemail\\.com$/i.test(r.exchange))
-  } catch {
+  const now = Date.now()
+  const cached = gmailMxCache.get(domain)
+  if (cached && cached.expiresAt > now) {
+    return cached.usesGmail
+  }
+  if (remainingBudgetMs <= 25) {
     return false
+  }
+  const timeoutMs = Math.min(GMAIL_MX_PER_DOMAIN_TIMEOUT_MS, remainingBudgetMs)
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    const mx = await Promise.race([
+      dnsResolveMx(domain),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+    if (mx === null) {
+      return false
+    }
+    const usesGmail = mx.some((r) => /google\\.com$|googlemail\\.com$/i.test(r.exchange))
+    if (gmailMxCache.size >= GMAIL_MX_MAX_CACHE_ENTRIES) {
+      const oldestKey = gmailMxCache.keys().next().value
+      if (typeof oldestKey === 'string') gmailMxCache.delete(oldestKey)
+    }
+    gmailMxCache.set(domain, { usesGmail, expiresAt: Date.now() + GMAIL_MX_CACHE_TTL_MS })
+    return usesGmail
+  } catch {
+    gmailMxCache.set(domain, { usesGmail: false, expiresAt: Date.now() + 60_000 })
+    return false
+  } finally {
+    if (timer) clearTimeout(timer)
   }
 }
 
@@ -10235,6 +10260,54 @@ async function fetchLiveResendMailboxAndAlerts(): Promise<{
     ...(outPayload?.data ?? []).map((item) => ({ item, direction: 'outbound' as const })),
   ]
 
+  const gmailByDomain = new Map<string, boolean>()
+  if (!forwardGmail) {
+    const domainsToCheck: string[] = []
+    const seenDomains = new Set<string>()
+    for (const { item, direction } of combined) {
+      if (!String(item.id || '')) continue
+      const from = String(item.from || 'unknown@example.com')
+      const toFirst = Array.isArray(item.to)
+        ? String(item.to[0] ?? '')
+        : typeof item.to === 'string'
+          ? item.to
+          : ''
+      const target = direction === 'inbound' ? extractBareEmail(from) : extractBareEmail(toFirst)
+      const domain = target?.split('@')[1]?.toLowerCase() || ''
+      if (!domain || seenDomains.has(domain)) continue
+      seenDomains.add(domain)
+      if (domain === 'gmail.com' || domain === 'googlemail.com') {
+        gmailByDomain.set(domain, true)
+      } else {
+        const hit = gmailMxCache.get(domain)
+        if (hit && hit.expiresAt > Date.now()) {
+          gmailByDomain.set(domain, hit.usesGmail)
+        } else {
+          domainsToCheck.push(domain)
+        }
+      }
+    }
+    if (domainsToCheck.length > 0) {
+      const mxDeadline = Date.now() + GMAIL_MX_ENRICHMENT_BUDGET_MS
+      let cursor = 0
+      const workers = Array.from(
+        { length: Math.min(GMAIL_MX_CONCURRENCY, domainsToCheck.length) },
+        async () => {
+          while (cursor < domainsToCheck.length) {
+            const remaining = mxDeadline - Date.now()
+            if (remaining <= 25) break
+            const idx = cursor
+            cursor += 1
+            const domain = domainsToCheck[idx]!
+            const usesGmail = await domainUsesGmailWithTimeout(domain, remaining)
+            gmailByDomain.set(domain, usesGmail)
+          }
+        }
+      )
+      await Promise.all(workers)
+    }
+  }
+
   for (const { item, direction } of combined) {
     const id = String(item.id || '')
     if (!id) continue
@@ -10249,8 +10322,9 @@ async function fetchLiveResendMailboxAndAlerts(): Promise<{
     const status = direction === 'inbound' ? 'received' : String(item.last_event || 'sent')
     const fromBare = extractBareEmail(from)
     const replyTarget = direction === 'inbound' ? fromBare : extractBareEmail(to[0] || '')
+    const replyDomain = replyTarget?.split('@')[1]?.toLowerCase() || ''
     const isForwardedToGmail = direction === 'inbound' && Boolean(forwardGmail)
-    const targetIsGmail = await addressUsesGmail(replyTarget)
+    const targetIsGmail = forwardGmail ? true : Boolean(gmailByDomain.get(replyDomain))
     const gmailMode: BackofficeEmailRow['gmailMode'] = isForwardedToGmail
       ? 'direct_thread'
       : forwardGmail || targetIsGmail
@@ -20314,8 +20388,10 @@ export async function POST(
       return NextResponse.json({ ok: true })
     }
     const resetToken = createBackofficePasswordResetToken(staff)
-    const reqUrl = new URL(request.url)
-    const resetUrl = new URL(\`/reset?token=\${encodeURIComponent(resetToken)}\`, reqUrl.origin).toString()
+    const resetUrl = new URL(
+      \`/reset?token=\${encodeURIComponent(resetToken)}\`,
+      resolveBackofficeOrigin()
+    ).toString()
     const resendKey = process.env.RESEND_API_KEY?.trim() || ''
     const resendFrom =
       process.env.RESEND_FROM_EMAIL?.trim() || \`\${staff.totpIssuer} <onboarding@resend.dev>\`

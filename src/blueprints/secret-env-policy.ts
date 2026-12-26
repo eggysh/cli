@@ -689,6 +689,8 @@ async function upsertVercelEnvVarPrivateLocked(
                   ).length === 1
               )
             : undefined
+        let verifiedBackupValue = backupValue
+        let verifiedBackupUpdatedAt = backupSnap.updatedAt
         if (singleGroup) {
           const inPlacePatchRes = await fetchImpl(
             `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
@@ -732,13 +734,91 @@ async function upsertVercelEnvVarPrivateLocked(
             }
             continue
           }
+          const verifyListRes = await fetchImpl(`${apiBase}/v9/projects/${projPath}/env${teamQs}`, {
+            method: 'GET',
+            headers,
+            redirect: 'error',
+            signal: AbortSignal.timeout(timeoutMs),
+          }).catch(() => null)
+          const verifyListBody = verifyListRes?.ok
+            ? ((await verifyListRes.json().catch(() => null)) as {
+                envs?: Array<{
+                  id?: string
+                  key?: string
+                  value?: string
+                  type?: string
+                  target?: string[]
+                  gitBranch?: string
+                  customEnvironmentIds?: string[]
+                  comment?: string
+                  updatedAt?: number
+                }>
+              } | null)
+            : null
+          if (!verifyListRes?.ok || !Array.isArray(verifyListBody?.envs)) {
+            rollbackFailedIds.add(entry.id)
+            if (!unrecoverableReplacedIds.includes(entry.id)) {
+              unrecoverableReplacedIds.push(entry.id)
+            }
+            await rollbackReconciledChanges(succeededTargets)
+            return { ok: false, status: inPlacePatchRes?.status ?? 502 }
+          }
+          const liveAfterPatch = verifyListBody.envs.find((item) => item?.id === entry.id)
+          if (!liveAfterPatch) {
+            await rollbackReconciledChanges(succeededTargets)
+            return { ok: false, status: 409 }
+          }
+          const postPatchSnap = await readRestorableEntrySnapshot(liveAfterPatch)
+          const liveTargets = Array.isArray(liveAfterPatch.target) ? liveAfterPatch.target : []
+          const sameTargets =
+            liveTargets.length === entryTargets.length &&
+            entryTargets.every((t) => liveTargets.includes(t))
+          const sameType = (liveAfterPatch.type || 'encrypted') === (entry.type || 'encrypted')
+          const sameRev =
+            backupSnap.updatedAt === null ||
+            (postPatchSnap.updatedAt !== null && postPatchSnap.updatedAt === backupSnap.updatedAt)
+          const sameVal =
+            !postPatchSnap.conflictDetected &&
+            postPatchSnap.value !== null &&
+            postPatchSnap.value === backupValue
+          if (sameType && sameTargets && sameRev && sameVal) {
+            if (!inPlacePatchRes || inPlacePatchRes.status < 400 || inPlacePatchRes.status >= 500) {
+              await rollbackReconciledChanges(succeededTargets)
+              return { ok: false, status: inPlacePatchRes?.status ?? 502 }
+            }
+            verifiedBackupValue = postPatchSnap.value!
+            verifiedBackupUpdatedAt = postPatchSnap.updatedAt
+          } else {
+            const matchesSingleGroup =
+              liveTargets.length === singleGroup.length &&
+              singleGroup.every((t) => liveTargets.includes(t))
+            if (
+              (!inPlacePatchRes || inPlacePatchRes.status >= 500) &&
+              (liveAfterPatch.type || '') === envType &&
+              matchesSingleGroup
+            ) {
+              inPlaceReplacedBackups.push({
+                id: entry.id,
+                originalValue: backupValue,
+                originalType: entry.type || 'encrypted',
+                originalTargets: [...entryTargets],
+                appliedUpdatedAt:
+                  typeof liveAfterPatch.updatedAt === 'number' ? liveAfterPatch.updatedAt : null,
+                ...(entryComment ? { comment: entryComment } : {}),
+              })
+              await rollbackReconciledChanges(succeededTargets)
+              return { ok: false, status: inPlacePatchRes?.status ?? 502 }
+            }
+            await rollbackReconciledChanges(succeededTargets)
+            return { ok: false, status: 409 }
+          }
         }
         reconciledDeletedIds.push(entry.id)
         const backupIndex = deletedBackups.length
         deletedBackups.push({
           id: entry.id,
           key: entry.key,
-          value: backupValue,
+          value: verifiedBackupValue,
           type: entry.type || 'encrypted',
           target: entryTargets,
           ...(entry.gitBranch ? { gitBranch: entry.gitBranch } : {}),
@@ -793,9 +873,9 @@ async function upsertVercelEnvVarPrivateLocked(
           (typeof delRecord.id !== 'string' || delRecord.id === entry.id)
         const delUpdatedAtMatches =
           delRecord !== null &&
-          backupSnap.updatedAt !== null &&
+          verifiedBackupUpdatedAt !== null &&
           typeof delRecord.updatedAt === 'number' &&
-          delRecord.updatedAt === backupSnap.updatedAt
+          delRecord.updatedAt === verifiedBackupUpdatedAt
         const delRawValueMatches =
           delRecord !== null &&
           (typeof entry.value !== 'string' ||
