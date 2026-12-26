@@ -646,9 +646,12 @@ function isLockTokenStale(raw, fallbackMtimeMs, defaultLeaseMs, currentBootId) {
     const [ownerHost, ownerNs = ''] = ownerBootId.split('~')
     const [curHost, curNs = ''] = currentBootId.split('~')
     if (ownerHost && curHost && ownerHost === curHost && ownerNs && curNs && ownerNs !== curNs) {
-      throw new Error(
-        'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
-      )
+      if (ageMs <= ownerLeaseMs) {
+        throw new Error(
+          'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
+        )
+      }
+      return true
     }
     return ageMs > ownerLeaseMs
   }
@@ -4382,8 +4385,8 @@ async function main() {
       ? '1'
       : explicitProcessCgnat === '0' || explicitProcessCgnat === '1'
         ? explicitProcessCgnat
-        : devAllowCgnat === '0' || devAllowCgnat === '1'
-          ? devAllowCgnat
+        : generalAllowCgnat === '0' || generalAllowCgnat === '1'
+          ? generalAllowCgnat
           : ''
   const vercelNonProdStrictExactIp = noStrictExactIpFlag
     ? '0'
@@ -4391,8 +4394,8 @@ async function main() {
       ? '1'
       : explicitProcessStrict === '0' || explicitProcessStrict === '1'
         ? explicitProcessStrict
-        : devStrictExactIp === '0' || devStrictExactIp === '1'
-          ? devStrictExactIp
+        : generalStrictExactIp === '0' || generalStrictExactIp === '1'
+          ? generalStrictExactIp
           : ''
   // Explicit general-only contract (verified in test/core.test.ts): local .env.development* values
   // are local-only and never uploaded to hosted Vercel preview/development; only general shared
@@ -9172,9 +9175,12 @@ function isRuntimeLockTokenStale(
     const [ownerHost, ownerNs = ''] = ownerBootId.split('~')
     const [curHost, curNs = ''] = currentBootId.split('~')
     if (ownerHost && curHost && ownerHost === curHost && ownerNs && curNs && ownerNs !== curNs) {
-      throw new Error(
-        'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
-      )
+      if (ageMs <= ownerLeaseMs) {
+        throw new Error(
+          'Refusing concurrent access to file-backed BACKOFFICE_STAFF_STORE_PATH across multiple containers/PID namespaces. File-backed Backoffice state requires a single-host, single-PID-namespace deployment; configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for multi-container deployments.'
+        )
+      }
+      return true
     }
     return ageMs > ownerLeaseMs
   }
@@ -19714,6 +19720,17 @@ export const runtime = 'nodejs'
 
 function resolveWebAuthnPublicUrl(request: Request): URL {
   const reqUrl = new URL(request.url)
+  const isLoopbackReq =
+    reqUrl.hostname === 'localhost' ||
+    reqUrl.hostname === '127.0.0.1' ||
+    reqUrl.hostname === '[::1]'
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    isLoopbackReq &&
+    !request.headers.get('x-forwarded-host')
+  ) {
+    return reqUrl
+  }
   const configured = String(
     process.env.NEXT_PUBLIC_BACKOFFICE_URL || process.env.BACKOFFICE_URL || ''
   ).trim()
@@ -19744,13 +19761,6 @@ function resolveWebAuthnPublicUrl(request: Request): URL {
         // Fall through
       }
     }
-  }
-  const isLoopbackReq =
-    reqUrl.hostname === 'localhost' ||
-    reqUrl.hostname === '127.0.0.1' ||
-    reqUrl.hostname === '[::1]'
-  if (process.env.NODE_ENV !== 'production' && isLoopbackReq) {
-    return reqUrl
   }
   try {
     return new URL(resolveBackofficeOrigin())
