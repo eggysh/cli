@@ -2335,6 +2335,8 @@ export async function runPushWorkflow(
       }>(`${repoPath}/pulls/${prNumber}/reviews?per_page=100`),
       fetchPaginatedArray<{
         body?: unknown
+        created_at?: unknown
+        updated_at?: unknown
         author_association?: unknown
         user?: { login?: unknown; type?: unknown } | null
       }>(`${repoPath}/issues/${prNumber}/comments?per_page=100`),
@@ -2480,11 +2482,32 @@ export async function runPushWorkflow(
       }
     }
 
+    const triggerComment = triggerIdx >= 0 ? allComments[triggerIdx] : undefined
+    const triggerFreshMs = triggerComment
+      ? Date.parse(
+          String(
+            (typeof triggerComment.updated_at === 'string' && triggerComment.updated_at) ||
+              (typeof triggerComment.created_at === 'string' && triggerComment.created_at) ||
+              ''
+          )
+        )
+      : NaN
     const codeRabbitCommentsAfterTrigger = allComments.filter((c, idx) => {
       // Without a trusted trigger for the current head, no CodeRabbit comment can be attributed to it
       // (a previous head's "Review skipped" reply must not satisfy the current head's review gate).
       if (triggerIdx < 0 || idx <= triggerIdx) return false
-      return isVerifiedCodeRabbitBotUser(c.user)
+      if (!isVerifiedCodeRabbitBotUser(c.user)) return false
+      const replyMs = Date.parse(
+        String(
+          (typeof c.updated_at === 'string' && c.updated_at) ||
+            (typeof c.created_at === 'string' && c.created_at) ||
+            ''
+        )
+      )
+      if (Number.isFinite(triggerFreshMs) && Number.isFinite(replyMs) && replyMs < triggerFreshMs) {
+        return false
+      }
+      return true
     })
     const codeRabbitCommented = codeRabbitCommentsAfterTrigger.length > 0
     let codeRabbitSkippedReason: string | null = null

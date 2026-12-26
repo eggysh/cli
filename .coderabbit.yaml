@@ -30,10 +30,6 @@ reviews:
     - "!**/pnpm-lock.yaml"
     - "!**/package-lock.json"
     - "!**/yarn.lock"
-    - "!src/blueprints/**"
-    - "!src/enums/**"
-    - "!src/eggy-blueprint.ts"
-    - "!src/presets/public-suffix-list.ts"
   path_instructions:
     - path: "**/*"
       instructions: >-

@@ -385,8 +385,6 @@ export async function upsertVercelEnvVarPrivate(
   }
 
   const reconciledDeletedIds: string[] = []
-  const preExistingIds = new Set<string>()
-  const updatedBackups: Array<{ id: string; value: string }> = []
   const patchedBackups: Array<{
     id: string
     target: string[]
@@ -403,7 +401,7 @@ export async function upsertVercelEnvVarPrivate(
     comment?: string
   }> = []
   let preservedComment = ''
-  let reconciled = false
+  let reconcileAttempted = false
 
   const readRestorableEntryValue = async (entry: {
     id?: string
@@ -430,17 +428,22 @@ export async function upsertVercelEnvVarPrivate(
     return typeof detailBody?.value === 'string' ? detailBody.value : null
   }
 
-  const reconcileConflictingEntries = async (): Promise<void> => {
-    if (reconciled) return
-    reconciled = true
+  const reconcileConflictingEntries = async (): Promise<{ ok: boolean; status: number }> => {
+    reconcileAttempted = true
     const listRes = await fetchImpl(`${apiBase}/v9/projects/${projPath}/env${teamQs}`, {
       method: 'GET',
       headers,
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     }).catch(() => null)
-    if (!listRes?.ok) return
-    const listBody = (await listRes.json().catch(() => ({}))) as {
+    if (!listRes?.ok) {
+      return { ok: false, status: listRes?.status ?? 502 }
+    }
+    const listBodyRaw = await listRes.json().catch(() => null)
+    if (!listBodyRaw || typeof listBodyRaw !== 'object') {
+      return { ok: false, status: 502 }
+    }
+    const listBody = listBodyRaw as {
       envs?: Array<{
         id?: string
         key?: string
@@ -453,11 +456,6 @@ export async function upsertVercelEnvVarPrivate(
       }>
     }
     const existing = Array.isArray(listBody.envs) ? listBody.envs : []
-    for (const item of existing) {
-      if (typeof item?.id === 'string' && item.id) {
-        preExistingIds.add(item.id)
-      }
-    }
     const wantedBranch = params.gitBranch || null
 
     const wantedTargetSet = new Set(targetGroups.flat())
@@ -480,13 +478,6 @@ export async function upsertVercelEnvVarPrivate(
           (group) =>
             group.length === entryTargets.length && group.every((t) => entryTargets.includes(t))
         )
-      if (entry.type === envType && exactGroupMatch) {
-        const prevVal = await readRestorableEntryValue(entry)
-        if (prevVal !== null) {
-          updatedBackups.push({ id: entry.id, value: prevVal })
-        }
-        continue
-      }
       if (entry.type !== envType || !exactGroupMatch) {
         const unrequestedTargets = entryTargets.filter((t) => !wantedTargetSet.has(t))
         if (unrequestedTargets.length > 0 || entryCustomIds.length > 0) {
@@ -494,6 +485,11 @@ export async function upsertVercelEnvVarPrivate(
           if (entryCustomIds.length > 0) {
             patchPayload.customEnvironmentIds = entryCustomIds
           }
+          patchedBackups.push({
+            id: entry.id,
+            target: entryTargets,
+            ...(entryCustomIds.length > 0 ? { customEnvironmentIds: entryCustomIds } : {}),
+          })
           const patchRes = await fetchImpl(
             `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
             {
@@ -504,13 +500,8 @@ export async function upsertVercelEnvVarPrivate(
               signal: AbortSignal.timeout(timeoutMs),
             }
           ).catch(() => null)
-          if (patchRes?.ok) {
-            patchedBackups.push({
-              id: entry.id,
-              target: entryTargets,
-              ...(entryCustomIds.length > 0 ? { customEnvironmentIds: entryCustomIds } : {}),
-            })
-            continue
+          if (patchRes && !patchRes.ok) {
+            patchedBackups.pop()
           }
           continue
         }
@@ -546,40 +537,22 @@ export async function upsertVercelEnvVarPrivate(
         }
       }
     }
+    return { ok: true, status: 200 }
   }
 
-  const rollbackReconciledChanges = async (createdIds: string[]): Promise<void> => {
-    for (const cid of createdIds) {
-      await fetchImpl(
-        `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(cid)}${teamQs}`,
-        {
-          method: 'DELETE',
-          headers,
-          redirect: 'error',
-          signal: AbortSignal.timeout(timeoutMs),
-        }
-      ).catch(() => null)
-    }
-    for (const u of updatedBackups) {
-      await fetchImpl(
-        `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(u.id)}${teamQs}`,
-        {
-          method: 'PATCH',
-          headers,
-          body: JSON.stringify({ value: u.value }),
-          redirect: 'error',
-          signal: AbortSignal.timeout(timeoutMs),
-        }
-      ).catch(() => null)
-    }
+  const rollbackReconciledChanges = async (
+    succeededTargets: ReadonlySet<string>
+  ): Promise<void> => {
     for (const p of patchedBackups) {
+      const restorableTargets = p.target.filter((t) => !succeededTargets.has(t))
+      if (restorableTargets.length === 0 && !p.customEnvironmentIds?.length) continue
       await fetchImpl(
         `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(p.id)}${teamQs}`,
         {
           method: 'PATCH',
           headers,
           body: JSON.stringify({
-            target: p.target,
+            target: restorableTargets,
             ...(p.customEnvironmentIds?.length
               ? { customEnvironmentIds: p.customEnvironmentIds }
               : {}),
@@ -590,6 +563,8 @@ export async function upsertVercelEnvVarPrivate(
       ).catch(() => null)
     }
     for (const b of deletedBackups) {
+      const remainingTargets = b.target.filter((t) => !succeededTargets.has(t))
+      if (remainingTargets.length === 0 && !b.customEnvironmentIds?.length) continue
       const restoreRes = await fetchImpl(
         `${apiBase}/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`,
         {
@@ -602,9 +577,9 @@ export async function upsertVercelEnvVarPrivate(
             ...(b.customEnvironmentIds?.length
               ? {
                   customEnvironmentIds: b.customEnvironmentIds,
-                  ...(b.target.length > 0 ? { target: b.target } : {}),
+                  ...(remainingTargets.length > 0 ? { target: remainingTargets } : {}),
                 }
-              : { target: b.target }),
+              : { target: remainingTargets }),
             ...(b.gitBranch ? { gitBranch: b.gitBranch } : {}),
             ...(b.comment ? { comment: b.comment } : {}),
           }),
@@ -612,7 +587,7 @@ export async function upsertVercelEnvVarPrivate(
           signal: AbortSignal.timeout(timeoutMs),
         }
       ).catch(() => null)
-      if (restoreRes?.ok) {
+      if (restoreRes?.ok && remainingTargets.length === b.target.length) {
         const idx = reconciledDeletedIds.indexOf(b.id)
         if (idx >= 0) reconciledDeletedIds.splice(idx, 1)
       }
@@ -620,14 +595,22 @@ export async function upsertVercelEnvVarPrivate(
   }
 
   if (params.reconcileExisting) {
-    await reconcileConflictingEntries()
+    const snap = await reconcileConflictingEntries()
+    if (!snap.ok) {
+      return {
+        ok: false,
+        status: snap.status,
+        envType,
+        targetGroups,
+        reconciledDeletedIds,
+      }
+    }
   }
 
-  const createdIds: string[] = []
+  const succeededTargets = new Set<string>()
   let lastStatus = 200
   for (const body of payloads) {
     const url = `${apiBase}/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`
-    const hadPreExistingSnapshot = reconciled
     const buildPostBody = () =>
       JSON.stringify(preservedComment ? { ...body, comment: preservedComment } : body)
     let res = await fetchImpl(url, {
@@ -637,10 +620,17 @@ export async function upsertVercelEnvVarPrivate(
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     }).catch(() => null)
-    let reconciledDuringThisStep = false
-    if (res && !res.ok && (res.status === 400 || res.status === 409) && !reconciled) {
-      await reconcileConflictingEntries()
-      reconciledDuringThisStep = true
+    if (res && !res.ok && (res.status === 400 || res.status === 409) && !reconcileAttempted) {
+      const snap = await reconcileConflictingEntries()
+      if (!snap.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          envType,
+          targetGroups,
+          reconciledDeletedIds,
+        }
+      }
       res = await fetchImpl(url, {
         method: 'POST',
         headers,
@@ -651,8 +641,8 @@ export async function upsertVercelEnvVarPrivate(
     }
     lastStatus = res?.status ?? 502
     if (!res?.ok) {
-      if (reconciled) {
-        await rollbackReconciledChanges(createdIds)
+      if (reconcileAttempted) {
+        await rollbackReconciledChanges(succeededTargets)
       }
       return {
         ok: false,
@@ -662,26 +652,8 @@ export async function upsertVercelEnvVarPrivate(
         reconciledDeletedIds,
       }
     }
-    const createdJson = (await res.json().catch(() => null)) as {
-      id?: unknown
-      created?: { id?: unknown } | unknown
-    } | null
-    const createdObj =
-      createdJson?.created && typeof createdJson.created === 'object'
-        ? (createdJson.created as { id?: unknown })
-        : null
-    const cid =
-      typeof createdObj?.id === 'string'
-        ? createdObj.id
-        : typeof createdJson?.id === 'string'
-          ? createdJson.id
-          : ''
-    if (
-      cid &&
-      (hadPreExistingSnapshot || reconciledDuringThisStep) &&
-      !preExistingIds.has(cid)
-    ) {
-      createdIds.push(cid)
+    for (const t of body.target) {
+      succeededTargets.add(t)
     }
   }
 

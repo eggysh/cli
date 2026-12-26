@@ -2813,6 +2813,28 @@ export async function runVercelWorkflow(
           existingOwnerId = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(upstashOwnerId) ? upstashOwnerId : ''
           readiness.backofficeOwnerBootstrapped = true
           skipLocalFileBootstrap = true
+          if (
+            ownerEnvPendingUpstash &&
+            ownerEnvUpstashTarget === activeUpstashTargetId &&
+            (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail)
+          ) {
+            if (
+              ownerEnvFileHash === upstashOwnerHash &&
+              ownerEnvFileTempPassword &&
+              upstashEmailRec?.mustChangePassword !== false
+            ) {
+              tempPassword = ownerEnvFileTempPassword
+              shouldFinalizeUpstashOwnerEnv = true
+            } else if (existsSync(ownerEnvPath)) {
+              backofficeProvisionLock?.assertHeld()
+              const clearedPending = readFileSync(ownerEnvPath, 'utf8')
+                .split(/\r?\n/)
+                .filter((ln) => !/^#\s*eggy-upstash-bootstrap-state:\s*pending\s*$/.test(ln))
+                .join('\n')
+              writeAtomic0600(ownerEnvPath, clearedPending)
+              ownerEnvPendingUpstash = false
+            }
+          }
         } else if (
           existsSync(staffStorePath) ||
           existsSync(`${staffStorePath}.webauthn.json`) ||
@@ -3927,7 +3949,12 @@ export async function runVercelWorkflow(
         }
       }
 
-      if ((ownerBootstrappedNow || shouldFinalizeLocalWelcomeEmail) && tempPassword) {
+      if (
+        (ownerBootstrappedNow ||
+          shouldFinalizeLocalWelcomeEmail ||
+          shouldFinalizeUpstashOwnerEnv) &&
+        tempPassword
+      ) {
         pendingOwnerWelcomeEmail = {
           ownerEmail,
           backofficeUrl,
@@ -4023,7 +4050,12 @@ export async function runVercelWorkflow(
   }
 
   if (pendingOwnerWelcomeEmail) {
-    const resendApiKeyForOwner = (env.RESEND_API_KEY || '').trim()
+    const resendApiKeyForOwner = (
+      (env.RESEND_API_KEY || '').trim() ||
+      resendKey ||
+      runtimeEnv.get('RESEND_API_KEY') ||
+      ''
+    ).trim()
     const resendFromForOwner =
       (env.RESEND_FROM_EMAIL || env.AUTH_EMAIL_FROM || '').trim() ||
       runtimeEnv.get('RESEND_FROM_EMAIL') ||

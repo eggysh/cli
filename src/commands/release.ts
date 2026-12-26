@@ -4218,6 +4218,8 @@ export async function runReleaseWorkflow(
         }>(`${repoPath}/pulls/${prNumber}/reviews?per_page=100`),
         fetchPaginatedArray<{
           body?: unknown
+          created_at?: unknown
+          updated_at?: unknown
           author_association?: unknown
           user?: { login?: unknown; type?: unknown } | null
         }>(`${repoPath}/issues/${prNumber}/comments?per_page=100`),
@@ -4354,11 +4356,35 @@ export async function runReleaseWorkflow(
           }
         }
         if (trigIdx >= 0) {
+          const trigItem = allComments[trigIdx]
+          const trigFreshMs = trigItem
+            ? Date.parse(
+                String(
+                  (typeof trigItem.updated_at === 'string' && trigItem.updated_at) ||
+                    (typeof trigItem.created_at === 'string' && trigItem.created_at) ||
+                    ''
+                )
+              )
+            : NaN
           for (let i = trigIdx + 1; i < allComments.length; i += 1) {
-            if (isVerifiedCodeRabbitBotUser(allComments[i]?.user)) {
-              codeRabbitResponded = true
-              break
+            const candidate = allComments[i]
+            if (!isVerifiedCodeRabbitBotUser(candidate?.user)) continue
+            const replyMs = Date.parse(
+              String(
+                (typeof candidate?.updated_at === 'string' && candidate.updated_at) ||
+                  (typeof candidate?.created_at === 'string' && candidate.created_at) ||
+                  ''
+              )
+            )
+            if (
+              Number.isFinite(trigFreshMs) &&
+              Number.isFinite(replyMs) &&
+              replyMs < trigFreshMs
+            ) {
+              continue
             }
+            codeRabbitResponded = true
+            break
           }
         }
       }
