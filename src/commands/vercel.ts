@@ -2204,7 +2204,14 @@ export async function runVercelWorkflow(
         let ownerLeaseMs = defaultLeaseMs
         let ownerBootId = ''
         let ownerProcStart = 'na'
-        if (parts[0] === 'v2' && parts.length >= 7) {
+        if (parts[2] === 'v2' && parts.length >= 7) {
+          ownerPid = Number.parseInt(parts[0] || '', 10)
+          createdMs = Number.parseInt(parts[1] || '', 10)
+          const parsedLease = Number.parseInt(parts[3] || '', 10)
+          if (Number.isFinite(parsedLease) && parsedLease > 0) ownerLeaseMs = parsedLease
+          ownerBootId = parts[4] || ''
+          ownerProcStart = parts[5] || 'na'
+        } else if (parts[0] === 'v2' && parts.length >= 7) {
           ownerPid = Number.parseInt(parts[1] || '', 10)
           createdMs = Number.parseInt(parts[2] || '', 10)
           const parsedLease = Number.parseInt(parts[3] || '', 10)
@@ -2243,7 +2250,7 @@ export async function runVercelWorkflow(
         selfProcStart: string
       ): void => {
         const reapPath = `${lockPath}.reap`
-        const reapToken = `v2:${process.pid}:${Date.now()}:5000:${currentBootId}:${selfProcStart}:${randomUUID().slice(0, 8)}`
+        const reapToken = `${process.pid}:${Date.now()}:v2:5000:${currentBootId}:${selfProcStart}:${randomUUID().slice(0, 8)}`
         let reapAcquired = false
         try {
           const rfd = openSync(reapPath, 'wx', 0o600)
@@ -2300,7 +2307,7 @@ export async function runVercelWorkflow(
         let lockToken = ''
         while (!acquired) {
           acquiredAtMs = Date.now()
-          lockToken = `v2:${process.pid}:${acquiredAtMs}:${leaseMs}:${currentBootId}:${selfProcStart}:${randomUUID().slice(0, 8)}`
+          lockToken = `${process.pid}:${acquiredAtMs}:v2:${leaseMs}:${currentBootId}:${selfProcStart}:${randomUUID().slice(0, 8)}`
           try {
             const fd = openSync(lockPath, 'wx', 0o600)
             try {
@@ -2786,7 +2793,7 @@ export async function runVercelWorkflow(
         let lockToken = ''
         while (!acquired) {
           acquiredAtMs = Date.now()
-          lockToken = `v2:${process.pid}:${acquiredAtMs}:${leaseMs}:${currentBootId}:${selfProcStart}:${randomUUID().slice(0, 8)}`
+          lockToken = `${process.pid}:${acquiredAtMs}:v2:${leaseMs}:${currentBootId}:${selfProcStart}:${randomUUID().slice(0, 8)}`
           try {
             const fd = openSync(lockPath, 'wx', 0o600)
             try {
