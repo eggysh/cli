@@ -332,13 +332,79 @@ function verifyDockerignoreCoversConfiguredStores(configured) {
     fail(\`\${dockerignoreLabel}: unable to read file while verifying BACKOFFICE_STAFF_STORE_PATH exclusions.\`);
     return;
   }
-  const isExcludedPair = (exactPat, sidecarPat) => {
+  const dockerignoreExceptionMatchesStoreOrSidecar = (negRule, storeRel) => {
+    const rawNeg = negRule.slice(1).trim();
+    if (!rawNeg) return false;
+    if (rawNeg.includes("[") || rawNeg.includes("]") || rawNeg.includes("\\\\")) return true;
+    const patSegs = [];
+    for (const seg of rawNeg.replace(/^\\/+|\\/+$/g, "").split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (patSegs.length === 0) return true;
+        patSegs.pop();
+        continue;
+      }
+      patSegs.push(seg);
+    }
+    if (patSegs.length === 0) return true;
+    const relSegs = storeRel.split("/").filter(Boolean);
+    const m = relSegs.length;
+    if (m === 0) return true;
+    const buildGlobDp = (p, s) => {
+      const dp = Array.from({ length: p.length + 1 }, () => new Array(s.length + 1).fill(false));
+      dp[0][0] = true;
+      for (let i = 1; i <= p.length; i += 1) {
+        if (p[i - 1] === "*") dp[i][0] = dp[i - 1][0];
+      }
+      for (let i = 1; i <= p.length; i += 1) {
+        for (let j = 1; j <= s.length; j += 1) {
+          if (p[i - 1] === "*") {
+            dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+          } else if (p[i - 1] === "?" || p[i - 1] === s[j - 1]) {
+            dp[i][j] = dp[i - 1][j - 1];
+          }
+        }
+      }
+      return dp;
+    };
+    const matchSegExact = (p, s) => buildGlobDp(p, s)[p.length][s.length];
+    const matchSegSidecar = (p, prefix) => {
+      const dp = buildGlobDp(p, prefix);
+      for (let k = 0; k < p.length; k += 1) {
+        if (dp[k][prefix.length]) return true;
+      }
+      return Boolean(dp[p.length][prefix.length] && p.endsWith("*"));
+    };
+    const pLen = patSegs.length;
+    const segDp = Array.from({ length: pLen + 1 }, () => new Array(m + 1).fill(false));
+    segDp[0][0] = true;
+    for (let a = 1; a <= pLen; a += 1) {
+      for (let b = 0; b <= m; b += 1) {
+        if (patSegs[a - 1] === "**") {
+          segDp[a][b] = segDp[a - 1][b] || (b > 0 && segDp[a][b - 1]);
+        } else if (b > 0 && segDp[a - 1][b - 1]) {
+          segDp[a][b] = matchSegExact(patSegs[a - 1], relSegs[b - 1]);
+        }
+      }
+    }
+    for (let b = 1; b <= m; b += 1) {
+      if (segDp[pLen][b]) return true;
+    }
+    const lastPat = patSegs[pLen - 1];
+    if (lastPat !== "**" && segDp[pLen - 1][m - 1] && matchSegSidecar(lastPat, \`\${relSegs[m - 1]}.\`)) {
+      return true;
+    }
+    return false;
+  };
+  const isExcludedPair = (exactPat, sidecarPat, storeRel) => {
     const exactIdx = rules.lastIndexOf(exactPat);
     const sidecarIdx = rules.lastIndexOf(sidecarPat);
     if (exactIdx < 0 || sidecarIdx < 0) return false;
     const earliest = Math.min(exactIdx, sidecarIdx);
     for (let i = earliest + 1; i < rules.length; i += 1) {
-      if (rules[i].startsWith("!")) return false;
+      if (rules[i].startsWith("!") && dockerignoreExceptionMatchesStoreOrSidecar(rules[i], storeRel)) {
+        return false;
+      }
     }
     return true;
   };
@@ -348,11 +414,11 @@ function verifyDockerignoreCoversConfiguredStores(configured) {
       continue;
     }
     const covered =
-      isExcludedPair(rel, \`\${rel}.*\`) ||
+      isExcludedPair(rel, \`\${rel}.*\`, rel) ||
       (basename(rel) === ".eggy-backoffice-staff.json" &&
-        (isExcludedPair("**/.eggy-backoffice-staff.json", "**/.eggy-backoffice-staff.json.*") ||
+        (isExcludedPair("**/.eggy-backoffice-staff.json", "**/.eggy-backoffice-staff.json.*", rel) ||
           (rel === ".eggy-backoffice-staff.json" &&
-            isExcludedPair(".eggy-backoffice-staff.json", ".eggy-backoffice-staff.json.*"))));
+            isExcludedPair(".eggy-backoffice-staff.json", ".eggy-backoffice-staff.json.*", rel))));
     if (!covered) {
       fail(\`\${dockerignoreLabel}: must exclude configured BACKOFFICE_STAFF_STORE_PATH ('\${rel}' and '\${rel}.*') from Docker build context.\`);
     }

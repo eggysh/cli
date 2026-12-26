@@ -743,13 +743,79 @@ function assertStaffStoreExcludedFromDockerContext(rootDir, storePath) {
     .split(/\\r?\\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('#'))
+  const dockerignoreExceptionMatchesStoreOrSidecar = (negRule, storeRel) => {
+    const rawNeg = negRule.slice(1).trim()
+    if (!rawNeg) return false
+    if (rawNeg.includes('[') || rawNeg.includes(']') || rawNeg.includes('\\\\')) return true
+    const patSegs = []
+    for (const seg of rawNeg.replace(/^\\/+|\\/+$/g, '').split('/')) {
+      if (!seg || seg === '.') continue
+      if (seg === '..') {
+        if (patSegs.length === 0) return true
+        patSegs.pop()
+        continue
+      }
+      patSegs.push(seg)
+    }
+    if (patSegs.length === 0) return true
+    const relSegs = storeRel.split('/').filter(Boolean)
+    const m = relSegs.length
+    if (m === 0) return true
+    const buildGlobDp = (p, s) => {
+      const dp = Array.from({ length: p.length + 1 }, () => new Array(s.length + 1).fill(false))
+      dp[0][0] = true
+      for (let i = 1; i <= p.length; i += 1) {
+        if (p[i - 1] === '*') dp[i][0] = dp[i - 1][0]
+      }
+      for (let i = 1; i <= p.length; i += 1) {
+        for (let j = 1; j <= s.length; j += 1) {
+          if (p[i - 1] === '*') {
+            dp[i][j] = dp[i - 1][j] || dp[i][j - 1]
+          } else if (p[i - 1] === '?' || p[i - 1] === s[j - 1]) {
+            dp[i][j] = dp[i - 1][j - 1]
+          }
+        }
+      }
+      return dp
+    }
+    const matchSegExact = (p, s) => buildGlobDp(p, s)[p.length][s.length]
+    const matchSegSidecar = (p, prefix) => {
+      const dp = buildGlobDp(p, prefix)
+      for (let k = 0; k < p.length; k += 1) {
+        if (dp[k][prefix.length]) return true
+      }
+      return Boolean(dp[p.length][prefix.length] && p.endsWith('*'))
+    }
+    const pLen = patSegs.length
+    const segDp = Array.from({ length: pLen + 1 }, () => new Array(m + 1).fill(false))
+    segDp[0][0] = true
+    for (let a = 1; a <= pLen; a += 1) {
+      for (let b = 0; b <= m; b += 1) {
+        if (patSegs[a - 1] === '**') {
+          segDp[a][b] = segDp[a - 1][b] || (b > 0 && segDp[a][b - 1])
+        } else if (b > 0 && segDp[a - 1][b - 1]) {
+          segDp[a][b] = matchSegExact(patSegs[a - 1], relSegs[b - 1])
+        }
+      }
+    }
+    for (let b = 1; b <= m; b += 1) {
+      if (segDp[pLen][b]) return true
+    }
+    const lastPat = patSegs[pLen - 1]
+    if (lastPat !== '**' && segDp[pLen - 1][m - 1] && matchSegSidecar(lastPat, \`\${relSegs[m - 1]}.\`)) {
+      return true
+    }
+    return false
+  }
   const isExcludedPair = (exactPat, sidecarPat) => {
     const exactIdx = rules.lastIndexOf(exactPat)
     const sidecarIdx = rules.lastIndexOf(sidecarPat)
     if (exactIdx < 0 || sidecarIdx < 0) return false
     const earliest = Math.min(exactIdx, sidecarIdx)
     for (let i = earliest + 1; i < rules.length; i += 1) {
-      if (rules[i].startsWith('!')) return false
+      if (rules[i].startsWith('!') && dockerignoreExceptionMatchesStoreOrSidecar(rules[i], rel)) {
+        return false
+      }
     }
     return true
   }
@@ -922,6 +988,8 @@ async function main() {
     let existingOwnerEnvEmail = ''
     let existingOwnerEnvHash = ''
     let existingOwnerEnvTotp = ''
+    let existingOwnerEnvId = ''
+    const validOwnerIdRe = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/
     if (existsSync(OWNER_ENV_PATH)) {
       for (const line of readFileSync(OWNER_ENV_PATH, 'utf8').split(/\\r?\\n/)) {
         const t = line.trim()
@@ -933,6 +1001,7 @@ async function main() {
         if (k === 'BACKOFFICE_OWNER_EMAIL') existingOwnerEnvEmail = v.toLowerCase()
         if (k === 'BACKOFFICE_OWNER_PASSWORD_HASH' && v.startsWith('scrypt$')) existingOwnerEnvHash = v
         if (k === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX') existingOwnerEnvTotp = v
+        if (k === 'BACKOFFICE_OWNER_ID' && validOwnerIdRe.test(v)) existingOwnerEnvId = v
       }
       if (existingOwnerEnvEmail && existingOwnerEnvEmail !== ownerEmail) {
         throw new Error(
@@ -940,6 +1009,9 @@ async function main() {
         )
       }
     }
+    let existingLocalOwnerHash = ''
+    let existingLocalOwnerTotp = ''
+    let existingLocalOwnerId = ''
     if (existsSync(STAFF_STORE_PATH)) {
       try {
         const localParsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8'))
@@ -965,6 +1037,25 @@ async function main() {
           throw new Error(
             'Cannot rotate or retire prior Backoffice owner identities while Upstash Redis is configured; manage staff accounts in the Backoffice Security console.'
           )
+        }
+        const matchedLocalOwner = localStaff.find(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            String(item.email || '').trim().toLowerCase() === ownerEmail &&
+            typeof item.passwordHash === 'string' &&
+            item.passwordHash.trim().startsWith('scrypt$') &&
+            (/^bo_owner_\\d+$/.test(String(item.id || '')) || item.role === 'superadmin')
+        )
+        if (matchedLocalOwner) {
+          existingLocalOwnerHash = matchedLocalOwner.passwordHash.trim()
+          if (typeof matchedLocalOwner.totpSecretHex === 'string' && matchedLocalOwner.totpSecretHex.trim()) {
+            existingLocalOwnerTotp = matchedLocalOwner.totpSecretHex.trim()
+          }
+          const candId = typeof matchedLocalOwner.id === 'string' ? matchedLocalOwner.id.trim() : ''
+          if (validOwnerIdRe.test(candId)) {
+            existingLocalOwnerId = candId
+          }
         }
       } catch (localErr) {
         if (localErr instanceof Error && localErr.message.includes('Cannot rotate or retire')) {
@@ -1049,7 +1140,8 @@ async function main() {
         }
         upstashStaff.push({ ...parsedRec, id })
       }
-      if (upstashStaff.length === 0 && legacyRaw) {
+      const seenHashIds = new Set(Object.keys(accountsMap))
+      if (legacyRaw) {
         let parsedLegacy
         try {
           parsedLegacy = JSON.parse(legacyRaw)
@@ -1061,7 +1153,10 @@ async function main() {
             if (!item || typeof item !== 'object') return
             const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : \`bo_staff_\${idx + 1}\`
             upstashAllIds.add(id)
-            if (!removedSet.has(id)) upstashStaff.push({ ...item, id })
+            if (!removedSet.has(id) && !seenHashIds.has(id)) {
+              seenHashIds.add(id)
+              upstashStaff.push({ ...item, id })
+            }
           })
         }
       }
@@ -1122,6 +1217,24 @@ async function main() {
       finalTotp = existingOwnerEnvTotp || fallbackTotpSecretHex
       reusedExistingUpstashOwner = true
       shouldSendWelcomeEmail = false
+      void existingOwnerEnvId
+    } else if (existingLocalOwnerHash) {
+      finalHash = existingLocalOwnerHash
+      finalTotp = existingLocalOwnerTotp || fallbackTotpSecretHex
+      reusedExistingUpstashOwner = true
+      shouldSendWelcomeEmail = false
+      const reusedLocalOwnerEnvPayload = [
+        '# Generated by Eggy Backoffice Owner Bootstrap (Upstash Redis authoritative store, chmod 0600, gitignored)',
+        \`BACKOFFICE_URL=\${backofficeUrl}\`,
+        \`BACKOFFICE_OWNER_EMAIL=\${ownerEmail}\`,
+        \`BACKOFFICE_OWNER_ID=\${existingLocalOwnerId || 'bo_owner_01'}\`,
+        \`BACKOFFICE_OWNER_PASSWORD_HASH=\${finalHash}\`,
+        \`BACKOFFICE_OWNER_TOTP_SECRET_HEX=\${finalTotp}\`,
+        \`BACKOFFICE_TOTP_ISSUER=\${TOTP_ISSUER}\`,
+        \`BACKOFFICE_VPN_HEADER_SECRET=\${vpnSecret}\`,
+        '',
+      ].join('\\n')
+      writeAtomic0600(OWNER_ENV_PATH, reusedLocalOwnerEnvPayload)
     } else {
       const freshUpstashEnvPayload = [
         '# Generated by Eggy Backoffice Owner Bootstrap (Upstash Redis authoritative store, chmod 0600, gitignored)',
@@ -4657,13 +4770,83 @@ function assertStaffStoreExcludedFromDockerContext(rootDir: string, storePath: s
     .split(/\\r?\\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('#'))
+  const dockerignoreExceptionMatchesStoreOrSidecar = (negRule: string, storeRel: string): boolean => {
+    const rawNeg = negRule.slice(1).trim()
+    if (!rawNeg) return false
+    if (rawNeg.includes('[') || rawNeg.includes(']') || rawNeg.includes('\\\\')) return true
+    const patSegs: string[] = []
+    for (const seg of rawNeg.replace(/^\\/+|\\/+$/g, '').split('/')) {
+      if (!seg || seg === '.') continue
+      if (seg === '..') {
+        if (patSegs.length === 0) return true
+        patSegs.pop()
+        continue
+      }
+      patSegs.push(seg)
+    }
+    if (patSegs.length === 0) return true
+    const relSegs = storeRel.split('/').filter(Boolean)
+    const m = relSegs.length
+    if (m === 0) return true
+    const buildGlobDp = (p: string, s: string): boolean[][] => {
+      const dp: boolean[][] = Array.from({ length: p.length + 1 }, () =>
+        new Array<boolean>(s.length + 1).fill(false)
+      )
+      dp[0]![0] = true
+      for (let i = 1; i <= p.length; i += 1) {
+        if (p[i - 1] === '*') dp[i]![0] = dp[i - 1]![0]!
+      }
+      for (let i = 1; i <= p.length; i += 1) {
+        for (let j = 1; j <= s.length; j += 1) {
+          if (p[i - 1] === '*') {
+            dp[i]![j] = dp[i - 1]![j]! || dp[i]![j - 1]!
+          } else if (p[i - 1] === '?' || p[i - 1] === s[j - 1]) {
+            dp[i]![j] = dp[i - 1]![j - 1]!
+          }
+        }
+      }
+      return dp
+    }
+    const matchSegExact = (p: string, s: string): boolean => buildGlobDp(p, s)[p.length]![s.length]!
+    const matchSegSidecar = (p: string, prefix: string): boolean => {
+      const dp = buildGlobDp(p, prefix)
+      for (let k = 0; k < p.length; k += 1) {
+        if (dp[k]![prefix.length]) return true
+      }
+      return Boolean(dp[p.length]![prefix.length] && p.endsWith('*'))
+    }
+    const pLen = patSegs.length
+    const segDp: boolean[][] = Array.from({ length: pLen + 1 }, () =>
+      new Array<boolean>(m + 1).fill(false)
+    )
+    segDp[0]![0] = true
+    for (let a = 1; a <= pLen; a += 1) {
+      for (let b = 0; b <= m; b += 1) {
+        if (patSegs[a - 1] === '**') {
+          segDp[a]![b] = segDp[a - 1]![b]! || (b > 0 && segDp[a]![b - 1]!)
+        } else if (b > 0 && segDp[a - 1]![b - 1]) {
+          segDp[a]![b] = matchSegExact(patSegs[a - 1]!, relSegs[b - 1]!)
+        }
+      }
+    }
+    for (let b = 1; b <= m; b += 1) {
+      if (segDp[pLen]![b]) return true
+    }
+    const lastPat = patSegs[pLen - 1]!
+    if (lastPat !== '**' && segDp[pLen - 1]![m - 1] && matchSegSidecar(lastPat, \`\${relSegs[m - 1]!}.\`)) {
+      return true
+    }
+    return false
+  }
   const isExcludedPair = (exactPat: string, sidecarPat: string): boolean => {
     const exactIdx = rules.lastIndexOf(exactPat)
     const sidecarIdx = rules.lastIndexOf(sidecarPat)
     if (exactIdx < 0 || sidecarIdx < 0) return false
     const earliest = Math.min(exactIdx, sidecarIdx)
     for (let i = earliest + 1; i < rules.length; i += 1) {
-      if (rules[i]!.startsWith('!')) return false
+      if (rules[i]!.startsWith('!') && dockerignoreExceptionMatchesStoreOrSidecar(rules[i]!, rel)) {
+        return false
+      }
     }
     return true
   }
@@ -4813,7 +4996,7 @@ function normalizeStaffRecord(
 }
 
 function loadOrInitStaffAccounts(): StaffAccountRecord[] {
-  if (existsSync(STAFF_STORE_PATH)) {
+  if (!hasUpstashStaffStore() && existsSync(STAFF_STORE_PATH)) {
     try {
       const parsed = JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')) as
         | Partial<StaffAccountRecord>
@@ -7223,15 +7406,17 @@ const initialBootstrapOwnerId = initialBootstrapOwnerRecord?.id || 'bo_owner_01'
 const initialBootstrapOwnerBaselineJson = initialBootstrapOwnerRecord
   ? JSON.stringify(initialBootstrapOwnerRecord)
   : ''
-if (existsSync(STAFF_STORE_PATH)) {
-  try {
-    applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
-  } catch {
-    // Ignore malformed revocation metadata
+if (!hasUpstashStaffStore()) {
+  if (existsSync(STAFF_STORE_PATH)) {
+    try {
+      applySerializedStaffSnapshot(JSON.parse(readFileSync(STAFF_STORE_PATH, 'utf8')))
+    } catch {
+      // Ignore malformed revocation metadata
+    }
   }
+  loadLocalMfaReplayStateFromDisk(false)
+  loadLocalWebauthnPasskeysFromDisk()
 }
-loadLocalMfaReplayStateFromDisk(false)
-loadLocalWebauthnPasskeysFromDisk()
 
 function generateTempStaffPassword(length = 24): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'

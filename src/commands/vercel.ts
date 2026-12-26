@@ -1701,6 +1701,9 @@ export async function runVercelWorkflow(
     ? `https://${backofficeCustomDomain}`
     : (env.NEXT_PUBLIC_BACKOFFICE_URL || '').trim() || deploymentUrl
 
+  const targetProjectRef = readiness.vercelProjectId || projectName
+  let backofficeProvisionLock: { release: () => void; assertHeld: () => void } | null = null
+  try {
   if (backofficeActive) {
     readiness.backofficeDetected = true
     const existingVpnSecret = (env.BACKOFFICE_VPN_HEADER_SECRET || '').trim()
@@ -1926,34 +1929,6 @@ export async function runVercelWorkflow(
           runtimeEnv.set('UPSTASH_REDIS_REST_TOKEN', effectiveUpstashToken)
         }
       }
-      const ownerEnvPath = join(backofficeRoot, '.env.backoffice-owner.local')
-      const rawExplicitEnvHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
-      const explicitEnvHash = rawExplicitEnvHash.startsWith('scrypt$') ? rawExplicitEnvHash : ''
-      const explicitEnvTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
-      const explicitEnvOwnerId = (env.BACKOFFICE_OWNER_ID || '').trim()
-      let existingHash = ''
-      let existingTotpHex = ''
-      let existingOwnerId = ''
-      let ownerEnvFileEmail = ''
-      let ownerEnvFileHash = ''
-      let ownerEnvFileTotpHex = ''
-      let ownerEnvFileId = ''
-      if (existsSync(ownerEnvPath)) {
-        try {
-          ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
-          if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
-            const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
-            const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
-            const im = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_ID')
-            if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
-            if (tm) ownerEnvFileTotpHex = tm
-            if (/^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(im)) ownerEnvFileId = im
-          }
-        } catch {
-          // Best-effort read of existing bootstrap file
-        }
-      }
-
       const staffStorePath = resolve(backofficeRoot, configuredStaffStorePath)
       const resolveRealWithTail = (targetPath: string): string => {
         let cur = resolve(targetPath)
@@ -2039,13 +2014,83 @@ export async function runVercelWorkflow(
           .split(/\r?\n/)
           .map((line) => line.trim())
           .filter((line) => line.length > 0 && !line.startsWith('#'))
+        const dockerignoreExceptionMatchesStoreOrSidecar = (negRule: string, storeRel: string): boolean => {
+          const rawNeg = negRule.slice(1).trim()
+          if (!rawNeg) return false
+          if (rawNeg.includes('[') || rawNeg.includes(']') || rawNeg.includes('\\')) return true
+          const patSegs: string[] = []
+          for (const seg of rawNeg.replace(/^\/+|\/+$/g, '').split('/')) {
+            if (!seg || seg === '.') continue
+            if (seg === '..') {
+              if (patSegs.length === 0) return true
+              patSegs.pop()
+              continue
+            }
+            patSegs.push(seg)
+          }
+          if (patSegs.length === 0) return true
+          const relSegs = storeRel.split('/').filter(Boolean)
+          const m = relSegs.length
+          if (m === 0) return true
+          const buildGlobDp = (p: string, s: string): boolean[][] => {
+            const dp: boolean[][] = Array.from({ length: p.length + 1 }, () =>
+              new Array<boolean>(s.length + 1).fill(false)
+            )
+            dp[0]![0] = true
+            for (let i = 1; i <= p.length; i += 1) {
+              if (p[i - 1] === '*') dp[i]![0] = dp[i - 1]![0]!
+            }
+            for (let i = 1; i <= p.length; i += 1) {
+              for (let j = 1; j <= s.length; j += 1) {
+                if (p[i - 1] === '*') {
+                  dp[i]![j] = dp[i - 1]![j]! || dp[i]![j - 1]!
+                } else if (p[i - 1] === '?' || p[i - 1] === s[j - 1]) {
+                  dp[i]![j] = dp[i - 1]![j - 1]!
+                }
+              }
+            }
+            return dp
+          }
+          const matchSegExact = (p: string, s: string): boolean => buildGlobDp(p, s)[p.length]![s.length]!
+          const matchSegSidecar = (p: string, prefix: string): boolean => {
+            const dp = buildGlobDp(p, prefix)
+            for (let k = 0; k < p.length; k += 1) {
+              if (dp[k]![prefix.length]) return true
+            }
+            return Boolean(dp[p.length]![prefix.length] && p.endsWith('*'))
+          }
+          const pLen = patSegs.length
+          const segDp: boolean[][] = Array.from({ length: pLen + 1 }, () =>
+            new Array<boolean>(m + 1).fill(false)
+          )
+          segDp[0]![0] = true
+          for (let a = 1; a <= pLen; a += 1) {
+            for (let b = 0; b <= m; b += 1) {
+              if (patSegs[a - 1] === '**') {
+                segDp[a]![b] = segDp[a - 1]![b]! || (b > 0 && segDp[a]![b - 1]!)
+              } else if (b > 0 && segDp[a - 1]![b - 1]) {
+                segDp[a]![b] = matchSegExact(patSegs[a - 1]!, relSegs[b - 1]!)
+              }
+            }
+          }
+          for (let b = 1; b <= m; b += 1) {
+            if (segDp[pLen]![b]) return true
+          }
+          const lastPat = patSegs[pLen - 1]!
+          if (lastPat !== '**' && segDp[pLen - 1]![m - 1] && matchSegSidecar(lastPat, `${relSegs[m - 1]!}.`)) {
+            return true
+          }
+          return false
+        }
         const isExcludedPair = (exactPat: string, sidecarPat: string): boolean => {
           const exactIdx = rules.lastIndexOf(exactPat)
           const sidecarIdx = rules.lastIndexOf(sidecarPat)
           if (exactIdx < 0 || sidecarIdx < 0) return false
           const earliest = Math.min(exactIdx, sidecarIdx)
           for (let i = earliest + 1; i < rules.length; i += 1) {
-            if (rules[i]!.startsWith('!')) return false
+            if (rules[i]!.startsWith('!') && dockerignoreExceptionMatchesStoreOrSidecar(rules[i]!, rel)) {
+              return false
+            }
           }
           return true
         }
@@ -2062,7 +2107,110 @@ export async function runVercelWorkflow(
         }
       }
       assertStaffStoreExcludedFromDockerContext(backofficeRoot, staffStorePath)
-      const earlyProjectRef = readiness.vercelProjectId || projectName
+      mkdirSync(dirname(staffStorePath), { recursive: true })
+      const acquireBackofficeProvisionLockAsync = async (
+        lockPath: string,
+        maxWaitMs: number
+      ): Promise<{ release: () => void; assertHeld: () => void }> => {
+        const lockToken = `${process.pid}:${Date.now()}:${randomUUID().slice(0, 8)}`
+        const deadline = Date.now() + maxWaitMs
+        let acquired = false
+        while (!acquired) {
+          try {
+            const fd = openSync(lockPath, 'wx', 0o600)
+            try {
+              writeFileSync(fd, lockToken, 'utf8')
+            } finally {
+              closeSync(fd)
+            }
+            acquired = true
+          } catch (lockErr) {
+            if ((lockErr as NodeJS.ErrnoException | null)?.code === 'EEXIST') {
+              try {
+                const st = statSync(lockPath)
+                const raw = readFileSync(lockPath, 'utf8').trim()
+                const [pidPart, tsPart] = raw.split(':')
+                const ownerPid = Number.parseInt(pidPart || '', 10)
+                const createdMs = Number.parseInt(tsPart || '', 10)
+                const ageMs =
+                  Number.isFinite(createdMs) && createdMs > 0
+                    ? Date.now() - createdMs
+                    : Date.now() - st.mtimeMs
+                const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
+                let pidDead = false
+                if (hasValidOwnerPid) {
+                  try {
+                    process.kill(ownerPid, 0)
+                  } catch (killErr) {
+                    pidDead = (killErr as NodeJS.ErrnoException | null)?.code === 'ESRCH'
+                  }
+                }
+                const shouldBreakStaleLock = hasValidOwnerPid ? pidDead : ageMs > 120_000
+                if (shouldBreakStaleLock) {
+                  const stNow = statSync(lockPath)
+                  if (stNow.ino === st.ino) unlinkSync(lockPath)
+                }
+              } catch {
+                // Concurrent unlock
+              }
+              if (Date.now() >= deadline) {
+                throw new CliError(`Timed out waiting for Backoffice provisioning lock (${lockPath}).`)
+              }
+              await new Promise((resolveWait) => setTimeout(resolveWait, 15))
+              continue
+            }
+            throw lockErr
+          }
+        }
+        return {
+          assertHeld: () => {
+            if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
+              throw new CliError(`Lost Backoffice provisioning lock ownership (${lockPath}).`)
+            }
+          },
+          release: () => {
+            try {
+              if (readFileSync(lockPath, 'utf8') === lockToken) unlinkSync(lockPath)
+            } catch {
+              // Already cleaned up
+            }
+          }
+        }
+      }
+      backofficeProvisionLock = await acquireBackofficeProvisionLockAsync(
+        `${staffStorePath}.provision.lock`,
+        Math.max(15_000, timeoutMs * 4)
+      )
+
+      const ownerEnvPath = join(backofficeRoot, '.env.backoffice-owner.local')
+      const rawExplicitEnvHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
+      const explicitEnvHash = rawExplicitEnvHash.startsWith('scrypt$') ? rawExplicitEnvHash : ''
+      const explicitEnvTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
+      const explicitEnvOwnerId = (env.BACKOFFICE_OWNER_ID || '').trim()
+      let existingHash = ''
+      let existingTotpHex = ''
+      let existingOwnerId = ''
+      let ownerEnvFileEmail = ''
+      let ownerEnvFileHash = ''
+      let ownerEnvFileTotpHex = ''
+      let ownerEnvFileId = ''
+      if (existsSync(ownerEnvPath)) {
+        try {
+          ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
+          if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
+            const hm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_PASSWORD_HASH')
+            const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+            const im = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_ID')
+            if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
+            if (tm) ownerEnvFileTotpHex = tm
+            if (/^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(im)) ownerEnvFileId = im
+          }
+        } catch {
+          // Best-effort read of existing bootstrap file
+        }
+      }
+
+      const earlyProjectRef = targetProjectRef
       const remoteProjectEnvRes = await fetchJsonSafe(
         fetchFn,
         `https://api.vercel.com/v10/projects/${encodeURIComponent(earlyProjectRef)}/env${teamOnlyQs}`,
@@ -2079,11 +2227,29 @@ export async function runVercelWorkflow(
           `Unable to inspect existing Vercel environment variables on '${projectName}' before Backoffice owner provisioning (HTTP ${remoteProjectEnvRes.status}).`
         )
       }
-      const remoteEnvEntries = Array.isArray(
-        (remoteProjectEnvRes.data as { envs?: unknown } | null)?.envs
-      )
-        ? ((remoteProjectEnvRes.data as { envs: Array<{ key?: unknown }> }).envs ?? [])
-        : []
+      let remoteEnvEntries: Array<{ key?: unknown }>
+      if (Array.isArray(remoteProjectEnvRes.data)) {
+        remoteEnvEntries = remoteProjectEnvRes.data as Array<{ key?: unknown }>
+      } else if (
+        remoteProjectEnvRes.data &&
+        typeof remoteProjectEnvRes.data === 'object' &&
+        Array.isArray((remoteProjectEnvRes.data as { envs?: unknown }).envs)
+      ) {
+        remoteEnvEntries = (remoteProjectEnvRes.data as { envs: Array<{ key?: unknown }> }).envs
+      } else {
+        throw new CliError(
+          `Received an unrecognized environment-variable response format from Vercel project '${projectName}' before Backoffice owner provisioning.`
+        )
+      }
+      if (
+        remoteEnvEntries.some(
+          (entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)
+        )
+      ) {
+        throw new CliError(
+          `Received malformed environment-variable entries from Vercel project '${projectName}' before Backoffice owner provisioning.`
+        )
+      }
       const remoteVercelHasUpstash =
         remoteEnvEntries.some((entry) => entry?.key === 'UPSTASH_REDIS_REST_URL') &&
         remoteEnvEntries.some((entry) => entry?.key === 'UPSTASH_REDIS_REST_TOKEN')
@@ -2176,7 +2342,8 @@ export async function runVercelWorkflow(
               )
             }
           }
-          if (upstashStaff.length === 0 && upstashLegacyRaw) {
+          const seenUpstashIds = new Set<string>(Object.keys(upstashAccountsMap))
+          if (upstashLegacyRaw) {
             try {
               const parsedLegacy = JSON.parse(upstashLegacyRaw) as {
                 staff?: Array<Record<string, unknown>>
@@ -2189,7 +2356,10 @@ export async function runVercelWorkflow(
                       ? item.id.trim()
                       : `bo_staff_${idx + 1}`
                   upstashAllIds.add(id)
-                  if (!upstashRemovedIds.has(id)) upstashStaff.push({ ...item, id })
+                  if (!upstashRemovedIds.has(id) && !seenUpstashIds.has(id)) {
+                    seenUpstashIds.add(id)
+                    upstashStaff.push({ ...item, id })
+                  }
                 })
               }
             } catch {
@@ -3371,12 +3541,12 @@ export async function runVercelWorkflow(
   ) {
     runtimeEnv.set('NEXT_PUBLIC_APP_VERSION', explicitPublicAppVer)
   }
-  const targetProjectRef = readiness.vercelProjectId || projectName
   const mergedExplicitPlainKeys = new Set<string>([
     ...PUBLIC_PLAIN_ENV_KEYS,
     ...BACKOFFICE_PLAIN_ENV_KEYS
   ])
   for (const [key, value] of runtimeEnv.entries()) {
+    backofficeProvisionLock?.assertHeld()
     const upsertRes = await upsertVercelEnvVarPrivate({
       fetchFn,
       token: vercelToken,
@@ -3394,6 +3564,9 @@ export async function runVercelWorkflow(
       )
     }
     readiness.syncedVercelEnvKeys.push(key)
+  }
+  } finally {
+    backofficeProvisionLock?.release()
   }
 
   // 5. Attach domains on Vercel (custom `<domain>`, `dev.<domain>`, `stg.<domain>`, `hot.<domain>` OR zero-domain `<slug>-dev.vercel.app`, `<slug>-stg.vercel.app`, `<slug>-hot.vercel.app`) + optional Cloudflare DNS CNAME
@@ -3935,15 +4108,26 @@ export async function runVercelHardenSecretsWorkflow(
     if (!envRes.ok) {
       throw new CliError(`Failed to list env vars for '${projName}' (HTTP ${envRes.status}).`)
     }
-    const envs =
-      ((envRes.data as { envs?: Array<Record<string, unknown>> } | null)?.envs as Array<{
-        id?: string
-        key?: string
-        type?: string
-        target?: string[]
-        gitBranch?: string
-        securityIssues?: string[]
-      }>) ?? []
+    type VercelEnvRow = {
+      id?: string
+      key?: string
+      type?: string
+      target?: string[]
+      gitBranch?: string
+      securityIssues?: string[]
+    }
+    let envs: VercelEnvRow[]
+    if (Array.isArray(envRes.data)) {
+      envs = envRes.data as VercelEnvRow[]
+    } else if (
+      envRes.data &&
+      typeof envRes.data === 'object' &&
+      Array.isArray((envRes.data as { envs?: unknown }).envs)
+    ) {
+      envs = (envRes.data as { envs: VercelEnvRow[] }).envs
+    } else {
+      throw new CliError(`Received an unrecognized environment-variable response format for '${projName}'.`)
+    }
 
     const flagged = envs.filter((e) => {
       if (!e?.id || !e?.key) return false

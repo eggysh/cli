@@ -828,6 +828,9 @@ test('eggy vercel automates Backoffice $0 Serverless Tailscale OAuth verificatio
       if (url.startsWith('https://api.vercel.com/v9/projects/')) {
         return new Response(JSON.stringify({ id: 'prj_bo_1', accountId: 'team_bo_1' }), { status: 200 })
       }
+      if (url.startsWith('https://api.vercel.com/v10/projects/') && url.includes('/env') && method === 'GET') {
+        return new Response(JSON.stringify({ envs: [] }), { status: 200 })
+      }
       if (url === 'https://api.tailscale.com/api/v2/oauth/token' && method === 'POST') {
         return new Response(JSON.stringify({ access_token: 'tok_ts_1', expires_in: 3600 }), { status: 200 })
       }
@@ -976,6 +979,9 @@ test('eggy vercel validates .eggy-backoffice-staff.json before writing owner env
       }
       if (url.startsWith('https://api.vercel.com/v9/projects/')) {
         return new Response(JSON.stringify({ id: 'prj_bo_2', accountId: 'team_bo_2' }), { status: 200 })
+      }
+      if (url.startsWith('https://api.vercel.com/v10/projects/') && url.includes('/env') && method === 'GET') {
+        return new Response(JSON.stringify({ envs: [] }), { status: 200 })
       }
       if (url.includes('/env?upsert=true') && method === 'POST') {
         return new Response(JSON.stringify({ created: true }), { status: 200 })
@@ -1156,6 +1162,9 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
       }
       if (url.startsWith('https://api.vercel.com/v9/projects/')) {
         return new Response(JSON.stringify({ id: 'prj_bo_3', accountId: 'team_bo_3' }), { status: 200 })
+      }
+      if (url.startsWith('https://api.vercel.com/v10/projects/') && url.includes('/env') && method === 'GET') {
+        return new Response(JSON.stringify({ envs: [] }), { status: 200 })
       }
       if (url.includes('/env?upsert=true') && method === 'POST') {
         return new Response(JSON.stringify({ created: true }), { status: 200 })
@@ -1546,6 +1555,150 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
           }
         }),
       /Dockerfile\.dockerignore does not exclude/
+    )
+    rmSync(join(workDir, 'Dockerfile.dockerignore'), { force: true })
+    rmSync(join(workDir, '.dockerignore'), { force: true })
+    rmSync(join(workDir, 'Dockerfile'), { force: true })
+
+    // Documented flat-array response from Vercel /v10/projects/{id}/env detects hosted Upstash & fails closed on unrecognized shape
+    const flatArrayUpstashFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.includes('/v10/projects/') && url.includes('/env') && method === 'GET') {
+        return new Response(
+          JSON.stringify([
+            { id: 'env_u1', key: 'UPSTASH_REDIS_REST_URL' },
+            { id: 'env_u2', key: 'UPSTASH_REDIS_REST_TOKEN' }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      return mockFetch(input, init)
+    }
+    await assert.rejects(
+      () =>
+        runVercelWorkflow({
+          cwd: workDir,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: flatArrayUpstashFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            BACKOFFICE_OWNER_EMAIL: 'flat-array-blocked@acme.dev'
+          }
+        }),
+      /already has UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN configured/
+    )
+    const malformedEnvFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.includes('/v10/projects/') && url.includes('/env') && method === 'GET') {
+        return new Response(JSON.stringify({ unexpected: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      return mockFetch(input, init)
+    }
+    await assert.rejects(
+      () =>
+        runVercelWorkflow({
+          cwd: workDir,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: malformedEnvFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            BACKOFFICE_OWNER_EMAIL: 'malformed-env@acme.dev'
+          }
+        }),
+      /unrecognized environment-variable response format/
+    )
+
+    // Cross-process provisioning lock serializes owner replacement through hosted Vercel env sync (Run A delayed notification cannot overwrite Run B)
+    rmSync(join(workDir, '.env.backoffice-owner.local'), { force: true })
+    rmSync(storePath, { force: true })
+    const latestHostedEnv = new Map<string, string>()
+    let resendSignalResolve: (() => void) | null = null
+    const runAInResend = new Promise<void>((r) => {
+      resendSignalResolve = r
+    })
+    const serializedFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === 'https://api.resend.com/emails' && method === 'POST') {
+        const body = String(init?.body || '')
+        if (body.includes('owner-a@acme.dev')) {
+          resendSignalResolve?.()
+          await new Promise((r) => setTimeout(r, 80))
+        }
+        return new Response(JSON.stringify({ id: 'email_serialized' }), { status: 200 })
+      }
+      if (url.includes('/env?upsert=true') && method === 'POST') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
+        latestHostedEnv.set(parsed.key, parsed.value)
+        return new Response(JSON.stringify({ created: true }), { status: 200 })
+      }
+      return mockFetch(input, init)
+    }
+    const runA = runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: serializedFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        RESEND_API_KEY: 're_serialized_test',
+        RESEND_FROM_EMAIL: 'noreply@acme.dev',
+        BACKOFFICE_OWNER_EMAIL: 'owner-a@acme.dev'
+      }
+    })
+    await runAInResend
+    const runB = runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: serializedFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'owner-b@acme.dev'
+      }
+    })
+    await Promise.all([runA, runB])
+    const finalDiskSnap = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      staff: Array<{ id: string; email: string; passwordHash: string }>
+    }
+    assert.equal(finalDiskSnap.staff[0]?.email, 'owner-b@acme.dev')
+    assert.equal(
+      latestHostedEnv.get('BACKOFFICE_OWNER_EMAIL'),
+      'owner-b@acme.dev',
+      'serialized provisioning lock must prevent earlier delayed Run A from overwriting Run B hosted owner email'
+    )
+    assert.equal(
+      latestHostedEnv.get('BACKOFFICE_OWNER_ID'),
+      finalDiskSnap.staff[0]?.id,
+      'serialized provisioning lock must keep hosted BACKOFFICE_OWNER_ID aligned with latest committed owner'
+    )
+    assert.equal(
+      latestHostedEnv.get('BACKOFFICE_OWNER_PASSWORD_HASH'),
+      finalDiskSnap.staff[0]?.passwordHash,
+      'serialized provisioning lock must keep hosted BACKOFFICE_OWNER_PASSWORD_HASH aligned with latest committed owner'
     )
   } finally {
     rmSync(workDir, { recursive: true, force: true })
