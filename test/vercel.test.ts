@@ -1510,7 +1510,7 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
     rmSync(join(workDir, '.env.production.local'), { force: true })
     rmSync(join(workDir, 'prod-selected'), { recursive: true, force: true })
 
-    // Dotenv-only Upstash credentials in .env.local must be synced to Vercel when reusing populated Upstash owner
+    // Unexported workspace .env.local Upstash credentials must NOT silently assume authority over hosted Production Backoffice or publish to Preview
     rmSync(join(workDir, '.env'), { force: true })
     rmSync(join(workDir, '.env.backoffice-owner.local'), { force: true })
     rmSync(storePath, { force: true })
@@ -1521,36 +1521,21 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
       `UPSTASH_REDIS_REST_URL=${dotenvUpstashUrl}\nUPSTASH_REDIS_REST_TOKEN=${dotenvUpstashToken}\n`,
       'utf8'
     )
-    const dotenvUpstashUpserts: Array<{ key: string; value: string }> = []
+    let contactedUnapprovedDotenvUpstash = false
+    const dotenvUpstashUpserts: Array<{ key: string; value: string; target?: string[] }> = []
     const dotenvUpstashFetch: typeof fetch = async (input, init) => {
       const url = String(input)
       const method = (init?.method ?? 'GET').toUpperCase()
       if (url === `${dotenvUpstashUrl}/pipeline` && method === 'POST') {
-        return new Response(
-          JSON.stringify([
-            {
-              result: [
-                'bo_owner_04',
-                JSON.stringify({
-                  id: 'bo_owner_04',
-                  email: 'upstash-dotenv@acme.dev',
-                  role: 'superadmin',
-                  passwordHash: permanentHash,
-                  totpSecretHex: 'c'.repeat(40)
-                })
-              ]
-            },
-            { result: [] },
-            { result: [] },
-            { result: null },
-            { result: [] }
-          ]),
-          { status: 200, headers: { 'content-type': 'application/json' } }
-        )
+        contactedUnapprovedDotenvUpstash = true
       }
       if (url.includes('/env?upsert=true') && method === 'POST') {
-        const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
-        dotenvUpstashUpserts.push({ key: parsed.key, value: parsed.value })
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          key: string
+          value: string
+          target?: string[]
+        }
+        dotenvUpstashUpserts.push({ key: parsed.key, value: parsed.value, target: parsed.target })
         return new Response(JSON.stringify({ created: true }), { status: 200 })
       }
       return mockFetch(input, init)
@@ -1569,21 +1554,15 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
         BACKOFFICE_OWNER_EMAIL: 'upstash-dotenv@acme.dev'
       }
     })
-    assert.ok(
-      dotenvUpstashUpserts.some(
-        (e) => e.key === 'UPSTASH_REDIS_REST_URL' && e.value === dotenvUpstashUrl
-      ),
-      'dotenv-resolved UPSTASH_REDIS_REST_URL must be synced to Vercel'
+    assert.equal(
+      contactedUnapprovedDotenvUpstash,
+      false,
+      'unexported .env.local Upstash store must not silently govern hosted Production Backoffice'
     )
-    assert.ok(
-      dotenvUpstashUpserts.some(
-        (e) => e.key === 'UPSTASH_REDIS_REST_TOKEN' && e.value === dotenvUpstashToken
-      ),
-      'dotenv-resolved UPSTASH_REDIS_REST_TOKEN must be synced to Vercel'
-    )
-    assert.ok(
-      dotenvUpstashUpserts.some((e) => e.key === 'BACKOFFICE_OWNER_ID' && e.value === 'bo_owner_04'),
-      'Upstash owner ID bo_owner_04 must be synced via BACKOFFICE_OWNER_ID'
+    assert.equal(
+      dotenvUpstashUpserts.some((e) => e.key === 'UPSTASH_REDIS_REST_URL'),
+      false,
+      'unexported .env.local Upstash URL must not be published to hosted Vercel Production/Preview'
     )
 
     // .env.development.local Redis credentials must NEVER be synced to Vercel production/preview when NODE_ENV is unset; .env.production.local takes precedence
@@ -2246,35 +2225,43 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
         ) as Record<string, unknown>
         assert.ok(Array.isArray(afterTombstoneWa.bo_ceo), 'active bo_ceo passkeys must be preserved when bo_owner_01 is retired')
 
-        // Migration from separate legacy Production + Preview entries for BACKOFFICE_OWNER_PASSWORD_HASH and BACKOFFICE_OWNER_TOTP_SECRET_HEX removes Preview copies while preserving Production values
-        const migStore: Array<{ id: string; key: string; value: string; type: string; target: string[] }> = [
+        // Migration from separate legacy readable encrypted Production + Preview entries removes verified shared Preview copies while preserving independent/branch/unreadable safety
+        const migStore: Array<{
+          id: string
+          key: string
+          value: string
+          type: string
+          target: string[]
+          gitBranch?: string
+        }> = [
           {
             id: 'env_hash_prod',
             key: 'BACKOFFICE_OWNER_PASSWORD_HASH',
             value: 'scrypt$16384$8$1$oldsalt$oldhash',
-            type: 'sensitive',
+            type: 'encrypted',
             target: ['production']
           },
           {
             id: 'env_hash_prev',
             key: 'BACKOFFICE_OWNER_PASSWORD_HASH',
             value: 'scrypt$16384$8$1$oldsalt$oldhash',
-            type: 'sensitive',
+            type: 'encrypted',
             target: ['preview']
           },
           {
             id: 'env_totp_prod',
             key: 'BACKOFFICE_OWNER_TOTP_SECRET_HEX',
             value: 'a'.repeat(40),
-            type: 'sensitive',
+            type: 'encrypted',
             target: ['production']
           },
           {
             id: 'env_totp_prev',
             key: 'BACKOFFICE_OWNER_TOTP_SECRET_HEX',
             value: 'a'.repeat(40),
-            type: 'sensitive',
-            target: ['preview']
+            type: 'encrypted',
+            target: ['preview'],
+            gitBranch: 'staging-preview'
           }
         ]
         let failFirstTotpPost = true
@@ -2283,6 +2270,13 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
           const m = (init?.method ?? 'GET').toUpperCase()
           if (u === 'https://api.vercel.com/v2/user') {
             return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
+          }
+          if (u.includes('/v1/projects/') && u.includes('/env/') && m === 'GET') {
+            const detId = decodeURIComponent(u.split('/env/')[1]?.split('?')[0] || '')
+            const found = migStore.find((e) => e.id === detId)
+            return found
+              ? new Response(JSON.stringify(found), { status: 200 })
+              : new Response(JSON.stringify({ error: { message: 'not_found' } }), { status: 404 })
           }
           if (u.includes('/env/') && m === 'DELETE') {
             const delId = decodeURIComponent(u.split('/env/')[1]?.split('?')[0] || '')
@@ -2385,6 +2379,48 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
           migStore.find((e) => e.key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')?.value,
           'b'.repeat(40)
         )
+
+        // Independent distinct non-production owner setting, incomplete pagination, or unrecognized env-list body must fail closed without deleting independent rows
+        const distinctNonProdStore = [
+          {
+            id: 'env_ind_prev',
+            key: 'BACKOFFICE_OWNER_ID',
+            value: 'bo_independent_stg_owner',
+            type: 'plain',
+            target: ['preview']
+          }
+        ]
+        let deletedIndependent = false
+        await assert.rejects(
+          () =>
+            runVercelWorkflow({
+              cwd: customIdColleagueWork,
+              repo: 'acme/acme-saas',
+              projectName: 'acme-saas',
+              dbProvider: 'none',
+              yes: true,
+              openBrowser: false,
+              fetchFn: async (input, init) => {
+                const u = String(input)
+                const m = (init?.method ?? 'GET').toUpperCase()
+                if (u.includes('/env/') && m === 'DELETE') {
+                  deletedIndependent = true
+                  return new Response(JSON.stringify({ ok: true }), { status: 200 })
+                }
+                if ((u.includes('/v10/projects/') || u.includes('/v9/projects/')) && u.includes('/env') && m === 'GET') {
+                  return new Response(JSON.stringify({ envs: distinctNonProdStore }), { status: 200 })
+                }
+                return migFetch(input, init)
+              },
+              exec: (() => '') as ExecRunner,
+              env: {
+                VERCEL_TOKEN: 'vtok_bo_test',
+                BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev'
+              }
+            }),
+          /Refusing to overwrite or leave unverified non-production 'BACKOFFICE_OWNER_ID'/
+        )
+        assert.equal(deletedIndependent, false, 'independent non-production owner setting must never be deleted')
       } finally {
         rmSync(customIdColleagueWork, { recursive: true, force: true })
       }

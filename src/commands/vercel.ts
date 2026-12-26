@@ -2639,9 +2639,10 @@ export async function runVercelWorkflow(
       const remoteHasProdUpstash = hasScopedRemoteUpstashPair('production')
       const remoteVercelHasUpstash =
         remoteHasProdUpstash || hasScopedRemoteUpstashPair('preview')
-      if (remoteHasProdUpstash && !hasExplicitProductionUpstashSource) {
+      if (!hasExplicitProductionUpstashSource) {
         let canRecoverPendingUpstash = false
         if (
+          remoteHasProdUpstash &&
           ownerEnvPendingUpstash &&
           ownerEnvUpstashTarget &&
           effectiveUpstashRawUrl &&
@@ -4286,52 +4287,38 @@ export async function runVercelWorkflow(
   ])
   const upstashPairFromExplicitProdDotEnv =
     upstashUrlFromExplicitProdDotEnv || upstashTokenFromExplicitProdDotEnv
-  for (const [key, value] of runtimeEnv.entries()) {
-    backofficeProvisionLock?.assertHeld()
-    const isProductionOnlySecret =
-      key === 'BACKOFFICE_OWNER_PASSWORD_HASH' ||
-      key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX' ||
-      key === 'BACKOFFICE_OWNER_ID' ||
-      (upstashPairFromExplicitProdDotEnv &&
-        (key === 'UPSTASH_REDIS_REST_URL' || key === 'UPSTASH_REDIS_REST_TOKEN'))
-    const upsertRes = await upsertVercelEnvVarPrivate({
-      fetchFn,
-      token: vercelToken,
-      projectRef: targetProjectRef,
-      teamId: readiness.vercelOrgId || teamParam || undefined,
-      key,
-      value,
-      targets: isProductionOnlySecret ? ['production'] : ['production', 'preview'],
-      explicitPlainKeys: mergedExplicitPlainKeys,
-      allowWriteOnlyTypeReplacement: true,
-      allowProductionOnlyWriteOnlyNarrowing: isProductionOnlySecret,
-      timeoutMs
-    })
-    if (!upsertRes.ok) {
-      const unrecoveredIds = [
-        ...(upsertRes.unrecoverableReplacedIds ?? []),
-        ...(upsertRes.rollbackFailedIds ?? [])
-      ]
-      const lostDetail = unrecoveredIds.length
-        ? `; previous entry ID(s) could not be restored: ${unrecoveredIds.join(', ')}`
-        : ''
-      throw new CliError(
-        `Failed to sync '${key}' to Vercel project '${projectName}' (HTTP ${upsertRes.status})${lostDetail}.`
-      )
-    }
-    if (
-      key === 'BACKOFFICE_OWNER_PASSWORD_HASH' ||
-      key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX' ||
-      key === 'BACKOFFICE_OWNER_ID'
-    ) {
-      const effectiveTeamId = (readiness.vercelOrgId || teamParam || '').trim()
-      const effectiveTeamQs = effectiveTeamId
-        ? `?teamId=${encodeURIComponent(effectiveTeamId)}`
-        : ''
-      const projPathEnc = encodeURIComponent(targetProjectRef)
-      const listAfterUpsert = await fetchJsonSafe(
+  const OWNER_PRODUCTION_ONLY_SECRET_KEYS = new Set<string>([
+    'BACKOFFICE_OWNER_PASSWORD_HASH',
+    'BACKOFFICE_OWNER_TOTP_SECRET_HEX',
+    'BACKOFFICE_OWNER_ID'
+  ])
+  type OwnerEnvRow = {
+    id?: unknown
+    key?: unknown
+    value?: unknown
+    type?: unknown
+    target?: unknown
+    gitBranch?: unknown
+    customEnvironmentIds?: unknown
+    comment?: unknown
+  }
+  const effectiveTeamIdForSync = (readiness.vercelOrgId || teamParam || '').trim()
+  const effectiveTeamQsForSync = effectiveTeamIdForSync
+    ? `?teamId=${encodeURIComponent(effectiveTeamIdForSync)}`
+    : ''
+  const projPathEncForSync = encodeURIComponent(targetProjectRef)
+  const listCompleteProjectEnvRows = async (contextKey: string): Promise<OwnerEnvRow[]> => {
+    const collected: OwnerEnvRow[] = []
+    const seenCursors = new Set<string>()
+    let nextCursor: string | null = null
+    for (let page = 0; page < 10; page += 1) {
+      const qsParts: string[] = []
+      if (effectiveTeamIdForSync) qsParts.push(`teamId=${encodeURIComponent(effectiveTeamIdForSync)}`)
+      if (nextCursor) qsParts.push(`until=${encodeURIComponent(nextCursor)}`)
+      const qs = qsParts.length > 0 ? `?${qsParts.join('&')}` : ''
+      const listRes = await fetchJsonSafe(
         fetchFn,
-        `https://api.vercel.com/v10/projects/${projPathEnc}/env${effectiveTeamQs}`,
+        `https://api.vercel.com/v10/projects/${projPathEncForSync}/env${qs}`,
         {
           headers: {
             Authorization: `Bearer ${vercelToken}`,
@@ -4340,86 +4327,295 @@ export async function runVercelWorkflow(
         },
         timeoutMs
       )
-      if (!listAfterUpsert.ok) {
+      if (!listRes.ok) {
         throw new CliError(
-          `Failed to verify production-only isolation for '${key}' on Vercel project '${projectName}' (HTTP ${listAfterUpsert.status}).`
+          `Failed to verify production-only isolation for '${contextKey}' on Vercel project '${projectName}' (HTTP ${listRes.status}).`
         )
       }
-      const envRows = Array.isArray((listAfterUpsert.data as { envs?: unknown } | null)?.envs)
-        ? (
-            listAfterUpsert.data as {
-              envs: Array<{
-                id?: string
-                key?: string
-                target?: string[] | string
-                gitBranch?: string | null
-                customEnvironmentIds?: string[]
-              }>
-            }
-          ).envs
-        : []
-      for (const row of envRows) {
-        if (!row?.id || row.key !== key) continue
-        if (typeof row.gitBranch === 'string' && row.gitBranch.trim() !== '') continue
-        const rowTargets = Array.isArray(row.target)
-          ? row.target
-          : typeof row.target === 'string' && row.target.trim() !== ''
-            ? [row.target.trim()]
+      let pageRows: OwnerEnvRow[]
+      let rawNext: unknown = null
+      if (Array.isArray(listRes.data)) {
+        pageRows = listRes.data as OwnerEnvRow[]
+      } else if (
+        listRes.data &&
+        typeof listRes.data === 'object' &&
+        Array.isArray((listRes.data as { envs?: unknown }).envs)
+      ) {
+        pageRows = (listRes.data as { envs: OwnerEnvRow[] }).envs
+        const pag = (listRes.data as { pagination?: { next?: unknown } | null }).pagination
+        rawNext = pag && typeof pag === 'object' ? pag.next : null
+      } else {
+        throw new CliError(
+          `Received an unrecognized environment-variable response format from Vercel project '${projectName}' while verifying '${contextKey}'.`
+        )
+      }
+      if (pageRows.some((r) => !r || typeof r !== 'object' || Array.isArray(r))) {
+        throw new CliError(
+          `Received malformed environment-variable entries from Vercel project '${projectName}' while verifying '${contextKey}'.`
+        )
+      }
+      collected.push(...pageRows)
+      if (rawNext === null || rawNext === undefined || rawNext === '') {
+        nextCursor = null
+        break
+      }
+      const cursorStr = String(rawNext).trim()
+      if (!cursorStr || seenCursors.has(cursorStr)) {
+        throw new CliError(
+          `Could not complete paginated environment-variable inspection for '${contextKey}' on Vercel project '${projectName}'.`
+        )
+      }
+      seenCursors.add(cursorStr)
+      nextCursor = cursorStr
+    }
+    if (nextCursor !== null) {
+      throw new CliError(
+        `Incomplete paginated environment-variable listing while verifying production-only isolation for '${contextKey}' on Vercel project '${projectName}'.`
+      )
+    }
+    return collected
+  }
+  const readReadableRowPlainValue = async (row: OwnerEnvRow): Promise<string | null> => {
+    const rowType = typeof row.type === 'string' ? row.type.trim().toLowerCase() : ''
+    if (rowType === 'sensitive') {
+      return null
+    }
+    if (rowType === 'plain' && typeof row.value === 'string') {
+      return row.value
+    }
+    const rowId = typeof row.id === 'string' ? row.id.trim() : ''
+    if (!rowId) return null
+    const detailRes = await fetchJsonSafe(
+      fetchFn,
+      `https://api.vercel.com/v1/projects/${projPathEncForSync}/env/${encodeURIComponent(rowId)}${effectiveTeamQsForSync}`,
+      {
+        headers: {
+          Authorization: `Bearer ${vercelToken}`,
+          Accept: 'application/json'
+        }
+      },
+      timeoutMs
+    ).catch(() => null)
+    if (
+      detailRes?.ok &&
+      detailRes.data &&
+      typeof detailRes.data === 'object' &&
+      typeof (detailRes.data as { value?: unknown }).value === 'string'
+    ) {
+      return (detailRes.data as { value: string }).value
+    }
+    return typeof row.value === 'string' ? row.value : null
+  }
+  const deletedSharedOwnerBackups: Array<{
+    key: string
+    value: string
+    type: string
+    target: string[]
+    gitBranch?: string
+    comment?: string
+  }> = []
+  const restoreDeletedSharedOwnerBackups = async (): Promise<void> => {
+    for (const b of deletedSharedOwnerBackups) {
+      await fetchJsonSafe(
+        fetchFn,
+        `https://api.vercel.com/v10/projects/${projPathEncForSync}/env${effectiveTeamQsForSync}`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${vercelToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify({
+            key: b.key,
+            value: b.value,
+            type: b.type,
+            target: b.target,
+            ...(b.gitBranch ? { gitBranch: b.gitBranch } : {}),
+            ...(b.comment ? { comment: b.comment } : {})
+          })
+        },
+        timeoutMs
+      ).catch(() => null)
+    }
+  }
+  try {
+    for (const [key, value] of runtimeEnv.entries()) {
+      backofficeProvisionLock?.assertHeld()
+      const isOwnerSecretKey = OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(key)
+      const isProductionOnlySecret =
+        isOwnerSecretKey ||
+        ((backofficeActive || upstashPairFromExplicitProdDotEnv) &&
+          (key === 'UPSTASH_REDIS_REST_URL' || key === 'UPSTASH_REDIS_REST_TOKEN'))
+      let preUpsertProdValue: string | null = null
+      const preUpsertSharedRowIds = new Set<string>()
+      if (isOwnerSecretKey) {
+        const preRows = await listCompleteProjectEnvRows(key)
+        for (const row of preRows) {
+          if (row.key !== key) continue
+          const rowId = typeof row.id === 'string' ? row.id.trim() : ''
+          const rowTargets = Array.isArray(row.target)
+            ? row.target.filter((t): t is string => typeof t === 'string')
+            : typeof row.target === 'string' && row.target.trim() !== ''
+              ? [row.target.trim()]
+              : []
+          const hasBranch = typeof row.gitBranch === 'string' && row.gitBranch.trim() !== ''
+          const rowCustomIds = Array.isArray(row.customEnvironmentIds)
+            ? row.customEnvironmentIds.filter(
+                (cid): cid is string => typeof cid === 'string' && cid.trim().length > 0
+              )
             : []
-        const rowCustomIds = Array.isArray(row.customEnvironmentIds)
-          ? row.customEnvironmentIds.filter(
-              (cid): cid is string => typeof cid === 'string' && cid.trim().length > 0
-            )
-          : []
-        const hasNonProdTarget =
-          rowTargets.some((t) => t !== 'production') || rowCustomIds.length > 0
-        if (!hasNonProdTarget) continue
-        if (rowTargets.includes('production')) {
-          const narrowRes = await fetchJsonSafe(
-            fetchFn,
-            `https://api.vercel.com/v9/projects/${projPathEnc}/env/${encodeURIComponent(row.id)}${effectiveTeamQs}`,
-            {
-              method: 'PATCH',
-              headers: {
-                Authorization: `Bearer ${vercelToken}`,
-                'Content-Type': 'application/json',
-                Accept: 'application/json'
-              },
-              body: JSON.stringify({
-                value,
-                target: ['production'],
-                ...(rowCustomIds.length > 0 ? { customEnvironmentIds: [] } : {})
-              })
-            },
-            timeoutMs
-          )
-          if (!narrowRes.ok) {
-            throw new CliError(
-              `Failed to narrow legacy non-production targets from '${key}' (${row.id}) on Vercel project '${projectName}' (HTTP ${narrowRes.status}).`
-            )
-          }
-        } else {
-          const delPreviewRes = await fetchJsonSafe(
-            fetchFn,
-            `https://api.vercel.com/v9/projects/${projPathEnc}/env/${encodeURIComponent(row.id)}${effectiveTeamQs}`,
-            {
-              method: 'DELETE',
-              headers: {
-                Authorization: `Bearer ${vercelToken}`,
-                Accept: 'application/json'
-              }
-            },
-            timeoutMs
-          )
-          if (!delPreviewRes.ok && delPreviewRes.status !== 404) {
-            throw new CliError(
-              `Failed to remove legacy non-production copy of '${key}' (${row.id}) on Vercel project '${projectName}' (HTTP ${delPreviewRes.status}).`
-            )
+          if (rowTargets.includes('production') && !hasBranch) {
+            const pv = await readReadableRowPlainValue(row)
+            if (pv !== null && preUpsertProdValue === null) {
+              preUpsertProdValue = pv
+            }
+            if (rowId && (rowTargets.some((t) => t !== 'production') || rowCustomIds.length > 0)) {
+              preUpsertSharedRowIds.add(rowId)
+            }
           }
         }
       }
+      const upsertRes = await upsertVercelEnvVarPrivate({
+        fetchFn,
+        token: vercelToken,
+        projectRef: targetProjectRef,
+        teamId: readiness.vercelOrgId || teamParam || undefined,
+        key,
+        value,
+        targets: isProductionOnlySecret ? ['production'] : ['production', 'preview'],
+        explicitPlainKeys: mergedExplicitPlainKeys,
+        allowWriteOnlyTypeReplacement: false,
+        allowProductionOnlyWriteOnlyNarrowing: isProductionOnlySecret,
+        timeoutMs
+      })
+      if (!upsertRes.ok) {
+        const unrecoveredIds = [
+          ...(upsertRes.unrecoverableReplacedIds ?? []),
+          ...(upsertRes.rollbackFailedIds ?? [])
+        ]
+        const lostDetail = unrecoveredIds.length
+          ? `; previous entry ID(s) could not be restored: ${unrecoveredIds.join(', ')}`
+          : ''
+        throw new CliError(
+          `Failed to sync '${key}' to Vercel project '${projectName}' (HTTP ${upsertRes.status})${lostDetail}.`
+        )
+      }
+      if (isOwnerSecretKey) {
+        const envRows = await listCompleteProjectEnvRows(key)
+        for (const row of envRows) {
+          if (row.key !== key) continue
+          const rowId = typeof row.id === 'string' ? row.id.trim() : ''
+          const rowBranch = typeof row.gitBranch === 'string' ? row.gitBranch.trim() : ''
+          const rowTargets = Array.isArray(row.target)
+            ? row.target.filter((t): t is string => typeof t === 'string')
+            : typeof row.target === 'string' && row.target.trim() !== ''
+              ? [row.target.trim()]
+              : []
+          const rowCustomIds = Array.isArray(row.customEnvironmentIds)
+            ? row.customEnvironmentIds.filter(
+                (cid): cid is string => typeof cid === 'string' && cid.trim().length > 0
+              )
+            : []
+          const hasNonProdTarget =
+            rowTargets.some((t) => t !== 'production') ||
+            rowCustomIds.length > 0 ||
+            rowBranch.length > 0
+          if (!hasNonProdTarget) continue
+          if (!rowId) {
+            throw new CliError(
+              `Found non-production copy of '${key}' without an entry ID on Vercel project '${projectName}'; remove non-production targeting before retrying.`
+            )
+          }
+          if (rowCustomIds.length > 0 || (rowBranch.length > 0 && rowTargets.includes('production'))) {
+            throw new CliError(
+              `Refusing to leave or overwrite custom/branch-scoped '${key}' entry (${rowId}) on Vercel project '${projectName}'; remove non-production targeting manually.`
+            )
+          }
+          const readableVal = await readReadableRowPlainValue(row)
+          const isVerifiedSharedCopy =
+            readableVal !== null &&
+            (readableVal === value ||
+              (preUpsertProdValue !== null && readableVal === preUpsertProdValue) ||
+              preUpsertSharedRowIds.has(rowId))
+          if (!isVerifiedSharedCopy) {
+            throw new CliError(
+              `Refusing to overwrite or leave unverified non-production '${key}' entry (${rowId}${rowBranch ? `, gitBranch=${rowBranch}` : ''}) on Vercel project '${projectName}'; remove non-production copies of Backoffice owner credentials first.`
+            )
+          }
+          const backupType =
+            typeof row.type === 'string' && row.type.trim() ? row.type.trim() : 'encrypted'
+          const backupComment =
+            typeof row.comment === 'string' && row.comment.trim() ? row.comment : undefined
+          if (rowTargets.includes('production')) {
+            const strippedNonProdTargets = rowTargets.filter((t) => t !== 'production')
+            const narrowRes = await fetchJsonSafe(
+              fetchFn,
+              `https://api.vercel.com/v9/projects/${projPathEncForSync}/env/${encodeURIComponent(rowId)}${effectiveTeamQsForSync}`,
+              {
+                method: 'PATCH',
+                headers: {
+                  Authorization: `Bearer ${vercelToken}`,
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json'
+                },
+                body: JSON.stringify({
+                  value,
+                  target: ['production']
+                })
+              },
+              timeoutMs
+            )
+            if (!narrowRes.ok) {
+              throw new CliError(
+                `Failed to narrow legacy non-production targets from '${key}' (${rowId}) on Vercel project '${projectName}' (HTTP ${narrowRes.status}).`
+              )
+            }
+            if (strippedNonProdTargets.length > 0) {
+              deletedSharedOwnerBackups.push({
+                key,
+                value: readableVal,
+                type: backupType,
+                target: strippedNonProdTargets,
+                ...(backupComment ? { comment: backupComment } : {})
+              })
+            }
+          } else {
+            const delPreviewRes = await fetchJsonSafe(
+              fetchFn,
+              `https://api.vercel.com/v9/projects/${projPathEncForSync}/env/${encodeURIComponent(rowId)}${effectiveTeamQsForSync}`,
+              {
+                method: 'DELETE',
+                headers: {
+                  Authorization: `Bearer ${vercelToken}`,
+                  Accept: 'application/json'
+                }
+              },
+              timeoutMs
+            )
+            if (!delPreviewRes.ok && delPreviewRes.status !== 404) {
+              throw new CliError(
+                `Failed to remove legacy non-production copy of '${key}' (${rowId}) on Vercel project '${projectName}' (HTTP ${delPreviewRes.status}).`
+              )
+            }
+            deletedSharedOwnerBackups.push({
+              key,
+              value: readableVal,
+              type: backupType,
+              target: rowTargets,
+              ...(rowBranch ? { gitBranch: rowBranch } : {}),
+              ...(backupComment ? { comment: backupComment } : {})
+            })
+          }
+        }
+      }
+      readiness.syncedVercelEnvKeys.push(key)
     }
-    readiness.syncedVercelEnvKeys.push(key)
+  } catch (syncLoopErr) {
+    if (deletedSharedOwnerBackups.length > 0) {
+      await restoreDeletedSharedOwnerBackups()
+    }
+    throw syncLoopErr
   }
 
   if (pendingOwnerWelcomeEmail) {
@@ -4920,6 +5116,17 @@ export async function runVercelEnvSetWorkflow(
     options.targets && options.targets.length > 0
       ? options.targets
       : ['production', 'preview', 'development']
+  if (
+    (key === 'BACKOFFICE_OWNER_PASSWORD_HASH' ||
+      key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX' ||
+      key === 'BACKOFFICE_OWNER_ID') &&
+    (Boolean(options.gitBranch && options.gitBranch.trim()) ||
+      targets.some((t) => t !== 'production'))
+  ) {
+    throw new CliError(
+      `Refusing non-production or branch-scoped target for '${key}'; Backoffice bootstrap owner credentials must remain isolated to 'production' (--target production without --git-branch).`
+    )
+  }
   const targetGroups =
     envType === 'sensitive' && targets.includes('production') && targets.length > 1
       ? [['production'], targets.filter((t) => t !== 'production')]
@@ -4966,7 +5173,7 @@ export async function runVercelEnvSetWorkflow(
     forcePlain: Boolean(options.plain),
     timeoutMs,
     reconcileExisting: true,
-    allowWriteOnlyTypeReplacement: true,
+    allowWriteOnlyTypeReplacement: Boolean(options.plain),
     allowWriteOnlyTargetNarrowing: true
   })
 
