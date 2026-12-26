@@ -2503,6 +2503,28 @@ test('unprotected private repo helpers, pre-push hotfix guard, and private-repo 
       assert.match(runnableDockerIgnore, /^secrets\/custom-bo\.json$/m)
       assert.match(runnableDockerIgnore, /^secrets\/custom-bo\.json\.\*$/m)
 
+      // Existing .dockerignore with .env.* / !.env.local / .env.* must preserve rule ordering and append mandatory secret exclusions last
+      writeFileSync(join(coolifyTmp, '.dockerignore'), '.env.*\n!.env.local\n.env.*\n', 'utf8')
+      writeRunnableProjectFiles({
+        localPath: coolifyTmp,
+        owner: 'mnrendra',
+        repoName: 'acme-deepsec-app',
+        description: 'Test app',
+        mainBranch: 'main',
+        devBranch: 'dev',
+        projectType: 'fullstack',
+        includeDocker: true,
+        preserveExisting: false
+      })
+      const orderedLines = readFileSync(join(coolifyTmp, '.dockerignore'), 'utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+      assert.ok(
+        orderedLines.lastIndexOf('.env.*') > orderedLines.lastIndexOf('!.env.local'),
+        'mandatory .env.* exclusion must appear after earlier !.env.local exception'
+      )
+
       // Unescaped $VAR interpolation in .env BACKOFFICE_STAFF_STORE_PATH must fail closed
       writeFileSync(
         join(coolifyTmp, '.env'),

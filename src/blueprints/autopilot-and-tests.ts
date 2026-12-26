@@ -380,7 +380,7 @@ function verifyDockerignoreCoversConfiguredStores(configured) {
   };
   const parseDockerignoreRuleSegments = (rawPat) => {
     if (!rawPat) return { status: "empty", patSegs: [] };
-    if (rawPat.includes("[") || rawPat.includes("]") || rawPat.includes("\\\\")) {
+    if (rawPat.includes("[") || rawPat.includes("]") || rawPat.includes("\\\\") || rawPat.includes("^")) {
       return { status: "unsupported", patSegs: [] };
     }
     const patSegs = [];
@@ -489,7 +489,7 @@ function verifyDockerignoreCoversConfiguredStores(configured) {
     return storeExcluded && sidecarsExcluded;
   };
   for (const rel of configured.dockerCheckPaths) {
-    if (/[\\r\\n*?[\\]\\\\]/.test(rel) || rel.startsWith("!") || rel.startsWith("#") || rel.trim() !== rel) {
+    if (/[\\r\\n*?[\\]\\\\^]/.test(rel) || rel.startsWith("!") || rel.startsWith("#") || rel.trim() !== rel) {
       fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${rel}') cannot be safely excluded in \${dockerignoreLabel}.\`);
       continue;
     }

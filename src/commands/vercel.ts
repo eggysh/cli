@@ -1848,34 +1848,26 @@ export async function runVercelWorkflow(
       }
       const readDotEnvKey = (filePath: string, key: string): string =>
         readDotEnvKeyOptional(filePath, key) ?? ''
-      const isProductionEnv = env.NODE_ENV === 'production'
-      const dotEnvFiles = isProductionEnv
-        ? [
-            join(backofficeRoot, 'apps', 'backoffice', '.env.production.local'),
-            join(backofficeRoot, '.env.production.local'),
-            join(backofficeRoot, 'apps', 'backoffice', '.env.local'),
-            join(backofficeRoot, '.env.local'),
-            join(backofficeRoot, 'apps', 'backoffice', '.env.production'),
-            join(backofficeRoot, '.env.production'),
-            join(backofficeRoot, 'apps', 'backoffice', '.env'),
-            join(backofficeRoot, '.env')
-          ]
-        : [
-            join(backofficeRoot, 'apps', 'backoffice', '.env.development.local'),
-            join(backofficeRoot, '.env.development.local'),
-            join(backofficeRoot, 'apps', 'backoffice', '.env.local'),
-            join(backofficeRoot, '.env.local'),
-            join(backofficeRoot, 'apps', 'backoffice', '.env.development'),
-            join(backofficeRoot, '.env.development'),
-            join(backofficeRoot, 'apps', 'backoffice', '.env'),
-            join(backofficeRoot, '.env')
-          ]
-      const resolveFirstDotEnvKey = (key: string): string | undefined => {
-        for (const candidateEnvFile of dotEnvFiles) {
-          const val = readDotEnvKeyOptional(candidateEnvFile, key)
-          if (val !== undefined) return val.trim()
+      const deploymentDotEnvEntries: Array<{ path: string; explicitProd: boolean }> = [
+        { path: join(backofficeRoot, 'apps', 'backoffice', '.env.production.local'), explicitProd: true },
+        { path: join(backofficeRoot, '.env.production.local'), explicitProd: true },
+        { path: join(backofficeRoot, 'apps', 'backoffice', '.env.production'), explicitProd: true },
+        { path: join(backofficeRoot, '.env.production'), explicitProd: true },
+        { path: join(backofficeRoot, 'apps', 'backoffice', '.env.local'), explicitProd: false },
+        { path: join(backofficeRoot, '.env.local'), explicitProd: false },
+        { path: join(backofficeRoot, 'apps', 'backoffice', '.env'), explicitProd: false },
+        { path: join(backofficeRoot, '.env'), explicitProd: false }
+      ]
+      const resolveDeploymentDotEnvKey = (
+        key: string
+      ): { value: string | undefined; explicitProd: boolean } => {
+        for (const candidate of deploymentDotEnvEntries) {
+          const val = readDotEnvKeyOptional(candidate.path, key)
+          if (val !== undefined) {
+            return { value: val.trim(), explicitProd: candidate.explicitProd }
+          }
         }
-        return undefined
+        return { value: undefined, explicitProd: false }
       }
       const normalizeDotEnvStorePathOrThrow = (rawVal: string | undefined): string => {
         const s = String(rawVal ?? '').trim()
@@ -1898,33 +1890,12 @@ export async function runVercelWorkflow(
         return out
       }
       const dotEnvStaffStorePath = normalizeDotEnvStorePathOrThrow(
-        resolveFirstDotEnvKey('BACKOFFICE_STAFF_STORE_PATH')
+        resolveDeploymentDotEnvKey('BACKOFFICE_STAFF_STORE_PATH').value
       )
       const configuredStaffStorePath =
         (env.BACKOFFICE_STAFF_STORE_PATH ?? '').trim() ||
         dotEnvStaffStorePath ||
         '.eggy-backoffice-staff.json'
-      const deploymentDotEnvEntries: Array<{ path: string; explicitProd: boolean }> = [
-        { path: join(backofficeRoot, 'apps', 'backoffice', '.env.production.local'), explicitProd: true },
-        { path: join(backofficeRoot, '.env.production.local'), explicitProd: true },
-        { path: join(backofficeRoot, 'apps', 'backoffice', '.env.production'), explicitProd: true },
-        { path: join(backofficeRoot, '.env.production'), explicitProd: true },
-        { path: join(backofficeRoot, 'apps', 'backoffice', '.env.local'), explicitProd: false },
-        { path: join(backofficeRoot, '.env.local'), explicitProd: false },
-        { path: join(backofficeRoot, 'apps', 'backoffice', '.env'), explicitProd: false },
-        { path: join(backofficeRoot, '.env'), explicitProd: false }
-      ]
-      const resolveDeploymentDotEnvKey = (
-        key: string
-      ): { value: string | undefined; explicitProd: boolean } => {
-        for (const candidate of deploymentDotEnvEntries) {
-          const val = readDotEnvKeyOptional(candidate.path, key)
-          if (val !== undefined) {
-            return { value: val.trim(), explicitProd: candidate.explicitProd }
-          }
-        }
-        return { value: undefined, explicitProd: false }
-      }
       const dotEnvUpstashUrlRes = resolveDeploymentDotEnvKey('UPSTASH_REDIS_REST_URL')
       const dotEnvUpstashTokenRes = resolveDeploymentDotEnvKey('UPSTASH_REDIS_REST_TOKEN')
       const hasExplicitProcessUpstash =
@@ -2018,7 +1989,7 @@ export async function runVercelWorkflow(
             `Refusing to write Backoffice staff store inside Docker build context ('${rel}') without a ${dockerignoreLabel} excluding '${rel}' and '${rel}.*'.`
           )
         }
-        if (/[\r\n*?[\]\\]/.test(rel) || rel.startsWith('!') || rel.startsWith('#') || rel.trim() !== rel) {
+        if (/[\r\n*?[\]\\^]/.test(rel) || rel.startsWith('!') || rel.startsWith('#') || rel.trim() !== rel) {
           throw new CliError(
             `Refusing to write Backoffice staff store inside Docker build context ('${rel}') because the path cannot be safely excluded in ${dockerignoreLabel}.`
           )
@@ -2082,7 +2053,7 @@ export async function runVercelWorkflow(
           rawPat: string
         ): { status: 'empty' | 'unsupported' | 'ok'; patSegs: string[] } => {
           if (!rawPat) return { status: 'empty', patSegs: [] }
-          if (rawPat.includes('[') || rawPat.includes(']') || rawPat.includes('\\')) {
+          if (rawPat.includes('[') || rawPat.includes(']') || rawPat.includes('\\') || rawPat.includes('^')) {
             return { status: 'unsupported', patSegs: [] }
           }
           const patSegs: string[] = []
@@ -2658,15 +2629,18 @@ export async function runVercelWorkflow(
           }
           const invitedUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
           const validOwnerIdCheckRe = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/
+          const activeUpstashIds = new Set(
+            upstashStaff.map((rec) => String(rec.id || '').trim()).filter(Boolean)
+          )
           const rawKnownUpstashOwnerId = (
             (validOwnerIdCheckRe.test(explicitEnvOwnerId) ? explicitEnvOwnerId : '') ||
             (validOwnerIdCheckRe.test(ownerEnvFileId) ? ownerEnvFileId : '')
           ).trim()
           const knownUpstashOwnerId =
-            rawKnownUpstashOwnerId && upstashAllIds.has(rawKnownUpstashOwnerId)
+            rawKnownUpstashOwnerId && activeUpstashIds.has(rawKnownUpstashOwnerId)
               ? rawKnownUpstashOwnerId
               : ''
-          const anyUpstashOwnerId = Array.from(upstashAllIds).some((id) =>
+          const anyUpstashOwnerId = Array.from(activeUpstashIds).some((id) =>
             /^bo_owner_\d+$/.test(id)
           )
           const ambiguousUpstashSuperadmins =
@@ -3287,15 +3261,18 @@ export async function runVercelWorkflow(
         )
         const invitedStaffUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
         const validLocalOwnerIdRe = /^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/
+        const activeLocalStaffIds = new Set(
+          existingStaff.map((item) => String(item.id || '').trim()).filter(Boolean)
+        )
         const rawKnownLocalOwnerId = (
           (validLocalOwnerIdRe.test(explicitEnvOwnerId) ? explicitEnvOwnerId : '') ||
           (validLocalOwnerIdRe.test(ownerEnvFileId) ? ownerEnvFileId : '')
         ).trim()
         const knownLocalOwnerId =
-          rawKnownLocalOwnerId && usedStaffIds.has(rawKnownLocalOwnerId)
+          rawKnownLocalOwnerId && activeLocalStaffIds.has(rawKnownLocalOwnerId)
             ? rawKnownLocalOwnerId
             : ''
-        const anyBootstrappedOwnerIdExists = Array.from(usedStaffIds).some((id) =>
+        const anyBootstrappedOwnerIdExists = Array.from(activeLocalStaffIds).some((id) =>
           /^bo_owner_\d+$/.test(id)
         )
         const ambiguousLocalSuperadmins =

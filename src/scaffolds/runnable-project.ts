@@ -330,12 +330,10 @@ function resolveRunnableDockerignoreContent(rootDir: string, baseEntries: string
     }
   }
   const mergedLines: string[] = []
-  const seen = new Set<string>()
   const addLines = (raw: string): void => {
     for (const line of raw.split(/\r?\n/)) {
       const t = line.trim()
-      if (!t || seen.has(t)) continue
-      seen.add(t)
+      if (!t) continue
       mergedLines.push(t)
     }
   }

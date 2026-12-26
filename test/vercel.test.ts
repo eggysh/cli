@@ -1452,6 +1452,32 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
     assert.equal(existsSync(join(workDir, 'never-selected', 'staff.json')), false)
     assert.equal(existsSync(storePath), true, 'empty .env.local override must fall back to default .eggy-backoffice-staff.json')
 
+    // Deployment-stage dotenv chain: .env.production.local must win over .env.development.local when NODE_ENV is unset
+    rmSync(join(workDir, '.env.backoffice-owner.local'), { force: true })
+    rmSync(join(workDir, '.env'), { force: true })
+    rmSync(join(workDir, '.env.local'), { force: true })
+    writeFileSync(join(workDir, '.env.development.local'), 'BACKOFFICE_STAFF_STORE_PATH=dev-only/staff.json\n', 'utf8')
+    writeFileSync(join(workDir, '.env.production.local'), 'BACKOFFICE_STAFF_STORE_PATH=prod-selected/staff.json\n', 'utf8')
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: mockFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'prod-stage@acme.dev'
+      }
+    })
+    assert.equal(existsSync(join(workDir, 'prod-selected', 'staff.json')), true)
+    assert.equal(existsSync(join(workDir, 'dev-only', 'staff.json')), false)
+    rmSync(join(workDir, '.env.development.local'), { force: true })
+    rmSync(join(workDir, '.env.production.local'), { force: true })
+    rmSync(join(workDir, 'prod-selected'), { recursive: true, force: true })
+
     // Dotenv-only Upstash credentials in .env.local must be synced to Vercel when reusing populated Upstash owner
     rmSync(join(workDir, '.env'), { force: true })
     rmSync(join(workDir, '.env.backoffice-owner.local'), { force: true })
@@ -2074,6 +2100,81 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
           readFileSync(join(customIdColleagueWork, '.eggy-backoffice-staff.json.webauthn.json'), 'utf8')
         ) as Record<string, unknown>
         assert.ok(Array.isArray(afterColleagueWa.bo_cto_777), 'colleague passkey sidecar must remain intact')
+
+        // Retired numeric bo_owner_01 tombstone must NOT prevent recognizing active custom-ID superadmin bo_ceo when .env.backoffice-owner.local is absent
+        rmSync(join(customIdColleagueWork, '.env.backoffice-owner.local'), { force: true })
+        writeFileSync(
+          join(customIdColleagueWork, '.eggy-backoffice-staff.json'),
+          JSON.stringify(
+            {
+              staff: [
+                {
+                  id: 'bo_ceo',
+                  name: 'CEO Owner',
+                  username: 'ceo',
+                  email: 'ceo@acme.dev',
+                  role: 'superadmin',
+                  passwordHash: 'scrypt$16384$8$1$ceosalt$ceohash',
+                  mustChangePassword: false,
+                  totpIssuer: 'Acme Backoffice',
+                  totpSecretHex: 'c'.repeat(40),
+                  totpEnabled: true,
+                  recoveryCodeHashes: [],
+                  passkeys: [],
+                  phoneE164: '',
+                  verifiedPhoneChannels: [],
+                  createdAt: new Date().toISOString()
+                }
+              ],
+              removedStaffIds: ['bo_owner_01'],
+              revokedStaffBefore: { bo_owner_01: Date.now() - 10_000 },
+              revokedSessionIds: []
+            },
+            null,
+            2
+          ),
+          'utf8'
+        )
+        writeFileSync(
+          join(customIdColleagueWork, '.eggy-backoffice-staff.json.webauthn.json'),
+          JSON.stringify({
+            bo_ceo: [
+              {
+                id: 'pk_ceo_1',
+                credentialId: 'cred_ceo_1',
+                publicKeySpkiBase64: 'pk_spki_ceo',
+                signCount: 5,
+                label: 'CEO Mac',
+                createdAt: new Date().toISOString()
+              }
+            ]
+          }),
+          'utf8'
+        )
+        await runVercelWorkflow({
+          cwd: customIdColleagueWork,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: mockFetch,
+          exec: (() => '') as ExecRunner,
+          env: {
+            VERCEL_TOKEN: 'vtok_bo_test',
+            BACKOFFICE_OWNER_EMAIL: 'ceo@acme.dev'
+          }
+        })
+        const afterTombstoneSnap = JSON.parse(
+          readFileSync(join(customIdColleagueWork, '.eggy-backoffice-staff.json'), 'utf8')
+        ) as { staff: Array<{ id: string; passwordHash: string }> }
+        assert.equal(afterTombstoneSnap.staff.length, 1)
+        assert.equal(afterTombstoneSnap.staff[0]?.id, 'bo_ceo')
+        assert.equal(afterTombstoneSnap.staff[0]?.passwordHash, 'scrypt$16384$8$1$ceosalt$ceohash')
+        const afterTombstoneWa = JSON.parse(
+          readFileSync(join(customIdColleagueWork, '.eggy-backoffice-staff.json.webauthn.json'), 'utf8')
+        ) as Record<string, unknown>
+        assert.ok(Array.isArray(afterTombstoneWa.bo_ceo), 'active bo_ceo passkeys must be preserved when bo_owner_01 is retired')
       } finally {
         rmSync(customIdColleagueWork, { recursive: true, force: true })
       }
