@@ -2248,10 +2248,9 @@ export async function runVercelWorkflow(
           Number.isFinite(createdMs) && createdMs > 0
             ? Date.now() - createdMs
             : Date.now() - fallbackMtimeMs
-        if (ageMs > ownerLeaseMs) return true
         if (ownerBootId && currentBootId && ownerBootId !== currentBootId) return true
         const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
-        if (!hasValidOwnerPid) return ageMs > defaultLeaseMs
+        if (!hasValidOwnerPid) return ageMs > ownerLeaseMs
         let pidDead = false
         try {
           process.kill(ownerPid, 0)
@@ -2361,9 +2360,6 @@ export async function runVercelWorkflow(
         }
         return {
           assertHeld: () => {
-            if (Date.now() - acquiredAtMs >= leaseMs - 10_000) {
-              throw new CliError(`Backoffice provisioning lock lease expired (${lockPath}).`)
-            }
             if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
               throw new CliError(`Lost Backoffice provisioning lock ownership (${lockPath}).`)
             }
@@ -2377,12 +2373,12 @@ export async function runVercelWorkflow(
           }
         }
       }
+      const ownerEnvPath = join(backofficeRoot, '.env.backoffice-owner.local')
       backofficeProvisionLock = await acquireBackofficeProvisionLockAsync(
-        `${staffStorePath}.provision.lock`,
+        `${ownerEnvPath}.provision.lock`,
         Math.max(15_000, timeoutMs * 4)
       )
 
-      const ownerEnvPath = join(backofficeRoot, '.env.backoffice-owner.local')
       const rawExplicitEnvHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
       const explicitEnvHash = rawExplicitEnvHash.startsWith('scrypt$') ? rawExplicitEnvHash : ''
       const explicitEnvTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
@@ -2503,6 +2499,48 @@ export async function runVercelWorkflow(
           runtimeEnv.set('UPSTASH_REDIS_REST_TOKEN', effectiveUpstashToken)
         }
       }
+
+      const webauthnSidecarPath = `${staffStorePath}.webauthn.json`
+      const mfaSidecarPath = `${staffStorePath}.mfa.json`
+      const commitMarkerPath = `${staffStorePath}.commit.json`
+      const writeAtomic0600 = (targetPath: string, data: string): void => {
+        const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+        try {
+          writeFileSync(tmpPath, data, { mode: 0o600 })
+          chmodSync(tmpPath, 0o600)
+          renameSync(tmpPath, targetPath)
+          chmodSync(targetPath, 0o600)
+        } catch (err) {
+          try {
+            if (existsSync(tmpPath)) unlinkSync(tmpPath)
+          } catch {
+            // ignore cleanup errors
+          }
+          throw err
+        }
+      }
+      const restoreAtomic0600 = (targetPath: string, prevContent: string | null): void => {
+        if (prevContent !== null) {
+          writeAtomic0600(targetPath, prevContent)
+        } else if (existsSync(targetPath)) {
+          unlinkSync(targetPath)
+        }
+      }
+      const precomputedTempPassword = generateBackofficeBootstrapPassword(24)
+      const precomputedHash = (() => {
+        const saltBuf = randomBytes(16)
+        const derived = scryptSync(precomputedTempPassword, saltBuf, 64, {
+          N: 16384,
+          r: 8,
+          p: 1,
+          maxmem: 32 * 1024 * 1024
+        }).toString('hex')
+        return `scrypt$16384$8$1$${saltBuf.toString('hex')}$${derived}`
+      })()
+      const precomputedTotpHex = randomBytes(20).toString('hex')
+      const totpIssuer = `${projectName} Backoffice`
+      let tempPassword = ''
+      let ownerBootstrappedNow = false
 
       let skipLocalFileBootstrap = false
       let skipOwnerEnvSync = false
@@ -2676,6 +2714,44 @@ export async function runVercelWorkflow(
           throw new CliError(
             `Cannot switch Backoffice to an empty Upstash Redis store while local file-backed staff or MFA state already exists; migrate or remove local Backoffice store files explicitly before provisioning an empty Upstash store.`
           )
+        } else {
+          if (ownerEnvFileEmail && ownerEnvFileEmail !== ownerEmail) {
+            throw new CliError(
+              `Cannot replace or retire Backoffice owner via 'eggy vercel' while Upstash Redis is configured; manage staff accounts in the Backoffice Security console.`
+            )
+          }
+          skipLocalFileBootstrap = true
+          if (explicitEnvHash || ownerEnvFileHash) {
+            existingHash = explicitEnvHash || ownerEnvFileHash
+            existingTotpHex = explicitEnvTotpHex || ownerEnvFileTotpHex || precomputedTotpHex
+            existingOwnerId =
+              (/^bo_(?!.*__)[A-Za-z0-9-](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9-])?$/.test(explicitEnvOwnerId)
+                ? explicitEnvOwnerId
+                : ownerEnvFileId) || 'bo_owner_01'
+            readiness.backofficeOwnerBootstrapped = true
+          } else {
+            tempPassword = precomputedTempPassword
+            existingHash = precomputedHash
+            existingTotpHex = precomputedTotpHex
+            existingOwnerId = 'bo_owner_01'
+            const upstashOwnerPayload = [
+              '# Generated by Eggy Backoffice Owner Bootstrap (Upstash Redis authoritative store, chmod 0600, gitignored)',
+              '# Delete this file after completing your 4-step Backoffice security onboarding.',
+              `BACKOFFICE_URL=${backofficeUrl}`,
+              `BACKOFFICE_OWNER_EMAIL=${ownerEmail}`,
+              `BACKOFFICE_OWNER_ID=${existingOwnerId}`,
+              `BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`,
+              `BACKOFFICE_OWNER_PASSWORD_HASH=${existingHash}`,
+              `BACKOFFICE_OWNER_TOTP_SECRET_HEX=${existingTotpHex}`,
+              `BACKOFFICE_TOTP_ISSUER=${totpIssuer}`,
+              `BACKOFFICE_VPN_HEADER_SECRET=${vpnHeaderSecret}`,
+              ''
+            ].join('\n')
+            backofficeProvisionLock?.assertHeld()
+            writeAtomic0600(ownerEnvPath, upstashOwnerPayload)
+            readiness.backofficeOwnerBootstrapped = true
+            ownerBootstrappedNow = true
+          }
         }
       } else if (remoteVercelHasUpstash) {
         hasAuthoritativeUpstash = true
@@ -2699,32 +2775,6 @@ export async function runVercelWorkflow(
         runtimeEnv.delete('BACKOFFICE_SUPERADMIN_EMAILS')
       }
 
-      const webauthnSidecarPath = `${staffStorePath}.webauthn.json`
-      const mfaSidecarPath = `${staffStorePath}.mfa.json`
-      const commitMarkerPath = `${staffStorePath}.commit.json`
-      const writeAtomic0600 = (targetPath: string, data: string): void => {
-        const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
-        try {
-          writeFileSync(tmpPath, data, { mode: 0o600 })
-          chmodSync(tmpPath, 0o600)
-          renameSync(tmpPath, targetPath)
-          chmodSync(targetPath, 0o600)
-        } catch (err) {
-          try {
-            if (existsSync(tmpPath)) unlinkSync(tmpPath)
-          } catch {
-            // ignore cleanup errors
-          }
-          throw err
-        }
-      }
-      const restoreAtomic0600 = (targetPath: string, prevContent: string | null): void => {
-        if (prevContent !== null) {
-          writeAtomic0600(targetPath, prevContent)
-        } else if (existsSync(targetPath)) {
-          unlinkSync(targetPath)
-        }
-      }
       const acquireStaffLockSync = (
         lockPath: string
       ): { release: () => void; assertHeld: () => void } => {
@@ -2771,9 +2821,6 @@ export async function runVercelWorkflow(
         }
         return {
           assertHeld: () => {
-            if (Date.now() - acquiredAtMs >= leaseMs - 5_000) {
-              throw new Error(`Exclusive lock lease expired on ${lockPath}`)
-            }
             if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
               throw new Error(`Lost exclusive lock ownership on ${lockPath}`)
             }
@@ -2788,22 +2835,6 @@ export async function runVercelWorkflow(
         }
       }
 
-      const precomputedTempPassword = generateBackofficeBootstrapPassword(24)
-      const precomputedHash = (() => {
-        const saltBuf = randomBytes(16)
-        const derived = scryptSync(precomputedTempPassword, saltBuf, 64, {
-          N: 16384,
-          r: 8,
-          p: 1,
-          maxmem: 32 * 1024 * 1024
-        }).toString('hex')
-        return `scrypt$16384$8$1$${saltBuf.toString('hex')}$${derived}`
-      })()
-      const precomputedTotpHex = randomBytes(20).toString('hex')
-
-      const totpIssuer = `${projectName} Backoffice`
-      let tempPassword = ''
-      let ownerBootstrappedNow = false
       if (!skipLocalFileBootstrap) {
         mkdirSync(dirname(staffStorePath), { recursive: true })
         const staffLock = acquireStaffLockSync(`${staffStorePath}.lock`)

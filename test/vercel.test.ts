@@ -1904,6 +1904,81 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
     } finally {
       rmSync(dirIgnoreWork, { recursive: true, force: true })
     }
+
+    // Empty-Upstash bootstrap interrupted by Vercel HTTP 503 does not create local staff files and cleanly reuses pending owner credentials on retry
+    const retryUpstashWork = mkdtempSync(join(tmpdir(), 'eggy-cli-vercel-upstash-retry-'))
+    try {
+      mkdirSync(join(retryUpstashWork, 'apps', 'backoffice'), { recursive: true })
+      let failEnvUpsertOnce = true
+      const syncedRetryEnvs = new Map<string, string>()
+      const emptyUpstashRetryFetch: typeof fetch = async (input, init) => {
+        const url = String(input)
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (url === 'https://empty-retry.upstash.io/pipeline' && method === 'POST') {
+          return new Response(
+            JSON.stringify([{ result: [] }, { result: [] }, { result: [] }, { result: null }, { result: [] }]),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+        }
+        if (url.includes('/env?upsert=true') && method === 'POST') {
+          if (failEnvUpsertOnce) {
+            failEnvUpsertOnce = false
+            return new Response(JSON.stringify({ error: { message: 'Temporary Vercel outage' } }), { status: 503 })
+          }
+          const parsed = JSON.parse(String(init?.body || '{}')) as { key: string; value: string }
+          syncedRetryEnvs.set(parsed.key, parsed.value)
+          return new Response(JSON.stringify({ created: true }), { status: 200 })
+        }
+        return mockFetch(input, init)
+      }
+      await assert.rejects(
+        () =>
+          runVercelWorkflow({
+            cwd: retryUpstashWork,
+            repo: 'acme/acme-saas',
+            projectName: 'acme-saas',
+            dbProvider: 'none',
+            yes: true,
+            openBrowser: false,
+            fetchFn: emptyUpstashRetryFetch,
+            exec: (() => '') as ExecRunner,
+            env: {
+              VERCEL_TOKEN: 'vtok_bo_test',
+              BACKOFFICE_OWNER_EMAIL: 'upstash-retry@acme.dev',
+              UPSTASH_REDIS_REST_URL: 'https://empty-retry.upstash.io',
+              UPSTASH_REDIS_REST_TOKEN: 'tok_empty_retry'
+            }
+          }),
+        /HTTP 503/
+      )
+      assert.equal(existsSync(join(retryUpstashWork, '.eggy-backoffice-staff.json')), false, 'empty-Upstash bootstrap must not create local file-backed staff store')
+      const pendingEnvRaw = readFileSync(join(retryUpstashWork, '.env.backoffice-owner.local'), 'utf8')
+      const expectedRetryHash = /^BACKOFFICE_OWNER_PASSWORD_HASH=(.+)$/m.exec(pendingEnvRaw)?.[1]?.trim() || ''
+      assert.ok(expectedRetryHash.startsWith('scrypt$'))
+      await runVercelWorkflow({
+        cwd: retryUpstashWork,
+        repo: 'acme/acme-saas',
+        projectName: 'acme-saas',
+        dbProvider: 'none',
+        yes: true,
+        openBrowser: false,
+        fetchFn: emptyUpstashRetryFetch,
+        exec: (() => '') as ExecRunner,
+        env: {
+          VERCEL_TOKEN: 'vtok_bo_test',
+          BACKOFFICE_OWNER_EMAIL: 'upstash-retry@acme.dev',
+          UPSTASH_REDIS_REST_URL: 'https://empty-retry.upstash.io',
+          UPSTASH_REDIS_REST_TOKEN: 'tok_empty_retry'
+        }
+      })
+      assert.equal(
+        syncedRetryEnvs.get('BACKOFFICE_OWNER_PASSWORD_HASH'),
+        expectedRetryHash,
+        'retry of interrupted empty-Upstash bootstrap must reuse pending owner credentials'
+      )
+    } finally {
+      rmSync(retryUpstashWork, { recursive: true, force: true })
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

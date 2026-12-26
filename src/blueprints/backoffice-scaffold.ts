@@ -560,10 +560,9 @@ function isLockTokenStale(raw, fallbackMtimeMs, defaultLeaseMs, currentBootId) {
   }
   const ageMs =
     Number.isFinite(createdMs) && createdMs > 0 ? Date.now() - createdMs : Date.now() - fallbackMtimeMs
-  if (ageMs > ownerLeaseMs) return true
   if (ownerBootId && currentBootId && ownerBootId !== currentBootId) return true
   const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
-  if (!hasValidOwnerPid) return ageMs > defaultLeaseMs
+  if (!hasValidOwnerPid) return ageMs > ownerLeaseMs
   if (isLockPidDead(ownerPid)) return true
   if (ownerProcStart !== 'na') {
     const liveProcStart = readLockProcStartTicks(ownerPid)
@@ -657,9 +656,6 @@ function acquireExclusiveLockSync(lockPath) {
   }
   return {
     assertHeld: () => {
-      if (Date.now() - acquiredAtMs >= leaseMs - 5000) {
-        throw new Error(\`Exclusive lock lease expired on \${lockPath}\`)
-      }
       if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
         throw new Error(\`Lost exclusive lock ownership on \${lockPath}\`)
       }
@@ -2256,9 +2252,14 @@ function readEnvFile(path) {
     const eq = trimmed.indexOf('=')
     if (eq <= 0) continue
     const rawKey = trimmed.slice(0, eq).trim().replace(/^export\\s+/, '')
-    map.set(rawKey, parseEnvScalarValue(trimmed.slice(eq + 1)))
+    const parsedVal = parseEnvScalarValue(trimmed.slice(eq + 1)).replace(/\\\\\\$/g, () => '$')
+    map.set(rawKey, parsedVal)
   }
   return map
+}
+
+function serializeEnvScalarValue(val) {
+  return String(val).replace(/\\$/g, () => '\\\\$')
 }
 
 function upsertEnvFile(path, updates) {
@@ -2273,10 +2274,10 @@ function upsertEnvFile(path, updates) {
     if (!remaining.has(key)) return line
     const val = remaining.get(key)
     remaining.delete(key)
-    return \`\${key}=\${val}\`
+    return \`\${key}=\${serializeEnvScalarValue(val)}\`
   })
   for (const [key, val] of remaining.entries()) {
-    next.push(\`\${key}=\${val}\`)
+    next.push(\`\${key}=\${serializeEnvScalarValue(val)}\`)
   }
   const normalized = next.join('\\n').replace(/\\n+$/, '') + '\\n'
   writeFileSync(path, normalized, { mode: 0o600 })
@@ -2477,15 +2478,63 @@ async function main() {
   const strictExactIpFlag = args.includes('--strict-exact-ip') || args.includes('--strict-exact-ip=1')
   const noStrictExactIpFlag = args.includes('--no-strict-exact-ip') || args.includes('--strict-exact-ip=0')
 
+  const PROD_LOCAL_ENV_PATH = join(ROOT, '.env.production.local')
+  const DEV_LOCAL_ENV_PATH = join(ROOT, '.env.development.local')
   const LOCAL_ENV_PATH = join(ROOT, '.env.local')
-  const BO_ENV_PATH = join(ROOT, 'apps', 'backoffice', '.env')
+  const PROD_ENV_PATH = join(ROOT, '.env.production')
+  const DEV_ENV_PATH = join(ROOT, '.env.development')
+  const BO_PROD_LOCAL_ENV_PATH = join(ROOT, 'apps', 'backoffice', '.env.production.local')
+  const BO_DEV_LOCAL_ENV_PATH = join(ROOT, 'apps', 'backoffice', '.env.development.local')
   const BO_LOCAL_ENV_PATH = join(ROOT, 'apps', 'backoffice', '.env.local')
+  const BO_PROD_ENV_PATH = join(ROOT, 'apps', 'backoffice', '.env.production')
+  const BO_DEV_ENV_PATH = join(ROOT, 'apps', 'backoffice', '.env.development')
+  const BO_ENV_PATH = join(ROOT, 'apps', 'backoffice', '.env')
   const dotEnv = readEnvFile(ENV_PATH)
+  const devEnv = readEnvFile(DEV_ENV_PATH)
+  const prodEnv = readEnvFile(PROD_ENV_PATH)
   const localEnv = readEnvFile(LOCAL_ENV_PATH)
+  const devLocalEnv = readEnvFile(DEV_LOCAL_ENV_PATH)
+  const prodLocalEnv = readEnvFile(PROD_LOCAL_ENV_PATH)
   const boEnv = readEnvFile(BO_ENV_PATH)
+  const boDevEnv = readEnvFile(BO_DEV_ENV_PATH)
+  const boProdEnv = readEnvFile(BO_PROD_ENV_PATH)
   const boLocalEnv = readEnvFile(BO_LOCAL_ENV_PATH)
+  const boDevLocalEnv = readEnvFile(BO_DEV_LOCAL_ENV_PATH)
+  const boProdLocalEnv = readEnvFile(BO_PROD_LOCAL_ENV_PATH)
+  const isProdNodeEnv = process.env.NODE_ENV === 'production'
+  const envSources = isProdNodeEnv
+    ? [
+        process.env,
+        boProdLocalEnv,
+        prodLocalEnv,
+        boLocalEnv,
+        localEnv,
+        boProdEnv,
+        prodEnv,
+        boEnv,
+        dotEnv,
+        boDevLocalEnv,
+        devLocalEnv,
+        boDevEnv,
+        devEnv,
+      ]
+    : [
+        process.env,
+        boDevLocalEnv,
+        devLocalEnv,
+        boLocalEnv,
+        localEnv,
+        boDevEnv,
+        devEnv,
+        boEnv,
+        dotEnv,
+        boProdLocalEnv,
+        prodLocalEnv,
+        boProdEnv,
+        prodEnv,
+      ]
   const pick = (...keys) => {
-    for (const source of [process.env, boLocalEnv, localEnv, boEnv, dotEnv]) {
+    for (const source of envSources) {
       for (const k of keys) {
         const raw = source instanceof Map ? source.get(k) : source[k]
         const val = String(raw || '').trim()
@@ -2635,7 +2684,20 @@ async function main() {
     if (existsSync(join(ROOT, 'apps', 'backoffice'))) {
       upsertEnvFile(BO_LOCAL_ENV_PATH, envToSync)
     }
-    const envFilesToReconcile = [ENV_PATH, LOCAL_ENV_PATH, BO_ENV_PATH, BO_LOCAL_ENV_PATH]
+    const envFilesToReconcile = [
+      ENV_PATH,
+      LOCAL_ENV_PATH,
+      PROD_ENV_PATH,
+      PROD_LOCAL_ENV_PATH,
+      DEV_ENV_PATH,
+      DEV_LOCAL_ENV_PATH,
+      BO_ENV_PATH,
+      BO_LOCAL_ENV_PATH,
+      BO_PROD_ENV_PATH,
+      BO_PROD_LOCAL_ENV_PATH,
+      BO_DEV_ENV_PATH,
+      BO_DEV_LOCAL_ENV_PATH,
+    ]
     if (allowCgnatAsn === '0' || allowCgnatAsn === '1') {
       for (const filePath of envFilesToReconcile) {
         reconcileEnvOverrideInExistingFile(
@@ -6013,9 +6075,13 @@ elseif op == 'enroll_phone_channel' then
   local consumedTtl = tonumber(ARGV[9]) or 360
   local authSid = ARGV[10] or ''
   local authIssued = tonumber(ARGV[11]) or 0
+  local expectedTotpFlag = ARGV[12] or ''
+  local expectedPasskeyFlag = ARGV[13] or ''
+  local expectedVerifiedPhone = ARGV[14] or ''
   local consumedKey = KEYS[5]
   local acctFailKey = KEYS[6]
   local chalFailKey = KEYS[7]
+  local webauthnKey = KEYS[8]
   local raw = redis.call('HGET', accountsKey, staffId)
   if (not raw or raw == '') and payload and payload ~= '' then
     raw = payload
@@ -6036,6 +6102,38 @@ elseif op == 'enroll_phone_channel' then
   local curCutoff = tonumber(redis.call('HGET', revokedBeforeKey, staffId)) or 0
   if authIssued > 0 and authIssued <= curCutoff then
     return redis.error_reply('ERR_ENROLL_AUTH_STALE')
+  end
+  if expectedTotpFlag ~= '' then
+    local liveTotpFlag = liveRec['totpEnabled'] == true and '1' or '0'
+    if liveTotpFlag ~= expectedTotpFlag then
+      return redis.error_reply('ERR_ENROLL_AUTH_STALE')
+    end
+  end
+  if expectedPasskeyFlag ~= '' then
+    local hasLivePasskeys = false
+    if webauthnKey and webauthnKey ~= '' then
+      local waRaw = redis.call('HGET', webauthnKey, staffId)
+      if waRaw and waRaw ~= '' then
+        local okWa, waArr = pcall(cjson.decode, waRaw)
+        if okWa and type(waArr) == 'table' and #waArr > 0 then
+          hasLivePasskeys = true
+        end
+      end
+    end
+    if not hasLivePasskeys and type(liveRec['passkeys']) == 'table' and #liveRec['passkeys'] > 0 then
+      hasLivePasskeys = true
+    end
+    local livePasskeyFlag = hasLivePasskeys and '1' or '0'
+    if livePasskeyFlag ~= expectedPasskeyFlag then
+      return redis.error_reply('ERR_ENROLL_AUTH_STALE')
+    end
+  end
+  if expectedTotpFlag ~= '' or expectedPasskeyFlag ~= '' then
+    local liveChannelsForGuard = type(liveRec['verifiedPhoneChannels']) == 'table' and liveRec['verifiedPhoneChannels'] or {}
+    local livePhoneForGuard = (#liveChannelsForGuard > 0 and type(liveRec['phoneE164']) == 'string') and liveRec['phoneE164'] or ''
+    if livePhoneForGuard ~= expectedVerifiedPhone then
+      return redis.error_reply('ERR_ENROLL_AUTH_STALE')
+    end
   end
   if consumedKey and consumedKey ~= '' then
     if not redis.call('SET', consumedKey, '1', 'EX', consumedTtl, 'NX') then
@@ -6887,15 +6985,17 @@ export async function ensureStaffStateHydrated(): Promise<void> {
     }
   }
   if (loadedRedisStaff.length > 0) {
-    const hasRedisOwner = loadedRedisStaff.some(
-      (r) => /^bo_owner_\\d+$/.test(r.id) || r.role === 'superadmin'
-    )
+    const invitedStaffUuidRe = /^bo_[0-9a-f]{8}-[0-9a-f]$/i
+    const isOwnerSlotStaff = (rec: { id: string; role: StaffRole }): boolean =>
+      /^bo_owner_\\d+$/.test(rec.id) ||
+      (rec.role === 'superadmin' && !invitedStaffUuidRe.test(rec.id))
+    const hasRedisOwner = loadedRedisStaff.some(isOwnerSlotStaff)
     const redisEmails = new Set(loadedRedisStaff.map((r) => r.email.toLowerCase()))
     const retained = staffAccounts.filter((s) => {
       if (removedStaffIds.has(s.id)) return false
       if (loadedRedisIds.has(s.id)) return false
       if (redisEmails.has(s.email.toLowerCase())) return false
-      if (hasRedisOwner && (/^bo_owner_\\d+$/.test(s.id) || s.role === 'superadmin')) return false
+      if (hasRedisOwner && isOwnerSlotStaff(s)) return false
       return true
     })
     staffAccounts.splice(0, staffAccounts.length, ...retained, ...loadedRedisStaff)
@@ -7109,10 +7209,9 @@ function isRuntimeLockTokenStale(
     Number.isFinite(createdMs) && createdMs > 0
       ? Date.now() - createdMs
       : Date.now() - fallbackMtimeMs
-  if (ageMs > ownerLeaseMs) return true
   if (ownerBootId && currentBootId && ownerBootId !== currentBootId) return true
   const hasValidOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
-  if (!hasValidOwnerPid) return ageMs > defaultLeaseMs
+  if (!hasValidOwnerPid) return ageMs > ownerLeaseMs
   if (isLockOwnerPidDead(ownerPid)) return true
   if (ownerProcStart !== 'na') {
     const liveProcStart = readRuntimeLockProcStartTicks(ownerPid)
@@ -7208,9 +7307,6 @@ function withExclusiveFileLockSync<T>(lockPath: string, fn: (assertHeld: () => v
     }
   }
   const assertHeld = (): void => {
-    if (Date.now() - acquiredAtMs >= leaseMs - 5_000) {
-      throw new Error(\`Exclusive file lock lease expired on \${lockPath}\`)
-    }
     if (!existsSync(lockPath) || readFileSync(lockPath, 'utf8') !== lockToken) {
       throw new Error(\`Lost exclusive file lock ownership on \${lockPath}\`)
     }
@@ -10168,7 +10264,11 @@ export function setBackofficePhoneEnrollCookie(
   const credTag = computeStaffCredTag(account)
   const challengeId = randomUUID().replace(/-/g, '').slice(0, 12)
   const otpTag = computePhoneOtpChallengeTag(account.id, \`\${channel}:\${phoneE164}:\${otpCode.trim()}\`)
-  const payload = \`enroll|\${encodeURIComponent(account.id)}|\${credTag}|\${channel}|\${encodeURIComponent(phoneE164)}|\${otpTag}|\${challengeId}\`
+  const expectedTotpFlag = account.totpEnabled ? '1' : '0'
+  const expectedPasskeyFlag = listPasskeyAllowCredentials(account.id).length > 0 ? '1' : '0'
+  const expectedVerifiedPhone =
+    account.verifiedPhoneChannels.length > 0 ? account.phoneE164.trim() : ''
+  const payload = \`enroll|\${encodeURIComponent(account.id)}|\${credTag}|\${channel}|\${encodeURIComponent(phoneE164)}|\${otpTag}|\${challengeId}|\${expectedTotpFlag}|\${expectedPasskeyFlag}|\${encodeURIComponent(expectedVerifiedPhone)}\`
   const token = signHmacSessionToken(payload, resolveBackofficeSecret(), Date.now() + 5 * 60_000)
   res.cookies.set(BACKOFFICE_PHONE_ENROLL_COOKIE, token, {
     httpOnly: true,
@@ -10196,32 +10296,53 @@ function parsePendingPhoneEnrollPayload(rawCookie: string | undefined): {
   phoneE164: string
   otpTag: string
   challengeId: string
+  expectedTotpFlag: '0' | '1'
+  expectedPasskeyFlag: '0' | '1'
+  expectedVerifiedPhone: string
 } | null {
   if (!rawCookie) return null
   const payload = verifyHmacSessionToken(rawCookie, resolveBackofficeSecret())
   if (!payload || !payload.startsWith('enroll|')) return null
   const parts = payload.split('|')
-  if (parts.length !== 7) return null
-  const [, encStaffId = '', credTag = '', rawChannel = '', encPhone = '', otpTag = '', challengeId = ''] = parts
+  if (parts.length !== 10) return null
+  const [
+    ,
+    encStaffId = '',
+    credTag = '',
+    rawChannel = '',
+    encPhone = '',
+    otpTag = '',
+    challengeId = '',
+    rawExpectedTotp = '',
+    rawExpectedPasskey = '',
+    encExpectedVerifiedPhone = '',
+  ] = parts
   if (
     !encStaffId ||
     !/^[a-f0-9]{16}$/i.test(credTag) ||
     (rawChannel !== 'sms' && rawChannel !== 'whatsapp' && rawChannel !== 'telegram') ||
     !/^[a-f0-9]{32}$/i.test(otpTag) ||
-    !/^[a-z0-9_-]{6,32}$/i.test(challengeId)
+    !/^[a-z0-9_-]{6,32}$/i.test(challengeId) ||
+    (rawExpectedTotp !== '0' && rawExpectedTotp !== '1') ||
+    (rawExpectedPasskey !== '0' && rawExpectedPasskey !== '1')
   ) {
     return null
   }
   let staffId = ''
   let phoneE164 = ''
+  let expectedVerifiedPhone = ''
   try {
     staffId = decodeURIComponent(encStaffId)
     phoneE164 = decodeURIComponent(encPhone)
+    expectedVerifiedPhone = decodeURIComponent(encExpectedVerifiedPhone).trim()
   } catch {
     return null
   }
   const normalizedPhone = normalizeBackofficePhoneE164(phoneE164)
   if (!staffId || !normalizedPhone) return null
+  if (expectedVerifiedPhone && !normalizeBackofficePhoneE164(expectedVerifiedPhone)) {
+    return null
+  }
   return {
     staffId,
     credTag,
@@ -10229,6 +10350,9 @@ function parsePendingPhoneEnrollPayload(rawCookie: string | undefined): {
     phoneE164: normalizedPhone,
     otpTag,
     challengeId,
+    expectedTotpFlag: rawExpectedTotp,
+    expectedPasskeyFlag: rawExpectedPasskey,
+    expectedVerifiedPhone,
   }
 }
 
@@ -10420,6 +10544,17 @@ export async function confirmBackofficePhoneEnrollment(
     } catch {
       return { status: 'auth_stale' }
     }
+    const liveTotpFlagInit = liveAccount.totpEnabled ? '1' : '0'
+    const livePasskeyFlagInit = listPasskeyAllowCredentials(liveAccount.id).length > 0 ? '1' : '0'
+    const liveVerifiedPhoneInit =
+      liveAccount.verifiedPhoneChannels.length > 0 ? liveAccount.phoneE164.trim() : ''
+    if (
+      liveTotpFlagInit !== parsed.expectedTotpFlag ||
+      livePasskeyFlagInit !== parsed.expectedPasskeyFlag ||
+      liveVerifiedPhoneInit !== parsed.expectedVerifiedPhone
+    ) {
+      return { status: 'auth_stale' }
+    }
     const reservation = await runMfaAttemptOp('reserve', liveAccount.id, parsed.challengeId)
     if (reservation === 'LOCKED') {
       return { status: 'locked' }
@@ -10459,6 +10594,9 @@ export async function confirmBackofficePhoneEnrollment(
           String(MFA_CHALLENGE_CONSUMED_TTL_SEC),
           authGuard?.authorizingSid ?? '',
           String(authGuard?.authorizingIssuedAtMs ?? 0),
+          parsed.expectedTotpFlag,
+          parsed.expectedPasskeyFlag,
+          parsed.expectedVerifiedPhone,
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -10471,10 +10609,17 @@ export async function confirmBackofficePhoneEnrollment(
             const expectedHash = authGuard?.expectedPasswordHash ?? liveAccount.passwordHash
             const expectedRole = authGuard?.expectedRole ?? liveAccount.role
             const cutoff = revokedStaffBeforeMs.get(current.id) ?? 0
+            const currentTotpFlag = current.totpEnabled ? '1' : '0'
+            const currentPasskeyFlag = listPasskeyAllowCredentials(current.id).length > 0 ? '1' : '0'
+            const currentVerifiedPhone =
+              current.verifiedPhoneChannels.length > 0 ? current.phoneE164.trim() : ''
             if (
               removedStaffIds.has(current.id) ||
               current.passwordHash !== expectedHash ||
               current.role !== expectedRole ||
+              currentTotpFlag !== parsed.expectedTotpFlag ||
+              currentPasskeyFlag !== parsed.expectedPasskeyFlag ||
+              currentVerifiedPhone !== parsed.expectedVerifiedPhone ||
               (authGuard?.authorizingSid && revokedSessionIds.has(authGuard.authorizingSid)) ||
               ((authGuard?.authorizingIssuedAtMs ?? 0) > 0 &&
                 (authGuard?.authorizingIssuedAtMs ?? 0) <= cutoff)
@@ -10514,6 +10659,7 @@ export async function confirmBackofficePhoneEnrollment(
             \`bo:staff:mfa_consumed:\${parsed.challengeId}\`,
             \`bo:staff:mfa_acct_fails:\${liveAccount.id}\`,
             \`bo:staff:mfa_chal_fails:\${parsed.challengeId}\`,
+            'bo:staff:webauthn_passkeys',
           ],
           onRedisResult: (raw) => {
             if (typeof raw !== 'string') return
@@ -17258,7 +17404,11 @@ export async function POST(
     }
     const res = NextResponse.json({
       ok: true,
-      ...(delivery.devPreview && process.env.NODE_ENV !== 'production' ? { devCode: code } : {}),
+      ...(delivery.devPreview &&
+      process.env.NODE_ENV !== 'production' &&
+      vpn.reason !== 'tailscale_control_plane_cgnat_asn'
+        ? { devCode: code }
+        : {}),
     })
     setBackofficeMfaChallengeCookie(
       res,
@@ -17356,7 +17506,11 @@ export async function POST(
     }
     return NextResponse.json({
       ok: true,
-      ...(process.env.NODE_ENV !== 'production' && !deliveredLive ? { devResetToken: resetToken } : {}),
+      ...(process.env.NODE_ENV !== 'production' &&
+      vpn.reason !== 'tailscale_control_plane_cgnat_asn' &&
+      !deliveredLive
+        ? { devResetToken: resetToken }
+        : {}),
     })
   }
 
@@ -17591,7 +17745,11 @@ export async function POST(
         ok: true,
         phoneE164: sent.phoneE164,
         channel,
-        ...(sent.devPreview && process.env.NODE_ENV !== 'production' ? { devCode: sent.code } : {}),
+        ...(sent.devPreview &&
+        process.env.NODE_ENV !== 'production' &&
+        vpn.reason !== 'tailscale_control_plane_cgnat_asn'
+          ? { devCode: sent.code }
+          : {}),
       })
       setBackofficePhoneEnrollCookie(res, targetStaff, sent.phoneE164, channel, sent.code)
       return res
