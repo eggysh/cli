@@ -2604,7 +2604,7 @@ test('eggy vercel refuses owner replacement against populated Upstash store, reu
           const sharedWriteOnlyUpstashFetch: typeof fetch = async (input, init) => {
             const u = String(input)
             const m = (init?.method ?? 'GET').toUpperCase()
-            if (u.startsWith('https://shared-upstash.acme.example')) {
+            if (new URL(u).origin === 'https://shared-upstash.acme.example') {
               if (u.endsWith('/pipeline')) {
                 return new Response(
                   JSON.stringify([
