@@ -76,7 +76,7 @@ export const EGGY_MANDATORY_TASK_RULES: readonly EggyMandatoryTaskRule[] = [
 export function buildVerifySecurityScriptMjs(repoName = 'repository'): string {
   const safeName = String(repoName || 'repository').replace(/[`$\\]/g, '')
   return `import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -327,8 +327,43 @@ function collectConfiguredStaffStorePaths() {
   ]) {
     if (!existsSync(envFile)) continue;
     const envFileRel = normSep(relative(ROOT_DIR, envFile));
+    let rawEnvText = "";
+    let fd = -1;
     try {
-      for (const line of readFileSync(envFile, "utf8").split(/\\r?\\n/)) {
+      const lst = lstatSync(envFile);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 1048576) {
+        fail(\`\${envFileRel}: environment file must be a regular non-symlink file <= 1 MiB.\`);
+        continue;
+      }
+      fd = openSync(
+        envFile,
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+      );
+      const fst = fstatSync(fd);
+      if (!fst.isFile() || fst.size > 1048576) {
+        fail(\`\${envFileRel}: environment file must be a regular non-symlink file <= 1 MiB.\`);
+        continue;
+      }
+      const buf = Buffer.alloc(fst.size);
+      let off = 0;
+      while (off < fst.size) {
+        const n = readSync(fd, buf, off, fst.size - off, off);
+        if (n <= 0) break;
+        off += n;
+      }
+      rawEnvText = buf.subarray(0, off).toString("utf8");
+    } catch {
+      fail(\`\${envFileRel}: unable to read environment file while verifying BACKOFFICE_STAFF_STORE_PATH.\`);
+      continue;
+    } finally {
+      if (fd >= 0) {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
+    }
+    try {
+      for (const line of rawEnvText.split(/\\r?\\n/)) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith("#")) continue;
         const m = /^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(trimmed);

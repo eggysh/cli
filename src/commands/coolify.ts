@@ -6,10 +6,15 @@
 import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   statSync,
   writeFileSync
@@ -1370,7 +1375,42 @@ function collectCoolifyConfiguredStaffStoreDockerignoreRelPaths(
     join(cwd, 'apps', 'backoffice', '.env.production.local')
   ]) {
     if (!existsSync(envFile)) continue
-    for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+    let fd = -1
+    let rawEnvText = ''
+    try {
+      const lst = lstatSync(envFile)
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 1_048_576) {
+        throw new CliError(`Refusing non-regular or oversized dotenv file '${envFile}'.`)
+      }
+      fd = openSync(
+        envFile,
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+      )
+      const fst = fstatSync(fd)
+      if (!fst.isFile() || fst.size > 1_048_576) {
+        throw new CliError(`Refusing non-regular or oversized dotenv file '${envFile}'.`)
+      }
+      const buf = Buffer.alloc(fst.size)
+      let off = 0
+      while (off < fst.size) {
+        const n = readSync(fd, buf, off, fst.size - off, off)
+        if (n <= 0) break
+        off += n
+      }
+      rawEnvText = buf.subarray(0, off).toString('utf8')
+    } catch (err) {
+      if (err instanceof CliError) throw err
+      throw new CliError(`Unable to read dotenv file '${envFile}' safely.`)
+    } finally {
+      if (fd >= 0) {
+        try {
+          closeSync(fd)
+        } catch {
+          // ignore close failure
+        }
+      }
+    }
+    for (const line of rawEnvText.split(/\r?\n/)) {
       const trimmed = line.trim()
       if (!trimmed || trimmed.startsWith('#')) continue
       const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(trimmed)

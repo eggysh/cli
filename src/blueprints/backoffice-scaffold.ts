@@ -4045,10 +4045,20 @@ async function main() {
           ? { BACKOFFICE_STAFF_STORE_PATH: generalStaffStorePath }
           : {}),
       }
+      const cliExplicitBaseOverrideKeys = new Set([
+        ...(cliOwnerEmail ? ['BACKOFFICE_OWNER_EMAIL', 'BACKOFFICE_SUPERADMIN_EMAILS'] : []),
+      ])
       const boBaseNonOverridden = Object.fromEntries(
-        Object.entries(boBaseEnvToSync).filter(([k]) => !boEnv.has(k))
+        Object.entries(boBaseEnvToSync).filter(
+          ([k]) => !boEnv.has(k) || cliExplicitBaseOverrideKeys.has(k)
+        )
       )
-      upsertMirroredBoEnvFile(BO_ENV_PATH, boBaseNonOverridden, boEnvMirroredDigests)
+      upsertMirroredBoEnvFile(
+        BO_ENV_PATH,
+        boBaseNonOverridden,
+        boEnvMirroredDigests,
+        cliExplicitBaseOverrideKeys
+      )
       const cliExplicitLocalOverrideKeys = new Set([
         ...(disallowCgnatAsnFlag || allowCgnatAsnFlag
           ? ['BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN']
@@ -4057,6 +4067,7 @@ async function main() {
           ? ['BACKOFFICE_TAILSCALE_STRICT_EXACT_IP']
           : []),
         ...(cliBackofficeUrl ? ['NEXT_PUBLIC_BACKOFFICE_URL'] : []),
+        ...(cliOwnerEmail ? ['BACKOFFICE_OWNER_EMAIL', 'BACKOFFICE_SUPERADMIN_EMAILS'] : []),
       ])
       const boLocalNonOverridden = Object.fromEntries(
         Object.entries(boLocalEnvToSync).filter(
@@ -4393,6 +4404,9 @@ async function main() {
   // Explicit general-only contract (verified in test/core.test.ts): local .env.development* values
   // are local-only and never uploaded to hosted Vercel preview/development; only general shared
   // values configure non-production Vercel targets.
+  const generalUpstashUrl = pick('UPSTASH_REDIS_REST_URL').replace(/\\/+$/, '')
+  const generalUpstashToken = pick('UPSTASH_REDIS_REST_TOKEN')
+  const hasGeneralUpstash = Boolean(generalUpstashUrl && generalUpstashToken)
   const vercelNonProdEnvToSync = {
     ...(includeGeneralUrlInShared ? { NEXT_PUBLIC_BACKOFFICE_URL: backofficeUrl } : {}),
     ...(includeGeneralOwnerInShared
@@ -4412,6 +4426,12 @@ async function main() {
     ...(oauthClientId ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: oauthClientId } : {}),
     ...(oauthSecret ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: oauthSecret } : {}),
     ...(apiKey ? { BACKOFFICE_TAILSCALE_API_KEY: apiKey } : {}),
+    ...(hasGeneralUpstash
+      ? {
+          UPSTASH_REDIS_REST_URL: generalUpstashUrl,
+          UPSTASH_REDIS_REST_TOKEN: generalUpstashToken,
+        }
+      : {}),
     ...(resolvedOwnerHash ? { BACKOFFICE_OWNER_PASSWORD_HASH: resolvedOwnerHash } : {}),
     ...(resolvedOwnerTotp ? { BACKOFFICE_OWNER_TOTP_SECRET_HEX: resolvedOwnerTotp } : {}),
     BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
@@ -7645,6 +7665,23 @@ elseif op == 'upsert_account' then
         return redis.error_reply('ERR_AUTH_STALE')
       end
     end
+    if incomingRec['totpEnabled'] == false and (ARGV[16] or '') == '1' then
+      local liveChans = type(liveRec['verifiedPhoneChannels']) == 'table' and #liveRec['verifiedPhoneChannels'] or 0
+      local livePhone = (liveChans > 0 and type(liveRec['phoneE164']) == 'string') and liveRec['phoneE164'] or ''
+      local liveLegacyPks = type(liveRec['passkeys']) == 'table' and #liveRec['passkeys'] or 0
+      local liveWaCount = 0
+      local waKey = KEYS[5]
+      if waKey and waKey ~= '' and checkType(waKey, 'hash') then
+        local liveWaRaw = redis.call('HGET', waKey, staffId)
+        if liveWaRaw and liveWaRaw ~= '' then
+          local okW, parsedW = pcall(cjson.decode, liveWaRaw)
+          if okW and type(parsedW) == 'table' then liveWaCount = #parsedW end
+        end
+      end
+      if livePhone == '' and liveLegacyPks == 0 and liveWaCount == 0 then
+        return redis.error_reply('ERR_COARSE_VPN_FACTOR_REQUIRED')
+      end
+    end
     liveRec['totpEnabled'] = incomingRec['totpEnabled']
     liveRec['totpSecretHex'] = incomingRec['totpSecretHex']
     liveRec['recoveryCodeHashes'] = incomingRec['recoveryCodeHashes']
@@ -8019,6 +8056,21 @@ elseif op == 'remove_phone_channel' then
     for _, ch in ipairs(liveChannels) do
       if ch ~= targetChannel then
         table.insert(nextChannels, ch)
+      end
+    end
+    if (ARGV[13] or '') == '1' and (#nextChannels == 0 or livePhone == '') and liveRec['totpEnabled'] ~= true then
+      local liveLegacyPks = type(liveRec['passkeys']) == 'table' and #liveRec['passkeys'] or 0
+      local liveWaCount = 0
+      local waKey = KEYS[5]
+      if waKey and waKey ~= '' and checkType(waKey, 'hash') then
+        local liveWaRaw = redis.call('HGET', waKey, staffId)
+        if liveWaRaw and liveWaRaw ~= '' then
+          local okW, parsedW = pcall(cjson.decode, liveWaRaw)
+          if okW and type(parsedW) == 'table' then liveWaCount = #parsedW end
+        end
+      end
+      if liveLegacyPks == 0 and liveWaCount == 0 then
+        return redis.error_reply('ERR_COARSE_VPN_FACTOR_REQUIRED')
       end
     end
     liveRec['verifiedPhoneChannels'] = nextChannels
@@ -9704,6 +9756,9 @@ async function commitDurableStaffMutation(
       if (res.error?.includes('ERR_TOTP_STEP_REPLAY')) {
         throw new Error('ERR_TOTP_STEP_REPLAY')
       }
+      if (res.error?.includes('ERR_COARSE_VPN_FACTOR_REQUIRED')) {
+        throw new Error('ERR_COARSE_VPN_FACTOR_REQUIRED')
+      }
       throw new Error(\`Failed to commit Backoffice staff mutation to Upstash Redis (\${res.error || 'unknown'}).\`)
     }
     options?.onRedisResult?.(res.result)
@@ -10472,6 +10527,7 @@ export interface StaffAuthGuard {
   expectedTotpEnabled?: boolean
   expectedTotpSecretHex?: string
   currentPassword?: string
+  requireRetainedStrongFactor?: boolean
 }
 
 function computeStaffTotpFactorTag(account: StaffAccountRecord): string {
@@ -11564,6 +11620,8 @@ export async function disableStaffTotp(
           verifiedTotpSecretHex,
           verifiedTotpEnabled ? '1' : '0',
           disableMatchedStep !== null ? String(disableMatchedStep) : '',
+          '',
+          authGuard?.requireRetainedStrongFactor ? '1' : '',
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -11586,6 +11644,14 @@ export async function disableStaffTotp(
             ) {
               throw new Error('ERR_TOTP_STEP_REPLAY')
             }
+            if (authGuard?.requireRetainedStrongFactor) {
+              const hasOtherPasskey = listVerifiedStaffWebAuthnPasskeys(current).length > 0
+              const hasOtherPhone =
+                Boolean(current.phoneE164.trim()) && current.verifiedPhoneChannels.length > 0
+              if (!hasOtherPasskey && !hasOtherPhone) {
+                throw new Error('ERR_COARSE_VPN_FACTOR_REQUIRED')
+              }
+            }
           }
           prevEnabled = current.totpEnabled
           prevSecretHex = current.totpSecretHex
@@ -11600,7 +11666,12 @@ export async function disableStaffTotp(
           }
           didMutateDisable = true
         },
-        { strict: true }
+        {
+          strict: true,
+          ...(authGuard?.requireRetainedStrongFactor
+            ? { extraKeys: ['bo:staff:webauthn'], reloadWebauthnUnderLock: true }
+            : {}),
+        }
       )
     } catch (err) {
       if (!hasUpstashStaffStore() && didMutateDisable) {
@@ -13122,6 +13193,7 @@ export async function removeBackofficePhoneChannel(
               ? '1'
               : '0',
           authGuard?.expectedTotpSecretHex ?? '',
+          authGuard?.requireRetainedStrongFactor ? '1' : '',
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -13131,12 +13203,21 @@ export async function removeBackofficePhoneChannel(
           const current = staffAccounts[liveIdx]!
           if (!hasUpstashStaffStore()) {
             assertLocalAuthGuardValid(current, authGuard)
-            prevChannels = [...current.verifiedPhoneChannels]
-            finalPhone = current.phoneE164
-            finalChannels =
+            const nextChans =
               !expectedPhone || current.phoneE164.trim() === expectedPhone
                 ? current.verifiedPhoneChannels.filter((c) => c !== channel)
                 : [...current.verifiedPhoneChannels]
+            if (authGuard?.requireRetainedStrongFactor) {
+              const retainsPhone = Boolean(current.phoneE164.trim()) && nextChans.length > 0
+              const retainsTotp = current.totpEnabled
+              const retainsPasskey = listVerifiedStaffWebAuthnPasskeys(current).length > 0
+              if (!retainsPhone && !retainsTotp && !retainsPasskey) {
+                throw new Error('ERR_COARSE_VPN_FACTOR_REQUIRED')
+              }
+            }
+            prevChannels = [...current.verifiedPhoneChannels]
+            finalPhone = current.phoneE164
+            finalChannels = nextChans
             didMutateChannel = true
           }
           staffAccounts[liveIdx] = {
@@ -13147,6 +13228,9 @@ export async function removeBackofficePhoneChannel(
         },
         {
           strict: true,
+          ...(authGuard?.requireRetainedStrongFactor
+            ? { extraKeys: ['bo:staff:webauthn'], reloadWebauthnUnderLock: true }
+            : {}),
           onRedisResult: (raw) => {
             if (typeof raw !== 'string') return
             try {
@@ -20493,6 +20577,16 @@ export async function POST(
           { status: 401 }
         )
       }
+      if (msg.includes('ERR_COARSE_VPN_FACTOR_REQUIRED')) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              'At least one verified strong factor (Authenticator 2FA or Passkey) must remain active while signed in over coarse CGNAT VPN admission.',
+          },
+          { status: 409 }
+        )
+      }
       return NextResponse.json(
         { ok: false, error: msg },
         { status: msg.includes('not found') ? 404 : 503 }
@@ -20573,6 +20667,16 @@ export async function POST(
           { status: 401 }
         )
       }
+      if (msg.includes('ERR_COARSE_VPN_FACTOR_REQUIRED')) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              'At least one verified strong factor (Authenticator 2FA or Passkey) must remain active while signed in over coarse CGNAT VPN admission.',
+          },
+          { status: 409 }
+        )
+      }
       if (msg.includes('ERR_TOTP_SECRET_INVALID')) {
         return NextResponse.json(
           {
@@ -20586,6 +20690,16 @@ export async function POST(
         return NextResponse.json(
           { ok: false, error: 'Too many failed MFA attempts. Temporarily locked for 15 minutes.' },
           { status: 429 }
+        )
+      }
+      if (msg.includes('ERR_COARSE_VPN_FACTOR_REQUIRED')) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              'At least one verified strong factor (Passkey or Phone MFA) must remain active while signed in over coarse CGNAT VPN admission.',
+          },
+          { status: 409 }
         )
       }
       return NextResponse.json({ ok: false, error: msg }, { status: 503 })
@@ -20615,6 +20729,7 @@ export async function POST(
         expectedRole: targetStaff.role,
         authorizingSid: authSession.sid,
         authorizingIssuedAtMs: authSession.issuedAtMs,
+        requireRetainedStrongFactor: vpn.reason === 'tailscale_control_plane_cgnat_asn',
       })
       if (!ok) {
         return NextResponse.json(
@@ -20636,6 +20751,16 @@ export async function POST(
           { status: 401 }
         )
       }
+      if (msg.includes('ERR_COARSE_VPN_FACTOR_REQUIRED')) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              'At least one verified strong factor (Authenticator 2FA or Passkey) must remain active while signed in over coarse CGNAT VPN admission.',
+          },
+          { status: 409 }
+        )
+      }
       if (msg.includes('ERR_TOTP_SECRET_INVALID')) {
         return NextResponse.json(
           {
@@ -20649,6 +20774,16 @@ export async function POST(
         return NextResponse.json(
           { ok: false, error: 'Too many failed MFA attempts. Temporarily locked for 15 minutes.' },
           { status: 429 }
+        )
+      }
+      if (msg.includes('ERR_COARSE_VPN_FACTOR_REQUIRED')) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              'At least one verified strong factor (Passkey or Phone MFA) must remain active while signed in over coarse CGNAT VPN admission.',
+          },
+          { status: 409 }
         )
       }
       return NextResponse.json({ ok: false, error: msg }, { status: 503 })
@@ -20809,6 +20944,7 @@ export async function POST(
         authorizingIssuedAtMs: authSession.issuedAtMs,
         expectedTotpEnabled: stepUp.verifiedTotpEnabled,
         expectedTotpSecretHex: stepUp.verifiedTotpSecretHex,
+        requireRetainedStrongFactor: vpn.reason === 'tailscale_control_plane_cgnat_asn',
       })
       if (!updated) {
         return NextResponse.json({ ok: false, error: 'Staff account not found.' }, { status: 404 })
@@ -20826,6 +20962,16 @@ export async function POST(
         return NextResponse.json(
           { ok: false, error: 'Authorizing Backoffice session is no longer valid. Sign in again.' },
           { status: 401 }
+        )
+      }
+      if (msg.includes('ERR_COARSE_VPN_FACTOR_REQUIRED')) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              'At least one verified strong factor (Authenticator 2FA or Passkey) must remain active while signed in over coarse CGNAT VPN admission.',
+          },
+          { status: 409 }
         )
       }
       return NextResponse.json({ ok: false, error: msg }, { status: 503 })

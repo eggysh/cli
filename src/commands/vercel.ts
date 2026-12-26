@@ -3398,6 +3398,28 @@ export async function runVercelWorkflow(
                   readiness.backofficeOwnerBootstrapped = true
                 }
               }
+              const recoveredVpn = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_VPN_HEADER_SECRET').trim()
+              if (existingVpnSecret.length >= 32) {
+                vpnHeaderSecret = existingVpnSecret
+                ownerEnvFileVpnSecret = existingVpnSecret
+                runtimeEnv.set('BACKOFFICE_VPN_HEADER_SECRET', vpnHeaderSecret)
+                if (recoveredVpn && recoveredVpn !== existingVpnSecret) {
+                  assertLocksHeld()
+                  const alignedOwnerRaw = readFileSync(ownerEnvPath, 'utf8')
+                    .split(/\r?\n/)
+                    .map((ln) =>
+                      /^\s*BACKOFFICE_VPN_HEADER_SECRET\s*=/.test(ln)
+                        ? `BACKOFFICE_VPN_HEADER_SECRET=${existingVpnSecret}`
+                        : ln
+                    )
+                    .join('\n')
+                  writeAtomic0600(ownerEnvPath, alignedOwnerRaw)
+                }
+              } else if (recoveredVpn.length >= 32) {
+                vpnHeaderSecret = recoveredVpn
+                ownerEnvFileVpnSecret = recoveredVpn
+                runtimeEnv.set('BACKOFFICE_VPN_HEADER_SECRET', vpnHeaderSecret)
+              }
             }
           } else if (diskStaffRaw === marker.prevStaffRaw) {
             if (diskOwnerEnvRaw !== marker.prevOwnerEnvRaw) {
@@ -3471,6 +3493,7 @@ export async function runVercelWorkflow(
             ownerEnvFileEmail = ''
             ownerEnvFileHash = ''
             ownerEnvFileTotpHex = ''
+            ownerEnvFileVpnSecret = ''
             if (existsSync(ownerEnvPath)) {
               ownerEnvFileEmail = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_EMAIL').toLowerCase()
               if (!ownerEnvFileEmail || ownerEnvFileEmail === ownerEmail) {
@@ -3478,6 +3501,28 @@ export async function runVercelWorkflow(
                 const tm = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
                 if (hm.startsWith('scrypt$')) ownerEnvFileHash = hm
                 if (tm) ownerEnvFileTotpHex = tm
+              }
+              const rolledBackVpn = readDotEnvKey(ownerEnvPath, 'BACKOFFICE_VPN_HEADER_SECRET').trim()
+              if (existingVpnSecret.length >= 32) {
+                vpnHeaderSecret = existingVpnSecret
+                ownerEnvFileVpnSecret = existingVpnSecret
+                runtimeEnv.set('BACKOFFICE_VPN_HEADER_SECRET', vpnHeaderSecret)
+                if (rolledBackVpn && rolledBackVpn !== existingVpnSecret) {
+                  assertLocksHeld()
+                  const alignedOwnerRaw = readFileSync(ownerEnvPath, 'utf8')
+                    .split(/\r?\n/)
+                    .map((ln) =>
+                      /^\s*BACKOFFICE_VPN_HEADER_SECRET\s*=/.test(ln)
+                        ? `BACKOFFICE_VPN_HEADER_SECRET=${existingVpnSecret}`
+                        : ln
+                    )
+                    .join('\n')
+                  writeAtomic0600(ownerEnvPath, alignedOwnerRaw)
+                }
+              } else if (rolledBackVpn.length >= 32) {
+                vpnHeaderSecret = rolledBackVpn
+                ownerEnvFileVpnSecret = rolledBackVpn
+                runtimeEnv.set('BACKOFFICE_VPN_HEADER_SECRET', vpnHeaderSecret)
               }
             }
           } else {
@@ -4251,6 +4296,7 @@ export async function runVercelWorkflow(
       targets: isProductionOnlySecret ? ['production'] : ['production', 'preview'],
       explicitPlainKeys: mergedExplicitPlainKeys,
       allowWriteOnlyTypeReplacement: true,
+      allowProductionOnlyWriteOnlyNarrowing: isProductionOnlySecret,
       timeoutMs
     })
     if (!upsertRes.ok) {

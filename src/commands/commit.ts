@@ -6,7 +6,9 @@
 import { execFileSync, spawn } from 'node:child_process'
 import {
   closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   openSync,
   readFileSync,
@@ -257,8 +259,32 @@ function collectConfiguredStaffStoreRelPaths(
     join(repoRoot, 'apps', 'backoffice', '.env.production.local')
   ]) {
     if (!existsSync(envFile)) continue
+    let fd = -1
     try {
-      for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+      const lst = lstatSync(envFile)
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 1_048_576) {
+        throw new CliError(
+          `Security check failed: '${envFile}' must be a regular non-symlink file <= 1 MiB.`
+        )
+      }
+      fd = openSync(
+        envFile,
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+      )
+      const fst = fstatSync(fd)
+      if (!fst.isFile() || fst.size > 1_048_576) {
+        throw new CliError(
+          `Security check failed: '${envFile}' must be a regular non-symlink file <= 1 MiB.`
+        )
+      }
+      const buf = Buffer.alloc(fst.size)
+      let off = 0
+      while (off < fst.size) {
+        const n = readSync(fd, buf, off, fst.size - off, off)
+        if (n <= 0) break
+        off += n
+      }
+      for (const line of buf.subarray(0, off).toString('utf8').split(/\r?\n/)) {
         const trimmed = line.trim()
         if (!trimmed || trimmed.startsWith('#')) continue
         const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(trimmed)
@@ -272,6 +298,14 @@ function collectConfiguredStaffStoreRelPaths(
       throw new CliError(
         `Security check failed: unable to read '${envFile}' while verifying BACKOFFICE_STAFF_STORE_PATH${detail}.`
       )
+    } finally {
+      if (fd >= 0) {
+        try {
+          closeSync(fd)
+        } catch {
+          // ignore close failure
+        }
+      }
     }
   }
   return [...relPaths]
