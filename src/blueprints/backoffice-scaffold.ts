@@ -3116,10 +3116,78 @@ async function main() {
         .filter(Boolean)
         .map(normalizeUpstashUrl)
     )
-    if (prodUpstashUrl && nonProdUpstashUrls.has(normalizeUpstashUrl(prodUpstashUrl))) {
+    const nonProdUpstashTokens = new Set(
+      nonProdSources
+        .map((src) => String((src instanceof Map ? src.get('UPSTASH_REDIS_REST_TOKEN') : src.UPSTASH_REDIS_REST_TOKEN) || '').trim())
+        .filter(Boolean)
+    )
+    if (
+      (prodUpstashUrl && nonProdUpstashUrls.has(normalizeUpstashUrl(prodUpstashUrl))) ||
+      (prodUpstashToken && nonProdUpstashTokens.has(prodUpstashToken))
+    ) {
       throw new Error(
-        'Refusing Vercel production Backoffice sync because UPSTASH_REDIS_REST_URL matches a shared or non-production .env store.'
+        'Refusing Vercel production Backoffice sync because production Upstash credentials match a shared or non-production .env store.'
       )
+    }
+    if (!resetOwner && prodUpstashUrl && prodUpstashToken) {
+      const envListQs = teamId ? \`?teamId=\${encodeURIComponent(teamId)}\` : ''
+      const envListRes = await fetch(
+        \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${envListQs}\`,
+        {
+          headers: { Authorization: \`Bearer \${vercelToken}\`, Accept: 'application/json' },
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        }
+      )
+      if (!envListRes.ok) {
+        throw new Error(
+          \`Unable to inspect Vercel environment configuration for '\${projectRef}' (HTTP \${envListRes.status}).\`
+        )
+      }
+      const envListJson = await envListRes.json().catch(() => null)
+      const existingEnvs = Array.isArray(envListJson?.envs) ? envListJson.envs : []
+      for (const entry of existingEnvs) {
+        if (!entry || (entry.key !== 'UPSTASH_REDIS_REST_URL' && entry.key !== 'UPSTASH_REDIS_REST_TOKEN')) continue
+        const targets = Array.isArray(entry.target) ? entry.target : []
+        const hasProd = targets.includes('production')
+        const hasNonProd = targets.includes('preview') || targets.includes('development')
+        if (hasProd && hasNonProd) {
+          throw new Error(
+            \`Refusing Vercel production Backoffice sync because Vercel '\${entry.key}' is shared across production and preview/development targets.\`
+          )
+        }
+        if (hasNonProd) {
+          let resolvedVal = entry.type === 'plain' && typeof entry.value === 'string' ? entry.value : null
+          if (resolvedVal === null && entry.type !== 'sensitive' && typeof entry.id === 'string' && entry.id) {
+            const detailRes = await fetch(
+              \`https://api.vercel.com/v1/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${envListQs}\`,
+              {
+                headers: { Authorization: \`Bearer \${vercelToken}\`, Accept: 'application/json' },
+                redirect: 'error',
+                signal: AbortSignal.timeout(10_000),
+              }
+            )
+            if (detailRes.ok) {
+              const detailJson = await detailRes.json().catch(() => null)
+              if (typeof detailJson?.value === 'string') resolvedVal = detailJson.value
+            }
+          }
+          if (resolvedVal === null) {
+            throw new Error(
+              \`Refusing Vercel production Backoffice sync because an opaque '\${entry.key}' record exists on preview/development whose isolation from production cannot be verified.\`
+            )
+          }
+          if (
+            (entry.key === 'UPSTASH_REDIS_REST_URL' &&
+              normalizeUpstashUrl(resolvedVal) === normalizeUpstashUrl(prodUpstashUrl)) ||
+            (entry.key === 'UPSTASH_REDIS_REST_TOKEN' && resolvedVal.trim() === prodUpstashToken)
+          ) {
+            throw new Error(
+              \`Refusing Vercel production Backoffice sync because preview/development on Vercel already shares production '\${entry.key}'.\`
+            )
+          }
+        }
+      }
     }
   }
 
