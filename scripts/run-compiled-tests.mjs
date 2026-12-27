@@ -11,6 +11,21 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT_DIR = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
 const FIXED_OUT_DIR = ".test-build";
+const NODE_TEST_VALUE_FLAGS = new Set([
+  "--test-name-pattern",
+  "--test-skip-pattern",
+  "--test-concurrency",
+  "--test-timeout",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-shard",
+  "--test-global-setup",
+  "--conditions",
+  "-C",
+  "--import",
+  "--require",
+  "-r",
+]);
 
 export function resolveSafeCompiledTestTargets(rawArgs, defaultPatterns) {
   const userFilters = [];
@@ -38,6 +53,13 @@ export function resolveSafeCompiledTestTargets(rawArgs, defaultPatterns) {
     }
     if (arg.startsWith("-")) {
       forwardedNodeTestFlags.push(arg);
+      if (NODE_TEST_VALUE_FLAGS.has(arg)) {
+        if (i + 1 >= rawArgs.length || String(rawArgs[i + 1] ?? "").trim().length === 0) {
+          throw new Error(`Missing value for forwarded Node test flag '${arg}'.`);
+        }
+        forwardedNodeTestFlags.push(String(rawArgs[i + 1]));
+        i += 1;
+      }
       continue;
     }
     const cleanRel = isAbsolute(arg) ? relative(ROOT_DIR, arg) : arg.replace(/^\.\//, "");

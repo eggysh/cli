@@ -560,6 +560,16 @@ test('run-compiled-tests resolveSafeCompiledTestTargets maps .ts filters safely 
     defaults
   )
   assert.deepEqual(mapped.targets, ['.test-build/test/cli.test.js'])
+  const spaceFlag = runnerMod.resolveSafeCompiledTestTargets(
+    ['--', '--test-name-pattern', 'maps', '--test-concurrency', '1'],
+    defaults
+  )
+  assert.deepEqual(spaceFlag.targets, defaults)
+  assert.deepEqual(spaceFlag.forwardedNodeTestFlags, ['--test-name-pattern', 'maps', '--test-concurrency', '1'])
+  assert.throws(
+    () => runnerMod.resolveSafeCompiledTestTargets(['--', '--test-name-pattern'], defaults),
+    /Missing value for forwarded Node test flag/
+  )
   assert.throws(
     () => runnerMod.resolveSafeCompiledTestTargets(['--', ''], defaults),
     /Refusing empty test target argument/
