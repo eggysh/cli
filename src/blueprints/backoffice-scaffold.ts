@@ -5275,10 +5275,40 @@ function isLoopbackBackofficeHost(rawHostname: string): boolean {
   )
 }
 
-export function resolveBackofficeOrigin(request?: Request): string {
+function collectAllowedBackofficeHosts(bakedDefault: string): Set<string> {
+  const allowed = new Set<string>()
+  const addCandidate = (raw: string) => {
+    const clean = raw.trim()
+    if (!clean) return
+    try {
+      const parsed = new URL(clean.startsWith('http') ? clean : \`https://\${clean}\`)
+      if (!isLoopbackBackofficeHost(parsed.hostname)) {
+        allowed.add(parsed.hostname.toLowerCase())
+      }
+    } catch {
+      // Ignore malformed host entry
+    }
+  }
+  addCandidate(bakedDefault)
+  addCandidate(String(process.env.NEXT_PUBLIC_BACKOFFICE_URL || ''))
+  addCandidate(String(process.env.BACKOFFICE_URL || ''))
+  addCandidate(String(process.env.VERCEL_PROJECT_PRODUCTION_URL || ''))
+  addCandidate(String(process.env.VERCEL_BRANCH_URL || ''))
+  addCandidate(String(process.env.VERCEL_URL || ''))
+  for (const entry of String(process.env.BACKOFFICE_ALLOWED_HOSTS || '').split(',')) {
+    addCandidate(entry)
+  }
+  return allowed
+}
+
+export function resolveBackofficeOrigin(
+  request?: Request,
+  options?: { trustedOnly?: boolean; requirePublicInProd?: boolean }
+): string {
   const isProd = process.env.NODE_ENV === 'production'
+  const bakedDefault = ${JSON.stringify(backofficeOrigin)}
   let reqUrl: URL | null = null
-  if (request) {
+  if (request && !options?.trustedOnly) {
     try {
       reqUrl = new URL(request.url)
     } catch {
@@ -5287,6 +5317,7 @@ export function resolveBackofficeOrigin(request?: Request): string {
   }
   if (
     !isProd &&
+    !options?.trustedOnly &&
     reqUrl &&
     isLoopbackBackofficeHost(reqUrl.hostname) &&
     !request?.headers.get('x-forwarded-host')
@@ -5306,7 +5337,36 @@ export function resolveBackofficeOrigin(request?: Request): string {
       // Fall through
     }
   }
-  if (request && (process.env.TRUST_PROXY === '1' || process.env.VERCEL === '1')) {
+  try {
+    const defUrl = new URL(bakedDefault)
+    if (!isProd || !isLoopbackBackofficeHost(defUrl.hostname)) {
+      return defUrl.origin
+    }
+  } catch {
+    // Fall through
+  }
+  const vercelHost = String(
+    process.env.VERCEL_PROJECT_PRODUCTION_URL ||
+      process.env.VERCEL_BRANCH_URL ||
+      process.env.VERCEL_URL ||
+      ''
+  ).trim()
+  if (vercelHost) {
+    try {
+      const vUrl = new URL(vercelHost.startsWith('http') ? vercelHost : \`https://\${vercelHost}\`)
+      if (!isProd || !isLoopbackBackofficeHost(vUrl.hostname)) {
+        return vUrl.origin
+      }
+    } catch {
+      // Fall through
+    }
+  }
+  const allowedHosts = collectAllowedBackofficeHosts(bakedDefault)
+  if (
+    !options?.trustedOnly &&
+    request &&
+    (process.env.TRUST_PROXY === '1' || process.env.VERCEL === '1')
+  ) {
     const forwardedHost = (
       request.headers.get('x-forwarded-host') ||
       request.headers.get('host') ||
@@ -5323,7 +5383,10 @@ export function resolveBackofficeOrigin(request?: Request): string {
     if (forwardedHost && (forwardedProto === 'https' || forwardedProto === 'http')) {
       try {
         const fwdUrl = new URL(\`\${forwardedProto}://\${forwardedHost}\`)
-        if (!isProd || !isLoopbackBackofficeHost(fwdUrl.hostname)) {
+        if (
+          (!isProd && !isLoopbackBackofficeHost(fwdUrl.hostname)) ||
+          allowedHosts.has(fwdUrl.hostname.toLowerCase())
+        ) {
           return fwdUrl.origin
         }
       } catch {
@@ -5331,32 +5394,20 @@ export function resolveBackofficeOrigin(request?: Request): string {
       }
     }
   }
-  const bakedDefault = ${JSON.stringify(backofficeOrigin)}
-  try {
-    const defUrl = new URL(bakedDefault)
-    if (!isProd || !isLoopbackBackofficeHost(defUrl.hostname)) {
-      return defUrl.origin
-    }
-  } catch {
-    // Fall through
-  }
-  if (reqUrl && (!isProd || !isLoopbackBackofficeHost(reqUrl.hostname))) {
+  if (
+    !options?.trustedOnly &&
+    reqUrl &&
+    ((!isProd && !isLoopbackBackofficeHost(reqUrl.hostname)) ||
+      allowedHosts.has(reqUrl.hostname.toLowerCase()))
+  ) {
     return reqUrl.origin
   }
-  const vercelHost = String(
-    process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || ''
-  ).trim()
-  if (vercelHost) {
-    try {
-      const vUrl = new URL(vercelHost.startsWith('http') ? vercelHost : \`https://\${vercelHost}\`)
-      if (!isProd || !isLoopbackBackofficeHost(vUrl.hostname)) {
-        return vUrl.origin
-      }
-    } catch {
-      // Fall through
-    }
+  if (isProd && options?.requirePublicInProd) {
+    throw new Error(
+      'NEXT_PUBLIC_BACKOFFICE_URL must be set to a non-loopback origin in production.'
+    )
   }
-  return reqUrl ? reqUrl.origin : bakedDefault
+  return !isProd && reqUrl ? reqUrl.origin : bakedDefault
 }
 
 /**
@@ -9857,7 +9908,10 @@ export async function inviteStaffMember(
   })
   appendBackofficeAudit(actorEmail, 'staff.invited', cleanEmail)
 
-  const origin = resolveBackofficeOrigin(request).replace(/\\/+$/, '')
+  const origin = resolveBackofficeOrigin(request, {
+    trustedOnly: true,
+    requirePublicInProd: true,
+  }).replace(/\\/+$/, '')
   const setupLoginUrl = \`\${origin}/login#bo_setup=1&email=\${encodeURIComponent(cleanEmail)}&pw=\${encodeURIComponent(tempPassword)}\`
   let emailSent = false
   const resendKey = process.env.RESEND_API_KEY?.trim()
@@ -19035,7 +19089,7 @@ import { resolveBackofficeOrigin } from '@/lib/site-config'
 export const runtime = 'nodejs'
 
 function resolveWebAuthnPublicUrl(request: Request): URL {
-  return new URL(resolveBackofficeOrigin(request))
+  return new URL(resolveBackofficeOrigin(request, { requirePublicInProd: true }))
 }
 
 export async function GET(
@@ -19585,7 +19639,7 @@ export async function POST(
     const resetToken = createBackofficePasswordResetToken(staff)
     const resetUrl = new URL(
       \`/reset?token=\${encodeURIComponent(resetToken)}\`,
-      resolveBackofficeOrigin(request)
+      resolveBackofficeOrigin(request, { trustedOnly: true, requirePublicInProd: true })
     ).toString()
     const resendKey = process.env.RESEND_API_KEY?.trim() || ''
     const resendFrom =
