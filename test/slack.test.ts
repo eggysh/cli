@@ -839,6 +839,32 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
     assert.equal(slackApiCalled, false)
     spawnSync('git', ['rm', '--cached', 'apps/web/.env'], { cwd: workDir, stdio: 'ignore' })
 
+    // Unreadable .git repository marker fails closed before writing .env or calling Slack
+    const unreadableGitDir = mkdtempSync(join(tmpdir(), 'eggy-slack-unreadable-git-'))
+    try {
+      writeFileSync(join(unreadableGitDir, '.git'), 'gitdir: /nonexistent-eggy-gitdir\n', 'utf8')
+      await assert.rejects(
+        () =>
+          runSlackWorkflow({
+            cwd: unreadableGitDir,
+            yes: true,
+            noScaffold: true,
+            noSyncSecrets: true,
+            noSyncVercel: true,
+            env: { SLACK_BOT_TOKEN: FAKE_SLACK_BOT_TOKEN },
+            fetchImpl: async () => {
+              slackApiCalled = true
+              return new Response(JSON.stringify({ ok: true }), { status: 200 })
+            }
+          }),
+        /Git repository state could not be verified/
+      )
+      assert.equal(slackApiCalled, false)
+      assert.equal(existsSync(join(unreadableGitDir, '.env')), false)
+    } finally {
+      rmSync(unreadableGitDir, { recursive: true, force: true })
+    }
+
     spawnSync('git', ['rm', '--cached', '.env'], { cwd: workDir, stdio: 'ignore' })
     const fakeVercelToken = ['vtok', 'slack', 'hook', '500'].join('_')
     const upsertedKeys: string[] = []

@@ -1746,6 +1746,20 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         return false
       }
     }
+    const hasGitMarker = (() => {
+      let cur = resolve(cwd)
+      while (true) {
+        try {
+          lstatSync(join(cur, '.git'))
+          return true
+        } catch {
+          // continue walking upward
+        }
+        const parent = dirname(cur)
+        if (parent === cur) return false
+        cur = parent
+      }
+    })()
     const isInsideGitWorkTree = (() => {
       try {
         return (
@@ -1759,6 +1773,11 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         return false
       }
     })()
+    if (hasGitMarker && !isInsideGitWorkTree) {
+      throw new CliError(
+        'Refusing to write Slack secrets because Git repository state could not be verified in this directory.'
+      )
+    }
     if (isInsideGitWorkTree) {
       for (const envName of targetEnvNames) {
         if (gitCommandExitsZero(['ls-files', '--error-unmatch', '--', envName])) {
