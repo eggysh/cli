@@ -4697,6 +4697,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             target: { type: 'string' },
             'git-branch': { type: 'string' },
             plain: { type: 'boolean' },
+            'from-env': { type: 'boolean' },
             'dry-run': { type: 'boolean' },
             'timeout-ms': { type: 'string' },
             json: { type: 'boolean' }
@@ -4705,7 +4706,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         const action = (subParsed.positionals[0] || '').trim().toLowerCase()
         const keyArg = (subParsed.positionals[1] || '').trim()
         if (action !== 'set' || !keyArg) {
-          throw new CliError("Usage: eggy vercel env set <KEY> [--project <name>] [--team <slug>] [--target production,preview] [--plain] [--dry-run] [--json]")
+          throw new CliError("Usage: eggy vercel env set <KEY> [--project <name>] [--team <slug>] [--target production,preview] [--from-env] [--plain] [--dry-run] [--json]")
         }
         const isInteractive =
           io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
@@ -4713,9 +4714,11 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           subParsed.values['timeout-ms'] !== undefined
             ? Number(subParsed.values['timeout-ms'])
             : undefined
+        const hasEnvFallback = env[keyArg] !== undefined && String(env[keyArg]).length > 0
         let pipedStdinText = io?.stdinText
         if (
           pipedStdinText === undefined &&
+          !subParsed.values['from-env'] &&
           rawIo === undefined &&
           !isInteractive &&
           !process.stdin.isTTY &&
@@ -4724,26 +4727,43 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           let shouldReadStdin = false
           try {
             const stdinStat = fstatSync(0)
-            shouldReadStdin = stdinStat.isFIFO() || stdinStat.isFile()
+            shouldReadStdin =
+              stdinStat.isFIFO() || stdinStat.isFile() || stdinStat.isSocket()
           } catch {
             shouldReadStdin = false
           }
           if (shouldReadStdin) {
             const stdinReadTimeoutMs =
               parsedTimeoutMs !== undefined && Number.isFinite(parsedTimeoutMs) && parsedTimeoutMs > 0
-                ? Math.max(parsedTimeoutMs, 30_000)
-                : 30_000
+                ? parsedTimeoutMs
+                : hasEnvFallback
+                  ? 1_500
+                  : 30_000
             pipedStdinText = await new Promise<string | undefined>((resolveStdin, rejectStdin) => {
               const chunks: Buffer[] = []
               let settled = false
               const cleanup = () => {
-                clearTimeout(eofTimer)
+                clearTimeout(firstByteOrEofTimer)
                 process.stdin.off('data', onData)
                 process.stdin.off('end', onEnd)
                 process.stdin.off('error', onErr)
                 process.stdin.pause()
               }
+              const armStreamEofTimer = () => {
+                clearTimeout(firstByteOrEofTimer)
+                firstByteOrEofTimer = setTimeout(() => {
+                  if (settled) return
+                  settled = true
+                  cleanup()
+                  rejectStdin(
+                    new CliError(
+                      `Timed out waiting for piped stdin EOF while reading '${stripControlChars(keyArg)}'.`
+                    )
+                  )
+                }, 30_000)
+              }
               const onData = (chunk: Buffer | string) => {
+                if (chunks.length === 0) armStreamEofTimer()
                 chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
               }
               const onEnd = () => {
@@ -4762,10 +4782,14 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
                   new CliError(`Failed to read piped value from stdin: ${err.message}`)
                 )
               }
-              const eofTimer = setTimeout(() => {
+              let firstByteOrEofTimer = setTimeout(() => {
                 if (settled) return
                 settled = true
                 cleanup()
+                if (chunks.length === 0 && hasEnvFallback) {
+                  resolveStdin(undefined)
+                  return
+                }
                 rejectStdin(
                   new CliError(
                     `Timed out after ${stdinReadTimeoutMs}ms waiting for piped stdin EOF.`

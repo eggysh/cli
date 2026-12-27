@@ -359,7 +359,11 @@ test('End-to-end eggy release: UAT staging (--stage), eggy task fix --release UA
         const found = prs.find((p) => p.nodeId === vars.pullRequestId)
         if (found) found.draft = false
         return sendJson(res, 200, {
-          data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } }
+          data: {
+            markPullRequestReadyForReview: {
+              pullRequest: { isDraft: false, updatedAt: new Date().toISOString() }
+            }
+          }
         })
       }
       if (q.includes('repository(owner:')) {
@@ -1489,7 +1493,11 @@ test('End-to-end eggy release 15-point hardening: token isolation, failing sourc
         const found = prs.find((p) => p.nodeId === vars.pullRequestId)
         if (found) found.draft = false
         return sendJson(res, 200, {
-          data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } }
+          data: {
+            markPullRequestReadyForReview: {
+              pullRequest: { isDraft: false, updatedAt: new Date().toISOString() }
+            }
+          }
         })
       }
       return sendJson(res, 200, {
@@ -2377,7 +2385,11 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
         const found = prs.find((p) => p.nodeId === vars.pullRequestId)
         if (found) found.draft = false
         return sendJson(res, 200, {
-          data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } }
+          data: {
+            markPullRequestReadyForReview: {
+              pullRequest: { isDraft: false, updatedAt: new Date().toISOString() }
+            }
+          }
         })
       }
       return sendJson(res, 200, {

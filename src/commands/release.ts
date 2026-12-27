@@ -2674,6 +2674,7 @@ export async function runReleaseWorkflow(
       fetchAllCheckRuns(),
       client.request<{
         statuses?: Array<{
+          id?: unknown
           context?: unknown
           state?: unknown
           target_url?: unknown
@@ -2734,12 +2735,19 @@ export async function runReleaseWorkflow(
 
     const latestStatusByCtx = new Map<
       string,
-      { state: string; url: string; description: string; updatedAtMs: number | null }
+      {
+        id: number | undefined
+        state: string
+        url: string
+        description: string
+        updatedAtMs: number | null
+      }
     >()
     for (const st of statusRes.data?.statuses ?? []) {
       const ctx = typeof st.context === 'string' ? st.context.trim() : ''
       if (!ctx || latestStatusByCtx.has(ctx)) continue
       latestStatusByCtx.set(ctx, {
+        id: typeof st.id === 'number' ? st.id : undefined,
         state: typeof st.state === 'string' ? st.state : 'pending',
         url: typeof st.target_url === 'string' ? st.target_url : '',
         description: typeof st.description === 'string' ? st.description : '',
@@ -2752,7 +2760,10 @@ export async function runReleaseWorkflow(
       const isCr = ctx.toLowerCase().includes('coderabbit')
       if (isCr) {
         codeRabbitAppSeenAny = true
-        const statusKey = `${ctx.toLowerCase()}:${st.state}:${st.updatedAtMs ?? ''}:${st.description}`
+        const statusKey =
+          st.id !== undefined
+            ? `id:${st.id}`
+            : `${ctx.toLowerCase()}:${st.state}:${st.updatedAtMs ?? ''}:${st.description}`
         if (st.state !== 'pending') {
           completedCodeRabbitStatusKeys.push(statusKey)
         }

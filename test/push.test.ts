@@ -2879,7 +2879,13 @@ test('eggy push ignores stale Draft-phase CodeRabbit check runs after Ready tran
       }
       if (q.includes('markPullRequestReadyForReview')) {
         prDraft = false
-        return sendJson(res, 200, { data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } })
+        return sendJson(res, 200, {
+          data: {
+            markPullRequestReadyForReview: {
+              pullRequest: { isDraft: false, updatedAt: '2026-12-27T12:00:00Z' }
+            }
+          }
+        })
       }
       return sendJson(res, 200, {
         data: {
@@ -2957,20 +2963,19 @@ test('eggy push ignores stale Draft-phase CodeRabbit check runs after Ready tran
         name: 'CodeRabbit',
         status: 'completed',
         conclusion: 'neutral',
-        completed_at: new Date(Date.now() - 60_000).toISOString(),
+        completed_at: '2026-12-27T11:59:55Z',
         app: { slug: 'coderabbitai' },
-        output: { title: 'Review skipped', summary: 'Draft PR not reviewed' }
+        output: { title: 'Review ready', summary: 'Completed prior to ready transition' }
       }
       if (prDraft) {
         return sendJson(res, 200, {
           check_runs: [
-            { id: 101, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
-            staleDraftCr
+            { id: 101, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }
           ]
         })
       }
       postReadyCheckPolls += 1
-      // Polls 1-2 after Ready still return ONLY stale Draft check 501; Poll 3 starts real review 502; Poll 4 finishes with CHANGES_REQUESTED
+      // Polls 1-2 after Ready return check 501 (completed before updatedAt without draft wording, excluded via server timestamp); Poll 3 starts real review 502; Poll 4 finishes with CHANGES_REQUESTED
       if (postReadyCheckPolls <= 2) {
         return sendJson(res, 200, {
           check_runs: [
@@ -3001,11 +3006,52 @@ test('eggy push ignores stale Draft-phase CodeRabbit check runs after Ready tran
         check_runs: [
           { id: 101, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
           staleDraftCr,
-          { id: 502, name: 'CodeRabbit', status: 'completed', conclusion: 'success', completed_at: new Date().toISOString(), app: { slug: 'coderabbitai' } }
+          { id: 502, name: 'CodeRabbit', status: 'completed', conclusion: 'success', completed_at: '2026-12-27T12:00:05Z', app: { slug: 'coderabbitai' } }
         ]
       })
     }
-    if (url.endsWith('/status')) return sendJson(res, 200, { state: 'success', statuses: [] })
+    if (url.endsWith('/status')) {
+      if (prDraft) {
+        return sendJson(res, 200, {
+          state: 'success',
+          statuses: [
+            {
+              id: 701,
+              context: 'CodeRabbit',
+              state: 'success',
+              description: 'Status recorded before Ready',
+              updated_at: '2026-12-27T12:00:00Z'
+            }
+          ]
+        })
+      }
+      if (postReadyCheckPolls <= 2) {
+        return sendJson(res, 200, {
+          state: 'success',
+          statuses: [
+            {
+              id: 701,
+              context: 'CodeRabbit',
+              state: 'success',
+              description: 'Status recorded before Ready',
+              updated_at: '2026-12-27T12:00:00Z'
+            }
+          ]
+        })
+      }
+      return sendJson(res, 200, {
+        state: 'success',
+        statuses: [
+          {
+            id: 702,
+            context: 'CodeRabbit',
+            state: postReadyCheckPolls === 3 ? 'pending' : 'success',
+            description: 'Fresh post-Ready status in same second',
+            updated_at: '2026-12-27T12:00:00Z'
+          }
+        ]
+      })
+    }
     if (url.startsWith('/repos/mnrendra/draft-race/issues/10/comments')) {
       if (method === 'POST') {
         const safeBody = String(body?.body || '').includes('@coderabbitai')

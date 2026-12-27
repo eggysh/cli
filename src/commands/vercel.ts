@@ -2737,116 +2737,47 @@ export async function runVercelHardenSecretsWorkflow(
             other.key === key &&
             (other.gitBranch || null) === (entry.gitBranch || null)
         )
-        const deletedOtherBackups: Array<{
-          key: string
-          value: string
-          type: string
-          target: string[]
-          gitBranch?: string
-        }> = []
+        const alreadySplitNonProd = sameKeyOthers.find((other) => {
+          const otherTargets = Array.isArray(other.target) ? other.target : []
+          return (
+            other.type === 'sensitive' &&
+            !otherTargets.includes('production') &&
+            nonProd.every((t) => otherTargets.includes(t))
+          )
+        })
         const collidingOthers = sameKeyOthers.filter((other) => {
+          if (other === alreadySplitNonProd) return false
           const otherTargets = Array.isArray(other.target) ? other.target : []
           return otherTargets.includes('production') || otherTargets.some((t) => nonProd.includes(t))
         })
-        for (const other of collidingOthers) {
-          const otherId = String(other.id)
-          const otherDetail = await fetchJsonSafe(
-            fetchFn,
-            `${apiBase}/v1/projects/${projPath}/env/${encodeURIComponent(otherId)}${teamQs}`,
-            { method: 'GET', headers },
-            timeoutMs
-          )
-          const otherVal = (otherDetail.data as { value?: unknown } | null)?.value
-          if (!otherDetail.ok || typeof otherVal !== 'string') {
-            throw new CliError(
-              `Refusing to delete unreadable duplicate env '${key}' (${otherId}) on '${projName}' before split migration.`
-            )
-          }
-          deletedOtherBackups.push({
-            key,
-            value: otherVal,
-            type: typeof other.type === 'string' && other.type ? other.type : 'encrypted',
-            target: Array.isArray(other.target) ? [...other.target] : ['preview'],
-            ...(other.gitBranch ? { gitBranch: other.gitBranch } : {})
-          })
-        }
-        const restoreDeletedBackups = async () => {
-          for (const snap of deletedOtherBackups) {
-            await fetchJsonSafe(
-              fetchFn,
-              `${apiBase}/v10/projects/${projPath}/env${teamQs}`,
-              {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(snap)
-              },
-              timeoutMs
-            ).catch(() => null)
-          }
-        }
-        for (const other of collidingOthers) {
-          const delRes = await fetchJsonSafe(
-            fetchFn,
-            `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(String(other.id))}${teamQs}`,
-            { method: 'DELETE', headers },
-            timeoutMs
-          )
-          if (!delRes.ok) {
-            await restoreDeletedBackups()
-            throw new CliError(
-              `Failed to remove duplicate env '${key}' on '${projName}' (HTTP ${delRes.status}).`
-            )
-          }
-        }
-        // Step 1: Narrow target to ['production'] while preserving readable type so targets can be restored atomically if POST fails
-        const narrowRes = await fetchJsonSafe(
-          fetchFn,
-          `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(id)}${teamQs}`,
-          {
-            method: 'PATCH',
-            headers,
-            body: JSON.stringify({ target: ['production'] })
-          },
-          timeoutMs
-        )
-        if (!narrowRes.ok) {
-          await restoreDeletedBackups()
+        if (collidingOthers.length > 0) {
           throw new CliError(
-            `Failed to narrow '${key}' production target on '${projName}' (HTTP ${narrowRes.status}).`
+            `Refusing to split '${key}' on '${projName}' while duplicate target entries exist. Reconcile '${key}' via 'eggy vercel env set ${key} --project ${projName}' first.`
           )
         }
-        const postPayload: Record<string, unknown> = {
-          key,
-          value: rawVal,
-          type: 'sensitive',
-          target: nonProd
-        }
-        if (entry.gitBranch) postPayload.gitBranch = entry.gitBranch
-        const postRes = await fetchJsonSafe(
-          fetchFn,
-          `${apiBase}/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`,
-          {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(postPayload)
-          },
-          timeoutMs
-        )
-        if (!postRes.ok) {
-          await fetchJsonSafe(
+        if (!alreadySplitNonProd) {
+          const postPayload: Record<string, unknown> = {
+            key,
+            value: rawVal,
+            type: 'sensitive',
+            target: nonProd
+          }
+          if (entry.gitBranch) postPayload.gitBranch = entry.gitBranch
+          const postRes = await fetchJsonSafe(
             fetchFn,
-            `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(id)}${teamQs}`,
+            `${apiBase}/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`,
             {
-              method: 'PATCH',
+              method: 'POST',
               headers,
-              body: JSON.stringify({ target: targets })
+              body: JSON.stringify(postPayload)
             },
             timeoutMs
-          ).catch(() => null)
-          await restoreDeletedBackups()
-          throw new CliError(
-            `Failed to create split non-production sensitive env '${key}' on '${projName}' (HTTP ${postRes.status}).`
           )
+          if (!postRes.ok) {
+            throw new CliError(
+              `Failed to create split non-production sensitive env '${key}' on '${projName}' (HTTP ${postRes.status}).`
+            )
+          }
         }
         const upgradeProdRes = await fetchJsonSafe(
           fetchFn,

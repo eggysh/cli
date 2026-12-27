@@ -127,6 +127,7 @@ test('eggy slack blocks secret CLI flags and supports --help, --dry-run, and --s
     assert.match(runtimeCode, /@license UNLICENSED/)
     assert.match(runtimeCode, /\[REDACTED_OTP\]/)
     assert.match(runtimeCode, /x-eggy-slack-timestamp/)
+    assert.match(runtimeCode, /candidates\.some/)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
@@ -741,6 +742,7 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
 
     spawnSync('git', ['rm', '--cached', '.env'], { cwd: workDir, stdio: 'ignore' })
     const fakeVercelToken = ['vtok', 'slack', 'hook', '500'].join('_')
+    let initialWebhookSecretUpserts = 0
     const res = await runSlackWorkflow({
       cwd: workDir,
       yes: true,
@@ -778,14 +780,18 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
           )
         }
         if (url.includes('api.vercel.com/v9/projects/')) {
-          return new Response(JSON.stringify({ id: 'prj_slack_1', name: 'acme-ops' }), {
-            status: 200
-          })
+          return new Response(
+            JSON.stringify({ id: 'prj_slack_1', name: 'acme-ops', alias: ['ops.acme.example'] }),
+            { status: 200 }
+          )
         }
         if (url.includes('/env?upsert=true') && method === 'POST') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { key?: string }
+          const body = JSON.parse(String(init?.body ?? '{}')) as { key?: string; value?: string }
           if (body.key === 'VERCEL_WEBHOOK_SECRET') {
-            return new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 })
+            if (body.value === 'whsec_test_123') {
+              return new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 })
+            }
+            initialWebhookSecretUpserts += 1
           }
           return new Response(JSON.stringify({ created: { key: body.key } }), { status: 200 })
         }
@@ -797,6 +803,7 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
         return new Response(JSON.stringify({ ok: true }), { status: 200 })
       }
     })
+    assert.ok(initialWebhookSecretUpserts > 0)
     assert.equal(res.vercelWebhookRegistered, false)
     assert.equal(res.syncedVercelProjects.includes('acme-ops'), false)
     assert.ok(res.warnings.some((w) => w.includes('failed to sync VERCEL_WEBHOOK_SECRET')))
