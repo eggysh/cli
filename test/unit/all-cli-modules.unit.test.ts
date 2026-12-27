@@ -544,3 +544,28 @@ test('Unit Tests: presets/*, blueprints/*, templates.ts, & scaffolds/runnable-pr
   assert.equal(typeof cmdTask.validateTaskTitleAndScope, 'function')
   assert.equal(typeof cmdVercel.validateVercelProjectName, 'function')
 })
+
+test('run-compiled-tests resolveSafeCompiledTestTargets maps .ts filters safely and locks outDir to .test-build', async () => {
+  const { pathToFileURL } = await import('node:url')
+  const runnerUrl = pathToFileURL(join(process.cwd(), 'scripts', 'run-compiled-tests.mjs')).href
+  const runnerMod = (await import(runnerUrl)) as {
+    resolveSafeCompiledTestTargets: (
+      rawArgs: string[],
+      defaultPatterns: string[]
+    ) => { targets: string[]; forwardedNodeTestFlags: string[] }
+  }
+  const defaults = ['.test-build/test/**/*.test.js']
+  const mapped = runnerMod.resolveSafeCompiledTestTargets(
+    ['--project', 'tsconfig.json', '--emit-override', '--', './test/cli.test.ts'],
+    defaults
+  )
+  assert.deepEqual(mapped.targets, ['.test-build/test/cli.test.js'])
+  assert.throws(
+    () => runnerMod.resolveSafeCompiledTestTargets(['--', ''], defaults),
+    /Refusing empty test target argument/
+  )
+  assert.throws(
+    () => runnerMod.resolveSafeCompiledTestTargets(['--out-dir', 'linked/output'], defaults),
+    /Custom --out-dir is forbidden/
+  )
+})
