@@ -1846,10 +1846,18 @@ export async function runVercelWorkflow(
 
     if (ownerEmail && ownerEmail.includes('@')) {
       runtimeEnv.set('BACKOFFICE_OWNER_EMAIL', ownerEmail)
-      runtimeEnv.set(
-        'BACKOFFICE_SUPERADMIN_EMAILS',
-        (env.BACKOFFICE_SUPERADMIN_EMAILS || ownerEmail).trim()
+      const superadminEmails = Array.from(
+        new Set(
+          [
+            ownerEmail,
+            ...(env.BACKOFFICE_SUPERADMIN_EMAILS || '')
+              .split(',')
+              .map((s) => s.trim().toLowerCase())
+              .filter(Boolean)
+          ]
+        )
       )
+      runtimeEnv.set('BACKOFFICE_SUPERADMIN_EMAILS', superadminEmails.join(','))
       const ownerEnvPath = assertSafeWorkspaceSecretFile(cwd, '.env.backoffice-owner.local')
       const staffStorePath = assertSafeWorkspaceSecretFile(cwd, '.eggy-backoffice-staff.json')
       const rawEnvOwnerHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()

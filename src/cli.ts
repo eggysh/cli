@@ -4714,8 +4714,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           subParsed.values['timeout-ms'] !== undefined
             ? Number(subParsed.values['timeout-ms'])
             : undefined
-        const hasEnvFallback = env[keyArg] !== undefined && String(env[keyArg]).length > 0
-        let pipedStdinText = io?.stdinText
+        let pipedStdinText = subParsed.values['from-env'] ? undefined : io?.stdinText
         if (
           pipedStdinText === undefined &&
           !subParsed.values['from-env'] &&
@@ -4736,34 +4735,18 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             const stdinReadTimeoutMs =
               parsedTimeoutMs !== undefined && Number.isFinite(parsedTimeoutMs) && parsedTimeoutMs > 0
                 ? parsedTimeoutMs
-                : hasEnvFallback
-                  ? 1_500
-                  : 30_000
+                : 30_000
             pipedStdinText = await new Promise<string | undefined>((resolveStdin, rejectStdin) => {
               const chunks: Buffer[] = []
               let settled = false
               const cleanup = () => {
-                clearTimeout(firstByteOrEofTimer)
+                clearTimeout(eofTimer)
                 process.stdin.off('data', onData)
                 process.stdin.off('end', onEnd)
                 process.stdin.off('error', onErr)
                 process.stdin.pause()
               }
-              const armStreamEofTimer = () => {
-                clearTimeout(firstByteOrEofTimer)
-                firstByteOrEofTimer = setTimeout(() => {
-                  if (settled) return
-                  settled = true
-                  cleanup()
-                  rejectStdin(
-                    new CliError(
-                      `Timed out waiting for piped stdin EOF while reading '${stripControlChars(keyArg)}'.`
-                    )
-                  )
-                }, 30_000)
-              }
               const onData = (chunk: Buffer | string) => {
-                if (chunks.length === 0) armStreamEofTimer()
                 chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
               }
               const onEnd = () => {
@@ -4782,14 +4765,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
                   new CliError(`Failed to read piped value from stdin: ${err.message}`)
                 )
               }
-              let firstByteOrEofTimer = setTimeout(() => {
+              const eofTimer = setTimeout(() => {
                 if (settled) return
                 settled = true
                 cleanup()
-                if (chunks.length === 0 && hasEnvFallback) {
-                  resolveStdin(undefined)
-                  return
-                }
                 rejectStdin(
                   new CliError(
                     `Timed out after ${stdinReadTimeoutMs}ms waiting for piped stdin EOF.`
