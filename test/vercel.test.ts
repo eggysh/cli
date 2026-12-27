@@ -659,21 +659,28 @@ test('runVercelEnvSetWorkflow & runVercelHardenSecretsWorkflow enforce Always-Pr
   )
 
   const posted: Array<{ url: string; method: string; body?: string }> = []
+  let legacyDeleted = false
   const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
     const method = init?.method || 'GET'
     posted.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined })
+    if (method === 'DELETE' && url.includes('/v9/projects/eggy-web/env/env_legacy_1')) {
+      legacyDeleted = true
+      return new Response(JSON.stringify({ id: 'env_legacy_1' }), { status: 200 })
+    }
     if (method === 'GET' && url.includes('/v9/projects/eggy-web/env')) {
       return new Response(
         JSON.stringify({
-          envs: [
-            {
-              id: 'env_legacy_1',
-              key: 'SLACK_BOT_TOKEN',
-              type: 'encrypted',
-              target: ['production', 'preview', 'development']
-            }
-          ]
+          envs: legacyDeleted
+            ? []
+            : [
+                {
+                  id: 'env_legacy_1',
+                  key: 'SLACK_BOT_TOKEN',
+                  type: 'encrypted',
+                  target: ['production', 'preview', 'development']
+                }
+              ]
         }),
         { status: 200 }
       )
@@ -703,7 +710,11 @@ test('runVercelEnvSetWorkflow & runVercelHardenSecretsWorkflow enforce Always-Pr
         { status: 200 }
       )
     }
-    if (method === 'GET' && url.includes('/v1/projects/eggy-web/env/env_flag_1')) {
+    if (
+      method === 'GET' &&
+      (url.includes('/v1/projects/eggy-web/env/env_flag_1') ||
+        url.includes('/v1/projects/eggy-web/env/env_legacy_1'))
+    ) {
       return new Response(JSON.stringify({ id: 'env_flag_1', key: 'SLACK_BOT_TOKEN', value: fakeBotTok }), {
         status: 200
       })
