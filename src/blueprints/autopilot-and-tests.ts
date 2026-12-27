@@ -76,8 +76,8 @@ export const EGGY_MANDATORY_TASK_RULES: readonly EggyMandatoryTaskRule[] = [
 export function buildVerifySecurityScriptMjs(repoName = 'repository'): string {
   const safeName = String(repoName || 'repository').replace(/[`$\\]/g, '')
   return `import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -122,9 +122,495 @@ const TEXT_EXTS = new Set([
 const CODE_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 
 const FORBIDDEN_SECRET_PATH_RE =
-  /(?:^|\\/)(\\.env(?:\\.[^/]+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|(?:credentials|auth)\\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;
+  /(?:^|\\/)(\\.env[^/]*|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|(?:credentials|auth)\\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;
 const FORBIDDEN_DEEPSEC_PATH_RE = /(?:^|\\/)\\.deepsec(?:\\/|$)/i;
-const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\\/)(\\.env|[^/]+\\.env)\\.(?:example|sample|template|test)$/i;
+const FORBIDDEN_TRACKED_RUNTIME_STORE_RE =
+  /(?:^|\\/)(\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(?:\\.[^/]+)?|\\.eggy-platform-telemetry\\.json)$/i;
+const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\\/)(\\.env(?:[._-][^/]+)?|[^/]+\\.env)\\.(?:example|sample|template|test)$/i;
+
+function resolveRealWithTail(targetPath) {
+  let cur = resolve(targetPath);
+  const tail = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  const realBase = existsSync(cur) ? realpathSync(cur) : cur;
+  return tail.length > 0 ? join(realBase, ...tail) : realBase;
+}
+
+function parseEnvScalarValue(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  const quote = trimmed[0];
+  if (quote === '"' || quote === "'") {
+    let end = -1;
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === "\\\\") {
+        i += 1;
+        continue;
+      }
+      if (trimmed[i] === quote) {
+        end = i;
+        break;
+      }
+    }
+    if (end > 0) {
+      const rest = trimmed.slice(end + 1).trim();
+      if (!rest || rest.startsWith("#")) {
+        return trimmed.slice(1, end).trim();
+      }
+    }
+    return trimmed.replace(/^['"]|['"]$/g, "").trim();
+  }
+  const hashIdx = trimmed.indexOf("#");
+  return hashIdx >= 0 ? trimmed.slice(0, hashIdx).trim() : trimmed;
+}
+
+function normSep(p) {
+  return process.platform === "win32" ? p.replace(/\\\\/g, "/") : p;
+}
+
+function hasInRepoSymlinkComponent(rootDir, targetPath) {
+  const absRoot = resolve(rootDir);
+  const absTarget = resolve(targetPath);
+  const lexRel = normSep(relative(absRoot, absTarget));
+  if (!lexRel || lexRel === "." || lexRel === ".." || lexRel.startsWith("../") || isAbsolute(lexRel)) {
+    return false;
+  }
+  let cur = absRoot;
+  for (const seg of lexRel.split("/")) {
+    if (!seg || seg === ".") continue;
+    cur = join(cur, seg);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      break;
+    }
+  }
+  return false;
+}
+
+function collectConfiguredStaffStorePaths() {
+  const relPaths = new Set();
+  const dockerCheckPaths = new Set();
+  const symlinkedStorePaths = new Set();
+  const realRoot = resolveRealWithTail(ROOT_DIR);
+  const addLiteralCandidate = (rawLiteral) => {
+    if (/[\\r\\n]/.test(String(rawLiteral || ""))) {
+      fail("BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return characters.");
+      return;
+    }
+    const trimmed = String(rawLiteral || "").trim();
+    if (!trimmed) return;
+    const absLex = resolve(ROOT_DIR, trimmed);
+    let absParentWrite;
+    let absReal;
+    try {
+      absParentWrite = join(resolveRealWithTail(dirname(absLex)), basename(absLex));
+      absReal = resolveRealWithTail(absLex);
+    } catch {
+      fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${trimmed}') could not be safely resolved.\`);
+      return;
+    }
+    const relWrite = normSep(relative(realRoot, absParentWrite));
+    const relReal = normSep(relative(realRoot, absReal));
+    if (relWrite === "" || relWrite === "." || relReal === "" || relReal === ".") {
+      fail("BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.");
+      return;
+    }
+    const writeInRepo = relWrite !== ".." && !relWrite.startsWith("../") && !isAbsolute(relWrite);
+    const realInRepo = relReal !== ".." && !relReal.startsWith("../") && !isAbsolute(relReal);
+    let leafIsSymlink = false;
+    try {
+      leafIsSymlink = lstatSync(absLex).isSymbolicLink();
+    } catch {
+      leafIsSymlink = false;
+    }
+    if ((writeInRepo && leafIsSymlink) || hasInRepoSymlinkComponent(ROOT_DIR, absLex)) {
+      symlinkedStorePaths.add(trimmed);
+    }
+    if (writeInRepo) {
+      relPaths.add(relWrite);
+      dockerCheckPaths.add(relWrite);
+    }
+    if (realInRepo) {
+      relPaths.add(relReal);
+      dockerCheckPaths.add(relReal);
+    }
+  };
+  const parseDotEnvStorePathScalar = (rawValue, envFileRel) => {
+    const trimmed = String(rawValue || "").trim();
+    if (!trimmed) return "";
+    const quote = trimmed[0];
+    if (quote === "\`") {
+      fail(\`\${envFileRel}: BACKOFFICE_STAFF_STORE_PATH must not use backtick quotes; configure a plain, single-quoted, or double-quoted literal path.\`);
+      return "";
+    }
+    if (quote === '"') {
+      let end = -1;
+      for (let i = 1; i < trimmed.length; i += 1) {
+        if (trimmed[i] === "\\\\") {
+          i += 1;
+          continue;
+        }
+        if (trimmed[i] === '"') {
+          end = i;
+          break;
+        }
+      }
+      if (end > 0) {
+        const rest = trimmed.slice(end + 1).trim();
+        if (!rest || rest.startsWith("#")) {
+          const inner = trimmed.slice(1, end);
+          let out = "";
+          for (let i = 0; i < inner.length; i += 1) {
+            if (inner[i] === "$") {
+              fail(\`\${envFileRel}: BACKOFFICE_STAFF_STORE_PATH must not contain unescaped '$' variable expansion; configure a literal path or escape '\\\\$'.\`);
+              return "";
+            }
+            if (inner[i] === "\\\\" && i + 1 < inner.length) {
+              const nxt = inner[i + 1];
+              if (nxt === "$") {
+                out += "$";
+                i += 1;
+                continue;
+              }
+              if (nxt === "n" || nxt === "r") {
+                fail(\`\${envFileRel}: BACKOFFICE_STAFF_STORE_PATH must not contain newline or carriage-return escape sequences.\`);
+                return "";
+              }
+              out += "\\\\" + nxt;
+              i += 1;
+              continue;
+            }
+            out += inner[i];
+          }
+          return out.trim();
+        }
+      }
+    }
+    const parsed = parseEnvScalarValue(rawValue);
+    if (!parsed) return "";
+    let out = "";
+    for (let i = 0; i < parsed.length; i += 1) {
+      if (parsed[i] === "$") {
+        let bs = 0;
+        while (i - 1 - bs >= 0 && parsed[i - 1 - bs] === "\\\\") bs += 1;
+        if (bs % 2 === 0) {
+          fail(\`\${envFileRel}: BACKOFFICE_STAFF_STORE_PATH must not contain unescaped '$' variable expansion; configure a literal path or escape '\\\\$'.\`);
+          return "";
+        }
+        out = out.slice(0, -1) + "$";
+        continue;
+      }
+      out += parsed[i];
+    }
+    return out;
+  };
+  addLiteralCandidate(process.env.BACKOFFICE_STAFF_STORE_PATH);
+  for (const envFile of [
+    join(ROOT_DIR, ".env"),
+    join(ROOT_DIR, ".env.local"),
+    join(ROOT_DIR, ".env.development"),
+    join(ROOT_DIR, ".env.development.local"),
+    join(ROOT_DIR, ".env.production"),
+    join(ROOT_DIR, ".env.production.local"),
+    join(ROOT_DIR, "apps", "backoffice", ".env"),
+    join(ROOT_DIR, "apps", "backoffice", ".env.local"),
+    join(ROOT_DIR, "apps", "backoffice", ".env.development"),
+    join(ROOT_DIR, "apps", "backoffice", ".env.development.local"),
+    join(ROOT_DIR, "apps", "backoffice", ".env.production"),
+    join(ROOT_DIR, "apps", "backoffice", ".env.production.local"),
+  ]) {
+    if (!existsSync(envFile)) continue;
+    const envFileRel = normSep(relative(ROOT_DIR, envFile));
+    let rawEnvText = "";
+    let fd = -1;
+    try {
+      const lst = lstatSync(envFile);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 1048576) {
+        fail(\`\${envFileRel}: environment file must be a regular non-symlink file <= 1 MiB.\`);
+        continue;
+      }
+      fd = openSync(
+        envFile,
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+      );
+      const fst = fstatSync(fd);
+      if (!fst.isFile() || fst.size > 1048576) {
+        fail(\`\${envFileRel}: environment file must be a regular non-symlink file <= 1 MiB.\`);
+        continue;
+      }
+      const buf = Buffer.alloc(fst.size);
+      let off = 0;
+      while (off < fst.size) {
+        const n = readSync(fd, buf, off, fst.size - off, off);
+        if (n <= 0) break;
+        off += n;
+      }
+      rawEnvText = buf.subarray(0, off).toString("utf8");
+    } catch {
+      fail(\`\${envFileRel}: unable to read environment file while verifying BACKOFFICE_STAFF_STORE_PATH.\`);
+      continue;
+    } finally {
+      if (fd >= 0) {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
+    }
+    try {
+      for (const line of rawEnvText.split(/\\r?\\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const m = /^(?:export\\s+)?BACKOFFICE_STAFF_STORE_PATH\\s*=\\s*(.*)$/.exec(trimmed);
+        if (m && m[1] !== undefined) {
+          addLiteralCandidate(parseDotEnvStorePathScalar(m[1], envFileRel));
+        }
+      }
+    } catch {
+      fail(\`\${envFileRel}: unable to read environment file while verifying BACKOFFICE_STAFF_STORE_PATH.\`);
+    }
+  }
+  return {
+    relPaths: [...relPaths],
+    dockerCheckPaths: [...dockerCheckPaths],
+    symlinkedStorePaths: [...symlinkedStorePaths],
+  };
+}
+
+function verifyDockerignoreCoversConfiguredStores(configured) {
+  if (configured.dockerCheckPaths.length === 0 && configured.symlinkedStorePaths.length === 0) return;
+  const hasPathEntry = (p) => {
+    if (existsSync(p)) return true;
+    try {
+      lstatSync(p);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const dockerfilePath = join(ROOT_DIR, "Dockerfile");
+  const overrideDockerignorePath = join(ROOT_DIR, "Dockerfile.dockerignore");
+  const rootDockerignorePath = join(ROOT_DIR, ".dockerignore");
+  const useOverrideIgnore = hasPathEntry(overrideDockerignorePath);
+  const dockerignorePath = useOverrideIgnore ? overrideDockerignorePath : rootDockerignorePath;
+  const dockerignoreLabel = useOverrideIgnore ? "Dockerfile.dockerignore" : ".dockerignore";
+  if (!hasPathEntry(dockerfilePath) && !useOverrideIgnore && !hasPathEntry(rootDockerignorePath)) return;
+  for (const sym of configured.symlinkedStorePaths) {
+    fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${sym}') must not traverse or target a symbolic link inside the Docker build context; configure the real target path directly.\`);
+  }
+  if (!existsSync(dockerignorePath)) {
+    fail(\`Dockerfile exists without \${dockerignoreLabel} excluding configured BACKOFFICE_STAFF_STORE_PATH files.\`);
+    return;
+  }
+  let rules;
+  try {
+    rules = readFileSync(dockerignorePath, "utf8")
+      .split(/\\r?\\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#"));
+  } catch {
+    fail(\`\${dockerignoreLabel}: unable to read file while verifying BACKOFFICE_STAFF_STORE_PATH exclusions.\`);
+    return;
+  }
+  const buildGlobDp = (p, s) => {
+    const pChars = Array.from(p);
+    const sChars = Array.from(s);
+    const dp = Array.from({ length: pChars.length + 1 }, () => new Array(sChars.length + 1).fill(false));
+    dp[0][0] = true;
+    for (let i = 1; i <= pChars.length; i += 1) {
+      if (pChars[i - 1] === "*") dp[i][0] = dp[i - 1][0];
+    }
+    for (let i = 1; i <= pChars.length; i += 1) {
+      for (let j = 1; j <= sChars.length; j += 1) {
+        if (pChars[i - 1] === "*") {
+          dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+        } else if (pChars[i - 1] === "?" || pChars[i - 1] === sChars[j - 1]) {
+          dp[i][j] = dp[i - 1][j - 1];
+        }
+      }
+    }
+    return { dp, pChars, sChars };
+  };
+  const matchSegExact = (p, s) => {
+    const { dp, pChars, sChars } = buildGlobDp(p, s);
+    return dp[pChars.length][sChars.length];
+  };
+  const matchSegAnySidecar = (p, prefix) => {
+    const { dp, pChars, sChars } = buildGlobDp(p, prefix);
+    for (let k = 0; k < pChars.length; k += 1) {
+      if (dp[k][sChars.length]) return true;
+    }
+    return Boolean(dp[pChars.length][sChars.length] && pChars[pChars.length - 1] === "*");
+  };
+  const matchSegAllSidecars = (p, prefix) => {
+    const { dp, pChars, sChars } = buildGlobDp(p, prefix);
+    for (let k = 1; k <= pChars.length; k += 1) {
+      if (pChars[k - 1] === "*" && dp[k][sChars.length]) {
+        let restAllStars = true;
+        for (let r = k; r < pChars.length; r += 1) {
+          if (pChars[r] !== "*") {
+            restAllStars = false;
+            break;
+          }
+        }
+        if (restAllStars) return true;
+      }
+    }
+    return false;
+  };
+  const parseDockerignoreRuleSegments = (rawPat) => {
+    if (!rawPat) return { status: "empty", patSegs: [] };
+    if (rawPat.includes("[") || rawPat.includes("]") || rawPat.includes("\\\\") || rawPat.includes("^")) {
+      return { status: "unsupported", patSegs: [] };
+    }
+    const patSegs = [];
+    for (const seg of rawPat.replace(/^\\/+|\\/+$/g, "").split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (patSegs.length === 0) return { status: "unsupported", patSegs: [] };
+        patSegs.pop();
+        continue;
+      }
+      patSegs.push(seg);
+    }
+    if (patSegs.length === 0) return { status: "unsupported", patSegs: [] };
+    if (patSegs.some((seg) => seg.includes("**") && seg !== "**")) {
+      return { status: "unsupported", patSegs: [] };
+    }
+    return { status: "ok", patSegs };
+  };
+  const buildSegDp = (patSegs, relSegs) => {
+    const pLen = patSegs.length;
+    const m = relSegs.length;
+    const segDp = Array.from({ length: pLen + 1 }, () => new Array(m + 1).fill(false));
+    segDp[0][0] = true;
+    for (let a = 1; a <= pLen; a += 1) {
+      for (let b = 0; b <= m; b += 1) {
+        if (patSegs[a - 1] === "**") {
+          segDp[a][b] = segDp[a - 1][b] || (b > 0 && segDp[a][b - 1]);
+        } else if (b > 0 && segDp[a - 1][b - 1]) {
+          segDp[a][b] = matchSegExact(patSegs[a - 1], relSegs[b - 1]);
+        }
+      }
+    }
+    return segDp;
+  };
+  const isStoreAndSidecarsExcluded = (storeRel) => {
+    const relSegs = storeRel.split("/").filter(Boolean);
+    const m = relSegs.length;
+    if (m === 0) return false;
+    let storeExcluded = false;
+    let sidecarsExcluded = false;
+    for (const rawRule of rules) {
+      let invert = false;
+      let body = rawRule.trim();
+      if (body.startsWith("!")) {
+        invert = true;
+        body = body.slice(1).trim();
+      }
+      if (!body) continue;
+      const preParsed = parseDockerignoreRuleSegments(body);
+      if (preParsed.status === "empty") continue;
+      if (preParsed.status === "unsupported") {
+        if (invert || body.includes("!")) {
+          storeExcluded = false;
+          sidecarsExcluded = false;
+        }
+        continue;
+      }
+      const effectiveRule = invert ? \`!\${preParsed.patSegs.join("/")}\` : preParsed.patSegs.join("/");
+      if (effectiveRule.startsWith("!")) {
+        const parsed = parseDockerignoreRuleSegments(effectiveRule.slice(1).trim());
+        if (parsed.status === "empty") continue;
+        if (parsed.status === "unsupported") {
+          storeExcluded = false;
+          sidecarsExcluded = false;
+          continue;
+        }
+        const { patSegs } = parsed;
+        const pLen = patSegs.length;
+        const segDp = buildSegDp(patSegs, relSegs);
+        let matchesException = false;
+        for (let b = 1; b <= m; b += 1) {
+          if (segDp[pLen][b]) {
+            matchesException = true;
+            break;
+          }
+        }
+        if (!matchesException) {
+          const lastPat = patSegs[pLen - 1];
+          if (lastPat !== "**" && segDp[pLen - 1][m - 1] && matchSegAnySidecar(lastPat, \`\${relSegs[m - 1]}.\`)) {
+            matchesException = true;
+          }
+        }
+        if (matchesException) {
+          storeExcluded = false;
+          sidecarsExcluded = false;
+        }
+        continue;
+      }
+      const { patSegs } = preParsed;
+      const pLen = patSegs.length;
+      const segDp = buildSegDp(patSegs, relSegs);
+      const lastPat = patSegs[pLen - 1];
+      const isTrailingGlobstar = lastPat === "**";
+      let matchesAncestorDir = false;
+      if (isTrailingGlobstar) {
+        if (pLen === 1) {
+          matchesAncestorDir = true;
+        } else {
+          for (let b = 1; b < m; b += 1) {
+            if (segDp[pLen - 1][b]) {
+              matchesAncestorDir = true;
+              break;
+            }
+          }
+        }
+      } else {
+        for (let b = 1; b < m; b += 1) {
+          if (segDp[pLen][b]) {
+            matchesAncestorDir = true;
+            break;
+          }
+        }
+      }
+      const coversStore = matchesAncestorDir || (!isTrailingGlobstar && segDp[pLen][m]);
+      const coversAllSidecars =
+        matchesAncestorDir ||
+        (!isTrailingGlobstar && segDp[pLen - 1][m - 1] && matchSegAllSidecars(lastPat, \`\${relSegs[m - 1]}.\`));
+      if (coversStore) storeExcluded = true;
+      if (coversAllSidecars) sidecarsExcluded = true;
+    }
+    return storeExcluded && sidecarsExcluded;
+  };
+  for (const rel of configured.dockerCheckPaths) {
+    if (/[\\r\\n*?[\\]\\\\^]/.test(rel) || rel.startsWith("!") || rel.startsWith("#") || rel.trim() !== rel) {
+      fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${rel}') cannot be safely excluded in \${dockerignoreLabel}.\`);
+      continue;
+    }
+    if (!isStoreAndSidecarsExcluded(rel)) {
+      fail(\`\${dockerignoreLabel}: must exclude configured BACKOFFICE_STAFF_STORE_PATH ('\${rel}' and '\${rel}.*') from Docker build context.\`);
+    }
+  }
+}
+
+function isConfiguredStaffStoreOrSidecar(normRelPath, configuredRelPaths) {
+  for (const cfgRel of configuredRelPaths) {
+    if (normRelPath === cfgRel) return true;
+    if (
+      normRelPath.startsWith(\`\${cfgRel}.\`) &&
+      !normRelPath.slice(cfgRel.length + 1).includes("/")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const HARDCODED_SECRET_RE =
   /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\\r?\\n|\\s)+[A-Za-z0-9+/=]{24,}|"private_key"\\s*:\\s*"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\\\n|\\r?\\n)[A-Za-z0-9+/=]{24,}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA(?!IOSFODNN7EXAMPLE)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https:\\/\\/hooks\\.slack\\.com\\/services\\/T[A-Z0-9]{8,}\\/B[A-Z0-9]{8,}\\/[A-Za-z0-9]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|\\bre_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}\\b|\\bsbp_[a-f0-9]{40}\\b)/;
@@ -150,17 +636,28 @@ function isTestOrVerifierPath(rel) {
 }
 
 // 1. Check tracked files via git ls-files for committed sensitive files
+const configuredStaffStores = collectConfiguredStaffStorePaths();
+const configuredStaffStoreRelPaths = configuredStaffStores.relPaths;
+verifyDockerignoreCoversConfiguredStores(configuredStaffStores);
 try {
   const trackedRaw = execFileSync("git", ["ls-files", "-z"], {
     cwd: ROOT_DIR,
     encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "ignore"],
   });
   for (const rel of trackedRaw.split("\\0")) {
     if (!rel) continue;
-    const norm = rel.replace(/\\\\/g, "/");
+    const norm = normSep(rel);
     if (FORBIDDEN_DEEPSEC_PATH_RE.test(norm)) {
       fail(\`\${norm}: local .deepsec/ audit workspace (vulnerability findings & AI Gateway credentials) must never be tracked in Git; add '.deepsec/' to .gitignore.\`);
+      continue;
+    }
+    if (
+      FORBIDDEN_TRACKED_RUNTIME_STORE_RE.test(norm) ||
+      isConfiguredStaffStoreOrSidecar(norm, configuredStaffStoreRelPaths)
+    ) {
+      fail(\`\${norm}: local runtime staff/session/telemetry store must never be tracked in Git.\`);
       continue;
     }
     if (FORBIDDEN_SECRET_PATH_RE.test(norm) && !ALLOWED_ENV_TEMPLATE_RE.test(norm)) {
@@ -168,6 +665,9 @@ try {
     }
   }
 } catch {
+  if (existsSync(join(ROOT_DIR, ".git"))) {
+    fail("git ls-files failed; tracked-file checks could not run.");
+  }
   // Non-git sandbox fallback: filesystem scan below still inspects every file.
 }
 

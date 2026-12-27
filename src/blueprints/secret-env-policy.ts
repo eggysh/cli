@@ -61,6 +61,7 @@ export interface UpsertVercelEnvPrivateParams {
   readonly token: string
   readonly projectRef: string
   readonly teamId?: string | null
+  readonly teamSlug?: string | null
   readonly key: string
   readonly value: string
   readonly targets?: readonly string[]
@@ -69,6 +70,9 @@ export interface UpsertVercelEnvPrivateParams {
   readonly forcePlain?: boolean
   readonly timeoutMs?: number
   readonly reconcileExisting?: boolean
+  readonly allowWriteOnlyTypeReplacement?: boolean
+  readonly allowWriteOnlyTargetNarrowing?: boolean
+  readonly allowProductionOnlyWriteOnlyNarrowing?: boolean
 }
 
 export interface UpsertVercelEnvPrivateResult {
@@ -77,6 +81,8 @@ export interface UpsertVercelEnvPrivateResult {
   readonly envType: VercelEnvVarType
   readonly targetGroups: string[][]
   readonly reconciledDeletedIds: string[]
+  readonly unrecoverableReplacedIds?: string[]
+  readonly rollbackFailedIds?: string[]
 }
 
 /**
@@ -140,6 +146,8 @@ export const PUBLIC_PLAIN_ENV_KEYS: ReadonlySet<string> = new Set([
   'EGGY_BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID',
   'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
   'BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN',
+  'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
+  'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
 ])
 
 const PUBLIC_CLIENT_PREFIX_RE = /^(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_/
@@ -346,6 +354,33 @@ function validateSafeVercelApiBase(rawBase?: string): string {
   return base
 }
 
+const vercelEnvKeyMutationLocks = new Map<string, Promise<void>>()
+
+async function withVercelEnvKeyMutationLock<T>(
+  lockKey: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = vercelEnvKeyMutationLocks.get(lockKey) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const tail = prev.then(
+    () => gate,
+    () => gate
+  )
+  vercelEnvKeyMutationLocks.set(lockKey, tail)
+  await prev.catch(() => undefined)
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (vercelEnvKeyMutationLocks.get(lockKey) === tail) {
+      vercelEnvKeyMutationLocks.delete(lockKey)
+    }
+  }
+}
+
 /**
  * Upserts a Vercel env var while enforcing `sensitive` for secrets/unknown server keys,
  * isolating `production`, and reconciling legacy non-sensitive or combined-target conflicts.
@@ -354,11 +389,25 @@ function validateSafeVercelApiBase(rawBase?: string): string {
 export async function upsertVercelEnvVarPrivate(
   params: UpsertVercelEnvPrivateParams
 ): Promise<UpsertVercelEnvPrivateResult> {
-  const fetchImpl = params.fetchFn ?? globalThis.fetch
   const apiBase = validateSafeVercelApiBase(params.apiBase)
+  const scopeKey = params.teamId ? `t:${params.teamId}` : params.teamSlug ? `s:${params.teamSlug}` : ''
+  const lockKey = `${apiBase}::${scopeKey}::${params.projectRef}::${params.key}::${params.gitBranch || ''}`
+  return withVercelEnvKeyMutationLock(lockKey, () => upsertVercelEnvVarPrivateLocked(params, apiBase))
+}
+
+async function upsertVercelEnvVarPrivateLocked(
+  params: UpsertVercelEnvPrivateParams,
+  apiBase: string
+): Promise<UpsertVercelEnvPrivateResult> {
+  const fetchImpl = params.fetchFn ?? globalThis.fetch
   const timeoutMs = params.timeoutMs ?? 15_000
-  const teamQs = params.teamId ? `?teamId=${encodeURIComponent(params.teamId)}` : ''
-  const teamAmpQs = params.teamId ? `&teamId=${encodeURIComponent(params.teamId)}` : ''
+  const scopeParam = params.teamId
+    ? `teamId=${encodeURIComponent(params.teamId)}`
+    : params.teamSlug
+      ? `slug=${encodeURIComponent(params.teamSlug)}`
+      : ''
+  const teamQs = scopeParam ? `?${scopeParam}` : ''
+  const teamAmpQs = scopeParam ? `&${scopeParam}` : ''
   const projPath = encodeURIComponent(params.projectRef)
 
   const { envType, targetGroups, payloads } = buildVercelEnvUpsertPayloads({
@@ -377,20 +426,120 @@ export async function upsertVercelEnvVarPrivate(
   }
 
   const reconciledDeletedIds: string[] = []
-  let reconciled = false
+  const unrecoverableReplacedIds: string[] = []
+  const writeOnlyDeletedIds: string[] = []
+  const rollbackFailedIds = new Set<string>()
+  const succeededTargets = new Set<string>()
+  const patchedBackups: Array<{
+    id: string
+    key: string
+    originalValue: string | null
+    type: string
+    strippedTargets: string[]
+    gitBranch?: string
+    comment?: string
+  }> = []
+  const deletedBackups: Array<{
+    id: string
+    key: string
+    value: string
+    type: string
+    target: string[]
+    gitBranch?: string
+    customEnvironmentIds?: string[]
+    comment?: string
+    revisionConfirmed: boolean
+  }> = []
+  const inPlaceSatisfiedTargets = new Set<string>()
+  let preservedComment = ''
+  let reconcileAttempted = false
 
-  const reconcileConflictingEntries = async (): Promise<void> => {
-    if (reconciled) return
-    reconciled = true
+  const readRestorableEntrySnapshot = async (entry: {
+    id?: string
+    value?: string
+    type?: string
+    updatedAt?: number
+  }): Promise<{ value: string | null; updatedAt: number | null; conflictDetected: boolean }> => {
+    const listUpdatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : null
+    if (entry.type === 'plain' && typeof entry.value === 'string') {
+      return { value: entry.value, updatedAt: listUpdatedAt, conflictDetected: false }
+    }
+    if (!entry.id || entry.type === 'sensitive') {
+      return { value: null, updatedAt: listUpdatedAt, conflictDetected: false }
+    }
+    const detailRes = await fetchImpl(
+      `${apiBase}/v1/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
+      {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      }
+    ).catch(() => null)
+    if (!detailRes?.ok) {
+      return { value: null, updatedAt: listUpdatedAt, conflictDetected: false }
+    }
+    const detailBody = (await detailRes.json().catch(() => null)) as {
+      value?: unknown
+      updatedAt?: unknown
+    } | null
+    const detailUpdatedAt =
+      typeof detailBody?.updatedAt === 'number' ? detailBody.updatedAt : null
+    if (
+      listUpdatedAt !== null &&
+      detailUpdatedAt !== null &&
+      listUpdatedAt !== detailUpdatedAt
+    ) {
+      return { value: null, updatedAt: detailUpdatedAt, conflictDetected: true }
+    }
+    return {
+      value: typeof detailBody?.value === 'string' ? detailBody.value : null,
+      updatedAt: detailUpdatedAt ?? listUpdatedAt,
+      conflictDetected: false,
+    }
+  }
+
+  const isAcceptedVercelPostResponse = async (
+    resp: Response | null
+  ): Promise<{ accepted: boolean; status: number }> => {
+    if (!resp) return { accepted: false, status: 502 }
+    if (!resp.ok) return { accepted: false, status: resp.status }
+    const bodyJson = (await resp.json().catch(() => null)) as {
+      failed?: unknown
+    } | null
+    if (Array.isArray(bodyJson?.failed) && bodyJson.failed.length > 0) {
+      return { accepted: false, status: 422 }
+    }
+    return { accepted: true, status: resp.status }
+  }
+
+  const reconcileConflictingEntries = async (): Promise<{ ok: boolean; status: number }> => {
+    reconcileAttempted = true
     const listRes = await fetchImpl(`${apiBase}/v9/projects/${projPath}/env${teamQs}`, {
       method: 'GET',
       headers,
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
-    })
-    if (!listRes.ok) return
-    const listBody = (await listRes.json().catch(() => ({}))) as {
-      envs?: Array<{ id?: string; key?: string; type?: string; target?: string[]; gitBranch?: string }>
+    }).catch(() => null)
+    if (!listRes?.ok) {
+      return { ok: false, status: listRes?.status ?? 502 }
+    }
+    const listBodyRaw = await listRes.json().catch(() => null)
+    if (!listBodyRaw || typeof listBodyRaw !== 'object') {
+      return { ok: false, status: 502 }
+    }
+    const listBody = listBodyRaw as {
+      envs?: Array<{
+        id?: string
+        key?: string
+        value?: string
+        type?: string
+        target?: string[]
+        gitBranch?: string
+        customEnvironmentIds?: string[]
+        comment?: string
+        updatedAt?: number
+      }>
     }
     const existing = Array.isArray(listBody.envs) ? listBody.envs : []
     const wantedBranch = params.gitBranch || null
@@ -400,6 +549,11 @@ export async function upsertVercelEnvVarPrivate(
       if (!entry?.id || entry.key !== params.key) continue
       if ((entry.gitBranch || null) !== wantedBranch) continue
       const entryTargets = Array.isArray(entry.target) ? entry.target : []
+      const entryCustomIds = Array.isArray(entry.customEnvironmentIds)
+        ? entry.customEnvironmentIds.filter(
+            (id): id is string => typeof id === 'string' && id.trim().length > 0
+          )
+        : []
       const overlapsWanted = targetGroups.some((group) =>
         group.some((t) => entryTargets.includes(t))
       )
@@ -410,23 +564,264 @@ export async function upsertVercelEnvVarPrivate(
       )
       if (entry.type !== envType || !exactGroupMatch) {
         const unrequestedTargets = entryTargets.filter((t) => !wantedTargetSet.has(t))
-        if (unrequestedTargets.length > 0) {
+        const canInPlaceProductionOnlyNarrow =
+          params.allowProductionOnlyWriteOnlyNarrowing === true &&
+          entry.type === 'sensitive' &&
+          envType === 'sensitive' &&
+          entryCustomIds.length === 0 &&
+          targetGroups.length === 1 &&
+          targetGroups[0]?.length === 1 &&
+          targetGroups[0][0] === 'production' &&
+          entryTargets.includes('production') &&
+          patchedBackups.length === 0 &&
+          deletedBackups.length === 0 &&
+          writeOnlyDeletedIds.length === 0 &&
+          existing.filter(
+            (other) =>
+              Boolean(other?.id) &&
+              other.key === params.key &&
+              (other.gitBranch || null) === wantedBranch &&
+              Array.isArray(other.target) &&
+              other.target.includes('production')
+          ).length === 1
+        if (canInPlaceProductionOnlyNarrow) {
+          const entryComment = typeof entry.comment === 'string' ? entry.comment : ''
+          const prodPatchRes = await fetchImpl(
+            `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
+            {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify({
+                value: params.value,
+                target: ['production'],
+                ...(entryComment ? { comment: entryComment } : {}),
+              }),
+              redirect: 'error',
+              signal: AbortSignal.timeout(timeoutMs),
+            }
+          ).catch(() => null)
+          const prodPatchVerdict = await isAcceptedVercelPostResponse(prodPatchRes)
+          if (!prodPatchVerdict.accepted) {
+            return { ok: false, status: prodPatchVerdict.status }
+          }
+          inPlaceSatisfiedTargets.add('production')
+          succeededTargets.add('production')
+          continue
+        }
+        if (unrequestedTargets.length > 0 || entryCustomIds.length > 0) {
+          const priorSnap = await readRestorableEntrySnapshot(entry)
+          const priorValue = priorSnap.value
+          if (
+            priorSnap.conflictDetected ||
+            (priorValue === null &&
+              (entry.type !== 'sensitive' ||
+                unrequestedTargets.length === 0 ||
+                entryTargets.includes('production') ||
+                params.allowWriteOnlyTargetNarrowing !== true))
+          ) {
+            await rollbackReconciledChanges(succeededTargets)
+            return { ok: false, status: 409 }
+          }
+          const entryComment = typeof entry.comment === 'string' ? entry.comment : ''
+          const patchPayload: Record<string, unknown> = { target: unrequestedTargets }
+          if (entryCustomIds.length > 0) {
+            patchPayload.customEnvironmentIds = entryCustomIds
+          }
+          const strippedTargets = entryTargets.filter((t) => !unrequestedTargets.includes(t))
+          const backupItem: {
+            id: string
+            key: string
+            originalValue: string | null
+            type: string
+            strippedTargets: string[]
+            gitBranch?: string
+            comment?: string
+          } = {
+            id: entry.id,
+            key: entry.key,
+            originalValue: priorValue,
+            type: entry.type || 'encrypted',
+            strippedTargets,
+            ...(entry.gitBranch ? { gitBranch: entry.gitBranch } : {}),
+            ...(entryComment ? { comment: entryComment } : {}),
+          }
+          patchedBackups.push(backupItem)
           const patchRes = await fetchImpl(
             `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
             {
               method: 'PATCH',
               headers,
-              body: JSON.stringify({ target: unrequestedTargets }),
+              body: JSON.stringify(patchPayload),
               redirect: 'error',
               signal: AbortSignal.timeout(timeoutMs),
             }
           ).catch(() => null)
-          if (patchRes?.ok) {
-            continue
+          if (!patchRes?.ok) {
+            await rollbackReconciledChanges(succeededTargets)
+            return { ok: false, status: patchRes?.status ?? 502 }
           }
-          // Preserve unrequested targets if in-place narrowing did not succeed
           continue
         }
+        if (
+          entry.type === 'sensitive' &&
+          envType === 'sensitive' &&
+          entryCustomIds.length === 0 &&
+          entryTargets.length > 0 &&
+          targetGroups.some((group) => entryTargets.every((t) => group.includes(t)))
+        ) {
+          continue
+        }
+        const entryComment = typeof entry.comment === 'string' ? entry.comment : ''
+        const backupSnap = await readRestorableEntrySnapshot(entry)
+        if (backupSnap.conflictDetected) {
+          await rollbackReconciledChanges(succeededTargets)
+          return { ok: false, status: 409 }
+        }
+        const backupValue = backupSnap.value
+        if (backupValue === null) {
+          if (
+            params.allowWriteOnlyTypeReplacement === true &&
+            entry.type === 'sensitive' &&
+            envType === 'plain'
+          ) {
+            if (entryComment && !preservedComment) {
+              preservedComment = entryComment
+            }
+            writeOnlyDeletedIds.push(entry.id)
+            reconciledDeletedIds.push(entry.id)
+            unrecoverableReplacedIds.push(entry.id)
+            const writeOnlyDelRes = await fetchImpl(
+              `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
+              {
+                method: 'DELETE',
+                headers,
+                redirect: 'error',
+                signal: AbortSignal.timeout(timeoutMs),
+              }
+            ).catch(() => null)
+            if (!writeOnlyDelRes?.ok) {
+              await rollbackReconciledChanges(succeededTargets)
+              return { ok: false, status: writeOnlyDelRes?.status ?? 502 }
+            }
+            continue
+          }
+          await rollbackReconciledChanges(succeededTargets)
+          return { ok: false, status: 409 }
+        }
+        if (entryComment && !preservedComment) {
+          preservedComment = entryComment
+        }
+        const singleGroup =
+          targetGroups.length === 1 &&
+          patchedBackups.length === 0 &&
+          deletedBackups.length === 0 &&
+          writeOnlyDeletedIds.length === 0 &&
+          entryCustomIds.length === 0 &&
+          entryTargets.length > 0
+            ? targetGroups.find(
+                (group) =>
+                  entryTargets.every((t) => group.includes(t)) &&
+                  existing.filter(
+                    (other) =>
+                      Boolean(other?.id) &&
+                      other.key === params.key &&
+                      (other.gitBranch || null) === wantedBranch &&
+                      Array.isArray(other.target) &&
+                      other.target.some((t) => group.includes(t))
+                  ).length === 1
+              )
+            : undefined
+        let verifiedBackupValue = backupValue
+        let verifiedBackupUpdatedAt = backupSnap.updatedAt
+        if (singleGroup) {
+          const inPlacePatchRes = await fetchImpl(
+            `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
+            {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify({
+                value: params.value,
+                type: envType,
+                target: singleGroup,
+                ...(entryComment || preservedComment
+                  ? { comment: entryComment || preservedComment }
+                  : {}),
+              }),
+              redirect: 'error',
+              signal: AbortSignal.timeout(timeoutMs),
+            }
+          ).catch(() => null)
+          const inPlaceVerdict = await isAcceptedVercelPostResponse(inPlacePatchRes)
+          if (inPlaceVerdict.accepted) {
+            for (const t of singleGroup) {
+              inPlaceSatisfiedTargets.add(t)
+              succeededTargets.add(t)
+            }
+            continue
+          }
+          if (!inPlacePatchRes || inPlacePatchRes.status < 400 || inPlacePatchRes.status >= 500) {
+            return { ok: false, status: inPlacePatchRes?.status ?? 502 }
+          }
+          const verifyListRes = await fetchImpl(`${apiBase}/v9/projects/${projPath}/env${teamQs}`, {
+            method: 'GET',
+            headers,
+            redirect: 'error',
+            signal: AbortSignal.timeout(timeoutMs),
+          }).catch(() => null)
+          const verifyListBody = verifyListRes?.ok
+            ? ((await verifyListRes.json().catch(() => null)) as {
+                envs?: Array<{
+                  id?: string
+                  key?: string
+                  value?: string
+                  type?: string
+                  target?: string[]
+                  gitBranch?: string
+                  customEnvironmentIds?: string[]
+                  comment?: string
+                  updatedAt?: number
+                }>
+              } | null)
+            : null
+          if (!verifyListRes?.ok || !Array.isArray(verifyListBody?.envs)) {
+            return { ok: false, status: inPlacePatchRes.status }
+          }
+          const liveAfterPatch = verifyListBody.envs.find((item) => item?.id === entry.id)
+          if (!liveAfterPatch) {
+            return { ok: false, status: 409 }
+          }
+          const postPatchSnap = await readRestorableEntrySnapshot(liveAfterPatch)
+          const liveTargets = Array.isArray(liveAfterPatch.target) ? liveAfterPatch.target : []
+          const sameTargets =
+            liveTargets.length === entryTargets.length &&
+            entryTargets.every((t) => liveTargets.includes(t))
+          const sameType = (liveAfterPatch.type || 'encrypted') === (entry.type || 'encrypted')
+          const sameRev =
+            backupSnap.updatedAt === null ||
+            (postPatchSnap.updatedAt !== null && postPatchSnap.updatedAt === backupSnap.updatedAt)
+          const sameVal =
+            !postPatchSnap.conflictDetected &&
+            postPatchSnap.value !== null &&
+            postPatchSnap.value === backupValue
+          if (!sameType || !sameTargets || !sameRev || !sameVal) {
+            return { ok: false, status: 409 }
+          }
+          verifiedBackupValue = postPatchSnap.value!
+          verifiedBackupUpdatedAt = postPatchSnap.updatedAt
+        }
+        reconciledDeletedIds.push(entry.id)
+        const backupIndex = deletedBackups.length
+        deletedBackups.push({
+          id: entry.id,
+          key: entry.key,
+          value: verifiedBackupValue,
+          type: entry.type || 'encrypted',
+          target: entryTargets,
+          ...(entry.gitBranch ? { gitBranch: entry.gitBranch } : {}),
+          ...(entryCustomIds.length > 0 ? { customEnvironmentIds: entryCustomIds } : {}),
+          ...(entryComment ? { comment: entryComment } : {}),
+          revisionConfirmed: false,
+        })
         const delRes = await fetchImpl(
           `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
           {
@@ -436,56 +831,377 @@ export async function upsertVercelEnvVarPrivate(
             signal: AbortSignal.timeout(timeoutMs),
           }
         ).catch(() => null)
-        if (delRes?.ok) {
-          reconciledDeletedIds.push(entry.id)
+        if (!delRes?.ok) {
+          await rollbackReconciledChanges(succeededTargets)
+          return { ok: false, status: delRes?.status ?? 502 }
         }
+        type DeletedEnvRecord = { id?: unknown; updatedAt?: unknown; value?: unknown }
+        const delBodyRaw = await delRes.json().catch(() => null)
+        let delRecord: DeletedEnvRecord | null = null
+        if (Array.isArray(delBodyRaw)) {
+          delRecord =
+            delBodyRaw.find(
+              (x): x is DeletedEnvRecord =>
+                Boolean(x) && typeof x === 'object' && (x as DeletedEnvRecord).id === entry.id
+            ) ??
+            (delBodyRaw.length === 1 && delBodyRaw[0] && typeof delBodyRaw[0] === 'object'
+              ? (delBodyRaw[0] as DeletedEnvRecord)
+              : null)
+        } else if (
+          delBodyRaw &&
+          typeof delBodyRaw === 'object' &&
+          Array.isArray((delBodyRaw as { envs?: unknown }).envs)
+        ) {
+          const envArr = (delBodyRaw as { envs: unknown[] }).envs
+          delRecord =
+            envArr.find(
+              (x): x is DeletedEnvRecord =>
+                Boolean(x) && typeof x === 'object' && (x as DeletedEnvRecord).id === entry.id
+            ) ??
+            (envArr.length === 1 && envArr[0] && typeof envArr[0] === 'object'
+              ? (envArr[0] as DeletedEnvRecord)
+              : null)
+        } else if (delBodyRaw && typeof delBodyRaw === 'object') {
+          delRecord = delBodyRaw as DeletedEnvRecord
+        }
+        const delIdMatches =
+          delRecord !== null &&
+          (typeof delRecord.id !== 'string' || delRecord.id === entry.id)
+        const delUpdatedAtMatches =
+          delRecord !== null &&
+          verifiedBackupUpdatedAt !== null &&
+          typeof delRecord.updatedAt === 'number' &&
+          delRecord.updatedAt === verifiedBackupUpdatedAt
+        const delRawValueMatches =
+          delRecord !== null &&
+          (typeof entry.value !== 'string' ||
+            typeof delRecord.value !== 'string' ||
+            delRecord.value === entry.value)
+        if (delIdMatches && delUpdatedAtMatches && delRawValueMatches && deletedBackups[backupIndex]) {
+          deletedBackups[backupIndex] = {
+            ...deletedBackups[backupIndex]!,
+            revisionConfirmed: true,
+          }
+        }
+      }
+    }
+    return { ok: true, status: 200 }
+  }
+
+  const rollbackReconciledChanges = async (
+    succeededTargets: ReadonlySet<string>
+  ): Promise<void> => {
+    if (
+      patchedBackups.length === 0 &&
+      deletedBackups.length === 0 &&
+      writeOnlyDeletedIds.length === 0
+    ) {
+      return
+    }
+    const recordPendingRollbackFailures = (): void => {
+      for (const p of patchedBackups) {
+        if (p.strippedTargets.some((t) => !succeededTargets.has(t))) {
+          rollbackFailedIds.add(p.id)
+          if (p.originalValue === null && !unrecoverableReplacedIds.includes(p.id)) {
+            unrecoverableReplacedIds.push(p.id)
+          }
+        }
+      }
+      for (const b of deletedBackups) {
+        if (b.target.some((t) => !succeededTargets.has(t)) || (b.customEnvironmentIds?.length ?? 0) > 0) {
+          rollbackFailedIds.add(b.id)
+        }
+      }
+      for (const wid of writeOnlyDeletedIds) {
+        rollbackFailedIds.add(wid)
+      }
+    }
+    const liveRes = await fetchImpl(`${apiBase}/v9/projects/${projPath}/env${teamQs}`, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    }).catch(() => null)
+    if (!liveRes?.ok) {
+      recordPendingRollbackFailures()
+      return
+    }
+    const liveBodyRaw = (await liveRes.json().catch(() => null)) as {
+      envs?: Array<{
+        id?: string
+        key?: string
+        target?: string[]
+        gitBranch?: string
+        customEnvironmentIds?: string[]
+        updatedAt?: number
+      }>
+    } | null
+    if (!liveBodyRaw || !Array.isArray(liveBodyRaw.envs)) {
+      recordPendingRollbackFailures()
+      return
+    }
+    const liveEnvs = liveBodyRaw.envs
+    const wantedBranch = params.gitBranch || null
+    const sameKeyBranchLive = liveEnvs.filter(
+      (e) => Boolean(e?.id) && e?.key === params.key && (e?.gitBranch || null) === wantedBranch
+    )
+    const liveIds = new Set<string>(sameKeyBranchLive.map((e) => String(e.id)))
+    for (let i = reconciledDeletedIds.length - 1; i >= 0; i -= 1) {
+      if (liveIds.has(reconciledDeletedIds[i]!)) {
+        reconciledDeletedIds.splice(i, 1)
+      }
+    }
+    for (let i = unrecoverableReplacedIds.length - 1; i >= 0; i -= 1) {
+      if (liveIds.has(unrecoverableReplacedIds[i]!)) {
+        unrecoverableReplacedIds.splice(i, 1)
+      }
+    }
+    for (const wid of writeOnlyDeletedIds) {
+      if (!liveIds.has(wid)) {
+        rollbackFailedIds.add(wid)
+      }
+    }
+    const allOccupiedTargets = new Set<string>()
+    const allOccupiedCustomIds = new Set<string>()
+    for (const item of sameKeyBranchLive) {
+      for (const t of Array.isArray(item.target) ? item.target : []) allOccupiedTargets.add(t)
+      if (Array.isArray(item.customEnvironmentIds)) {
+        for (const cid of item.customEnvironmentIds) {
+          if (typeof cid === 'string' && cid) allOccupiedCustomIds.add(cid)
+        }
+      }
+    }
+
+    for (const p of patchedBackups) {
+      const remainingStripped = p.strippedTargets.filter(
+        (t) => !succeededTargets.has(t) && !allOccupiedTargets.has(t)
+      )
+      if (remainingStripped.length === 0) continue
+      if (p.originalValue === null) {
+        // Vercel v9 PATCH does not support conditional If-Match/version CAS on write-only sensitive entries;
+        // report rollback failure rather than non-atomically widening an entry that may have changed since read.
+        rollbackFailedIds.add(p.id)
+        if (!unrecoverableReplacedIds.includes(p.id)) {
+          unrecoverableReplacedIds.push(p.id)
+        }
+        continue
+      }
+      const liveNarrowedEntry = sameKeyBranchLive.find((item) => item.id === p.id)
+      const liveNarrowedSnap = liveNarrowedEntry
+        ? await readRestorableEntrySnapshot(liveNarrowedEntry)
+        : null
+      if (!liveNarrowedSnap || liveNarrowedSnap.value !== p.originalValue) {
+        // Surviving entry was concurrently rotated, deleted, or changed to write-only since backup;
+        // never recreate stripped targets with an obsolete pre-rotation value.
+        rollbackFailedIds.add(p.id)
+        if (!unrecoverableReplacedIds.includes(p.id)) {
+          unrecoverableReplacedIds.push(p.id)
+        }
+        continue
+      }
+      const restoreStrippedRes = await fetchImpl(
+        `${apiBase}/v10/projects/${projPath}/env${teamQs}`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            key: p.key,
+            value: p.originalValue,
+            type: p.type,
+            target: remainingStripped,
+            ...(p.gitBranch ? { gitBranch: p.gitBranch } : {}),
+            ...(p.comment ? { comment: p.comment } : {}),
+          }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(timeoutMs),
+        }
+      ).catch(() => null)
+      const strippedVerdict = await isAcceptedVercelPostResponse(restoreStrippedRes)
+      if (strippedVerdict.accepted) {
+        for (const t of remainingStripped) allOccupiedTargets.add(t)
+      } else {
+        rollbackFailedIds.add(p.id)
+      }
+    }
+    for (const b of deletedBackups) {
+      if (liveIds.has(b.id)) continue
+      const remainingTargets = b.target.filter(
+        (t) => !succeededTargets.has(t) && !allOccupiedTargets.has(t)
+      )
+      const remainingCustomIds = (b.customEnvironmentIds ?? []).filter(
+        (cid) => !allOccupiedCustomIds.has(cid)
+      )
+      if (b.customEnvironmentIds?.length) {
+        if (remainingCustomIds.length === 0) continue
+      } else if (remainingTargets.length === 0) {
+        continue
+      }
+      if (!b.revisionConfirmed) {
+        rollbackFailedIds.add(b.id)
+        if (!unrecoverableReplacedIds.includes(b.id)) {
+          unrecoverableReplacedIds.push(b.id)
+        }
+        continue
+      }
+      const restoreRes = await fetchImpl(
+        `${apiBase}/v10/projects/${projPath}/env${teamQs}`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            key: b.key,
+            value: b.value,
+            type: b.type,
+            ...(remainingCustomIds.length > 0
+              ? {
+                  customEnvironmentIds: remainingCustomIds,
+                  ...(remainingTargets.length > 0 ? { target: remainingTargets } : {}),
+                }
+              : { target: remainingTargets }),
+            ...(b.gitBranch ? { gitBranch: b.gitBranch } : {}),
+            ...(b.comment ? { comment: b.comment } : {}),
+          }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(timeoutMs),
+        }
+      ).catch(() => null)
+      const restoreVerdict = await isAcceptedVercelPostResponse(restoreRes)
+      if (restoreVerdict.accepted && remainingTargets.length === b.target.length) {
+        const idx = reconciledDeletedIds.indexOf(b.id)
+        if (idx >= 0) reconciledDeletedIds.splice(idx, 1)
+      } else if (!restoreVerdict.accepted) {
+        rollbackFailedIds.add(b.id)
       }
     }
   }
 
+  const buildResult = (ok: boolean, status: number): UpsertVercelEnvPrivateResult => ({
+    ok,
+    status,
+    envType,
+    targetGroups,
+    reconciledDeletedIds,
+    ...(unrecoverableReplacedIds.length > 0
+      ? { unrecoverableReplacedIds }
+      : {}),
+    ...(rollbackFailedIds.size > 0
+      ? { rollbackFailedIds: Array.from(rollbackFailedIds) }
+      : {}),
+  })
+
   if (params.reconcileExisting) {
-    await reconcileConflictingEntries()
+    const snap = await reconcileConflictingEntries()
+    if (!snap.ok) {
+      return buildResult(false, snap.status)
+    }
   }
 
   let lastStatus = 200
   for (const body of payloads) {
+    if (body.target.length > 0 && body.target.every((t) => inPlaceSatisfiedTargets.has(t))) {
+      continue
+    }
     const url = `${apiBase}/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`
-    let res = await fetchImpl(url, {
+    const buildPostBody = () =>
+      JSON.stringify(preservedComment ? { ...body, comment: preservedComment } : body)
+    const res = await fetchImpl(url, {
       method: 'POST',
       headers,
-      body: JSON.stringify(body),
+      body: buildPostBody(),
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
-    })
-    if (!res.ok && (res.status === 400 || res.status === 409) && !reconciled) {
-      await reconcileConflictingEntries()
-      res = await fetchImpl(url, {
+    }).catch(() => null)
+    let verdict = await isAcceptedVercelPostResponse(res)
+    if (
+      !verdict.accepted &&
+      (verdict.status === 400 || verdict.status === 409 || verdict.status === 422) &&
+      !reconcileAttempted
+    ) {
+      const snap = await reconcileConflictingEntries()
+      if (!snap.ok) {
+        return buildResult(false, snap.status)
+      }
+      const retryRes = await fetchImpl(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify(body),
+        body: buildPostBody(),
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
-      })
+      }).catch(() => null)
+      verdict = await isAcceptedVercelPostResponse(retryRes)
     }
-    lastStatus = res.status
-    if (!res.ok) {
-      return {
-        ok: false,
-        status: res.status,
-        envType,
-        targetGroups,
-        reconciledDeletedIds,
+    if (
+      !verdict.accepted &&
+      (verdict.status === 400 || verdict.status === 409 || verdict.status === 422)
+    ) {
+      const subsetListRes = await fetchImpl(`${apiBase}/v9/projects/${projPath}/env${teamQs}`, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      }).catch(() => null)
+      if (subsetListRes?.ok) {
+        const subsetBody = (await subsetListRes.json().catch(() => null)) as {
+          envs?: Array<{
+            id?: string
+            key?: string
+            type?: string
+            target?: string[]
+            gitBranch?: string
+            customEnvironmentIds?: string[]
+          }>
+        } | null
+        const wantedBranch = params.gitBranch || null
+        const overlapping = (Array.isArray(subsetBody?.envs) ? subsetBody.envs : []).filter(
+          (e) =>
+            Boolean(e?.id) &&
+            e?.key === params.key &&
+            (e?.gitBranch || null) === wantedBranch &&
+            Array.isArray(e?.target) &&
+            e.target.some((t) => body.target.includes(t))
+        )
+        const soleSubset =
+          overlapping.length === 1 &&
+          overlapping[0]?.type === envType &&
+          (!Array.isArray(overlapping[0]?.customEnvironmentIds) ||
+            overlapping[0].customEnvironmentIds.length === 0) &&
+          Array.isArray(overlapping[0]?.target) &&
+          overlapping[0].target.length > 0 &&
+          overlapping[0].target.every((t) => body.target.includes(t))
+            ? overlapping[0]
+            : null
+        if (soleSubset?.id) {
+          const expandPatchRes = await fetchImpl(
+            `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(soleSubset.id)}${teamQs}`,
+            {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify({
+                value: params.value,
+                target: body.target,
+                ...(preservedComment ? { comment: preservedComment } : {}),
+              }),
+              redirect: 'error',
+              signal: AbortSignal.timeout(timeoutMs),
+            }
+          ).catch(() => null)
+          verdict = await isAcceptedVercelPostResponse(expandPatchRes)
+        }
       }
+    }
+    lastStatus = verdict.status
+    if (!verdict.accepted) {
+      if (reconcileAttempted) {
+        await rollbackReconciledChanges(succeededTargets)
+      }
+      return buildResult(false, lastStatus)
+    }
+    for (const t of body.target) {
+      succeededTargets.add(t)
     }
   }
 
-  return {
-    ok: true,
-    status: lastStatus,
-    envType,
-    targetGroups,
-    reconciledDeletedIds,
-  }
+  return buildResult(true, lastStatus)
 }
 
 /**
