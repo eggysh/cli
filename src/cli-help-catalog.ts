@@ -711,10 +711,10 @@ Description:
        Retry-After backoff, Smart Collision Guard, topics, and Owner invites.
     3. Generates 256-bit webhook bridge secrets, writes clean single-quoted
        SLACK_CHANNEL_MAP_JSON to 0600 .env (or all 5 stages with --all-stages),
-       syncs GitHub Actions secrets via 'gh secret set' stdin, auto-registers
-       GitHub Repo Webhooks (PRs, Issues, CodeRabbit, CodeQL, $0 Vercel fallback)
-       and Resend/Vercel webhooks when credentials & --app-domain exist, plus
-       optional local AGY/Tern hooks.
+       syncs GitHub Actions secrets via 'gh secret set' stdin, syncs private
+       Sensitive Slack env vars to Vercel, and optionally installs local AGY/Tern
+       hooks (deploy your receiver first, then register outbound provider webhooks
+       manually with matching signing secrets).
 
 Options:
       --prefix <slug>          Optional channel prefix (default: clean unprefixed #github, #ci, ...)
@@ -739,7 +739,7 @@ Options:
       --no-mount-routes        Skip auto-mounting Next.js App Router API routes
       --no-sync-secrets        Skip syncing SLACK_* secrets to GitHub Actions via 'gh secret set'
       --no-sync-vercel         Skip syncing private Sensitive (type: 'sensitive') Slack env vars to Vercel
-      --no-sync-webhooks       Skip auto-registering GitHub/Resend/Vercel outbound webhooks
+      --no-sync-webhooks       Legacy no-op compatibility flag (outbound provider webhooks require manual registration)
       --no-browser             Skip auto-opening api.slack.com/apps?new_app=1 when token is missing
       --dry-run                Preview full Slack scaffolding & channel plan without writing files
   -y, --yes                    Non-interactive mode (accept defaults / fall back to scaffold-only if no token)

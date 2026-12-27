@@ -12,6 +12,7 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
@@ -1240,9 +1241,11 @@ This single command automatically:
 - Protects pre-existing human channels in shared workspaces via the **Smart Collision Guard** (\`--on-conflict prefix-conflict|reuse|prefix-all\`): channels already owned by your bot or \`.env\` are auto-reused; colliding foreign human/archived channels or names reserved by installed Slack App bot handles (such as \`@vercel\`, \`@coderabbit\`, or \`@betterstack\` returning \`name_taken\`) automatically isolate to \`#${slug}-<channel>\` without crashing or touching human discussions.
 - Auto-mounts live Next.js App Router endpoints (\`/api/webhooks/slack-bridge/[provider]\`, \`/api/slack/status\`, \`/api/cron/integrations-watchdog\`) when a Next.js App Router is detected.
 - Generates 256-bit bridge secrets (\`VERCEL_WEBHOOK_SECRET\`, \`SENTRY_WEBHOOK_SECRET\`, \`BETTERSTACK_WEBHOOK_SECRET\`, \`EGGY_SLACK_BRIDGE_SECRET\`) and writes clean single-quoted \`SLACK_CHANNEL_MAP_JSON\` into \`0600\` \`.env\`.
-- Syncs \`SLACK_BOT_TOKEN\` and \`SLACK_CHANNEL_MAP_JSON\` to GitHub Actions Secrets via \`gh secret set\` over \`stdin\`, registers a GitHub Repository Webhook (when \`--app-domain\` is provided, covering PRs, Issues, Releases, CodeRabbit, CodeQL, Dependabot, and \`$0\` Vercel \`deployment_status\`), and syncs private Sensitive (\`type: 'sensitive'\`, isolated \`production\`) Slack secrets and plain channel maps to Vercel per \`eggy/SECRET_ENV_POLICY.md\` / Resend webhooks when credentials are present.
+- Syncs \`SLACK_BOT_TOKEN\` and \`SLACK_CHANNEL_MAP_JSON\` to GitHub Actions Secrets via \`gh secret set\` over \`stdin\`, and syncs private Sensitive (\`type: 'sensitive'\`, isolated \`production\`) Slack secrets and plain channel maps to Vercel per \`eggy/SECRET_ENV_POLICY.md\` when credentials are present (outbound provider webhooks are never mutated automatically before receiver deployment).
 
-## 3. Auto-Mounted Webhook Endpoints
+## 3. Deploy Receiver & Register Provider Webhooks Manually
+
+> **Important:** A successful \`--test-ping\` verifies direct Slack bot channel delivery only. Deploy your webhook receiver first, ensure matching signing secrets (\`SLACK_GITHUB_WEBHOOK_SECRET\`/\`GITHUB_WEBHOOK_SECRET\`, \`VERCEL_WEBHOOK_SECRET\`, \`SENTRY_WEBHOOK_SECRET\`, \`BETTERSTACK_WEBHOOK_SECRET\`, \`RESEND_WEBHOOK_SECRET\`, or \`EGGY_SLACK_BRIDGE_SECRET\`) are active on your deployment, and then register outbound provider webhooks manually pointing to these auto-mounted endpoints:
 
 - **Health Status:** \`GET ${origin}/api/slack/status\` (zero-secret channel readiness)
 - **Watchdog Cron:** \`GET|POST ${origin}/api/cron/integrations-watchdog\` (\`Authorization: Bearer $CRON_SECRET\`)
@@ -1735,15 +1738,28 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     if (!candidateToken.startsWith(slackTokenPrefix)) {
       throw new CliError("SLACK_BOT_TOKEN must be a valid Bot User OAuth Token starting with 'xoxb-'.")
     }
-    if (existsSync(join(cwd, '.git'))) {
-      const gitCommandExitsZero = (gitArgs: string[]): boolean => {
-        try {
-          execFileSync('git', gitArgs, { cwd, stdio: 'ignore' })
-          return true
-        } catch {
-          return false
-        }
+    const gitCommandExitsZero = (gitArgs: string[]): boolean => {
+      try {
+        execFileSync('git', gitArgs, { cwd, stdio: 'ignore' })
+        return true
+      } catch {
+        return false
       }
+    }
+    const isInsideGitWorkTree = (() => {
+      try {
+        return (
+          execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+            cwd,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore']
+          }).trim() === 'true'
+        )
+      } catch {
+        return false
+      }
+    })()
+    if (isInsideGitWorkTree) {
       for (const envName of targetEnvNames) {
         if (gitCommandExitsZero(['ls-files', '--error-unmatch', '--', envName])) {
           throw new CliError(
@@ -1759,6 +1775,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           writeFileSync(gitignorePath, `${prevIgnore}${suffix}${envName}\n`, 'utf8')
           if (!gitCommandExitsZero(['check-ignore', '-q', '--', envName])) {
             if (hadGitignore) writeFileSync(gitignorePath, prevIgnore, 'utf8')
+            else rmSync(gitignorePath, { force: true })
             throw new CliError(
               `Refusing to write Slack secrets into '${envName}' because it is not ignored by Git (.gitignore negation detected).`
             )

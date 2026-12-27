@@ -753,6 +753,37 @@ test('runVercelEnvSetWorkflow & runVercelHardenSecretsWorkflow enforce Always-Pr
   assert.equal(liveHarden.hardenedCount, 1)
   assert.equal(liveHarden.items[0]?.action, 'split-sensitive')
 
+  // Verify split-sensitive fails closed before narrowing Production if upsert returns HTTP 200 failed items
+  let narrowPatchCalledOnFailedSplit = false
+  await assert.rejects(
+    () =>
+      runVercelHardenSecretsWorkflow({
+        allProjects: true,
+        dryRun: false,
+        env: { VERCEL_TOKEN: 'v_tok' },
+        fetchFn: (async (input, init) => {
+          const m = (init?.method ?? 'GET').toUpperCase()
+          const u = String(input)
+          if (m === 'PATCH') {
+            narrowPatchCalledOnFailedSplit = true
+            return new Response(JSON.stringify({ ok: true }), { status: 200 })
+          }
+          if (m === 'POST' && u.includes('/v10/projects/eggy-web/env?upsert=true')) {
+            return new Response(
+              JSON.stringify({
+                created: [],
+                failed: [{ error: { code: 'ENV_CONFLICT', message: 'rejected' } }]
+              }),
+              { status: 200 }
+            )
+          }
+          return mockFetch(input, init)
+        }) as typeof fetch
+      }),
+    /rejected by Vercel failed-items response/
+  )
+  assert.equal(narrowPatchCalledOnFailedSplit, false)
+
   // Behavioral tests for numbered secret names, permitted client keys, generated parity, and POST failed-array classification
   const policyMod = await import('../src/blueprints/secret-env-policy.js')
   assert.equal(policyMod.isSecretOrSensitiveEnvKey('SERVICE_API_KEY2'), true)

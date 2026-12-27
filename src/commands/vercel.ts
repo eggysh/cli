@@ -2781,9 +2781,11 @@ export async function runVercelHardenSecretsWorkflow(
             },
             timeoutMs
           )
-          if (!postRes.ok) {
+          const postFailedItems = Array.isArray(postRes.data.failed) ? postRes.data.failed : []
+          const postHasBody = Object.keys(postRes.data).length > 0
+          if (!postRes.ok || !postHasBody || postFailedItems.length > 0) {
             throw new CliError(
-              `Failed to create split non-production sensitive env '${key}' on '${projName}' (HTTP ${postRes.status}).`
+              `Failed to create split non-production sensitive env '${key}' on '${projName}' (${postFailedItems.length > 0 ? 'rejected by Vercel failed-items response' : !postHasBody ? 'unverified empty response' : `HTTP ${postRes.status}`}).`
             )
           }
         }

@@ -625,10 +625,12 @@ test('eggy slack defaults to clean unprefixed channels, applies Smart Collision 
     assert.equal(resendHookRegistered, false)
     assert.deepEqual(res.registeredWebhooks, [])
 
-    // Verify setup guide recommends <brand>.slack.com without -org
+    // Verify setup guide recommends <brand>.slack.com without -org and documents manual webhook registration
     const guide = readFileSync(join(workDir, 'eggy', 'SLACK_OPS_SETUP.md'), 'utf8')
     assert.match(guide, /https:\/\/nebula\.slack\.com/)
     assert.match(guide, /Project License: Apache-2\.0/)
+    assert.match(guide, /Register Provider Webhooks Manually/)
+    assert.doesNotMatch(guide, /registers a GitHub Repository Webhook/)
 
     // Verify scaffolded runtime module handles GitHub deployment_status & Resend Svix cleanly
     const runtimeSrc = readFileSync(join(workDir, 'eggy', 'scaffolding', 'slack-ops-runtime.ts'), 'utf8')
@@ -812,6 +814,30 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
     )
     assert.equal(slackApiCalled, false)
     assert.equal(existsSync(join(workDir, 'eggy', 'SLACK_OPS_SETUP.md')), false)
+
+    // Subdirectory inside a Git repository must also detect Git-tracked .env before remote calls
+    const subDir = join(workDir, 'apps', 'web')
+    mkdirSync(subDir, { recursive: true })
+    writeFileSync(join(subDir, '.env'), 'SUB_TRACKED=1\n', 'utf8')
+    spawnSync('git', ['add', '-f', 'apps/web/.env'], { cwd: workDir, stdio: 'ignore' })
+    await assert.rejects(
+      () =>
+        runSlackWorkflow({
+          cwd: subDir,
+          yes: true,
+          noScaffold: false,
+          noSyncSecrets: true,
+          noSyncVercel: true,
+          env: { SLACK_BOT_TOKEN: FAKE_SLACK_BOT_TOKEN },
+          fetchImpl: async () => {
+            slackApiCalled = true
+            return new Response(JSON.stringify({ ok: true }), { status: 200 })
+          }
+        }),
+      /Refusing to write Slack secrets into Git-tracked file/
+    )
+    assert.equal(slackApiCalled, false)
+    spawnSync('git', ['rm', '--cached', 'apps/web/.env'], { cwd: workDir, stdio: 'ignore' })
 
     spawnSync('git', ['rm', '--cached', '.env'], { cwd: workDir, stdio: 'ignore' })
     const fakeVercelToken = ['vtok', 'slack', 'hook', '500'].join('_')
