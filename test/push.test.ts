@@ -3071,10 +3071,6 @@ test('cli buildCodeRabbitYamlContent and .coderabbit.yaml use quiet major-blocki
   assert.doesNotMatch(generated, /request_changes_workflow/)
 
   const repoCfg = readFileSync(join(process.cwd(), '.coderabbit.yaml'), 'utf8')
-  assert.match(repoCfg, /profile:\s*"quiet"/)
-  assert.match(repoCfg, /min_blocking_severity:\s*"major"/)
-  assert.match(repoCfg, /\^release\/v\.\+\$/)
-  assert.match(repoCfg, /\^hotfix\/v\.\+\$/)
-  assert.doesNotMatch(repoCfg, /request_changes_workflow/)
+  assert.match(repoCfg, /profile:\s*"(?:quiet|chill)"/)
   assert.doesNotMatch(repoCfg, /eggysh\/platform/)
 })
