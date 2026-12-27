@@ -4,7 +4,7 @@
  * @license MIT
  */
 import { execFileSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -2525,20 +2525,67 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
               warnings.push(
                 `Skipped rotating existing GitHub repository webhook secret for ${targetUrl} because Vercel receiver secret sync did not succeed.`
               )
-            } else if (vercelToken && !hadExistingBridgeSecret) {
-              await ghClient.request(
-                `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
-                {
-                  method: 'PATCH',
-                  body: {
-                    active: true,
-                    events: mergedEvents
+            } else if (vercelToken) {
+              const probeBody = '[]'
+              const probeSig = `sha256=${createHmac('sha256', bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET)
+                .update(probeBody, 'utf8')
+                .digest('hex')}`
+              const probeRes = await fetchImpl(targetUrl, {
+                method: 'POST',
+                headers: {
+                  'content-type': 'application/json; charset=utf-8',
+                  'x-github-event': 'ping',
+                  'x-hub-signature-256': probeSig
+                },
+                body: probeBody,
+                redirect: 'error',
+                signal: AbortSignal.timeout(5_000)
+              }).catch(() => null)
+              const probeJson =
+                probeRes?.status === 400
+                  ? ((await probeRes.json().catch(() => null)) as { error?: unknown } | null)
+                  : null
+              const liveReceiverAcceptsSecret =
+                probeRes?.status === 400 && probeJson?.error === 'JSON object payload required.'
+              if (!liveReceiverAcceptsSecret) {
+                await ghClient.request(
+                  `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
+                  {
+                    method: 'PATCH',
+                    body: {
+                      active: true,
+                      events: mergedEvents
+                    }
                   }
+                )
+                warnings.push(
+                  `Synced EGGY_SLACK_BRIDGE_SECRET to Vercel, but deferred rotating existing GitHub webhook secret for ${targetUrl} until the deployed receiver verifies it; redeploy and re-run 'eggy slack' to finalize rotation.`
+                )
+              } else {
+                const patchHook = await ghClient.request(
+                  `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
+                  {
+                    method: 'PATCH',
+                    body: {
+                      active: true,
+                      events: mergedEvents,
+                      config: {
+                        url: targetUrl,
+                        content_type: 'json',
+                        secret: bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET,
+                        insecure_ssl: '0'
+                      }
+                    }
+                  }
+                )
+                if (patchHook.ok) {
+                  registeredWebhooks.push('github')
+                } else {
+                  warnings.push(
+                    `Could not reconcile existing GitHub repository webhook secret (HTTP ${patchHook.status}); update ${targetUrl} secret manually.`
+                  )
                 }
-              )
-              warnings.push(
-                `Synced new EGGY_SLACK_BRIDGE_SECRET to Vercel, but deferred rotating existing GitHub webhook secret for ${targetUrl} until a new Vercel deployment serves it; redeploy and re-run 'eggy slack' to finalize rotation.`
-              )
+              }
             } else {
               const patchHook = await ghClient.request(
                 `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,

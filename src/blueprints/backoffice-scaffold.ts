@@ -3131,6 +3131,16 @@ async function main() {
         'Refusing Vercel production Backoffice sync because Upstash Redis is configured only in shared or non-production .env files without isolated production credentials.'
       )
     }
+    if (resetOwner && bootstrapOwner && prodUpstashUrl && prodUpstashToken) {
+      throw new Error(
+        'Cannot run file-backed Backoffice owner bootstrap while UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are configured, because the runtime selects Upstash Redis over the local staff store. Unset UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to manage the file-backed staff store.'
+      )
+    }
+    if (!resetOwner && bootstrapOwner && (!prodUpstashUrl || !prodUpstashToken)) {
+      throw new Error(
+        'UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are required before running owner bootstrap for Vercel production Backoffice sync.'
+      )
+    }
     if (
       (prodUpstashUrl && nonProdUpstashUrls.has(normalizeUpstashUrl(prodUpstashUrl))) ||
       (prodUpstashToken && nonProdUpstashTokens.has(prodUpstashToken))
@@ -3139,7 +3149,7 @@ async function main() {
         'Refusing Vercel production Backoffice sync because production Upstash credentials match a shared or non-production .env store.'
       )
     }
-    if (!resetOwner) {
+    if (!resetOwner || (prodUpstashUrl && prodUpstashToken)) {
       const envListQs = teamId ? \`?teamId=\${encodeURIComponent(teamId)}\` : ''
       const envListRes = await fetch(
         \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${envListQs}\`,
