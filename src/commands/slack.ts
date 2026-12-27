@@ -2406,20 +2406,41 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             ).catch(() => null)
             const envListBody = envListRes?.ok
               ? ((await envListRes.json().catch(() => null)) as {
-                  envs?: Array<{ key?: string }>
+                  envs?: Array<{
+                    key?: string
+                    target?: string[] | string
+                    gitBranch?: string | null
+                  }>
                 } | null)
               : null
-            const remoteExistingKeys = new Set<string>(
-              Array.isArray(envListBody?.envs)
-                ? envListBody.envs
-                    .map((e) => (typeof e?.key === 'string' ? e.key.trim() : ''))
-                    .filter(Boolean)
-                : []
-            )
+            const remoteExistingKeys = new Set<string>()
+            const remoteProductionCoveredKeys = new Set<string>()
+            for (const entry of Array.isArray(envListBody?.envs) ? envListBody.envs : []) {
+              const entryKey = typeof entry?.key === 'string' ? entry.key.trim() : ''
+              if (!entryKey) continue
+              remoteExistingKeys.add(entryKey)
+              const targets = Array.isArray(entry?.target)
+                ? entry.target.map((t) => String(t).trim().toLowerCase())
+                : typeof entry?.target === 'string'
+                  ? [entry.target.trim().toLowerCase()]
+                  : []
+              const hasBranchScope =
+                typeof entry?.gitBranch === 'string' && entry.gitBranch.trim().length > 0
+              if (targets.includes('production') && !hasBranchScope) {
+                remoteProductionCoveredKeys.add(entryKey)
+              }
+            }
+            let allOk = true
             for (const secretKey of SLACK_BRIDGE_SECRET_KEYS) {
               if (!hadExplicitBridgeKey.has(secretKey) && remoteExistingKeys.has(secretKey)) {
                 delete bridgeSecrets[secretKey]
                 delete envUpdates[secretKey]
+                if (!remoteProductionCoveredKeys.has(secretKey)) {
+                  allOk = false
+                  warnings.push(
+                    `Vercel project '${resolvedVercelProjLabel}' defines '${secretKey}' without unbranched Production scope; preserved existing secret and marked Production configuration incomplete.`
+                  )
+                }
               }
             }
             const syncMap: Record<string, string> = {
@@ -2432,7 +2453,6 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                 : {}),
               ...bridgeSecrets
             }
-            let allOk = true
             for (const [k, v] of Object.entries(syncMap)) {
               const res = await upsertVercelEnvVarPrivate({
                 fetchFn: fetchImpl,

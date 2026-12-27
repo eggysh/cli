@@ -812,6 +812,57 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
     const fakeVercelToken = ['vtok', 'slack', 'hook', '500'].join('_')
     const upsertedKeys: string[] = []
     let webhookPostCalled = false
+    let bridgeRemoteTargets: string[] = ['production']
+    const makeSlackMockFetch = (): typeof fetch => async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.includes('slack.com/api/auth.test')) {
+        return new Response(JSON.stringify({ ok: true, team: 'Acme', user_id: 'U_BOT' }), {
+          status: 200
+        })
+      }
+      if (url.includes('slack.com/api/users.list')) {
+        return new Response(
+          JSON.stringify({ ok: true, members: [{ id: 'U_OWNER', is_primary_owner: true }] }),
+          { status: 200 }
+        )
+      }
+      if (url.includes('slack.com/api/conversations.list')) {
+        return new Response(JSON.stringify({ ok: true, channels: [] }), { status: 200 })
+      }
+      if (url.includes('slack.com/api/conversations.create')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { name?: string }
+        return new Response(
+          JSON.stringify({ ok: true, channel: { id: `C_${body.name}`, name: body.name } }),
+          { status: 200 }
+        )
+      }
+      if (url.includes('api.vercel.com/v9/projects/prj_slack_1/env')) {
+        return new Response(
+          JSON.stringify({
+            envs: [{ key: 'EGGY_SLACK_BRIDGE_SECRET', target: bridgeRemoteTargets }]
+          }),
+          { status: 200 }
+        )
+      }
+      if (url.includes('api.vercel.com/v9/projects/')) {
+        return new Response(
+          JSON.stringify({ id: 'prj_slack_1', name: 'acme-ops', alias: ['ops.acme.example'] }),
+          { status: 200 }
+        )
+      }
+      if (url.includes('/env?upsert=true') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { key?: string }
+        if (body.key) upsertedKeys.push(body.key)
+        return new Response(JSON.stringify({ created: { key: body.key } }), { status: 200 })
+      }
+      if (url.includes('api.vercel.com/v1/webhooks') && method === 'POST') {
+        webhookPostCalled = true
+        return new Response(JSON.stringify({ id: 'wh_1' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+
     const res = await runSlackWorkflow({
       cwd: workDir,
       yes: true,
@@ -824,59 +875,38 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
         VERCEL_TOKEN: fakeVercelToken,
         VERCEL_PROJECT_ID: 'prj_slack_1'
       },
-      fetchImpl: async (input, init) => {
-        const url = String(input)
-        const method = (init?.method ?? 'GET').toUpperCase()
-        if (url.includes('slack.com/api/auth.test')) {
-          return new Response(JSON.stringify({ ok: true, team: 'Acme', user_id: 'U_BOT' }), {
-            status: 200
-          })
-        }
-        if (url.includes('slack.com/api/users.list')) {
-          return new Response(
-            JSON.stringify({ ok: true, members: [{ id: 'U_OWNER', is_primary_owner: true }] }),
-            { status: 200 }
-          )
-        }
-        if (url.includes('slack.com/api/conversations.list')) {
-          return new Response(JSON.stringify({ ok: true, channels: [] }), { status: 200 })
-        }
-        if (url.includes('slack.com/api/conversations.create')) {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { name?: string }
-          return new Response(
-            JSON.stringify({ ok: true, channel: { id: `C_${body.name}`, name: body.name } }),
-            { status: 200 }
-          )
-        }
-        if (url.includes('api.vercel.com/v9/projects/prj_slack_1/env')) {
-          return new Response(
-            JSON.stringify({ envs: [{ key: 'EGGY_SLACK_BRIDGE_SECRET' }] }),
-            { status: 200 }
-          )
-        }
-        if (url.includes('api.vercel.com/v9/projects/')) {
-          return new Response(
-            JSON.stringify({ id: 'prj_slack_1', name: 'acme-ops', alias: ['ops.acme.example'] }),
-            { status: 200 }
-          )
-        }
-        if (url.includes('/env?upsert=true') && method === 'POST') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { key?: string }
-          if (body.key) upsertedKeys.push(body.key)
-          return new Response(JSON.stringify({ created: { key: body.key } }), { status: 200 })
-        }
-        if (url.includes('api.vercel.com/v1/webhooks') && method === 'POST') {
-          webhookPostCalled = true
-          return new Response(JSON.stringify({ id: 'wh_1' }), { status: 200 })
-        }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 })
-      }
+      fetchImpl: makeSlackMockFetch()
     })
     assert.equal(webhookPostCalled, false)
     assert.equal(res.vercelWebhookRegistered, false)
     assert.equal(res.syncedVercelProjects.includes('acme-ops'), true)
     assert.equal(upsertedKeys.includes('EGGY_SLACK_BRIDGE_SECRET'), false)
     assert.equal(upsertedKeys.includes('SLACK_BOT_TOKEN'), true)
+
+    // Development-only remote bridge secret preserves existing value AND flags incomplete Production config
+    rmSync(join(workDir, '.env'), { force: true })
+    upsertedKeys.length = 0
+    bridgeRemoteTargets = ['development']
+    const devOnlyRes = await runSlackWorkflow({
+      cwd: workDir,
+      yes: true,
+      noScaffold: true,
+      noSyncSecrets: true,
+      preset: 'compact',
+      appDomain: 'ops.acme.example',
+      env: {
+        SLACK_BOT_TOKEN: FAKE_SLACK_BOT_TOKEN,
+        VERCEL_TOKEN: fakeVercelToken,
+        VERCEL_PROJECT_ID: 'prj_slack_1'
+      },
+      fetchImpl: makeSlackMockFetch()
+    })
+    assert.equal(upsertedKeys.includes('EGGY_SLACK_BRIDGE_SECRET'), false)
+    assert.equal(devOnlyRes.syncedVercelProjects.includes('acme-ops'), false)
+    assert.equal(
+      devOnlyRes.warnings.some((w) => w.includes('without unbranched Production scope')),
+      true
+    )
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
