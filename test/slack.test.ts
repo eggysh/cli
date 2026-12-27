@@ -278,6 +278,11 @@ test('runSlackWorkflow provisions channels with 429 retry, 0600 single-quoted .e
         res.end(JSON.stringify({ ok: true }))
         return
       }
+      if (reqUrl.pathname === '/v9/projects/prj_acme_1/env') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ envs: [] }))
+        return
+      }
       if (reqUrl.pathname.startsWith('/v9/projects/')) {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ id: 'prj_acme_1', name: 'acme-app' }))
@@ -813,6 +818,7 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
     const upsertedKeys: string[] = []
     let webhookPostCalled = false
     let bridgeRemoteTargets: string[] = ['production']
+    let failEnvInventory = false
     const makeSlackMockFetch = (): typeof fetch => async (input, init) => {
       const url = String(input)
       const method = (init?.method ?? 'GET').toUpperCase()
@@ -838,6 +844,11 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
         )
       }
       if (url.includes('api.vercel.com/v9/projects/prj_slack_1/env')) {
+        if (failEnvInventory) {
+          return new Response(JSON.stringify({ error: { code: 'internal_error' } }), {
+            status: 500
+          })
+        }
         return new Response(
           JSON.stringify({
             envs: [{ key: 'EGGY_SLACK_BRIDGE_SECRET', target: bridgeRemoteTargets }]
@@ -905,6 +916,31 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
     assert.equal(devOnlyRes.syncedVercelProjects.includes('acme-ops'), false)
     assert.equal(
       devOnlyRes.warnings.some((w) => w.includes('without unbranched Production scope')),
+      true
+    )
+
+    // Unreadable env inventory skips generated bridge secret upsert AND marks Vercel sync incomplete
+    rmSync(join(workDir, '.env'), { force: true })
+    upsertedKeys.length = 0
+    failEnvInventory = true
+    const unreadableRes = await runSlackWorkflow({
+      cwd: workDir,
+      yes: true,
+      noScaffold: true,
+      noSyncSecrets: true,
+      preset: 'compact',
+      appDomain: 'ops.acme.example',
+      env: {
+        SLACK_BOT_TOKEN: FAKE_SLACK_BOT_TOKEN,
+        VERCEL_TOKEN: fakeVercelToken,
+        VERCEL_PROJECT_ID: 'prj_slack_1'
+      },
+      fetchImpl: makeSlackMockFetch()
+    })
+    assert.equal(upsertedKeys.includes('EGGY_SLACK_BRIDGE_SECRET'), false)
+    assert.equal(unreadableRes.syncedVercelProjects.includes('acme-ops'), false)
+    assert.equal(
+      unreadableRes.warnings.some((w) => w.includes('Could not read existing environment inventory')),
       true
     )
   } finally {

@@ -2413,9 +2413,12 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                   }>
                 } | null)
               : null
+            const envInventoryReadable = Boolean(envListRes?.ok && Array.isArray(envListBody?.envs))
             const remoteExistingKeys = new Set<string>()
             const remoteProductionCoveredKeys = new Set<string>()
-            for (const entry of Array.isArray(envListBody?.envs) ? envListBody.envs : []) {
+            for (const entry of envInventoryReadable && Array.isArray(envListBody?.envs)
+              ? envListBody.envs
+              : []) {
               const entryKey = typeof entry?.key === 'string' ? entry.key.trim() : ''
               if (!entryKey) continue
               remoteExistingKeys.add(entryKey)
@@ -2431,7 +2434,18 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
               }
             }
             let allOk = true
+            if (!envInventoryReadable) {
+              allOk = false
+              warnings.push(
+                `Could not read existing environment inventory for Vercel project '${resolvedVercelProjLabel}'; skipped generated Slack bridge secrets and marked Vercel sync incomplete.`
+              )
+            }
             for (const secretKey of SLACK_BRIDGE_SECRET_KEYS) {
+              if (!hadExplicitBridgeKey.has(secretKey) && !envInventoryReadable) {
+                delete bridgeSecrets[secretKey]
+                delete envUpdates[secretKey]
+                continue
+              }
               if (!hadExplicitBridgeKey.has(secretKey) && remoteExistingKeys.has(secretKey)) {
                 delete bridgeSecrets[secretKey]
                 delete envUpdates[secretKey]
