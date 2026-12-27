@@ -29,10 +29,10 @@ import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
   assertNoClientExposedSecret,
   buildDeepsecInitCommandArgs,
+  classifyEnvVariable,
   DEEPSEC_DEFAULT_MAX_COST_USD,
   DEEPSEC_DEFAULT_MAX_DURATION,
   DEEPSEC_GITIGNORE_ENTRY,
-  isPublicClientEnvKey,
   isSecretOrSensitiveEnvKey,
   PUBLIC_PLAIN_ENV_KEYS,
   resolveVercelEnvType,
@@ -353,6 +353,71 @@ function writeSafeWorkspaceFile(rootDir: string, relPath: string, content: strin
   writeFileSync(tmpPath, stamped, 'utf8')
   renameSync(tmpPath, fullPath)
   return relPath
+}
+
+function assertSafeWorkspaceSecretFile(rootDir: string, relPath: string): string {
+  const resolvedRoot = resolve(rootDir)
+  const fullPath = resolve(resolvedRoot, relPath)
+  const relCheck = fullPath.slice(resolvedRoot.length)
+  if (
+    (fullPath !== resolvedRoot &&
+      !fullPath.startsWith(`${resolvedRoot}/`) &&
+      !fullPath.startsWith(`${resolvedRoot}\\`)) ||
+    relCheck.includes('..')
+  ) {
+    throw new CliError(`Refusing to access secret file outside workspace root: '${relPath}'.`)
+  }
+  let existingLst: ReturnType<typeof lstatSync> | null = null
+  try {
+    existingLst = lstatSync(fullPath)
+  } catch {
+    existingLst = null
+  }
+  if (existingLst?.isSymbolicLink()) {
+    throw new CliError(`Refusing to read or overwrite symlink at '${relPath}'.`)
+  }
+  const parent = dirname(fullPath)
+  mkdirSync(parent, { recursive: true })
+  const realRoot = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot
+  const realParent = realpathSync(parent)
+  if (
+    realParent !== realRoot &&
+    !realParent.startsWith(`${realRoot}/`) &&
+    !realParent.startsWith(`${realRoot}\\`)
+  ) {
+    throw new CliError(`Refusing to access '${relPath}' through a symlink outside workspace root.`)
+  }
+  return fullPath
+}
+
+function writeAtomicSecretFile0600(rootDir: string, relPath: string, content: string): void {
+  const fullPath = assertSafeWorkspaceSecretFile(rootDir, relPath)
+  const tmpPath = `${fullPath}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+  writeFileSync(tmpPath, content, { mode: 0o600 })
+  chmodSync(tmpPath, 0o600)
+  renameSync(tmpPath, fullPath)
+  chmodSync(fullPath, 0o600)
+}
+
+function validateSafeVercelRestApiBase(rawBase: string): string {
+  const trimmed = stripTrailingSlashes(String(rawBase || '').trim())
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new CliError(`Invalid VERCEL_API_BASE '${rawBase}': expected a valid HTTPS URL.`)
+  }
+  const bareHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const isLoopback = bareHost === 'localhost' || bareHost === '127.0.0.1' || bareHost === '::1'
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    throw new CliError(`Insecure VERCEL_API_BASE '${rawBase}': HTTPS is required for non-loopback hosts.`)
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new CliError(
+      `Invalid VERCEL_API_BASE '${rawBase}': credentials, query strings, and fragments are not permitted.`
+    )
+  }
+  return trimmed
 }
 
 function readExistingEggyJsonStageDomainOverrides(
@@ -1785,7 +1850,8 @@ export async function runVercelWorkflow(
         'BACKOFFICE_SUPERADMIN_EMAILS',
         (env.BACKOFFICE_SUPERADMIN_EMAILS || ownerEmail).trim()
       )
-      const ownerEnvPath = join(cwd, '.env.backoffice-owner.local')
+      const ownerEnvPath = assertSafeWorkspaceSecretFile(cwd, '.env.backoffice-owner.local')
+      const staffStorePath = assertSafeWorkspaceSecretFile(cwd, '.eggy-backoffice-staff.json')
       let existingHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
       let existingTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
       if (!existingHash && existsSync(ownerEnvPath)) {
@@ -1797,6 +1863,91 @@ export async function runVercelWorkflow(
           if (tm?.[1]?.trim()) existingTotpHex = tm[1].trim()
         } catch {
           // Best-effort read of existing bootstrap file
+        }
+      }
+
+      let existingStaff: Array<Record<string, unknown>> = []
+      let existingRemovedIds: string[] = []
+      let existingRevokedBefore: Record<string, number> = {}
+      let existingRevokedSids: string[] = []
+      if (existsSync(staffStorePath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(staffStorePath, 'utf8')) as
+            | Record<string, unknown>
+            | Array<Record<string, unknown>>
+          let rawStaff: Array<Record<string, unknown>> = []
+          if (Array.isArray(parsed)) {
+            rawStaff = parsed.filter((item) => Boolean(item && typeof item === 'object'))
+          } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.staff)) {
+            rawStaff = (parsed.staff as Array<Record<string, unknown>>).filter((item) =>
+              Boolean(item && typeof item === 'object')
+            )
+            if (Array.isArray(parsed.removedStaffIds)) {
+              existingRemovedIds = parsed.removedStaffIds.filter(
+                (id): id is string => typeof id === 'string' && id.length > 0
+              )
+            }
+            if (parsed.revokedStaffBefore && typeof parsed.revokedStaffBefore === 'object') {
+              existingRevokedBefore = parsed.revokedStaffBefore as Record<string, number>
+            }
+            if (Array.isArray(parsed.revokedSessionIds)) {
+              existingRevokedSids = parsed.revokedSessionIds.filter(
+                (sid): sid is string => typeof sid === 'string' && sid.length > 0
+              )
+            }
+          } else if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
+            rawStaff = [parsed]
+          }
+          const usedStaffIds = new Set(
+            rawStaff
+              .filter((item) => typeof item.id === 'string' && item.id.trim().length > 0)
+              .map((item) => String(item.id).trim())
+          )
+          let nextGeneratedStaffNum = 1
+          existingStaff = rawStaff.map((item) => {
+            if (typeof item.id === 'string' && item.id.trim().length > 0) return item
+            let id = `bo_staff_${nextGeneratedStaffNum}`
+            while (usedStaffIds.has(id)) {
+              nextGeneratedStaffNum += 1
+              id = `bo_staff_${nextGeneratedStaffNum}`
+            }
+            nextGeneratedStaffNum += 1
+            usedStaffIds.add(id)
+            return { ...item, id }
+          })
+        } catch {
+          throw new Error(
+            'Existing staff store is unreadable. Repair or move .eggy-backoffice-staff.json before provisioning.'
+          )
+        }
+      }
+      const removedSet = new Set(existingRemovedIds)
+      const emailIdx = existingStaff.findIndex(
+        (item) =>
+          !removedSet.has(String(item.id || '')) &&
+          String(item.email || '').toLowerCase() === ownerEmail
+      )
+      const ownerIdx =
+        emailIdx >= 0
+          ? emailIdx
+          : existingStaff.findIndex(
+              (item) => !removedSet.has(String(item.id || '')) && item.id === 'bo_owner_01'
+            )
+      const existingOwnerRecord = ownerIdx >= 0 ? existingStaff[ownerIdx] : undefined
+      if (
+        !existingHash &&
+        existingOwnerRecord &&
+        String(existingOwnerRecord.email || '').toLowerCase() === ownerEmail &&
+        typeof existingOwnerRecord.passwordHash === 'string' &&
+        existingOwnerRecord.passwordHash.trim().startsWith('scrypt$')
+      ) {
+        existingHash = existingOwnerRecord.passwordHash.trim()
+        if (
+          !existingTotpHex &&
+          typeof existingOwnerRecord.totpSecretHex === 'string' &&
+          existingOwnerRecord.totpSecretHex.trim()
+        ) {
+          existingTotpHex = existingOwnerRecord.totpSecretHex.trim()
         }
       }
 
@@ -1812,70 +1963,6 @@ export async function runVercelWorkflow(
         existingHash = `scrypt$16384$8$1$${saltBuf.toString('hex')}$${derived}`
         existingTotpHex = existingTotpHex || randomBytes(20).toString('hex')
         const totpIssuer = `${projectName} Backoffice`
-
-        const staffStorePath = join(cwd, '.eggy-backoffice-staff.json')
-        let existingStaff: Array<Record<string, unknown>> = []
-        let existingRemovedIds: string[] = []
-        let existingRevokedBefore: Record<string, number> = {}
-        let existingRevokedSids: string[] = []
-        if (existsSync(staffStorePath)) {
-          try {
-            const parsed = JSON.parse(readFileSync(staffStorePath, 'utf8')) as
-              | Record<string, unknown>
-              | Array<Record<string, unknown>>
-            let rawStaff: Array<Record<string, unknown>> = []
-            if (Array.isArray(parsed)) {
-              rawStaff = parsed.filter((item) => Boolean(item && typeof item === 'object'))
-            } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.staff)) {
-              rawStaff = (parsed.staff as Array<Record<string, unknown>>).filter((item) =>
-                Boolean(item && typeof item === 'object')
-              )
-              if (Array.isArray(parsed.removedStaffIds)) {
-                existingRemovedIds = parsed.removedStaffIds.filter(
-                  (id): id is string => typeof id === 'string' && id.length > 0
-                )
-              }
-              if (parsed.revokedStaffBefore && typeof parsed.revokedStaffBefore === 'object') {
-                existingRevokedBefore = parsed.revokedStaffBefore as Record<string, number>
-              }
-              if (Array.isArray(parsed.revokedSessionIds)) {
-                existingRevokedSids = parsed.revokedSessionIds.filter(
-                  (sid): sid is string => typeof sid === 'string' && sid.length > 0
-                )
-              }
-            } else if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
-              rawStaff = [parsed]
-            }
-            const usedStaffIds = new Set(
-              rawStaff
-                .filter((item) => typeof item.id === 'string' && item.id.trim().length > 0)
-                .map((item) => String(item.id).trim())
-            )
-            let nextGeneratedStaffNum = 1
-            existingStaff = rawStaff.map((item) => {
-              if (typeof item.id === 'string' && item.id.trim().length > 0) return item
-              let id = `bo_staff_${nextGeneratedStaffNum}`
-              while (usedStaffIds.has(id)) {
-                nextGeneratedStaffNum += 1
-                id = `bo_staff_${nextGeneratedStaffNum}`
-              }
-              nextGeneratedStaffNum += 1
-              usedStaffIds.add(id)
-              return { ...item, id }
-            })
-          } catch {
-            throw new Error(
-              'Existing staff store is unreadable. Repair or move .eggy-backoffice-staff.json before provisioning.'
-            )
-          }
-        }
-        const emailIdx = existingStaff.findIndex(
-          (item) => String(item.email || '').toLowerCase() === ownerEmail
-        )
-        const ownerIdx =
-          emailIdx >= 0
-            ? emailIdx
-            : existingStaff.findIndex((item) => item.id === 'bo_owner_01')
         const resolvedOwnerId =
           ownerIdx >= 0 &&
           typeof existingStaff[ownerIdx]?.id === 'string' &&
@@ -1909,8 +1996,11 @@ export async function runVercelWorkflow(
           revokedStaffBefore: existingRevokedBefore,
           revokedSessionIds: existingRevokedSids
         }
-        writeFileSync(staffStorePath, `${JSON.stringify(nextSnapshot, null, 2)}\n`, { mode: 0o600 })
-        chmodSync(staffStorePath, 0o600)
+        writeAtomicSecretFile0600(
+          cwd,
+          '.eggy-backoffice-staff.json',
+          `${JSON.stringify(nextSnapshot, null, 2)}\n`
+        )
 
         const ownerPayload = [
           '# Generated by Eggy CLI Backoffice Provisioner (chmod 0600, gitignored)',
@@ -1924,8 +2014,7 @@ export async function runVercelWorkflow(
           `BACKOFFICE_VPN_HEADER_SECRET=${vpnHeaderSecret}`,
           ''
         ].join('\n')
-        writeFileSync(ownerEnvPath, ownerPayload, { mode: 0o600 })
-        chmodSync(ownerEnvPath, 0o600)
+        writeAtomicSecretFile0600(cwd, '.env.backoffice-owner.local', ownerPayload)
         readiness.backofficeOwnerBootstrapped = true
 
         const resendApiKeyForOwner = (env.RESEND_API_KEY || '').trim()
@@ -2371,8 +2460,8 @@ export async function runVercelEnvSetWorkflow(
   const env = options.env ?? process.env
   const timeoutMs = options.timeoutMs ?? 15_000
   const fetchFn = options.fetchFn ?? NATIVE_FETCH
-  const apiBase = stripTrailingSlashes(
-    (options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com').trim()
+  const apiBase = validateSafeVercelRestApiBase(
+    options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com'
   )
 
   let resolvedValue =
@@ -2519,8 +2608,8 @@ export async function runVercelHardenSecretsWorkflow(
   const env = options.env ?? process.env
   const timeoutMs = options.timeoutMs ?? 15_000
   const fetchFn = options.fetchFn ?? NATIVE_FETCH
-  const apiBase = stripTrailingSlashes(
-    (options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com').trim()
+  const apiBase = validateSafeVercelRestApiBase(
+    options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com'
   )
   const vercelToken = (env.VERCEL_TOKEN || '').trim()
   if (!vercelToken) {
@@ -2577,10 +2666,11 @@ export async function runVercelHardenSecretsWorkflow(
 
     const flagged = envs.filter((e) => {
       if (!e?.id || !e?.key) return false
+      if (e.type === 'sensitive') return false
       if (Array.isArray(e.securityIssues) && e.securityIssues.includes('readable-secret')) {
         return true
       }
-      if (e.type !== 'sensitive' && !isPublicClientEnvKey(e.key) && isSecretOrSensitiveEnvKey(e.key)) {
+      if (classifyEnvVariable(e.key).isSecret) {
         return true
       }
       return false
@@ -2627,30 +2717,82 @@ export async function runVercelHardenSecretsWorkflow(
             other.key === key &&
             (other.gitBranch || null) === (entry.gitBranch || null)
         )
-        for (const other of sameKeyOthers) {
+        const deletedOtherBackups: Array<{
+          key: string
+          value: string
+          type: string
+          target: string[]
+          gitBranch?: string
+        }> = []
+        const collidingOthers = sameKeyOthers.filter((other) => {
           const otherTargets = Array.isArray(other.target) ? other.target : []
-          if (otherTargets.includes('production') || otherTargets.some((t) => nonProd.includes(t))) {
+          return otherTargets.includes('production') || otherTargets.some((t) => nonProd.includes(t))
+        })
+        for (const other of collidingOthers) {
+          const otherId = String(other.id)
+          const otherDetail = await fetchJsonSafe(
+            fetchFn,
+            `${apiBase}/v1/projects/${projPath}/env/${encodeURIComponent(otherId)}${teamQs}`,
+            { method: 'GET', headers },
+            timeoutMs
+          )
+          const otherVal = (otherDetail.data as { value?: unknown } | null)?.value
+          if (!otherDetail.ok || typeof otherVal !== 'string') {
+            throw new CliError(
+              `Refusing to delete unreadable duplicate env '${key}' (${otherId}) on '${projName}' before split migration.`
+            )
+          }
+          deletedOtherBackups.push({
+            key,
+            value: otherVal,
+            type: typeof other.type === 'string' && other.type ? other.type : 'encrypted',
+            target: Array.isArray(other.target) ? [...other.target] : ['preview'],
+            ...(other.gitBranch ? { gitBranch: other.gitBranch } : {})
+          })
+        }
+        const restoreDeletedBackups = async () => {
+          for (const snap of deletedOtherBackups) {
             await fetchJsonSafe(
               fetchFn,
-              `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(String(other.id))}${teamQs}`,
-              { method: 'DELETE', headers },
+              `${apiBase}/v10/projects/${projPath}/env${teamQs}`,
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(snap)
+              },
               timeoutMs
+            ).catch(() => null)
+          }
+        }
+        for (const other of collidingOthers) {
+          const delRes = await fetchJsonSafe(
+            fetchFn,
+            `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(String(other.id))}${teamQs}`,
+            { method: 'DELETE', headers },
+            timeoutMs
+          )
+          if (!delRes.ok) {
+            await restoreDeletedBackups()
+            throw new CliError(
+              `Failed to remove duplicate env '${key}' on '${projName}' (HTTP ${delRes.status}).`
             )
           }
         }
-        const patchRes = await fetchJsonSafe(
+        // Step 1: Narrow target to ['production'] while preserving readable type so targets can be restored atomically if POST fails
+        const narrowRes = await fetchJsonSafe(
           fetchFn,
           `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(id)}${teamQs}`,
           {
             method: 'PATCH',
             headers,
-            body: JSON.stringify({ type: 'sensitive', target: ['production'] })
+            body: JSON.stringify({ target: ['production'] })
           },
           timeoutMs
         )
-        if (!patchRes.ok) {
+        if (!narrowRes.ok) {
+          await restoreDeletedBackups()
           throw new CliError(
-            `Failed to patch '${key}' production target on '${projName}' (HTTP ${patchRes.status}).`
+            `Failed to narrow '${key}' production target on '${projName}' (HTTP ${narrowRes.status}).`
           )
         }
         const postPayload: Record<string, unknown> = {
@@ -2671,8 +2813,34 @@ export async function runVercelHardenSecretsWorkflow(
           timeoutMs
         )
         if (!postRes.ok) {
+          await fetchJsonSafe(
+            fetchFn,
+            `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(id)}${teamQs}`,
+            {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify({ target: targets })
+            },
+            timeoutMs
+          ).catch(() => null)
+          await restoreDeletedBackups()
           throw new CliError(
             `Failed to create split non-production sensitive env '${key}' on '${projName}' (HTTP ${postRes.status}).`
+          )
+        }
+        const upgradeProdRes = await fetchJsonSafe(
+          fetchFn,
+          `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(id)}${teamQs}`,
+          {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify({ type: 'sensitive', target: ['production'] })
+          },
+          timeoutMs
+        )
+        if (!upgradeProdRes.ok) {
+          throw new CliError(
+            `Failed to upgrade '${key}' production entry to sensitive on '${projName}' (HTTP ${upgradeProdRes.status}).`
           )
         }
         items.push({

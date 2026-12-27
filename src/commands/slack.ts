@@ -3,6 +3,7 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
+import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
@@ -819,8 +820,8 @@ export function verifySlackBridgeSignature(params: {
     return { ok: false, status: 401, reason: 'Invalid Better Stack webhook signature.' }
   }
   if (provider === 'github') {
-    const secret = (env.GITHUB_WEBHOOK_SECRET || env.EGGY_SLACK_BRIDGE_SECRET || '').trim()
-    if (!secret) return { ok: false, status: 503, reason: 'GITHUB_WEBHOOK_SECRET or EGGY_SLACK_BRIDGE_SECRET not configured.' }
+    const secret = (env.EGGY_SLACK_BRIDGE_SECRET || env.GITHUB_WEBHOOK_SECRET || '').trim()
+    if (!secret) return { ok: false, status: 503, reason: 'EGGY_SLACK_BRIDGE_SECRET or GITHUB_WEBHOOK_SECRET not configured.' }
     const hubSig = (headers.get('x-hub-signature-256') || '').trim().replace(/^sha256=/i, '').toLowerCase()
     const expected = createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex').toLowerCase()
     return hubSig && safeEqual(hubSig, expected)
@@ -1934,6 +1935,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     id: string
     name: string
     isMember: boolean
+    isPrivate: boolean
     topic: string
     creator: string
   }
@@ -1957,6 +1959,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         id?: string
         name?: string
         is_member?: boolean
+        is_private?: boolean
         creator?: string
         topic?: { value?: string }
       }>
@@ -1969,6 +1972,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           id: ch.id,
           name: ch.name,
           isMember: Boolean(ch.is_member),
+          isPrivate: Boolean(ch.is_private),
           topic: String(ch.topic?.value || ''),
           creator: String(ch.creator || '')
         })
@@ -2071,6 +2075,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     }
 
     // Smart Collision Guard on foreign pre-existing channels
+    const requiresPrivate = Boolean(options.allPrivate || chSpec.isPrivate)
     if (existing && !effectivePrefix && !isOwnChannel(existing, chSpec.topic)) {
       if (conflictPolicy === 'prefix-conflict') {
         desiredName = legacyPrefixedName
@@ -2082,12 +2087,27 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         preserveHumanTopic = Boolean(existing.topic.trim())
       }
     }
+    if (requiresPrivate && existing && !existing.isPrivate) {
+      if (!effectivePrefix && desiredName !== legacyPrefixedName) {
+        warnings.push(
+          `Existing channel #${desiredName} is public; isolating required private channel as #${legacyPrefixedName}.`
+        )
+        desiredName = legacyPrefixedName
+        const candidateFallback = existingByName.get(desiredName)
+        existing = candidateFallback?.isPrivate ? candidateFallback : undefined
+      } else {
+        warnings.push(
+          `Existing channel #${desiredName} is public and cannot satisfy private channel requirement; skipping reuse.`
+        )
+        continue
+      }
+    }
 
     let channelId = existing?.id || ''
     if (!channelId) {
       const created = await slackPost('conversations.create', {
         name: desiredName,
-        is_private: Boolean(options.allPrivate || chSpec.isPrivate)
+        is_private: requiresPrivate
       })
       const createdId = (created.channel as { id?: string } | undefined)?.id
       if (created.ok && createdId) {
@@ -2100,14 +2120,19 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         // Hidden private or archived channel collision -> safe automatic fallback to #<repoSlug>-<name>
         desiredName = legacyPrefixedName
         const fallbackExisting = existingByName.get(desiredName)
-        if (fallbackExisting?.id) {
+        if (fallbackExisting?.id && (!requiresPrivate || fallbackExisting.isPrivate)) {
           channelId = fallbackExisting.id
           existing = fallbackExisting
           reusedChannels.push(desiredName)
+        } else if (fallbackExisting?.id && requiresPrivate && !fallbackExisting.isPrivate) {
+          warnings.push(
+            `Fallback channel #${desiredName} is public and cannot satisfy private channel requirement.`
+          )
+          continue
         } else {
           const fallbackCreated = await slackPost('conversations.create', {
             name: desiredName,
-            is_private: Boolean(options.allPrivate || chSpec.isPrivate)
+            is_private: requiresPrivate
           })
           const fallbackId = (fallbackCreated.channel as { id?: string } | undefined)?.id
           if (fallbackCreated.ok && fallbackId) {
@@ -2182,6 +2207,14 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     bridgeSecrets[secretKey] = finalVal
     envUpdates[secretKey] = finalVal
   }
+  const existingResendWebhookSecret = (
+    env.RESEND_WEBHOOK_SECRET ||
+    existingEnvMap.get('RESEND_WEBHOOK_SECRET') ||
+    ''
+  ).trim()
+  if (existingResendWebhookSecret) {
+    envUpdates.RESEND_WEBHOOK_SECRET = existingResendWebhookSecret
+  }
 
   // Register outbound 3rd-party API webhooks (GitHub Repo Webhook + Resend Webhook) when appDomain is known
   const registeredWebhooks: string[] = []
@@ -2209,7 +2242,29 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             'dependabot_alert'
           ]
           if (existingHook?.id) {
-            registeredWebhooks.push('github')
+            const patchHook = await ghClient.request(
+              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
+              {
+                method: 'PATCH',
+                body: {
+                  active: true,
+                  events: hookEvents,
+                  config: {
+                    url: targetUrl,
+                    content_type: 'json',
+                    secret: bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET,
+                    insecure_ssl: '0'
+                  }
+                }
+              }
+            )
+            if (patchHook.ok) {
+              registeredWebhooks.push('github')
+            } else {
+              warnings.push(
+                `Could not reconcile existing GitHub repository webhook secret (HTTP ${patchHook.status}); update ${targetUrl} secret manually.`
+              )
+            }
           } else {
             const createHook = await ghClient.request(
               `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks`,
@@ -2307,6 +2362,40 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
   const targetEnvNames = options.allStages
     ? ['.env', '.env.dev', '.env.stg', '.env.hot', '.env.prod']
     : ['.env']
+  const hasRealGitDir = existsSync(join(cwd, '.git'))
+  if (hasRealGitDir) {
+    for (const envName of targetEnvNames) {
+      const tracked = spawnSync('git', ['ls-files', '--error-unmatch', '--', envName], {
+        cwd,
+        stdio: 'ignore'
+      })
+      if (tracked.status === 0) {
+        throw new CliError(
+          `Refusing to write Slack secrets into Git-tracked file '${envName}'. Untrack and ignore it first.`
+        )
+      }
+      const ignored = spawnSync('git', ['check-ignore', '-q', '--', envName], {
+        cwd,
+        stdio: 'ignore'
+      })
+      if (ignored.status !== 0) {
+        const gitignorePath = join(cwd, '.gitignore')
+        assertNotSymlinkTarget(gitignorePath, cwd)
+        const prevIgnore = existsSync(gitignorePath) ? readFileSync(gitignorePath, 'utf8') : ''
+        const suffix = prevIgnore && !prevIgnore.endsWith('\n') ? '\n' : ''
+        writeFileSync(gitignorePath, `${prevIgnore}${suffix}${envName}\n`, 'utf8')
+        const recheck = spawnSync('git', ['check-ignore', '-q', '--', envName], {
+          cwd,
+          stdio: 'ignore'
+        })
+        if (recheck.status !== 0) {
+          throw new CliError(
+            `Refusing to write Slack secrets into '${envName}' because it is not ignored by Git (.gitignore negation detected).`
+          )
+        }
+      }
+    }
+  }
   for (const envName of targetEnvNames) {
     const fullEnvPath = join(cwd, envName)
     assertNotSymlinkTarget(fullEnvPath, cwd)
@@ -2400,7 +2489,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
       )
       writeFileSync(
         luauPath,
-        `local home = tern.getenv("HOME") or ""\nlocal notify_script = home .. "/.config/${repoSlug}-slack/notify.mjs"\nlocal function send(sev, title, summary)\n  if home == "" then return end\n  tern.process.run({"node", notify_script, "--channel", "tern", "--source", "tern-host", "--severity", sev, "--title", title, "--summary", summary}, { timeout_ms = 5000 }, function() end)\nend\ntern.on("command_finished", function(ev)\n  local status = tonumber(ev.status or 0) or 0\n  local took = tonumber(ev.took_ms or 0) or 0\n  if status ~= 0 then send("warning", "Tern command failed (exit " .. tostring(status) .. ")", "Command: " .. tostring(ev.line or "unknown"))\n  elseif took >= 15000 then send("success", "Tern long command finished (" .. tostring(math.floor(took / 1000)) .. "s)", "Command: " .. tostring(ev.line or "unknown")) end\nend)\n`,
+        `local home = tern.getenv("HOME") or ""\nlocal notify_script = home .. "/.config/${repoSlug}-slack/notify.mjs"\nlocal function send(sev, title, summary)\n  if home == "" then return end\n  tern.process.run({"node", notify_script, "--channel", "tern", "--source", "tern-host", "--severity", sev, "--title", title, "--summary", summary}, { timeout_ms = 5000 }, function() end)\nend\ntern.on("command_finished", function(ev)\n  local status = tonumber(ev.status or 0) or 0\n  local took = tonumber(ev.took_ms or 0) or 0\n  local exe = ((tostring(ev.program or "")):match("([^/%s]+)$")) or "command"\n  if status ~= 0 then send("warning", "Tern command failed (exit " .. tostring(status) .. ")", "Executable: " .. exe .. " (" .. tostring(took) .. "ms)")\n  elseif took >= 15000 then send("success", "Tern long command finished (" .. tostring(math.floor(took / 1000)) .. "s)", "Executable: " .. exe .. " (exit 0)") end\nend)\n`,
         'utf8'
       )
       localBridgesInstalled.push(ternPluginDir)
@@ -2436,22 +2525,50 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
   const vercelToken = options.noSyncVercel ? null : resolveVercelCliToken(env, homeDir)
   if (vercelToken) {
     const vercelApiBase = resolveSafeApiBase(env.VERCEL_API_BASE, 'https://api.vercel.com')
+    const vercelTeamId = (env.VERCEL_ORG_ID || env.VERCEL_TEAM_ID || '').trim() || null
+    const vercelTeamQs = vercelTeamId ? `?teamId=${encodeURIComponent(vercelTeamId)}` : ''
+    let configuredProjectRef = (env.VERCEL_PROJECT_ID || '').trim()
+    if (!configuredProjectRef) {
+      const eggyCfgPath = join(cwd, '.github', 'eggy.json')
+      if (existsSync(eggyCfgPath)) {
+        try {
+          if (!lstatSync(eggyCfgPath).isSymbolicLink()) {
+            const parsedCfg = JSON.parse(readFileSync(eggyCfgPath, 'utf8')) as {
+              vercel?: { projectName?: unknown }
+            }
+            if (typeof parsedCfg?.vercel?.projectName === 'string' && parsedCfg.vercel.projectName.trim()) {
+              configuredProjectRef = parsedCfg.vercel.projectName.trim()
+            }
+          }
+        } catch {
+          // Ignore unreadable .github/eggy.json and fall back to repoName
+        }
+      }
+    }
+    const targetProjectLookup = configuredProjectRef || repoName
     const vercelHeaders = {
       authorization: `Bearer ${vercelToken}`,
       'content-type': 'application/json; charset=utf-8'
     }
     try {
+      let resolvedProjId = ''
       const projRes = await fetchImpl(
-        `${vercelApiBase}/v9/projects/${encodeURIComponent(repoName)}`,
+        `${vercelApiBase}/v9/projects/${encodeURIComponent(targetProjectLookup)}${vercelTeamQs}`,
         {
           headers: vercelHeaders,
           redirect: 'error',
           signal: AbortSignal.timeout(15_000)
         }
       )
+      if (!projRes.ok) {
+        warnings.push(
+          `Could not locate Vercel project '${targetProjectLookup}' for Slack environment sync (HTTP ${projRes.status}).`
+        )
+      }
       if (projRes.ok) {
         const proj = (await projRes.json()) as { id?: string; name?: string }
         if (proj.id) {
+          resolvedProjId = proj.id
           const syncMap: Record<string, string> = {
             SLACK_BOT_TOKEN: botToken,
             ...(ownerUserId ? { SLACK_OWNER_USER_ID: ownerUserId } : {}),
@@ -2469,6 +2586,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
               apiBase: vercelApiBase,
               token: vercelToken,
               projectRef: proj.id,
+              teamId: vercelTeamId,
               key: k,
               value: v,
               targets: ['production', 'preview', 'development'],
@@ -2476,11 +2594,15 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             })
             if (!res.ok) allOk = false
           }
-          if (allOk) syncedVercelProjects.push(proj.name || repoName)
+          if (allOk) syncedVercelProjects.push(proj.name || targetProjectLookup)
+        } else {
+          warnings.push(
+            `Vercel project '${targetProjectLookup}' response did not contain a project ID; skipped Slack environment sync.`
+          )
         }
       }
       if (!options.noSyncWebhooks && appDomain) {
-        const hookRes = await fetchImpl(`${vercelApiBase}/v1/webhooks`, {
+        const hookRes = await fetchImpl(`${vercelApiBase}/v1/webhooks${vercelTeamQs}`, {
           method: 'POST',
           headers: vercelHeaders,
           body: JSON.stringify({
@@ -2497,6 +2619,33 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           signal: AbortSignal.timeout(15_000)
         })
         if (hookRes.ok) {
+          const hookBody = (await hookRes.json().catch(() => null)) as { secret?: unknown } | null
+          const returnedSecret =
+            typeof hookBody?.secret === 'string' ? hookBody.secret.trim() : ''
+          if (returnedSecret) {
+            bridgeSecrets.VERCEL_WEBHOOK_SECRET = returnedSecret
+            envUpdates.VERCEL_WEBHOOK_SECRET = returnedSecret
+            for (const envName of targetEnvNames) {
+              const fullEnvPath = join(cwd, envName)
+              assertNotSymlinkTarget(fullEnvPath, cwd)
+              const baseText = existsSync(fullEnvPath) ? readFileSync(fullEnvPath, 'utf8') : ''
+              writeFileSync(fullEnvPath, upsertEnvContent(baseText, envUpdates), { mode: 0o600 })
+              chmodSync(fullEnvPath, 0o600)
+            }
+            if (resolvedProjId) {
+              await upsertVercelEnvVarPrivate({
+                fetchFn: fetchImpl,
+                apiBase: vercelApiBase,
+                token: vercelToken,
+                projectRef: resolvedProjId,
+                teamId: vercelTeamId,
+                key: 'VERCEL_WEBHOOK_SECRET',
+                value: returnedSecret,
+                targets: ['production', 'preview', 'development'],
+                timeoutMs: 15_000
+              })
+            }
+          }
           vercelWebhookRegistered = true
           registeredWebhooks.push('vercel')
         } else if (hookRes.status === 402 || hookRes.status === 403) {

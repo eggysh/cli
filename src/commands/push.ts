@@ -1608,8 +1608,8 @@ export async function runPushWorkflow(
   }
 
   let wasPromotedFromDraft = false
-  let readyTransitionAtMs = 0
   const preReadyCompletedCrCheckIds = new Set<number>()
+  const preReadyCompletedCrStatusKeys = new Set<string>()
 
   // Helper to inspect Check Runs + legacy Commit Statuses on `headSha`
   async function inspectCommitChecks(includeCodeRabbit: boolean): Promise<{
@@ -1622,6 +1622,7 @@ export async function runPushWorkflow(
     codeRabbitCheckSeen: boolean
     codeRabbitAppSeenAny: boolean
     completedCodeRabbitCheckIds: number[]
+    completedCodeRabbitStatusKeys: string[]
     apiError: boolean
     retryAfterMs: number
   }> {
@@ -1708,6 +1709,7 @@ export async function runPushWorkflow(
     let codeRabbitCheckDone = true
     let codeRabbitAppSeenAny = false
     const completedCodeRabbitCheckIds: number[] = []
+    const completedCodeRabbitStatusKeys: string[] = []
 
     for (const check of latestByName.values()) {
       seenLowerNames.add(check.name.toLowerCase())
@@ -1722,7 +1724,6 @@ export async function runPushWorkflow(
           wasPromotedFromDraft &&
           check.status === 'completed' &&
           ((check.id !== undefined && preReadyCompletedCrCheckIds.has(check.id)) ||
-            (check.completedAtMs !== null && check.completedAtMs < readyTransitionAtMs - 2_000) ||
             isDraftSkippedCodeRabbitText(check.summary) ||
             (check.conclusion?.toLowerCase() === 'skipped' &&
               (!check.summary || /\bdraft\b/i.test(check.summary))))
@@ -1777,11 +1778,15 @@ export async function runPushWorkflow(
       const isCrStatus = ctx.toLowerCase().includes('coderabbit')
       if (isCrStatus) {
         codeRabbitAppSeenAny = true
+        const statusKey = `${ctx.toLowerCase()}:${st.state}:${st.updatedAtMs ?? ''}:${st.description}`
+        if (st.state !== 'pending') {
+          completedCodeRabbitStatusKeys.push(statusKey)
+        }
         const isStaleDraftStatus =
           includeCodeRabbit &&
           wasPromotedFromDraft &&
           st.state !== 'pending' &&
-          ((st.updatedAtMs !== null && st.updatedAtMs < readyTransitionAtMs - 2_000) ||
+          (preReadyCompletedCrStatusKeys.has(statusKey) ||
             isDraftSkippedCodeRabbitText(st.description))
         if (isStaleDraftStatus) {
           continue
@@ -1813,6 +1818,7 @@ export async function runPushWorkflow(
       codeRabbitCheckSeen,
       codeRabbitAppSeenAny,
       completedCodeRabbitCheckIds,
+      completedCodeRabbitStatusKeys,
       apiError,
       retryAfterMs
     }
@@ -2004,8 +2010,10 @@ export async function runPushWorkflow(
     for (const crId of preReadySnap.completedCodeRabbitCheckIds) {
       preReadyCompletedCrCheckIds.add(crId)
     }
+    for (const statusKey of preReadySnap.completedCodeRabbitStatusKeys) {
+      preReadyCompletedCrStatusKeys.add(statusKey)
+    }
     wasPromotedFromDraft = true
-    readyTransitionAtMs = Date.now()
     log(
       `CI${repoCfg.tester.provider === 'codecov' ? ' & Codecov' : ''} checks passed! Marking Pull Request #${prNumber} as 'Ready for Review'...`
     )
@@ -2489,6 +2497,9 @@ export async function runPushWorkflow(
         checkSnap.pending.length === 0 &&
         reviewPolls >= maxReviewGracePolls
       ) {
+        if (reviewSnap.changesRequested || reviewSnap.findings.length > 0) {
+          return { outcome: 'changes-requested', findings: reviewSnap.findings }
+        }
         warnings.push(
           `CodeRabbit ('${CODERABBIT_GITHUB_APP_SLUG}') did not report a review check on '${fullRepo}' (ensure https://github.com/apps/${CODERABBIT_GITHUB_APP_SLUG} is installed). Proceeding with merge.`
         )

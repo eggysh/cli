@@ -2639,8 +2639,8 @@ export async function runReleaseWorkflow(
   }
 
   let releasePromotedFromDraft = false
-  let releaseReadyTransitionAtMs = 0
   const preReadyCompletedReleaseCrIds = new Set<number>()
+  const preReadyCompletedReleaseCrStatusKeys = new Set<string>()
 
   async function inspectCommitChecksForSha(
     targetSha: string,
@@ -2654,6 +2654,7 @@ export async function runReleaseWorkflow(
     codeRabbitCheckDone: boolean
     codeRabbitAppSeenAny: boolean
     completedCodeRabbitCheckIds: number[]
+    completedCodeRabbitStatusKeys: string[]
   }> {
     const fetchAllCheckRuns = async (): Promise<RawReleaseCheckRun[]> => {
       const allRuns: RawReleaseCheckRun[] = []
@@ -2691,6 +2692,7 @@ export async function runReleaseWorkflow(
     let codeRabbitCheckDone = true
     let codeRabbitAppSeenAny = false
     const completedCodeRabbitCheckIds: number[] = []
+    const completedCodeRabbitStatusKeys: string[] = []
 
     for (const check of latestCheckRuns) {
       seenLowerNames.add(check.name.toLowerCase())
@@ -2705,9 +2707,6 @@ export async function runReleaseWorkflow(
           releasePromotedFromDraft &&
           check.status === 'completed' &&
           ((check.id !== undefined && preReadyCompletedReleaseCrIds.has(check.id)) ||
-            (check.completedAtMs !== undefined &&
-              check.completedAtMs !== null &&
-              check.completedAtMs < releaseReadyTransitionAtMs - 2_000) ||
             isDraftSkippedCodeRabbitText(check.summary) ||
             (check.conclusion?.toLowerCase() === 'skipped' &&
               (!check.summary || /\bdraft\b/i.test(check.summary))))
@@ -2748,11 +2747,15 @@ export async function runReleaseWorkflow(
       const isCr = ctx.toLowerCase().includes('coderabbit')
       if (isCr) {
         codeRabbitAppSeenAny = true
+        const statusKey = `${ctx.toLowerCase()}:${st.state}:${st.updatedAtMs ?? ''}:${st.description}`
+        if (st.state !== 'pending') {
+          completedCodeRabbitStatusKeys.push(statusKey)
+        }
         const isStaleDraftStatus =
           includeCodeRabbit &&
           releasePromotedFromDraft &&
           st.state !== 'pending' &&
-          ((st.updatedAtMs !== null && st.updatedAtMs < releaseReadyTransitionAtMs - 2_000) ||
+          (preReadyCompletedReleaseCrStatusKeys.has(statusKey) ||
             isDraftSkippedCodeRabbitText(st.description))
         if (isStaleDraftStatus) continue
         codeRabbitCheckSeen = true
@@ -2779,7 +2782,8 @@ export async function runReleaseWorkflow(
       codeRabbitCheckSeen,
       codeRabbitCheckDone,
       codeRabbitAppSeenAny,
-      completedCodeRabbitCheckIds
+      completedCodeRabbitCheckIds,
+      completedCodeRabbitStatusKeys
     }
   }
 
@@ -4135,8 +4139,10 @@ export async function runReleaseWorkflow(
     for (const crId of preReadySnap.completedCodeRabbitCheckIds) {
       preReadyCompletedReleaseCrIds.add(crId)
     }
+    for (const statusKey of preReadySnap.completedCodeRabbitStatusKeys) {
+      preReadyCompletedReleaseCrStatusKeys.add(statusKey)
+    }
     releasePromotedFromDraft = true
-    releaseReadyTransitionAtMs = Date.now()
     log(`Marking Release Pull Request #${prNumber} as Ready for Review...`)
     let markedReady = false
     if (prNodeId && client.graphql) {
@@ -4480,6 +4486,42 @@ export async function runReleaseWorkflow(
         checkSnap.pending.length === 0 &&
         reviewPolls >= maxReleaseCrGracePolls
       ) {
+        if (findings.length > 0) {
+          return {
+            status: 'changes-requested',
+            repository: fullRepo,
+            sourceBranch,
+            releaseBranch,
+            mainBranch,
+            devBranch,
+            stagingUrl: envUrls.stagingUrl,
+            productionUrl: envUrls.productionUrl,
+            hasWebDeployment: envUrls.hasWebDeployment,
+            versionPlan,
+            confirmationMatched,
+            resumedExistingReleasePr: Boolean(existingStagedPr),
+            commits: releaseCommits.map((c) => ({ sha: c.sha, subject: c.subject })),
+            issue: releaseIssue,
+            issueReused,
+            pullRequest: {
+              number: prNumber,
+              nodeId: prNodeId,
+              title: releaseTitle,
+              body: prBody,
+              htmlUrl: prHtmlUrl,
+              draft: false,
+              merged: false,
+              mergedSha: null
+            },
+            verification: null,
+            devSyncStatus: 'skipped',
+            failedChecks: [],
+            reviewFindings: findings,
+            deletedLocalBranches: [],
+            warnings,
+            actor: identity
+          }
+        }
         warnings.push(
           `CodeRabbit ('${CODERABBIT_GITHUB_APP_SLUG}') did not report a review check on '${fullRepo}'. Proceeding with release merge.`
         )

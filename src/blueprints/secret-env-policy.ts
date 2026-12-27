@@ -187,7 +187,7 @@ const SECRET_VALUE_SHAPE_RE = new RegExp(
 export function isPublicClientEnvKey(key: string): boolean {
   const clean = String(key ?? '').trim()
   if (!PUBLIC_CLIENT_PREFIX_RE.test(clean)) return false
-  return !FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(clean)
+  return !FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(clean) && !SECRET_KEY_NAME_RE.test(clean)
 }
 
 /**
@@ -203,13 +203,16 @@ export function isSecretOrSensitiveEnvKey(key: string, value?: string): boolean 
   if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) {
     return true
   }
-  if (isPublicClientEnvKey(cleanKey)) {
-    return false
-  }
   if (PUBLIC_PLAIN_ENV_KEYS.has(cleanKey)) {
     return false
   }
-  return SECRET_KEY_NAME_RE.test(cleanKey)
+  if (SECRET_KEY_NAME_RE.test(cleanKey)) {
+    return true
+  }
+  if (isPublicClientEnvKey(cleanKey)) {
+    return false
+  }
+  return false
 }
 
 /**
@@ -219,7 +222,7 @@ export function isSecretOrSensitiveEnvKey(key: string, value?: string): boolean 
 export function assertNoClientExposedSecret(key: string, value?: string): void {
   const cleanKey = String(key ?? '').trim()
   if (!PUBLIC_CLIENT_PREFIX_RE.test(cleanKey)) return
-  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) {
+  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey) || SECRET_KEY_NAME_RE.test(cleanKey)) {
     throw new Error(
       `Refusing to configure '${cleanKey}' with a client-exposed public prefix; move secrets to server-only env vars.`
     )
@@ -1451,13 +1454,17 @@ const SECRET_VALUE_SHAPE_RE = new RegExp(
 
 export function isPublicClientEnvKey(key: string): boolean {
   const clean = String(key ?? '').trim()
-  return PUBLIC_CLIENT_PREFIX_RE.test(clean) && !FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(clean)
+  return (
+    PUBLIC_CLIENT_PREFIX_RE.test(clean) &&
+    !FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(clean) &&
+    !SECRET_KEY_NAME_RE.test(clean)
+  )
 }
 
 export function assertNoClientExposedSecret(key: string, value?: string): void {
   const cleanKey = String(key ?? '').trim()
   if (!PUBLIC_CLIENT_PREFIX_RE.test(cleanKey)) return
-  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) {
+  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey) || SECRET_KEY_NAME_RE.test(cleanKey)) {
     throw new Error(
       \`Refusing to configure '\${cleanKey}' with a client-exposed public prefix; move secrets to server-only env vars.\`
     )
@@ -1476,9 +1483,10 @@ export function isSecretOrSensitiveEnvKey(key: string, value?: string): boolean 
   const cleanKey = String(key ?? '').trim()
   if (!cleanKey) return false
   if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) return true
-  if (isPublicClientEnvKey(cleanKey)) return false
   if (PUBLIC_PLAIN_ENV_KEYS.has(cleanKey)) return false
-  return SECRET_KEY_NAME_RE.test(cleanKey)
+  if (SECRET_KEY_NAME_RE.test(cleanKey)) return true
+  if (isPublicClientEnvKey(cleanKey)) return false
+  return false
 }
 
 export function resolveVercelEnvType(

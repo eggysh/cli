@@ -335,6 +335,7 @@ export interface CliIo {
   interactiveExec?: InteractiveExecRunner
   prompter?: Prompter
   isInteractiveTty?: boolean
+  stdinText?: string
   readGhCliToken?: (hostname: string) => string | null
   fetchImpl?: typeof fetch
   openBrowserImpl?: (url: string) => boolean
@@ -4708,10 +4709,48 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         }
         const isInteractive =
           io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
+        let pipedStdinText = io?.stdinText
+        if (
+          pipedStdinText === undefined &&
+          !isInteractive &&
+          !process.stdin.isTTY &&
+          !process.stdin.readableEnded
+        ) {
+          pipedStdinText = await new Promise<string | undefined>((resolveStdin) => {
+            const chunks: Buffer[] = []
+            let settled = false
+            const finish = (val: string | undefined) => {
+              if (settled) return
+              settled = true
+              clearTimeout(idleTimer)
+              process.stdin.off('data', onData)
+              process.stdin.off('end', onEnd)
+              process.stdin.off('error', onErr)
+              process.stdin.pause()
+              resolveStdin(val)
+            }
+            const onData = (chunk: Buffer | string) => {
+              clearTimeout(idleTimer)
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+            }
+            const onEnd = () => {
+              finish(chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : undefined)
+            }
+            const onErr = () => finish(undefined)
+            const idleTimer = setTimeout(() => {
+              if (chunks.length === 0) finish(undefined)
+            }, 80)
+            process.stdin.on('data', onData)
+            process.stdin.on('end', onEnd)
+            process.stdin.on('error', onErr)
+            process.stdin.resume()
+          })
+        }
         const ownedPrompter = !io?.prompter && isInteractive ? createReadlinePrompter() : null
         try {
           const result = await runVercelEnvSetWorkflow({
             key: keyArg,
+            stdinText: pipedStdinText,
             projectName: subParsed.values.project as string | undefined,
             team: subParsed.values.team as string | undefined,
             targets: subParsed.values.target

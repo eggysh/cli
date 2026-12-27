@@ -590,7 +590,7 @@ reviews:
   auto_approvals:
     enabled: ${isProCapable ? 'true' : 'false'}${
       isProCapable
-        ? '\n    min_blocking_severity: "major"\n    approve_on_skipped_review: true'
+        ? '\n    min_blocking_severity: "major"\n    approve_on_skipped_review: false'
         : ''
     }
   high_level_summary: true
