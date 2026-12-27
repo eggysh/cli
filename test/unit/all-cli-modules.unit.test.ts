@@ -420,6 +420,16 @@ test('Unit Tests: presets/*, blueprints/*, templates.ts, & scaffolds/runnable-pr
     /Scaffolded with Eggy/
   )
   assert.equal(backofficeScaffold.BACKOFFICE_DEFAULT_LOGIN_METHODS.length, 3)
+  assert.ok(
+    backofficeScaffold
+      .buildBackofficeOwnerBootstrapScriptMjs({ brandName: 'Unit Demo' })
+      .includes("seedPayload?.result !== 'OK'")
+  )
+  assert.ok(
+    backofficeScaffold
+      .buildBackofficeProvisionScriptMjs({ brandName: 'Unit Demo', repoName: 'unit-demo' })
+      .includes('upsertVercelSensitiveEnv')
+  )
   assert.match(integrationsRuntime.buildIntegrationsBlueprintTs(), /verifyTurnstileChallenge/)
   assert.match(provisionScripts.buildProvisionAuthMfaScriptMjs('unit-demo'), /AUTH_SECRET/)
   assert.match(
