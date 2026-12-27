@@ -3,7 +3,7 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
-import type { ShadcnUiConfiguration } from '../shadcn-preset.ts'
+import type { ShadcnUiConfiguration } from '../shadcn-preset.js'
 
 /**
  * Default authentication methods that MUST always be enabled on every Backoffice:
