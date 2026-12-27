@@ -297,9 +297,9 @@ test('runSlackWorkflow provisions channels with 429 retry, 0600 single-quoted .e
         return
       }
       if (reqUrl.pathname === '/v1/webhooks') {
-        // Simulate Vercel Hobby plan restriction -> graceful warning, no crash
-        res.writeHead(403, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: { code: 'forbidden' } }))
+        rateLimitedOnce = false // sentinel: /v1/webhooks should never be called under Opsi CLI-A
+        res.writeHead(500, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { code: 'unexpected_webhook_mutation' } }))
         return
       }
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -352,10 +352,7 @@ test('runSlackWorkflow provisions channels with 429 retry, 0600 single-quoted .e
     assert.equal(res.syncedGithubSecrets.includes('SLACK_CHANNEL_MAP_JSON'), true)
     assert.equal(res.syncedVercelProjects.includes('acme-app'), true)
     assert.equal(res.vercelWebhookRegistered, false)
-    assert.equal(
-      res.warnings.some((w) => w.includes('Vercel account webhooks require Vercel Pro/Team')),
-      true
-    )
+    assert.deepEqual(res.registeredWebhooks, [])
 
     // Verify gh secret set NEVER passed secrets via --body on argv, strictly via stdin
     assert.equal(ghCalls.length, 2)
@@ -618,11 +615,10 @@ test('eggy slack defaults to clean unprefixed channels, applies Smart Collision 
       res.mountedRouteFiles.includes('apps/web/app/api/cron/integrations-watchdog/route.ts'),
       true
     )
-    // GitHub Repo Webhook + Resend Webhook registered via REST API
-    assert.equal(githubHookRegistered, true)
-    assert.equal(resendHookRegistered, true)
-    assert.equal(res.registeredWebhooks.includes('github'), true)
-    assert.equal(res.registeredWebhooks.includes('resend'), true)
+    // Outbound 3rd-party webhooks are NOT mutated cross-service before receiver deployment
+    assert.equal(githubHookRegistered, false)
+    assert.equal(resendHookRegistered, false)
+    assert.deepEqual(res.registeredWebhooks, [])
 
     // Verify setup guide recommends <brand>.slack.com without -org
     const guide = readFileSync(join(workDir, 'eggy', 'SLACK_OPS_SETUP.md'), 'utf8')
@@ -814,7 +810,8 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
 
     spawnSync('git', ['rm', '--cached', '.env'], { cwd: workDir, stdio: 'ignore' })
     const fakeVercelToken = ['vtok', 'slack', 'hook', '500'].join('_')
-    let initialWebhookSecretUpserts = 0
+    const upsertedKeys: string[] = []
+    let webhookPostCalled = false
     const res = await runSlackWorkflow({
       cwd: workDir,
       yes: true,
@@ -851,6 +848,12 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
             { status: 200 }
           )
         }
+        if (url.includes('api.vercel.com/v9/projects/prj_slack_1/env')) {
+          return new Response(
+            JSON.stringify({ envs: [{ key: 'EGGY_SLACK_BRIDGE_SECRET' }] }),
+            { status: 200 }
+          )
+        }
         if (url.includes('api.vercel.com/v9/projects/')) {
           return new Response(
             JSON.stringify({ id: 'prj_slack_1', name: 'acme-ops', alias: ['ops.acme.example'] }),
@@ -858,27 +861,22 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
           )
         }
         if (url.includes('/env?upsert=true') && method === 'POST') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { key?: string; value?: string }
-          if (body.key === 'VERCEL_WEBHOOK_SECRET') {
-            if (body.value === 'whsec_test_123') {
-              return new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 })
-            }
-            initialWebhookSecretUpserts += 1
-          }
+          const body = JSON.parse(String(init?.body ?? '{}')) as { key?: string }
+          if (body.key) upsertedKeys.push(body.key)
           return new Response(JSON.stringify({ created: { key: body.key } }), { status: 200 })
         }
         if (url.includes('api.vercel.com/v1/webhooks') && method === 'POST') {
-          return new Response(JSON.stringify({ id: 'wh_1', secret: 'whsec_test_123' }), {
-            status: 200
-          })
+          webhookPostCalled = true
+          return new Response(JSON.stringify({ id: 'wh_1' }), { status: 200 })
         }
         return new Response(JSON.stringify({ ok: true }), { status: 200 })
       }
     })
-    assert.ok(initialWebhookSecretUpserts > 0)
+    assert.equal(webhookPostCalled, false)
     assert.equal(res.vercelWebhookRegistered, false)
-    assert.equal(res.syncedVercelProjects.includes('acme-ops'), false)
-    assert.ok(res.warnings.some((w) => w.includes('failed to sync VERCEL_WEBHOOK_SECRET')))
+    assert.equal(res.syncedVercelProjects.includes('acme-ops'), true)
+    assert.equal(upsertedKeys.includes('EGGY_SLACK_BRIDGE_SECRET'), false)
+    assert.equal(upsertedKeys.includes('SLACK_BOT_TOKEN'), true)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

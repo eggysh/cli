@@ -752,6 +752,103 @@ test('runVercelEnvSetWorkflow & runVercelHardenSecretsWorkflow enforce Always-Pr
   assert.equal(liveHarden.mode, 'hardened')
   assert.equal(liveHarden.hardenedCount, 1)
   assert.equal(liveHarden.items[0]?.action, 'split-sensitive')
+
+  // Behavioral tests for numbered secret names, permitted client keys, generated parity, and POST failed-array classification
+  const policyMod = await import('../src/blueprints/secret-env-policy.js')
+  assert.equal(policyMod.isSecretOrSensitiveEnvKey('SERVICE_API_KEY2'), true)
+  assert.equal(policyMod.isSecretOrSensitiveEnvKey('PGPASSWORD'), true)
+  assert.equal(policyMod.isPublicClientEnvKey('NEXT_PUBLIC_TOKENIZER_URL'), true)
+  assert.equal(policyMod.isPublicClientEnvKey('NEXT_PUBLIC_API_KEY2'), false)
+  assert.equal(policyMod.isPublicClientEnvKey('NEXT_PUBLIC_PGPASSWORD'), false)
+  assert.throws(
+    () => policyMod.assertNoClientExposedSecret('NEXT_PUBLIC_API_KEY2', 'opaque_val'),
+    /client-exposed/
+  )
+  assert.doesNotThrow(() =>
+    policyMod.assertNoClientExposedSecret(
+      'NEXT_PUBLIC_TOKENIZER_URL',
+      'https://cdn.example.com/tokenizer.json'
+    )
+  )
+
+  const genDir = mkdtempSync(join(tmpdir(), 'eggy-gen-secret-policy-'))
+  try {
+    const genPath = join(genDir, 'secret-env-policy.ts')
+    writeFileSync(genPath, policyMod.buildSecretEnvPolicyScaffoldTs(), 'utf8')
+    const { pathToFileURL } = await import('node:url')
+    const genMod = (await import(pathToFileURL(genPath).href)) as typeof policyMod
+    assert.equal(genMod.isSecretOrSensitiveEnvKey('SERVICE_API_KEY2'), true)
+    assert.equal(genMod.isPublicClientEnvKey('NEXT_PUBLIC_TOKENIZER_URL'), true)
+    assert.equal(genMod.isPublicClientEnvKey('NEXT_PUBLIC_API_KEY2'), false)
+  } finally {
+    rmSync(genDir, { recursive: true, force: true })
+  }
+
+  let deleteCalledOnValidationFail = false
+  const nonConflictFailRes = await policyMod.upsertVercelEnvVarPrivate({
+    token: 'v_tok',
+    projectRef: 'eggy-web',
+    key: 'CUSTOM_SECRET_KEY',
+    value: 'val_123',
+    targets: ['production'],
+    fetchFn: async (input, init) => {
+      const m = (init?.method || 'GET').toUpperCase()
+      const u = String(input)
+      if (m === 'DELETE') {
+        deleteCalledOnValidationFail = true
+        return new Response('{}', { status: 200 })
+      }
+      if (m === 'POST' && u.includes('/env?upsert=true')) {
+        return new Response(
+          JSON.stringify({
+            created: [],
+            failed: [{ error: { code: 'ENV_INVALID_VALUE', message: 'invalid' } }]
+          }),
+          { status: 200 }
+        )
+      }
+      return new Response(JSON.stringify({ envs: [] }), { status: 200 })
+    }
+  })
+  assert.equal(nonConflictFailRes.ok, false)
+  assert.equal(nonConflictFailRes.status, 422)
+  assert.equal(deleteCalledOnValidationFail, false)
+
+  let reconcileListCalledOnConflict = false
+  let retriedAfterConflict = false
+  const allConflictFailRes = await policyMod.upsertVercelEnvVarPrivate({
+    token: 'v_tok',
+    projectRef: 'eggy-web',
+    key: 'CUSTOM_SECRET_KEY',
+    value: 'val_123',
+    targets: ['production'],
+    fetchFn: async (input, init) => {
+      const m = (init?.method || 'GET').toUpperCase()
+      const u = String(input)
+      if (m === 'GET' && u.includes('/v9/projects/eggy-web/env')) {
+        reconcileListCalledOnConflict = true
+        return new Response(JSON.stringify({ envs: [] }), { status: 200 })
+      }
+      if (m === 'POST' && u.includes('/env?upsert=true')) {
+        if (!retriedAfterConflict) {
+          retriedAfterConflict = true
+          return new Response(
+            JSON.stringify({
+              created: [],
+              failed: [{ error: { code: 'ENV_CONFLICT', message: 'conflict' } }]
+            }),
+            { status: 200 }
+          )
+        }
+        return new Response(JSON.stringify({ created: [{ id: 'env_new' }], failed: [] }), {
+          status: 200
+        })
+      }
+      return new Response('{}', { status: 200 })
+    }
+  })
+  assert.equal(reconcileListCalledOnConflict, true)
+  assert.equal(allConflictFailRes.ok, true)
 })
 
 test('runVercelDeepsecWorkflow enforces .gitignore .deepsec/, validates caps, and executes shell-free', async () => {

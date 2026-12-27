@@ -4,7 +4,7 @@
  * @license MIT
  */
 import { execFileSync } from 'node:child_process'
-import { createHmac, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -2273,24 +2273,19 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     existingEnvMap.get('SLACK_GITHUB_WEBHOOK_SECRET') ||
     ''
   ).trim()
-  const hadExistingBridgeSecret = Boolean(existingSlackGithubSecret)
-  const hadExistingEggyBridgeSecret = Boolean(
-    (env.EGGY_SLACK_BRIDGE_SECRET || existingEnvMap.get('EGGY_SLACK_BRIDGE_SECRET') || '').trim()
-  )
-  const hadExistingVercelWebhookSecret = Boolean(
-    (env.VERCEL_WEBHOOK_SECRET || existingEnvMap.get('VERCEL_WEBHOOK_SECRET') || '').trim()
-  )
+  const hadExplicitBridgeKey = new Set<string>()
   const bridgeSecrets: Record<string, string> = {}
   for (const secretKey of SLACK_BRIDGE_SECRET_KEYS) {
     const existingVal = (env[secretKey] || existingEnvMap.get(secretKey) || '').trim()
+    if (existingVal) hadExplicitBridgeKey.add(secretKey)
     const finalVal = existingVal || randomBytes(32).toString('hex')
     bridgeSecrets[secretKey] = finalVal
     envUpdates[secretKey] = finalVal
   }
-  if (!options.noSyncWebhooks || existingSlackGithubSecret) {
-    const ghHookSecret = existingSlackGithubSecret || randomBytes(32).toString('hex')
-    bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET = ghHookSecret
-    envUpdates.SLACK_GITHUB_WEBHOOK_SECRET = ghHookSecret
+  if (existingSlackGithubSecret) {
+    hadExplicitBridgeKey.add('SLACK_GITHUB_WEBHOOK_SECRET')
+    bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET = existingSlackGithubSecret
+    envUpdates.SLACK_GITHUB_WEBHOOK_SECRET = existingSlackGithubSecret
   }
   const existingResendWebhookSecret = (
     env.RESEND_WEBHOOK_SECRET ||
@@ -2298,49 +2293,19 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     ''
   ).trim()
   if (existingResendWebhookSecret) {
+    hadExplicitBridgeKey.add('RESEND_WEBHOOK_SECRET')
     envUpdates.RESEND_WEBHOOK_SECRET = existingResendWebhookSecret
   }
 
-  let existingGitHubHook:
-    | { id?: number; events?: string[]; config?: { url?: string } }
-    | undefined
-  let githubHookFetchFailedMsg = ''
-  if (!options.noSyncWebhooks && appDomain && repo && ghClient) {
-    const [owner, repoSlugPart] = repo.split('/')
-    if (owner && repoSlugPart) {
-      const targetUrl = `https://${appDomain}/api/webhooks/slack-bridge/github`
-      try {
-        const hooksRes = await ghClient.request<
-          Array<{ id?: number; events?: string[]; config?: { url?: string } }>
-        >(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks`)
-        if (hooksRes.ok && Array.isArray(hooksRes.data)) {
-          existingGitHubHook = hooksRes.data.find((h) => h?.config?.url === targetUrl)
-        }
-      } catch (err) {
-        githubHookFetchFailedMsg = err instanceof Error ? err.message : String(err)
-      }
-    }
-  }
-
-  // Sync clean encrypted env vars to verified Vercel receiver BEFORE rotating outbound webhook secrets
+  // Sync clean encrypted env vars to verified Vercel receiver (without non-atomic cross-service webhook mutations)
   const syncedVercelProjects: string[] = []
-  let vercelWebhookRegistered = false
-  let resolvedVercelProjId = ''
-  let resolvedVercelProjLabel = ''
-  let vercelBridgeSecretSynced = false
-  let vercelWebhookSecretSynced = false
-  let alreadyHasVercelWebhook = false
-  let existingVercelWebhookReturnedSecret = ''
-  let preserveExistingLiveBridgeSecret = false
-  let vercelApiBase = ''
-  let vercelTeamId: string | null = null
-  let vercelTeamQs = ''
-  let vercelHeaders: Record<string, string> = {}
+  const registeredWebhooks: string[] = []
+  const vercelWebhookRegistered = false
   const vercelToken = options.noSyncVercel ? null : resolveVercelCliToken(env, homeDir)
   if (vercelToken) {
-    vercelApiBase = resolveSafeApiBase(env.VERCEL_API_BASE, 'https://api.vercel.com')
-    vercelTeamId = (env.VERCEL_ORG_ID || env.VERCEL_TEAM_ID || '').trim() || null
-    vercelTeamQs = vercelTeamId ? `?teamId=${encodeURIComponent(vercelTeamId)}` : ''
+    const vercelApiBase = resolveSafeApiBase(env.VERCEL_API_BASE, 'https://api.vercel.com')
+    const vercelTeamId = (env.VERCEL_ORG_ID || env.VERCEL_TEAM_ID || '').trim() || null
+    const vercelTeamQs = vercelTeamId ? `?teamId=${encodeURIComponent(vercelTeamId)}` : ''
     let configuredProjectRef = (env.VERCEL_PROJECT_ID || '').trim()
     if (!configuredProjectRef) {
       const eggyCfgPath = join(cwd, '.github', 'eggy.json')
@@ -2367,8 +2332,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
       }
     }
     const targetProjectLookup = configuredProjectRef || repoName
-    resolvedVercelProjLabel = targetProjectLookup
-    vercelHeaders = {
+    const vercelHeaders = {
       authorization: `Bearer ${vercelToken}`,
       'content-type': 'application/json; charset=utf-8'
     }
@@ -2395,7 +2359,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           targets?: { production?: { alias?: unknown } }
         }
         if (proj.id) {
-          resolvedVercelProjLabel = proj.name || targetProjectLookup
+          const resolvedVercelProjLabel = proj.name || targetProjectLookup
           const linkedRepo =
             typeof proj.link?.repo === 'string' ? proj.link.repo.trim().toLowerCase() : ''
           const linkedOrg =
@@ -2432,76 +2396,30 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                 : `Refusing to sync Slack credentials to Vercel project '${resolvedVercelProjLabel}' because it has no verified repository link to '${repo || repoName}'${appDomain ? ` or domain '${appDomain}'` : ''}.`
             )
           } else {
-            resolvedVercelProjId = proj.id
-            if (!options.noSyncWebhooks && appDomain) {
-              const targetVercelWebhookUrl = `https://${appDomain}/api/webhooks/slack-bridge/vercel`
-              const listHooksRes = await fetchImpl(`${vercelApiBase}/v1/webhooks${vercelTeamQs}`, {
-                method: 'GET',
+            const envListRes = await fetchImpl(
+              `${vercelApiBase}/v9/projects/${encodeURIComponent(proj.id)}/env${vercelTeamQs}`,
+              {
                 headers: vercelHeaders,
                 redirect: 'error',
                 signal: AbortSignal.timeout(15_000)
-              }).catch(() => null)
-              const listHooksBody = listHooksRes?.ok
-                ? ((await listHooksRes.json().catch(() => null)) as
-                    | Array<{ url?: unknown; secret?: unknown }>
-                    | { webhooks?: Array<{ url?: unknown; secret?: unknown }> }
-                    | null)
-                : null
-              const existingHooksList = Array.isArray(listHooksBody)
-                ? listHooksBody
-                : Array.isArray(listHooksBody?.webhooks)
-                  ? listHooksBody.webhooks
-                  : []
-              const matchedVercelHook = existingHooksList.find(
-                (h) => typeof h?.url === 'string' && h.url === targetVercelWebhookUrl
-              )
-              if (matchedVercelHook) {
-                alreadyHasVercelWebhook = true
-                if (typeof matchedVercelHook.secret === 'string' && matchedVercelHook.secret.trim()) {
-                  existingVercelWebhookReturnedSecret = matchedVercelHook.secret.trim()
-                  bridgeSecrets.VERCEL_WEBHOOK_SECRET = existingVercelWebhookReturnedSecret
-                  envUpdates.VERCEL_WEBHOOK_SECRET = existingVercelWebhookReturnedSecret
-                } else if (!hadExistingVercelWebhookSecret) {
-                  delete bridgeSecrets.VERCEL_WEBHOOK_SECRET
-                  delete envUpdates.VERCEL_WEBHOOK_SECRET
-                }
               }
-            }
-            if (existingGitHubHook?.id && !hadExistingBridgeSecret) {
-              const envListRes = await fetchImpl(
-                `${vercelApiBase}/v9/projects/${encodeURIComponent(proj.id)}/env${vercelTeamQs}`,
-                {
-                  headers: vercelHeaders,
-                  redirect: 'error',
-                  signal: AbortSignal.timeout(15_000)
-                }
-              ).catch(() => null)
-              const envListBody = envListRes?.ok
-                ? ((await envListRes.json().catch(() => null)) as {
-                    envs?: Array<{ key?: string }>
-                  } | null)
-                : null
-              const vercelHasEggyBridgeKey = Boolean(
-                Array.isArray(envListBody?.envs) &&
-                  envListBody.envs.some((e) => e?.key === 'EGGY_SLACK_BRIDGE_SECRET')
-              )
-              const vercelHasBridgeSecret = Boolean(
-                vercelHasEggyBridgeKey ||
-                  (Array.isArray(envListBody?.envs) &&
-                    envListBody.envs.some(
-                      (e) =>
-                        e?.key === 'SLACK_GITHUB_WEBHOOK_SECRET' ||
-                        e?.key === 'GITHUB_WEBHOOK_SECRET'
-                    ))
-              )
-              if (vercelHasBridgeSecret) {
-                preserveExistingLiveBridgeSecret = true
-                delete bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET
-                delete envUpdates.SLACK_GITHUB_WEBHOOK_SECRET
-                if (!hadExistingEggyBridgeSecret && vercelHasEggyBridgeKey) {
-                  delete bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET
-                  delete envUpdates.EGGY_SLACK_BRIDGE_SECRET
-                }
+            ).catch(() => null)
+            const envListBody = envListRes?.ok
+              ? ((await envListRes.json().catch(() => null)) as {
+                  envs?: Array<{ key?: string }>
+                } | null)
+              : null
+            const remoteExistingKeys = new Set<string>(
+              Array.isArray(envListBody?.envs)
+                ? envListBody.envs
+                    .map((e) => (typeof e?.key === 'string' ? e.key.trim() : ''))
+                    .filter(Boolean)
+                : []
+            )
+            for (const secretKey of SLACK_BRIDGE_SECRET_KEYS) {
+              if (!hadExplicitBridgeKey.has(secretKey) && remoteExistingKeys.has(secretKey)) {
+                delete bridgeSecrets[secretKey]
+                delete envUpdates[secretKey]
               }
             }
             const syncMap: Record<string, string> = {
@@ -2532,10 +2450,6 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                 warnings.push(
                   `Failed to sync '${k}' to Vercel project '${resolvedVercelProjLabel}' (HTTP ${res.status}).`
                 )
-              } else if (k === 'SLACK_GITHUB_WEBHOOK_SECRET') {
-                vercelBridgeSecretSynced = true
-              } else if (k === 'VERCEL_WEBHOOK_SECRET') {
-                vercelWebhookSecretSynced = true
               }
             }
             if (allOk) syncedVercelProjects.push(resolvedVercelProjLabel)
@@ -2550,351 +2464,6 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
       warnings.push(
         `Vercel Slack sync skipped: ${err instanceof Error ? err.message : String(err)}`
       )
-    }
-  }
-
-  // Register outbound 3rd-party API webhooks (GitHub Repo Webhook + Resend Webhook + Vercel Webhook) when appDomain is known
-  const registeredWebhooks: string[] = []
-  if (!options.noSyncWebhooks && appDomain) {
-    if (repo && ghClient) {
-      try {
-        if (githubHookFetchFailedMsg) {
-          throw new Error(githubHookFetchFailedMsg)
-        }
-        const [owner, repoSlugPart] = repo.split('/')
-        if (owner && repoSlugPart) {
-          const targetUrl = `https://${appDomain}/api/webhooks/slack-bridge/github`
-          const existingHook = existingGitHubHook
-          const hookEvents = [
-            'pull_request',
-            'pull_request_review',
-            'issue_comment',
-            'issues',
-            'release',
-            'deployment_status',
-            'workflow_run',
-            'code_scanning_alert',
-            'dependabot_alert',
-            'secret_scanning_alert'
-          ]
-          const githubSigningSecret =
-            bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET || bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET
-          if (existingHook?.id) {
-            const mergedEvents =
-              Array.isArray(existingHook.events) && existingHook.events.includes('*')
-                ? ['*']
-                : Array.from(
-                    new Set([
-                      ...(Array.isArray(existingHook.events) ? existingHook.events : []),
-                      ...hookEvents
-                    ])
-                  )
-            if (preserveExistingLiveBridgeSecret) {
-              const patchEventsOnly = await ghClient.request(
-                `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
-                {
-                  method: 'PATCH',
-                  body: {
-                    active: true,
-                    events: mergedEvents
-                  }
-                }
-              )
-              if (patchEventsOnly.ok) {
-                registeredWebhooks.push('github')
-              } else {
-                warnings.push(
-                  `Could not reconcile existing GitHub repository webhook events (HTTP ${patchEventsOnly.status}).`
-                )
-              }
-            } else if (vercelToken && !vercelBridgeSecretSynced) {
-              warnings.push(
-                `Skipped rotating existing GitHub repository webhook secret for ${targetUrl} because Vercel receiver secret sync did not succeed.`
-              )
-            } else {
-              const probeBody = '[]'
-              const probeSig = `sha256=${createHmac('sha256', githubSigningSecret)
-                .update(probeBody, 'utf8')
-                .digest('hex')}`
-              const probeRes = await fetchImpl(targetUrl, {
-                method: 'POST',
-                headers: {
-                  'content-type': 'application/json; charset=utf-8',
-                  'x-github-event': 'ping',
-                  'x-hub-signature-256': probeSig
-                },
-                body: probeBody,
-                redirect: 'error',
-                signal: AbortSignal.timeout(5_000)
-              }).catch(() => null)
-              const probeJson =
-                probeRes?.status === 400
-                  ? ((await probeRes.json().catch(() => null)) as { error?: unknown } | null)
-                  : null
-              const liveReceiverAcceptsSecret =
-                probeRes?.status === 400 && probeJson?.error === 'JSON object payload required.'
-              if (!liveReceiverAcceptsSecret) {
-                await ghClient.request(
-                  `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
-                  {
-                    method: 'PATCH',
-                    body: {
-                      active: true,
-                      events: mergedEvents
-                    }
-                  }
-                )
-                warnings.push(
-                  `Deferred rotating existing GitHub webhook secret for ${targetUrl} until the deployed receiver verifies SLACK_GITHUB_WEBHOOK_SECRET; redeploy and re-run 'eggy slack' to finalize rotation.`
-                )
-              } else {
-                const patchHook = await ghClient.request(
-                  `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
-                  {
-                    method: 'PATCH',
-                    body: {
-                      active: true,
-                      events: mergedEvents,
-                      config: {
-                        url: targetUrl,
-                        content_type: 'json',
-                        secret: githubSigningSecret,
-                        insecure_ssl: '0'
-                      }
-                    }
-                  }
-                )
-                if (patchHook.ok) {
-                  registeredWebhooks.push('github')
-                } else {
-                  warnings.push(
-                    `Could not reconcile existing GitHub repository webhook secret (HTTP ${patchHook.status}); update ${targetUrl} secret manually.`
-                  )
-                }
-              }
-            }
-          } else {
-            const createHook = await ghClient.request(
-              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks`,
-              {
-                method: 'POST',
-                body: {
-                  name: 'web',
-                  active: true,
-                  events: hookEvents,
-                  config: {
-                    url: targetUrl,
-                    content_type: 'json',
-                    secret: githubSigningSecret,
-                    insecure_ssl: '0'
-                  }
-                }
-              }
-            )
-            if (createHook.ok) {
-              registeredWebhooks.push('github')
-            } else {
-              warnings.push(
-                `Could not auto-register GitHub repository webhook (HTTP ${createHook.status}); ensure token has admin:repo_hook or configure ${targetUrl} manually.`
-              )
-            }
-          }
-        }
-      } catch (err) {
-        warnings.push(
-          `GitHub repository webhook registration skipped: ${err instanceof Error ? err.message : String(err)}`
-        )
-      }
-    }
-
-    const resendApiKey = (env.RESEND_API_KEY || existingEnvMap.get('RESEND_API_KEY') || '').trim()
-    if (resendApiKey) {
-      try {
-        const resendApiBase = resolveSafeApiBase(env.RESEND_API_BASE, 'https://api.resend.com')
-        const targetUrl = `https://${appDomain}/api/webhooks/slack-bridge/resend`
-        const resendHeaders = {
-          authorization: `Bearer ${resendApiKey}`,
-          'content-type': 'application/json; charset=utf-8'
-        }
-        const listRes = await fetchImpl(`${resendApiBase}/webhooks`, {
-          headers: resendHeaders,
-          redirect: 'error',
-          signal: AbortSignal.timeout(10_000)
-        })
-        const listData = listRes.ok
-          ? ((await listRes.json().catch(() => null)) as { data?: Array<{ endpoint?: string }> } | null)
-          : null
-        const alreadyExists = Array.isArray(listData?.data)
-          ? listData.data.some((h) => h?.endpoint === targetUrl)
-          : false
-        if (alreadyExists) {
-          registeredWebhooks.push('resend')
-        } else {
-          const createRes = await fetchImpl(`${resendApiBase}/webhooks`, {
-            method: 'POST',
-            headers: resendHeaders,
-            body: JSON.stringify({
-              endpoint: targetUrl,
-              events: [
-                'email.sent',
-                'email.delivered',
-                'email.delivery_delayed',
-                'email.complained',
-                'email.bounced'
-              ]
-            }),
-            redirect: 'error',
-            signal: AbortSignal.timeout(10_000)
-          })
-          if (createRes.ok) {
-            const created = (await createRes.json().catch(() => null)) as {
-              signing_secret?: string
-            } | null
-            let resendSecretSynced = true
-            if (typeof created?.signing_secret === 'string' && created.signing_secret.trim()) {
-              const newResendSecret = created.signing_secret.trim()
-              envUpdates.RESEND_WEBHOOK_SECRET = newResendSecret
-              if (vercelToken && resolvedVercelProjId) {
-                const resendUpsert = await upsertVercelEnvVarPrivate({
-                  fetchFn: fetchImpl,
-                  apiBase: vercelApiBase,
-                  token: vercelToken,
-                  projectRef: resolvedVercelProjId,
-                  teamId: vercelTeamId,
-                  key: 'RESEND_WEBHOOK_SECRET',
-                  value: newResendSecret,
-                  targets: ['production', 'preview', 'development'],
-                  timeoutMs: 15_000
-                })
-                if (!resendUpsert.ok) {
-                  resendSecretSynced = false
-                  const projIdx = syncedVercelProjects.indexOf(resolvedVercelProjLabel)
-                  if (projIdx >= 0) syncedVercelProjects.splice(projIdx, 1)
-                  warnings.push(
-                    `Resend webhook created, but failed to sync RESEND_WEBHOOK_SECRET to Vercel project '${resolvedVercelProjLabel}' (HTTP ${resendUpsert.status}).`
-                  )
-                }
-              }
-            }
-            if (resendSecretSynced) {
-              registeredWebhooks.push('resend')
-            }
-          } else {
-            warnings.push(`Could not auto-register Resend webhook (HTTP ${createRes.status}).`)
-          }
-        }
-      } catch (err) {
-        warnings.push(
-          `Resend webhook registration skipped: ${err instanceof Error ? err.message : String(err)}`
-        )
-      }
-    }
-
-    if (vercelToken) {
-      if (!resolvedVercelProjId) {
-        warnings.push(
-          `Skipped Vercel webhook registration because target Vercel project '${resolvedVercelProjLabel}' was not verified for secret sync.`
-        )
-      } else {
-        try {
-          const targetVercelWebhookUrl = `https://${appDomain}/api/webhooks/slack-bridge/vercel`
-          if (alreadyHasVercelWebhook) {
-            if (existingVercelWebhookReturnedSecret && vercelWebhookSecretSynced) {
-              vercelWebhookRegistered = true
-              registeredWebhooks.push('vercel')
-            } else if (hadExistingVercelWebhookSecret && vercelWebhookSecretSynced) {
-              const vProbeBody = '[]'
-              const vProbeSig = createHmac('sha1', bridgeSecrets.VERCEL_WEBHOOK_SECRET || '')
-                .update(vProbeBody, 'utf8')
-                .digest('hex')
-              const vProbeRes = await fetchImpl(targetVercelWebhookUrl, {
-                method: 'POST',
-                headers: {
-                  'content-type': 'application/json; charset=utf-8',
-                  'x-vercel-signature': vProbeSig
-                },
-                body: vProbeBody,
-                redirect: 'error',
-                signal: AbortSignal.timeout(5_000)
-              }).catch(() => null)
-              const vProbeJson =
-                vProbeRes?.status === 400
-                  ? ((await vProbeRes.json().catch(() => null)) as { error?: unknown } | null)
-                  : null
-              if (vProbeRes?.status === 400 && vProbeJson?.error === 'JSON object payload required.') {
-                vercelWebhookRegistered = true
-                registeredWebhooks.push('vercel')
-              } else {
-                warnings.push(
-                  `Existing Vercel webhook found for ${targetVercelWebhookUrl}, but its signing secret could not be verified against the deployed receiver.`
-                )
-              }
-            } else {
-              warnings.push(
-                `Existing Vercel webhook found for ${targetVercelWebhookUrl}; preserved existing configuration because its signing secret could not be verified.`
-              )
-            }
-          } else {
-            const hookRes = await fetchImpl(`${vercelApiBase}/v1/webhooks${vercelTeamQs}`, {
-              method: 'POST',
-              headers: vercelHeaders,
-              body: JSON.stringify({
-                url: targetVercelWebhookUrl,
-                events: [
-                  'deployment.created',
-                  'deployment.succeeded',
-                  'deployment.error',
-                  'deployment.canceled',
-                  'deployment.promoted'
-                ]
-              }),
-              redirect: 'error',
-              signal: AbortSignal.timeout(15_000)
-            })
-            if (hookRes.ok) {
-              const hookBody = (await hookRes.json().catch(() => null)) as { secret?: unknown } | null
-              const returnedSecret =
-                typeof hookBody?.secret === 'string' ? hookBody.secret.trim() : ''
-              let webhookSecretSynced = true
-              if (returnedSecret) {
-                bridgeSecrets.VERCEL_WEBHOOK_SECRET = returnedSecret
-                envUpdates.VERCEL_WEBHOOK_SECRET = returnedSecret
-                const secretUpsertRes = await upsertVercelEnvVarPrivate({
-                  fetchFn: fetchImpl,
-                  apiBase: vercelApiBase,
-                  token: vercelToken,
-                  projectRef: resolvedVercelProjId,
-                  teamId: vercelTeamId,
-                  key: 'VERCEL_WEBHOOK_SECRET',
-                  value: returnedSecret,
-                  targets: ['production', 'preview', 'development'],
-                  timeoutMs: 15_000
-                })
-                if (!secretUpsertRes.ok) {
-                  webhookSecretSynced = false
-                  const projIdx = syncedVercelProjects.indexOf(resolvedVercelProjLabel)
-                  if (projIdx >= 0) syncedVercelProjects.splice(projIdx, 1)
-                  warnings.push(
-                    `Vercel webhook created, but failed to sync VERCEL_WEBHOOK_SECRET to Vercel project '${resolvedVercelProjLabel}' (HTTP ${secretUpsertRes.status}).`
-                  )
-                }
-              }
-              if (webhookSecretSynced) {
-                vercelWebhookRegistered = true
-                registeredWebhooks.push('vercel')
-              }
-            } else if (hookRes.status === 402 || hookRes.status === 403) {
-              warnings.push(
-                'Vercel account webhooks require Vercel Pro/Team. Use the $0 GitHub deployment_status webhook fallback instead (already supported).'
-              )
-            }
-          }
-        } catch (err) {
-          warnings.push(
-            `Vercel webhook registration skipped: ${err instanceof Error ? err.message : String(err)}`
-          )
-        }
-      }
     }
   }
 
