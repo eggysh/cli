@@ -3122,6 +3122,16 @@ async function main() {
         .filter(Boolean)
     )
     if (
+      !resetOwner &&
+      !prodUpstashUrl &&
+      !prodUpstashToken &&
+      (nonProdUpstashUrls.size > 0 || nonProdUpstashTokens.size > 0)
+    ) {
+      throw new Error(
+        'Refusing Vercel production Backoffice sync because Upstash Redis is configured only in shared or non-production .env files without isolated production credentials.'
+      )
+    }
+    if (
       (prodUpstashUrl && nonProdUpstashUrls.has(normalizeUpstashUrl(prodUpstashUrl))) ||
       (prodUpstashToken && nonProdUpstashTokens.has(prodUpstashToken))
     ) {
@@ -3129,7 +3139,7 @@ async function main() {
         'Refusing Vercel production Backoffice sync because production Upstash credentials match a shared or non-production .env store.'
       )
     }
-    if (!resetOwner && prodUpstashUrl && prodUpstashToken) {
+    if (!resetOwner) {
       const envListQs = teamId ? \`?teamId=\${encodeURIComponent(teamId)}\` : ''
       const envListRes = await fetch(
         \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${envListQs}\`,
@@ -3156,7 +3166,12 @@ async function main() {
             \`Refusing Vercel production Backoffice sync because Vercel '\${entry.key}' is shared across production and preview/development targets.\`
           )
         }
-        if (hasNonProd) {
+        if (!prodUpstashUrl && hasProd) {
+          throw new Error(
+            'Refusing Vercel production Backoffice sync because Vercel production already configures Upstash Redis without isolated local production Upstash credentials.'
+          )
+        }
+        if (prodUpstashUrl && prodUpstashToken && hasNonProd) {
           let resolvedVal = entry.type === 'plain' && typeof entry.value === 'string' ? entry.value : null
           if (resolvedVal === null && entry.type !== 'sensitive' && typeof entry.id === 'string' && entry.id) {
             const detailRes = await fetch(
@@ -3212,7 +3227,7 @@ async function main() {
       env: {
         ...process.env,
         BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret,
-        ...(willSyncVercel
+        ...(willSyncVercel && !resetOwner
           ? { UPSTASH_REDIS_REST_URL: prodUpstashUrl, UPSTASH_REDIS_REST_TOKEN: prodUpstashToken }
           : {}),
       },
