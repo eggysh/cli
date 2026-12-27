@@ -47,7 +47,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Notify Eggy Slack (#eggy-codeql-security)
+      - name: Notify Eggy Slack (#codeql-security)
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_MAP_JSON: ${{ secrets.SLACK_CHANNEL_MAP_JSON }}
@@ -56,7 +56,7 @@ jobs:
           node -e '
             const token = (process.env.SLACK_BOT_TOKEN || "").trim();
             if (!token) process.exit(0);
-            let channel = "#eggy-codeql-security";
+            let channel = "#codeql-security";
             try {
               const map = JSON.parse(process.env.SLACK_CHANNEL_MAP_JSON || "{}");
               if (map["codeql"]) channel = map["codeql"];

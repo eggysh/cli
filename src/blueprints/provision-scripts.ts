@@ -163,6 +163,7 @@ function main() {
     for (const item of summary) {
       console.log(\`  ✓ \${item}\`);
     }
+    console.log("  ℹ Sync generated secrets privately to hosting providers via 'eggy vercel env set' / eggy/SECRET_ENV_POLICY.md (never readable encrypted or NEXT_PUBLIC_*).");
   } else {
     if (existsSync(ENV_PATH)) { try { chmodSync(ENV_PATH, 0o600); } catch {} }
     console.log("[eggy] Passkeys (WebAuthn/FIDO2) & 2FA Authenticator (RFC 6238 TOTP + 10 Recovery Codes) are already 100% provisioned.");
@@ -819,6 +820,7 @@ async function main() {
   for (const line of summary) {
     console.log(\`  ✓ \${line}\`);
   }
+  console.log("  ℹ Sync OAuth *_CLIENT_SECRET / Apple .p8 privately via 'eggy vercel env set' / eggy/SECRET_ENV_POLICY.md (never NEXT_PUBLIC_*).");
   if (activeCallbacks.length > 0) {
     console.log("\\nAuto-Resolved Callback URLs (paste once in your provider console):");
     for (const [label, cb] of activeCallbacks) {

@@ -42,7 +42,7 @@ jobs:
       tag: ${{ steps.gitops.outputs.tag }}
     steps:
       - id: gitops
-        uses: eggysh/gitops@ef3958556182c37dfe5d7a06fc38ba245d19e906 # v0.5.0
+        uses: eggysh/gitops@0a504bc5e8cd0aa22ffb123ac166526c53a4fa72 # v0.5.1
         with:
           mode: release
           use-oidc: "true"
@@ -183,7 +183,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Notify Eggy Slack (#eggy-releases)
+      - name: Notify Eggy Slack (#releases)
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_MAP_JSON: ${{ secrets.SLACK_CHANNEL_MAP_JSON }}
@@ -192,7 +192,7 @@ jobs:
           node -e '
             const token = (process.env.SLACK_BOT_TOKEN || "").trim();
             if (!token) process.exit(0);
-            let channel = "#eggy-releases";
+            let channel = "#releases";
             try {
               const map = JSON.parse(process.env.SLACK_CHANNEL_MAP_JSON || "{}");
               if (map["releases"]) channel = map["releases"];

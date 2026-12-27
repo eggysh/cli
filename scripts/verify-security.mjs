@@ -26,6 +26,7 @@ const SKIP_DIRS = new Set([
   "out",
   "build",
   "target",
+  ".deepsec",
 ]);
 
 const TEXT_EXTS = new Set([
@@ -49,6 +50,7 @@ const CODE_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs",
 
 const FORBIDDEN_SECRET_PATH_RE =
   /(?:^|\/)(\.env(?:\.[^/]+)?|[^/]+\.env|\.dev\.vars|master\.key|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;
+const FORBIDDEN_DEEPSEC_PATH_RE = /(?:^|\/)\.deepsec(?:\/|$)/i;
 const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\/)(\.env|[^/]+\.env)\.(?:example|sample|template|test)$/i;
 
 const HARDCODED_SECRET_RE =
@@ -75,6 +77,10 @@ try {
   for (const rel of trackedRaw.split("\0")) {
     if (!rel) continue;
     const norm = rel.replace(/\\/g, "/");
+    if (FORBIDDEN_DEEPSEC_PATH_RE.test(norm)) {
+      fail(`${norm}: local .deepsec/ audit workspace (vulnerability findings & AI Gateway credentials) must never be tracked in Git; add '.deepsec/' to .gitignore.`);
+      continue;
+    }
     if (FORBIDDEN_SECRET_PATH_RE.test(norm) && !ALLOWED_ENV_TEMPLATE_RE.test(norm)) {
       fail(`${norm}: sensitive credential/private-key file must never be tracked in Git.`);
     }
@@ -135,6 +141,14 @@ function walk(dir, prefix = "") {
 }
 
 walk(ROOT_DIR);
+
+if (existsSync(join(ROOT_DIR, ".deepsec"))) {
+  const gitignorePath = join(ROOT_DIR, ".gitignore");
+  const gitignoreText = existsSync(gitignorePath) ? readFileSync(gitignorePath, "utf8") : "";
+  if (!/(?:^|\r?\n)\s*\.deepsec\/?\s*(?:\r?\n|$)/.test(gitignoreText)) {
+    fail(".deepsec/ directory exists on disk without '.deepsec/' in .gitignore; add '.deepsec/' to .gitignore immediately.");
+  }
+}
 
 // Enforce zero runtime npm dependencies in @eggysh/cli
 const pkg = JSON.parse(readFileSync(join(ROOT_DIR, "package.json"), "utf8"));

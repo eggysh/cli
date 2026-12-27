@@ -26,7 +26,11 @@ import {
   recordLocalSyncReplayShas,
   sanitizeReplayedCommitBody
 } from '../sync-linear.js'
-import { buildEggyGitflowStrictMarkdown } from '../eggy-blueprint.js'
+import {
+  buildEggyGitflowStrictMarkdown,
+  buildEggySecretEnvPolicyMarkdown,
+  buildSecretEnvPolicyScaffoldTs
+} from '../eggy-blueprint.js'
 import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import {
   buildCodeRabbitYamlContent,
@@ -934,6 +938,14 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
 
   writeIfAllowed('eggy/GITFLOW_STRICT.md', initGitflowStrictMd)
   writeIfAllowed('eggy/AI_AUTOPILOT.md', initAiAutopilotMd)
+  writeIfAllowed(
+    'eggy/SECRET_ENV_POLICY.md',
+    buildEggySecretEnvPolicyMarkdown({ repoName: parsedRemote.repo })
+  )
+  writeIfAllowed(
+    'eggy/scaffolding/secret-env-policy.ts',
+    buildSecretEnvPolicyScaffoldTs()
+  )
 
   const eggyAgentsRuleSection = [
     '## Eggy GitFlow & Per-Prompt Local Auto-Commit Rule (Non-Negotiable)',
@@ -941,12 +953,14 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     `- **Strict Eggy GitFlow & \`release/*\` / \`hotfix/v*\` \`fix/*\`-Only Routing (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`):** Never commit directly on protected branches (\`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, \`hotfix/*\`), never create branches manually via \`git checkout -b\` / \`git switch -c\`, and never push, tag, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user. \`release/*\` and \`hotfix/v*\` strictly accept **non-breaking \`fix/*\`** branches only (\`eggy task fix "<summary>" --release\` / \`--hotfix\`); whenever the user prompts any non-\`fix\` task — even while on \`release/*\`, \`hotfix/v*\`, \`${mainBranch}\`, \`${devBranch}\`, or a \`fix/*\` staging/hotfix branch — automatically run \`eggy task <type> "<summary>"\` to create the 1:1 GitHub Issue immediately and create-or-checkout \`<type>/<slug>\` from \`origin/${devBranch}\`, keeping only standing \`${mainBranch}\` and \`${devBranch}\` branches locally once tasks merge.`,
     `- **Mandatory 5 Strict Eggy Task Rules & \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** For every task started via \`eggy task\` or Eggy Studio, ALWAYS: (1) maintain 100% unit test coverage across all code modules (zero untested code), plus integration tests, E2E tests, and UI component tests for every UI component; (2) update \`README.md\` whenever changes relate to documented behavior or affect users/readers; (3) run unit, integration, UI component, and E2E test suites at task completion (100% pass); (4) run code lint (\`eslint --max-warnings=0\` by default, zero errors and zero warnings); and (5) run zero-risk security checks (\`node scripts/verify-security.mjs\` + \`node scripts/verify-production-readiness.mjs\` / \`pnpm check:security\`). Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) and **100%** of checks pass: sync \`origin/<baseBranch>\` first (falling back to local \`<baseBranch>\` only when offline, and resolving any conflicts semantically), run fast non-committing scoped checks, and **before ending your reply**, auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** (or \`npx --yes @eggysh/cli@latest commit --check ...\` if \`eggy\` is not globally in \`PATH\`, without pushing).`,
     `- **Zero-Garbage-Branch & Worktree Hygiene:** When idle after explicit \`eggy push\` / \`eggy production\` / \`eggy sync --clean\`, keep only \`${mainBranch}\` and \`${devBranch}\` locally (except unrelated local branches that still contain unmerged commits) with zero stale merged branches or abandoned \`git worktree\` locks.`,
+    `- **Universal Private Secret & Env Policy (\`eggy/SECRET_ENV_POLICY.md\`):** Always store secrets & unknown server env vars as private/Sensitive (\`type: "sensitive"\` on Vercel with isolated \`["production"]\`, encrypted Secrets on GitHub Actions, \`is_shown_once: true\` runtime-only on Coolify, \`secret_text\` on Cloudflare, \`--visibility secret\` on Expo EAS), and never expose secrets in \`NEXT_PUBLIC_*\` or CLI flags.`,
     ''
   ].join('\n')
 
   const defaultInitAgentsMd = [
     '@eggy/GITFLOW_STRICT.md',
     '@eggy/AI_AUTOPILOT.md',
+    '@eggy/SECRET_ENV_POLICY.md',
     '',
     '# AGENTS.md',
     '',
@@ -955,13 +969,19 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     eggyAgentsRuleSection
   ].join('\n')
 
-  const defaultInitClaudeGeminiMd = ['@AGENTS.md', '@eggy/GITFLOW_STRICT.md', '@eggy/AI_AUTOPILOT.md', ''].join('\n')
+  const defaultInitClaudeGeminiMd = [
+    '@AGENTS.md',
+    '@eggy/GITFLOW_STRICT.md',
+    '@eggy/AI_AUTOPILOT.md',
+    '@eggy/SECRET_ENV_POLICY.md',
+    ''
+  ].join('\n')
 
-  const eggyCopilotRuleBullet = `- **Mandatory Eggy GitFlow (\`release/*\` & \`hotfix/v*\` \`fix/*\`-Only), 5 Strict Task Rules, & Per-Prompt Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`):** Obey [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md). Never commit on \`${mainBranch}\`/\`${devBranch}\`/\`release/*\`/\`hotfix/*\`, never run \`git checkout -b\` / \`git switch -c\` manually, and never push/release/deploy unless requested; \`release/*\` and \`hotfix/v*\` strictly accept non-breaking \`fix/*\` branches only, so automatically run \`eggy task <type> "<summary>"\` (onto \`${devBranch}\`, creating the 1:1 Issue immediately) whenever any non-\`fix\` task is requested; keep only standing \`${mainBranch}\` and \`${devBranch}\` branches locally after merges; for every task, ALWAYS (1) maintain 100% unit test coverage (zero untested code) + integration + E2E + UI component tests for every UI component, (2) update \`README.md\` when relevant, (3) execute unit/integration/component/E2E test suites (100% pass), (4) run code lint (\`eslint --max-warnings=0\` default), and (5) run zero-risk security checks (\`scripts/verify-security.mjs\` + \`scripts/verify-production-readiness.mjs\`); whenever a completed prompt changes any file (\`git status --porcelain\` non-empty) and passes 100% of checks, finish by running \`eggy commit --check\` once (or \`npx --yes @eggysh/cli@latest commit --check\`) before replying.`
+  const eggyCopilotRuleBullet = `- **Mandatory Eggy GitFlow (\`release/*\` & \`hotfix/v*\` \`fix/*\`-Only), 5 Strict Task Rules, & Per-Prompt Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`):** Obey [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), [eggy/SECRET_ENV_POLICY.md](../eggy/SECRET_ENV_POLICY.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md). Never commit on \`${mainBranch}\`/\`${devBranch}\`/\`release/*\`/\`hotfix/*\`, never run \`git checkout -b\` / \`git switch -c\` manually, and never push/release/deploy unless requested; \`release/*\` and \`hotfix/v*\` strictly accept non-breaking \`fix/*\` branches only, so automatically run \`eggy task <type> "<summary>"\` (onto \`${devBranch}\`, creating the 1:1 Issue immediately) whenever any non-\`fix\` task is requested; keep only standing \`${mainBranch}\` and \`${devBranch}\` branches locally after merges; for every task, ALWAYS (1) maintain 100% unit test coverage (zero untested code) + integration + E2E + UI component tests for every UI component, (2) update \`README.md\` when relevant, (3) execute unit/integration/component/E2E test suites (100% pass), (4) run code lint (\`eslint --max-warnings=0\` default), and (5) run zero-risk security checks (\`scripts/verify-security.mjs\` + \`scripts/verify-production-readiness.mjs\`); whenever a completed prompt changes any file (\`git status --porcelain\` non-empty) and passes 100% of checks, finish by running \`eggy commit --check\` once (or \`npx --yes @eggysh/cli@latest commit --check\`) before replying.`
   const defaultInitCopilotMd = [
     `# GitHub Copilot Instructions — ${parsedRemote.repo}`,
     '',
-    'See [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md) for repository governance rules.',
+    'See [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), [eggy/SECRET_ENV_POLICY.md](../eggy/SECRET_ENV_POLICY.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md) for repository governance rules.',
     '',
     eggyCopilotRuleBullet,
     ''

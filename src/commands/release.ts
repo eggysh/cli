@@ -2200,6 +2200,8 @@ export interface RawReleaseCheckRun {
   name?: unknown
   status?: unknown
   conclusion?: unknown
+  started_at?: unknown
+  completed_at?: unknown
   html_url?: unknown
   details_url?: unknown
   app?: { slug?: unknown } | null
@@ -2214,6 +2216,17 @@ export interface CheckRunSummary {
   appSlug: string
   detailsUrl: string
   summary: string
+  completedAtMs?: number | null
+}
+
+function isDraftSkippedCodeRabbitText(text: string): boolean {
+  return /\bdraft\b/i.test(text) && /skip|not reviewed|disabled|auto review/i.test(text)
+}
+
+function parseReleaseIsoTimestampMs(raw: unknown): number | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed) ? parsed : null
 }
 
 export function selectLatestReleaseCheckRuns(
@@ -2244,10 +2257,13 @@ export function selectLatestReleaseCheckRuns(
         (typeof raw.details_url === 'string' && raw.details_url) ||
         (typeof raw.html_url === 'string' && raw.html_url) ||
         '',
-      summary:
-        (typeof raw.output?.title === 'string' && raw.output.title) ||
-        (typeof raw.output?.summary === 'string' && raw.output.summary.slice(0, 240)) ||
-        ''
+      summary: [
+        typeof raw.output?.title === 'string' ? raw.output.title.trim() : '',
+        typeof raw.output?.summary === 'string' ? raw.output.summary.trim().slice(0, 240) : ''
+      ]
+        .filter(Boolean)
+        .join(': '),
+      completedAtMs: parseReleaseIsoTimestampMs(raw.completed_at)
     })
   }
   return [...latestByKey.values()]
@@ -2622,6 +2638,10 @@ export async function runReleaseWorkflow(
     return { ok: true, status: 200, errorMessage: '', items, truncated }
   }
 
+  let releasePromotedFromDraft = false
+  let releaseReadyTransitionAtMs = 0
+  const preReadyCompletedReleaseCrIds = new Set<number>()
+
   async function inspectCommitChecksForSha(
     targetSha: string,
     includeCodeRabbit: boolean
@@ -2632,6 +2652,8 @@ export async function runReleaseWorkflow(
     seenLowerNames: Set<string>
     codeRabbitCheckSeen: boolean
     codeRabbitCheckDone: boolean
+    codeRabbitAppSeenAny: boolean
+    completedCodeRabbitCheckIds: number[]
   }> {
     const fetchAllCheckRuns = async (): Promise<RawReleaseCheckRun[]> => {
       const allRuns: RawReleaseCheckRun[] = []
@@ -2654,6 +2676,8 @@ export async function runReleaseWorkflow(
           state?: unknown
           target_url?: unknown
           description?: unknown
+          updated_at?: unknown
+          created_at?: unknown
         }>
       }>(`${repoPath}/commits/${encodeURIComponent(targetSha)}/status`)
     ])
@@ -2665,11 +2689,29 @@ export async function runReleaseWorkflow(
     const failures: PushCheckFailure[] = []
     let codeRabbitCheckSeen = false
     let codeRabbitCheckDone = true
+    let codeRabbitAppSeenAny = false
+    const completedCodeRabbitCheckIds: number[] = []
 
     for (const check of latestCheckRuns) {
       seenLowerNames.add(check.name.toLowerCase())
       const isCr = isCodeRabbitCheck(check)
       if (isCr) {
+        codeRabbitAppSeenAny = true
+        if (check.status === 'completed' && check.id !== undefined) {
+          completedCodeRabbitCheckIds.push(check.id)
+        }
+        const isStaleDraftCr =
+          includeCodeRabbit &&
+          releasePromotedFromDraft &&
+          check.status === 'completed' &&
+          ((check.id !== undefined && preReadyCompletedReleaseCrIds.has(check.id)) ||
+            (check.completedAtMs !== undefined &&
+              check.completedAtMs !== null &&
+              check.completedAtMs < releaseReadyTransitionAtMs - 2_000) ||
+            isDraftSkippedCodeRabbitText(check.summary) ||
+            (check.conclusion?.toLowerCase() === 'skipped' &&
+              (!check.summary || /\bdraft\b/i.test(check.summary))))
+        if (isStaleDraftCr) continue
         codeRabbitCheckSeen = true
         if (check.status !== 'completed') codeRabbitCheckDone = false
         if (!includeCodeRabbit) continue
@@ -2686,14 +2728,18 @@ export async function runReleaseWorkflow(
       }
     }
 
-    const latestStatusByCtx = new Map<string, { state: string; url: string; description: string }>()
+    const latestStatusByCtx = new Map<
+      string,
+      { state: string; url: string; description: string; updatedAtMs: number | null }
+    >()
     for (const st of statusRes.data?.statuses ?? []) {
       const ctx = typeof st.context === 'string' ? st.context.trim() : ''
       if (!ctx || latestStatusByCtx.has(ctx)) continue
       latestStatusByCtx.set(ctx, {
         state: typeof st.state === 'string' ? st.state : 'pending',
         url: typeof st.target_url === 'string' ? st.target_url : '',
-        description: typeof st.description === 'string' ? st.description : ''
+        description: typeof st.description === 'string' ? st.description : '',
+        updatedAtMs: parseReleaseIsoTimestampMs(st.updated_at ?? st.created_at)
       })
     }
 
@@ -2701,6 +2747,14 @@ export async function runReleaseWorkflow(
       seenLowerNames.add(ctx.toLowerCase())
       const isCr = ctx.toLowerCase().includes('coderabbit')
       if (isCr) {
+        codeRabbitAppSeenAny = true
+        const isStaleDraftStatus =
+          includeCodeRabbit &&
+          releasePromotedFromDraft &&
+          st.state !== 'pending' &&
+          ((st.updatedAtMs !== null && st.updatedAtMs < releaseReadyTransitionAtMs - 2_000) ||
+            isDraftSkippedCodeRabbitText(st.description))
+        if (isStaleDraftStatus) continue
         codeRabbitCheckSeen = true
         if (st.state === 'pending') codeRabbitCheckDone = false
         if (!includeCodeRabbit) continue
@@ -2723,7 +2777,9 @@ export async function runReleaseWorkflow(
       totalSeen: latestCheckRuns.length + latestStatusByCtx.size,
       seenLowerNames,
       codeRabbitCheckSeen,
-      codeRabbitCheckDone
+      codeRabbitCheckDone,
+      codeRabbitAppSeenAny,
+      completedCodeRabbitCheckIds
     }
   }
 
@@ -4075,6 +4131,12 @@ export async function runReleaseWorkflow(
   }
 
   if (prIsDraft) {
+    const preReadySnap = await inspectHeadChecks(false)
+    for (const crId of preReadySnap.completedCodeRabbitCheckIds) {
+      preReadyCompletedReleaseCrIds.add(crId)
+    }
+    releasePromotedFromDraft = true
+    releaseReadyTransitionAtMs = Date.now()
     log(`Marking Release Pull Request #${prNumber} as Ready for Review...`)
     let markedReady = false
     if (prNodeId && client.graphql) {
@@ -4147,15 +4209,18 @@ export async function runReleaseWorkflow(
           c.body.includes(triggerMarker) &&
           isTrustedReleaseTriggerAuthor(c)
       )
+    let triggerPostedOk = false
     if (!alreadyRequested) {
       log(`Requesting CodeRabbit review on Release Pull Request #${prNumber}...`)
-      await client.request(`${repoPath}/issues/${prNumber}/comments`, {
+      const postRes = await client.request(`${repoPath}/issues/${prNumber}/comments`, {
         method: 'POST',
         body: { body: `@coderabbitai review\n${triggerMarker}` }
       })
+      triggerPostedOk = postRes.ok
     }
 
     const reviewStart = Date.now()
+    let lastReleaseCrSeenAny = preReadyCompletedReleaseCrIds.size > 0
     let reviewPolls = 0
     while (true) {
       const [checkSnap, reviewsRes, commentsRes, threadsGql] = await Promise.all([
@@ -4217,6 +4282,10 @@ export async function runReleaseWorkflow(
             )
           : Promise.resolve({ status: 200, ok: true, data: null, errorMessage: '' })
       ])
+
+      if (checkSnap.codeRabbitAppSeenAny) {
+        lastReleaseCrSeenAny = true
+      }
 
       if (checkSnap.failures.length > 0) {
         return {
@@ -4402,7 +4471,9 @@ export async function runReleaseWorkflow(
       }
 
       reviewPolls += 1
-      const maxReleaseCrGracePolls = pollIntervalMs >= 1_000 ? 6 : 3
+      const crConfirmedPresent = alreadyRequested || triggerPostedOk || lastReleaseCrSeenAny
+      const maxReleaseCrGracePolls =
+        pollIntervalMs >= 1_000 ? (crConfirmedPresent ? 24 : 12) : 3
       if (
         !checkSnap.codeRabbitCheckSeen &&
         !codeRabbitResponded &&

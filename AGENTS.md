@@ -4,6 +4,7 @@
 @eggy/GITFLOW_STRICT.md
 @eggy/AI_AUTOPILOT.md
 @eggy/PRODUCTION_READINESS.md
+@eggy/SECRET_ENV_POLICY.md
 @eggy/THIRD_PARTY_STACK.md
 
 # AGENTS.md

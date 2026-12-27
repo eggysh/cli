@@ -156,6 +156,7 @@ export {
   type CreateDeploymentProvisioningSummary,
   type CreateRepoOptions,
   type CreateRepoResult,
+  type CreateSlackProvisioningSummary,
   type FullCreateOptions,
   type FullCreateResult,
   type RepoTarget,
@@ -785,4 +786,38 @@ export {
   type NpmTrustWorkflowOptions,
   type NpmTrustWorkflowResult
 } from './commands/npm.js'
+export {
+  buildSlackChannelCatalog,
+  normalizeSlackConflictPolicy,
+  normalizeSlackPrefix,
+  normalizeSlackPreset,
+  renderSlackAppManifest,
+  renderUserSlackOpsRuntimeModule,
+  renderUserSlackOpsSetupGuide,
+  renderUserSlackOpsWorkflowYaml,
+  runSlackWorkflow,
+  SLACK_CHANNEL_KEYS,
+  SLACK_CONFLICT_POLICIES,
+  SLACK_PRESETS,
+  type SlackChannelCatalog,
+  type SlackChannelKey,
+  type SlackChannelSpec,
+  type SlackConflictPolicy,
+  type SlackPreset,
+  type SlackWorkflowOptions,
+  type SlackWorkflowResult
+} from './commands/slack.js'
 export { readPackageVersion, runCli, type CliIo } from './cli.js'
+export {
+  runVercelDeepsecWorkflow,
+  runVercelEnvSetWorkflow,
+  runVercelHardenSecretsWorkflow,
+  type VercelDeepsecOptions,
+  type VercelDeepsecResult,
+  type VercelEnvSetOptions,
+  type VercelEnvSetResult,
+  type VercelHardenedEnvItem,
+  type VercelHardenSecretsOptions,
+  type VercelHardenSecretsResult
+} from './commands/vercel.js'
+export * from './blueprints/secret-env-policy.js'

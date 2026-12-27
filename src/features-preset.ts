@@ -558,19 +558,18 @@ export function buildCodeRabbitYamlContent(options: {
 }): string {
   const { reviewer, mainBranch, devBranch, releaseBranch, hotfixBranch } = options
   const isProCapable = reviewer.plan === 'pro' || options.isPublic !== false
-  const cleanReleaseStem =
-    (releaseBranch ?? 'release/v*')
-      .trim()
-      .replace(/\/v\*$/, '')
-      .replace(/\/\*$/, '')
-      .replace(/\/+$/, '') || 'release'
+  const stripStem = (val: string): string => {
+    let s = val.trim()
+    if (s.endsWith('/v*')) s = s.slice(0, -3)
+    else if (s.endsWith('/*')) s = s.slice(0, -2)
+    let end = s.length
+    while (end > 0 && s.charCodeAt(end - 1) === 47) end -= 1
+    return s.slice(0, end)
+  }
+  const cleanReleaseStem = stripStem(releaseBranch ?? 'release/v*') || 'release'
   const cleanHotfixStem =
     hotfixBranch && hotfixBranch.trim().toLowerCase() !== 'none'
-      ? hotfixBranch
-          .trim()
-          .replace(/\/v\*$/, '')
-          .replace(/\/\*$/, '')
-          .replace(/\/+$/, '') || 'hotfix'
+      ? stripStem(hotfixBranch) || 'hotfix'
       : null
   const regexEntries = [
     `^${escapeRegexBranch(mainBranch)}$`,
@@ -587,19 +586,43 @@ export function buildCodeRabbitYamlContent(options: {
 language: "en-US"
 early_access: false
 reviews:
-  profile: "chill"
-  request_changes_workflow: ${isProCapable ? 'true' : 'false'}
+  profile: "quiet"
+  auto_approvals:
+    enabled: ${isProCapable ? 'true' : 'false'}${
+      isProCapable
+        ? '\n    min_blocking_severity: "major"\n    approve_on_skipped_review: true'
+        : ''
+    }
   high_level_summary: true
   poem: false
   review_status: true
-  collapse_walkthrough: false
+  collapse_walkthrough: true
+  abort_on_close: true
+  path_filters:
+    - "!**/dist/**"
+    - "!**/.next/**"
+    - "!**/coverage/**"
+    - "!**/pnpm-lock.yaml"
+    - "!**/package-lock.json"
+    - "!**/yarn.lock"
   auto_review:
     enabled: true
     drafts: ${reviewer.reviewDrafts ? 'true' : 'false'}
     base_branches:
 ${uniqueBranchPatterns.join('\n')}
+  tools:
+    dotenvLint:
+      enabled: false
+    languagetool:
+      enabled: false
 chat:
   auto_reply: true
+knowledge_base:
+  code_guidelines:
+    enabled: true
+  learnings:
+    scope: "global"
+  automatic_linking_mode: "auto"
 `
 }
 
@@ -1422,11 +1445,15 @@ export function buildFeaturesGuideMarkdown(params: {
           ? `   - Releases publish annotated SemVer tags (\`vX.Y.Z\` + floating \`vX.Y\` / \`vX\`) and GitHub Releases via \`${releaseWorkflowPath}\` (no web domain required).`
           : '   - Releases publish annotated SemVer tags (`vX.Y.Z` + floating `vX.Y` / `vX`) and GitHub Releases via the Eggy GitHub App (`.github/eggy.json`, no web domain required).'
         : `   - Releases publish attested packages via \`${releaseWorkflowPath}\` (\`actions/attest\` + \`npm publish\`, no web domain required).`,
+      '4. **Mandatory 3rd-Party Secret Storage Policy (`eggy/SECRET_ENV_POLICY.md`):**',
+      '   - Always store tokens, API keys, and webhook secrets in encrypted GitHub Actions Secrets (`gh secret set` via `stdin`), Vercel `type: "sensitive"` (isolated `["production"]`), and `0600` local `.env*` — never plaintext variables or CLI flags.',
       ''
     ].join('\n')
   }
   const sections: string[] = [
     `# Authentication, Email & Monitoring Integration Guide — \`${repoName}\``,
+    '',
+    '> **Mandatory 3rd-Party Secret Storage Policy (`eggy/SECRET_ENV_POLICY.md`):** Every server secret, API key, token, webhook secret, and database URL (`POSTHOG_PROJECT_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `RESEND_API_KEY`, `TURNSTILE_SECRET_KEY`, `*_WEBHOOK_SECRET`, `*_CLIENT_SECRET`, `DATABASE_URL`) MUST ALWAYS be stored as private/Sensitive/Secret (`eggy vercel env set`, `gh secret set`, Coolify `is_shown_once: true`, Cloudflare `secret_text`, Supabase `secrets set`, Expo EAS `--visibility secret`, Netlify `is_secret: true`) — NEVER readable `encrypted`/`plain` or `NEXT_PUBLIC_*`.',
     '',
     'This repository was scaffolded with configurable Authentication, Email, and Observability presets managed by Eggy Studio.',
     ...(domains?.production
