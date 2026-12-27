@@ -5,7 +5,7 @@
  * @license MIT
  */
 
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, fstatSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -4709,42 +4709,73 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         }
         const isInteractive =
           io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
+        const parsedTimeoutMs =
+          subParsed.values['timeout-ms'] !== undefined
+            ? Number(subParsed.values['timeout-ms'])
+            : undefined
         let pipedStdinText = io?.stdinText
         if (
           pipedStdinText === undefined &&
+          rawIo === undefined &&
           !isInteractive &&
           !process.stdin.isTTY &&
           !process.stdin.readableEnded
         ) {
-          pipedStdinText = await new Promise<string | undefined>((resolveStdin) => {
-            const chunks: Buffer[] = []
-            let settled = false
-            const finish = (val: string | undefined) => {
-              if (settled) return
-              settled = true
-              clearTimeout(idleTimer)
-              process.stdin.off('data', onData)
-              process.stdin.off('end', onEnd)
-              process.stdin.off('error', onErr)
-              process.stdin.pause()
-              resolveStdin(val)
-            }
-            const onData = (chunk: Buffer | string) => {
-              clearTimeout(idleTimer)
-              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-            }
-            const onEnd = () => {
-              finish(chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : undefined)
-            }
-            const onErr = () => finish(undefined)
-            const idleTimer = setTimeout(() => {
-              if (chunks.length === 0) finish(undefined)
-            }, 80)
-            process.stdin.on('data', onData)
-            process.stdin.on('end', onEnd)
-            process.stdin.on('error', onErr)
-            process.stdin.resume()
-          })
+          let shouldReadStdin = false
+          try {
+            const stdinStat = fstatSync(0)
+            shouldReadStdin = stdinStat.isFIFO() || stdinStat.isFile()
+          } catch {
+            shouldReadStdin = false
+          }
+          if (shouldReadStdin) {
+            const stdinReadTimeoutMs =
+              parsedTimeoutMs !== undefined && Number.isFinite(parsedTimeoutMs) && parsedTimeoutMs > 0
+                ? Math.max(parsedTimeoutMs, 30_000)
+                : 30_000
+            pipedStdinText = await new Promise<string>((resolveStdin, rejectStdin) => {
+              const chunks: Buffer[] = []
+              let settled = false
+              const cleanup = () => {
+                clearTimeout(eofTimer)
+                process.stdin.off('data', onData)
+                process.stdin.off('end', onEnd)
+                process.stdin.off('error', onErr)
+                process.stdin.pause()
+              }
+              const onData = (chunk: Buffer | string) => {
+                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+              }
+              const onEnd = () => {
+                if (settled) return
+                settled = true
+                cleanup()
+                resolveStdin(Buffer.concat(chunks).toString('utf8'))
+              }
+              const onErr = (err: Error) => {
+                if (settled) return
+                settled = true
+                cleanup()
+                rejectStdin(
+                  new CliError(`Failed to read piped value from stdin: ${err.message}`)
+                )
+              }
+              const eofTimer = setTimeout(() => {
+                if (settled) return
+                settled = true
+                cleanup()
+                rejectStdin(
+                  new CliError(
+                    `Timed out after ${stdinReadTimeoutMs}ms waiting for piped stdin EOF.`
+                  )
+                )
+              }, stdinReadTimeoutMs)
+              process.stdin.on('data', onData)
+              process.stdin.on('end', onEnd)
+              process.stdin.on('error', onErr)
+              process.stdin.resume()
+            })
+          }
         }
         const ownedPrompter = !io?.prompter && isInteractive ? createReadlinePrompter() : null
         try {

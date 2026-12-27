@@ -423,12 +423,12 @@ test('Unit Tests: presets/*, blueprints/*, templates.ts, & scaffolds/runnable-pr
   assert.ok(
     backofficeScaffold
       .buildBackofficeOwnerBootstrapScriptMjs({ brandName: 'Unit Demo' })
-      .includes('Cannot run file-backed Backoffice owner bootstrap while UPSTASH_REDIS_REST_URL')
+      .includes("seedPayload?.result !== 'OK'")
   )
   assert.ok(
     backofficeScaffold
       .buildBackofficeProvisionScriptMjs({ brandName: 'Unit Demo', repoName: 'unit-demo' })
-      .includes('upsertVercelSensitiveEnv')
+      .includes("targetGroups: [['production']]")
   )
   assert.match(integrationsRuntime.buildIntegrationsBlueprintTs(), /verifyTurnstileChallenge/)
   assert.match(provisionScripts.buildProvisionAuthMfaScriptMjs('unit-demo'), /AUTH_SECRET/)

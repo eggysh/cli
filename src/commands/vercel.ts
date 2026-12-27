@@ -1852,15 +1852,32 @@ export async function runVercelWorkflow(
       )
       const ownerEnvPath = assertSafeWorkspaceSecretFile(cwd, '.env.backoffice-owner.local')
       const staffStorePath = assertSafeWorkspaceSecretFile(cwd, '.eggy-backoffice-staff.json')
-      let existingHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
+      const rawEnvOwnerHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
+      if (rawEnvOwnerHash && !rawEnvOwnerHash.startsWith('scrypt$')) {
+        throw new Error(
+          "Invalid BACKOFFICE_OWNER_PASSWORD_HASH: expected an 'scrypt$' password hash."
+        )
+      }
+      let existingHash = rawEnvOwnerHash
       let existingTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
       if (!existingHash && existsSync(ownerEnvPath)) {
         try {
           const prev = readFileSync(ownerEnvPath, 'utf8')
+          const em = /^BACKOFFICE_OWNER_EMAIL=(.+)$/m.exec(prev)
+          const pm = /^BACKOFFICE_OWNER_TEMP_PASSWORD=(.+)$/m.exec(prev)
           const hm = /^BACKOFFICE_OWNER_PASSWORD_HASH=(.+)$/m.exec(prev)
           const tm = /^BACKOFFICE_OWNER_TOTP_SECRET_HEX=(.+)$/m.exec(prev)
-          if (hm?.[1]?.trim().startsWith('scrypt$')) existingHash = hm[1].trim()
-          if (tm?.[1]?.trim()) existingTotpHex = tm[1].trim()
+          const prevEmail = (em?.[1] || '').trim().toLowerCase()
+          const prevTempPw = (pm?.[1] || '').trim()
+          const prevHash = (hm?.[1] || '').trim()
+          if (
+            prevTempPw &&
+            prevHash.startsWith('scrypt$') &&
+            (!prevEmail || prevEmail === ownerEmail)
+          ) {
+            existingHash = prevHash
+            if (!existingTotpHex && tm?.[1]?.trim()) existingTotpHex = tm[1].trim()
+          }
         } catch {
           // Best-effort read of existing bootstrap file
         }
@@ -1935,20 +1952,23 @@ export async function runVercelWorkflow(
             )
       const existingOwnerRecord = ownerIdx >= 0 ? existingStaff[ownerIdx] : undefined
       if (
+        !existingTotpHex &&
+        existingOwnerRecord &&
+        String(existingOwnerRecord.email || '').toLowerCase() === ownerEmail &&
+        typeof existingOwnerRecord.totpSecretHex === 'string' &&
+        existingOwnerRecord.totpSecretHex.trim()
+      ) {
+        existingTotpHex = existingOwnerRecord.totpSecretHex.trim()
+      }
+      if (
         !existingHash &&
         existingOwnerRecord &&
+        existingOwnerRecord.mustChangePassword === false &&
         String(existingOwnerRecord.email || '').toLowerCase() === ownerEmail &&
         typeof existingOwnerRecord.passwordHash === 'string' &&
         existingOwnerRecord.passwordHash.trim().startsWith('scrypt$')
       ) {
         existingHash = existingOwnerRecord.passwordHash.trim()
-        if (
-          !existingTotpHex &&
-          typeof existingOwnerRecord.totpSecretHex === 'string' &&
-          existingOwnerRecord.totpSecretHex.trim()
-        ) {
-          existingTotpHex = existingOwnerRecord.totpSecretHex.trim()
-        }
       }
 
       if (!existingHash) {

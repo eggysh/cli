@@ -710,3 +710,97 @@ test('eggy create keeps Slack integration opt-in (off by default, executed only 
     rmSync(workDir, { recursive: true, force: true })
   }
 })
+
+test('eggy slack fails preflight on Git-tracked .env before remote Slack mutations and checks VERCEL_WEBHOOK_SECRET upsert', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-slack-preflight-'))
+  try {
+    spawnSync('git', ['init'], { cwd: workDir, stdio: 'ignore' })
+    writeFileSync(join(workDir, '.env'), 'EXISTING=1\n', 'utf8')
+    spawnSync('git', ['add', '-f', '.env'], { cwd: workDir, stdio: 'ignore' })
+
+    let slackApiCalled = false
+    await assert.rejects(
+      () =>
+        runSlackWorkflow({
+          cwd: workDir,
+          yes: true,
+          noScaffold: true,
+          noSyncSecrets: true,
+          noSyncVercel: true,
+          noSyncWebhooks: true,
+          env: { SLACK_BOT_TOKEN: FAKE_SLACK_BOT_TOKEN },
+          fetchImpl: async () => {
+            slackApiCalled = true
+            return new Response(JSON.stringify({ ok: true }), { status: 200 })
+          }
+        }),
+      /Refusing to write Slack secrets into Git-tracked file/
+    )
+    assert.equal(slackApiCalled, false)
+
+    spawnSync('git', ['rm', '--cached', '.env'], { cwd: workDir, stdio: 'ignore' })
+    const fakeVercelToken = ['vtok', 'slack', 'hook', '500'].join('_')
+    const res = await runSlackWorkflow({
+      cwd: workDir,
+      yes: true,
+      noScaffold: true,
+      noSyncSecrets: true,
+      preset: 'compact',
+      appDomain: 'ops.acme.example',
+      env: {
+        SLACK_BOT_TOKEN: FAKE_SLACK_BOT_TOKEN,
+        VERCEL_TOKEN: fakeVercelToken,
+        VERCEL_PROJECT_ID: 'prj_slack_1'
+      },
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (url.includes('slack.com/api/auth.test')) {
+          return new Response(JSON.stringify({ ok: true, team: 'Acme', user_id: 'U_BOT' }), {
+            status: 200
+          })
+        }
+        if (url.includes('slack.com/api/users.list')) {
+          return new Response(
+            JSON.stringify({ ok: true, members: [{ id: 'U_OWNER', is_primary_owner: true }] }),
+            { status: 200 }
+          )
+        }
+        if (url.includes('slack.com/api/conversations.list')) {
+          return new Response(JSON.stringify({ ok: true, channels: [] }), { status: 200 })
+        }
+        if (url.includes('slack.com/api/conversations.create')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { name?: string }
+          return new Response(
+            JSON.stringify({ ok: true, channel: { id: `C_${body.name}`, name: body.name } }),
+            { status: 200 }
+          )
+        }
+        if (url.includes('api.vercel.com/v9/projects/')) {
+          return new Response(JSON.stringify({ id: 'prj_slack_1', name: 'acme-ops' }), {
+            status: 200
+          })
+        }
+        if (url.includes('/env?upsert=true') && method === 'POST') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { key?: string }
+          if (body.key === 'VERCEL_WEBHOOK_SECRET') {
+            return new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 })
+          }
+          return new Response(JSON.stringify({ created: { key: body.key } }), { status: 200 })
+        }
+        if (url.includes('api.vercel.com/v1/webhooks') && method === 'POST') {
+          return new Response(JSON.stringify({ id: 'wh_1', secret: 'whsec_test_123' }), {
+            status: 200
+          })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+    })
+    assert.equal(res.vercelWebhookRegistered, false)
+    assert.equal(res.syncedVercelProjects.includes('acme-ops'), false)
+    assert.ok(res.warnings.some((w) => w.includes('failed to sync VERCEL_WEBHOOK_SECRET')))
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})

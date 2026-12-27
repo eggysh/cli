@@ -1028,6 +1028,58 @@ test('eggy vercel validates .eggy-backoffice-staff.json before writing owner env
     assert.ok(ids.includes('bo_owner_01'))
     assert.ok(ids.includes('bo_staff_1'))
     assert.ok(ids.includes('bo_staff_2'))
+
+    // Simulate interrupted first-time bootstrap (mustChangePassword: true, missing .env.backoffice-owner.local)
+    rmSync(ownerEnvPath, { force: true })
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: mockFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'owner@acme.dev'
+      }
+    })
+    assert.equal(existsSync(ownerEnvPath), true)
+    assert.match(readFileSync(ownerEnvPath, 'utf8'), /^BACKOFFICE_OWNER_TEMP_PASSWORD=\S+/m)
+
+    // Simulate onboarded owner (mustChangePassword: false, intentionally deleted .env.backoffice-owner.local)
+    rmSync(ownerEnvPath, { force: true })
+    const onboardedHash = 'scrypt$16384$8$1$aa$bb'
+    const onboardedSnap = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      staff: Array<Record<string, unknown>>
+    }
+    const ownerEntry = onboardedSnap.staff.find((s) => s.email === 'owner@acme.dev')!
+    ownerEntry.mustChangePassword = false
+    ownerEntry.passwordHash = onboardedHash
+    writeFileSync(storePath, JSON.stringify(onboardedSnap, null, 2), 'utf8')
+    await runVercelWorkflow({
+      cwd: workDir,
+      repo: 'acme/acme-saas',
+      projectName: 'acme-saas',
+      dbProvider: 'none',
+      yes: true,
+      openBrowser: false,
+      fetchFn: mockFetch,
+      exec: (() => '') as ExecRunner,
+      env: {
+        VERCEL_TOKEN: 'vtok_bo_test',
+        BACKOFFICE_OWNER_EMAIL: 'owner@acme.dev'
+      }
+    })
+    assert.equal(existsSync(ownerEnvPath), false)
+    const afterOnboardedSnap = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      staff: Array<Record<string, unknown>>
+    }
+    assert.equal(
+      afterOnboardedSnap.staff.find((s) => s.email === 'owner@acme.dev')?.passwordHash,
+      onboardedHash
+    )
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

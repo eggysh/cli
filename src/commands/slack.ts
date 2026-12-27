@@ -1821,6 +1821,50 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     throw new CliError("SLACK_BOT_TOKEN must be a valid Bot User OAuth Token starting with 'xoxb-'.")
   }
 
+  // Preflight local secret destination files BEFORE mutating Slack channels or remote webhooks
+  const targetEnvNames = options.allStages
+    ? ['.env', '.env.dev', '.env.stg', '.env.hot', '.env.prod']
+    : ['.env']
+  const hasRealGitDir = existsSync(join(cwd, '.git'))
+  if (hasRealGitDir) {
+    for (const envName of targetEnvNames) {
+      const tracked = spawnSync('git', ['ls-files', '--error-unmatch', '--', envName], {
+        cwd,
+        stdio: 'ignore'
+      })
+      if (tracked.status === 0) {
+        throw new CliError(
+          `Refusing to write Slack secrets into Git-tracked file '${envName}'. Untrack and ignore it first.`
+        )
+      }
+      const ignored = spawnSync('git', ['check-ignore', '-q', '--', envName], {
+        cwd,
+        stdio: 'ignore'
+      })
+      if (ignored.status !== 0) {
+        const gitignorePath = join(cwd, '.gitignore')
+        assertNotSymlinkTarget(gitignorePath, cwd)
+        const hadGitignore = existsSync(gitignorePath)
+        const prevIgnore = hadGitignore ? readFileSync(gitignorePath, 'utf8') : ''
+        const suffix = prevIgnore && !prevIgnore.endsWith('\n') ? '\n' : ''
+        writeFileSync(gitignorePath, `${prevIgnore}${suffix}${envName}\n`, 'utf8')
+        const recheck = spawnSync('git', ['check-ignore', '-q', '--', envName], {
+          cwd,
+          stdio: 'ignore'
+        })
+        if (recheck.status !== 0) {
+          if (hadGitignore) writeFileSync(gitignorePath, prevIgnore, 'utf8')
+          throw new CliError(
+            `Refusing to write Slack secrets into '${envName}' because it is not ignored by Git (.gitignore negation detected).`
+          )
+        }
+      }
+    }
+  }
+  for (const envName of targetEnvNames) {
+    assertNotSymlinkTarget(join(cwd, envName), cwd)
+  }
+
   // Resolve GitHub client once (non-fatal when offline/unauthenticated) for protection warning and repo webhook registration
   let ghAuth: ReturnType<typeof resolveGitHubToken> | null = null
   if (repo) {
@@ -2359,43 +2403,6 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
   }
 
   const updatedEnvFiles: string[] = []
-  const targetEnvNames = options.allStages
-    ? ['.env', '.env.dev', '.env.stg', '.env.hot', '.env.prod']
-    : ['.env']
-  const hasRealGitDir = existsSync(join(cwd, '.git'))
-  if (hasRealGitDir) {
-    for (const envName of targetEnvNames) {
-      const tracked = spawnSync('git', ['ls-files', '--error-unmatch', '--', envName], {
-        cwd,
-        stdio: 'ignore'
-      })
-      if (tracked.status === 0) {
-        throw new CliError(
-          `Refusing to write Slack secrets into Git-tracked file '${envName}'. Untrack and ignore it first.`
-        )
-      }
-      const ignored = spawnSync('git', ['check-ignore', '-q', '--', envName], {
-        cwd,
-        stdio: 'ignore'
-      })
-      if (ignored.status !== 0) {
-        const gitignorePath = join(cwd, '.gitignore')
-        assertNotSymlinkTarget(gitignorePath, cwd)
-        const prevIgnore = existsSync(gitignorePath) ? readFileSync(gitignorePath, 'utf8') : ''
-        const suffix = prevIgnore && !prevIgnore.endsWith('\n') ? '\n' : ''
-        writeFileSync(gitignorePath, `${prevIgnore}${suffix}${envName}\n`, 'utf8')
-        const recheck = spawnSync('git', ['check-ignore', '-q', '--', envName], {
-          cwd,
-          stdio: 'ignore'
-        })
-        if (recheck.status !== 0) {
-          throw new CliError(
-            `Refusing to write Slack secrets into '${envName}' because it is not ignored by Git (.gitignore negation detected).`
-          )
-        }
-      }
-    }
-  }
   for (const envName of targetEnvNames) {
     const fullEnvPath = join(cwd, envName)
     assertNotSymlinkTarget(fullEnvPath, cwd)
@@ -2552,6 +2559,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     }
     try {
       let resolvedProjId = ''
+      let resolvedProjLabel = targetProjectLookup
       const projRes = await fetchImpl(
         `${vercelApiBase}/v9/projects/${encodeURIComponent(targetProjectLookup)}${vercelTeamQs}`,
         {
@@ -2569,6 +2577,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         const proj = (await projRes.json()) as { id?: string; name?: string }
         if (proj.id) {
           resolvedProjId = proj.id
+          resolvedProjLabel = proj.name || targetProjectLookup
           const syncMap: Record<string, string> = {
             SLACK_BOT_TOKEN: botToken,
             ...(ownerUserId ? { SLACK_OWNER_USER_ID: ownerUserId } : {}),
@@ -2594,7 +2603,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             })
             if (!res.ok) allOk = false
           }
-          if (allOk) syncedVercelProjects.push(proj.name || targetProjectLookup)
+          if (allOk) syncedVercelProjects.push(resolvedProjLabel)
         } else {
           warnings.push(
             `Vercel project '${targetProjectLookup}' response did not contain a project ID; skipped Slack environment sync.`
@@ -2622,6 +2631,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           const hookBody = (await hookRes.json().catch(() => null)) as { secret?: unknown } | null
           const returnedSecret =
             typeof hookBody?.secret === 'string' ? hookBody.secret.trim() : ''
+          let webhookSecretSynced = true
           if (returnedSecret) {
             bridgeSecrets.VERCEL_WEBHOOK_SECRET = returnedSecret
             envUpdates.VERCEL_WEBHOOK_SECRET = returnedSecret
@@ -2633,7 +2643,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
               chmodSync(fullEnvPath, 0o600)
             }
             if (resolvedProjId) {
-              await upsertVercelEnvVarPrivate({
+              const secretUpsertRes = await upsertVercelEnvVarPrivate({
                 fetchFn: fetchImpl,
                 apiBase: vercelApiBase,
                 token: vercelToken,
@@ -2644,10 +2654,20 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                 targets: ['production', 'preview', 'development'],
                 timeoutMs: 15_000
               })
+              if (!secretUpsertRes.ok) {
+                webhookSecretSynced = false
+                const projIdx = syncedVercelProjects.indexOf(resolvedProjLabel)
+                if (projIdx >= 0) syncedVercelProjects.splice(projIdx, 1)
+                warnings.push(
+                  `Vercel webhook created, but failed to sync VERCEL_WEBHOOK_SECRET to Vercel project '${resolvedProjLabel}' (HTTP ${secretUpsertRes.status}).`
+                )
+              }
             }
           }
-          vercelWebhookRegistered = true
-          registeredWebhooks.push('vercel')
+          if (webhookSecretSynced) {
+            vercelWebhookRegistered = true
+            registeredWebhooks.push('vercel')
+          }
         } else if (hookRes.status === 402 || hookRes.status === 403) {
           warnings.push(
             'Vercel account webhooks require Vercel Pro/Team. Use the $0 GitHub deployment_status webhook fallback instead (already supported).'
