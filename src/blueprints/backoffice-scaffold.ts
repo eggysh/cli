@@ -2798,6 +2798,7 @@ const PLAIN_KEYS = new Set([
 ])
 
 function parseEnvScalarValue(raw) {
+  const decodeEscapedDollar = (val) => String(val || '').split('\\\\$').join('$')
   const trimmed = String(raw || '').trim()
   if (!trimmed) return ''
   const quote = trimmed[0]
@@ -2816,17 +2817,20 @@ function parseEnvScalarValue(raw) {
     if (end > 0) {
       const rest = trimmed.slice(end + 1).trim()
       if (!rest || rest.startsWith('#')) {
-        return trimmed.slice(1, end).trim()
+        const inner = trimmed.slice(1, end).trim()
+        return quote === '"'
+          ? decodeEscapedDollar(inner.split('\\\\"').join('"').split('\\\\\\\\').join('\\\\'))
+          : decodeEscapedDollar(inner)
       }
     }
-    return trimmed.replace(/^['"]|['"]$/g, '').trim()
+    return decodeEscapedDollar(trimmed.replace(/^['"]|['"]$/g, '').trim())
   }
   for (let i = 1; i < trimmed.length; i += 1) {
     if (trimmed[i] === '#' && /\\s/.test(trimmed[i - 1])) {
-      return trimmed.slice(0, i - 1).trim()
+      return decodeEscapedDollar(trimmed.slice(0, i - 1).trim())
     }
   }
-  return trimmed
+  return decodeEscapedDollar(trimmed)
 }
 
 function readEnvFile(path) {
@@ -2940,13 +2944,15 @@ async function verifyTailscale({ tailnet, clientId, clientSecret, apiKey }) {
   }
 }
 
-async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value }) {
+async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value, targets }) {
   const isPlain = PLAIN_KEYS.has(key) || key.startsWith('NEXT_PUBLIC_')
   const envType = isPlain ? 'plain' : 'sensitive'
   const teamQs = teamId ? \`&teamId=\${encodeURIComponent(teamId)}\` : ''
-  const targetGroups = envType === 'sensitive'
-    ? [['production'], ['preview', 'development']]
-    : [['production', 'preview', 'development']]
+  const targetGroups = Array.isArray(targets) && targets.length > 0
+    ? [targets]
+    : envType === 'sensitive'
+      ? [['production'], ['preview', 'development']]
+      : [['production', 'preview', 'development']]
 
   for (const target of targetGroups) {
     const res = await fetch(
@@ -2968,6 +2974,35 @@ async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value 
     }
   }
   return envType
+}
+
+async function upsertVercelPairedSensitiveEnvs({ token, projectRef, teamId, entries, target }) {
+  if (!Array.isArray(entries) || entries.length === 0) return
+  const teamQs = teamId ? \`&teamId=\${encodeURIComponent(teamId)}\` : ''
+  const payload = entries.map(({ key, value }) => ({
+    key,
+    value,
+    type: PLAIN_KEYS.has(key) || key.startsWith('NEXT_PUBLIC_') ? 'plain' : 'sensitive',
+    target,
+  }))
+  const res = await fetch(
+    \`https://api.vercel.com/v10/projects/\${encodeURIComponent(projectRef)}/env?upsert=true\${teamQs}\`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: \`Bearer \${token}\`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+    }
+  )
+  if (!res.ok) {
+    const label = entries.map((e) => e.key).join('+')
+    throw new Error(\`Failed to sync '\${label}' to Vercel project '\${projectRef}' (HTTP \${res.status}).\`)
+  }
 }
 
 function resolveVercelCliToken() {
@@ -3020,26 +3055,90 @@ async function main() {
 
   const dotEnv = readEnvFile(ENV_PATH)
   const localEnv = readEnvFile(join(ROOT, '.env.local'))
+  const dotProdEnv = readEnvFile(join(ROOT, '.env.production'))
+  const dotProdLocalEnv = readEnvFile(join(ROOT, '.env.production.local'))
   const boEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env'))
   const boLocalEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.local'))
-  const pick = (...keys) => {
-    for (const source of [process.env, boLocalEnv, localEnv, boEnv, dotEnv]) {
+  const boProdEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.production'))
+  const boProdLocalEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.production.local'))
+  const nonProdSources = [process.env, boLocalEnv, localEnv, boEnv, dotEnv]
+  const prodSources = [
+    process.env,
+    boProdLocalEnv,
+    dotProdLocalEnv,
+    boProdEnv,
+    dotProdEnv,
+    boLocalEnv,
+    localEnv,
+    boEnv,
+    dotEnv,
+  ]
+  const readSourceVal = (source, key) => {
+    const raw = source instanceof Map ? source.get(key) : source[key]
+    return String(raw || '').trim()
+  }
+  const pickFrom = (sources, ...keys) => {
+    for (const source of sources) {
       for (const k of keys) {
-        const raw = source instanceof Map ? source.get(k) : source[k]
-        const val = String(raw || '').trim()
+        const val = readSourceVal(source, k)
         if (val) return val
       }
     }
     return ''
   }
+  const pick = (...keys) => pickFrom(nonProdSources, ...keys)
+  const pickProd = (...keys) => pickFrom(prodSources, ...keys)
+  const isLoopbackOriginUrl = (rawUrl) => {
+    try {
+      const h = new URL(rawUrl).hostname.toLowerCase()
+      return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1' || h.endsWith('.localhost')
+    } catch {
+      return false
+    }
+  }
+  const pickNonLoopbackUrl = (sources) => {
+    const flagged = readFlag('--backoffice-url')
+    if (flagged && !isLoopbackOriginUrl(flagged)) return flagged
+    for (const source of sources) {
+      for (const k of ['NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL']) {
+        const val = readSourceVal(source, k)
+        if (val && !isLoopbackOriginUrl(val)) return val
+      }
+    }
+    return !isLoopbackOriginUrl(DEFAULT_ORIGIN) ? DEFAULT_ORIGIN : ''
+  }
+  const selectPairedOAuth = (sources) => {
+    for (const source of sources) {
+      const sec =
+        readSourceVal(source, 'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET') ||
+        readSourceVal(source, 'TAILSCALE_OAUTH_CLIENT_SECRET') ||
+        readSourceVal(source, 'TAILSCALE_OAUTH_SECRET')
+      if (!sec) continue
+      const sameSourceId =
+        readSourceVal(source, 'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID') ||
+        readSourceVal(source, 'TAILSCALE_OAUTH_CLIENT_ID')
+      const derivedId = TAILSCALE_CLIENT_ID_RE.exec(sec)?.[1] || ''
+      if (sameSourceId && derivedId && sameSourceId !== derivedId) {
+        throw new Error('Mismatched Tailscale OAuth client ID and client secret.')
+      }
+      return { secret: sec, clientId: sameSourceId || derivedId }
+    }
+    const standaloneId = pickFrom(sources, 'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID', 'TAILSCALE_OAUTH_CLIENT_ID')
+    return { secret: '', clientId: standaloneId }
+  }
+
+  const willSyncVercel = !dryRun && syncVercel && Boolean(vercelToken)
+  const isProdMode = willSyncVercel || process.env.NODE_ENV === 'production'
+  const activeSources = isProdMode ? prodSources : nonProdSources
 
   const backofficeUrl =
     readFlag('--backoffice-url') ||
-    pick('NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL') ||
+    pickFrom(activeSources, 'NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL') ||
     DEFAULT_ORIGIN
+  const prodPublicBackofficeUrl = pickNonLoopbackUrl(prodSources)
   const ownerEmail =
     readFlag('--email').toLowerCase() ||
-    pick('BACKOFFICE_OWNER_EMAIL', 'BACKOFFICE_SUPERADMIN_EMAILS', 'RESEND_INBOUND_FORWARD_TO')
+    pickFrom(activeSources, 'BACKOFFICE_OWNER_EMAIL', 'BACKOFFICE_SUPERADMIN_EMAILS', 'RESEND_INBOUND_FORWARD_TO')
       .split(',')[0]
       ?.trim()
       .toLowerCase() ||
@@ -3047,28 +3146,20 @@ async function main() {
     'owner@acme.example'
 
   const tailnet = pick('BACKOFFICE_TAILSCALE_TAILNET', 'TAILSCALE_TAILNET') || '-'
-  const oauthSecret = pick(
-    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
-    'TAILSCALE_OAUTH_CLIENT_SECRET',
-    'TAILSCALE_OAUTH_SECRET'
-  )
-  const explicitClientId = pick('BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID', 'TAILSCALE_OAUTH_CLIENT_ID')
-  const derivedClientId = oauthSecret ? TAILSCALE_CLIENT_ID_RE.exec(oauthSecret)?.[1] || '' : ''
-  if (explicitClientId && derivedClientId && explicitClientId !== derivedClientId) {
-    throw new Error('Mismatched Tailscale OAuth client ID and client secret.')
-  }
-  const oauthClientId = explicitClientId || derivedClientId
-  const apiKey = pick('BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY')
-  const vpnHeaderName = (pick('BACKOFFICE_VPN_HEADER_NAME') || 'x-backoffice-vpn-token').toLowerCase()
-  const existingVpnSecret = pick('BACKOFFICE_VPN_HEADER_SECRET')
+  const localOAuth = selectPairedOAuth(nonProdSources)
+  const prodOAuth = selectPairedOAuth(prodSources)
+  const oauthSecret = isProdMode ? prodOAuth.secret : localOAuth.secret
+  const oauthClientId = isProdMode ? prodOAuth.clientId : localOAuth.clientId
+  const apiKey = pickFrom(activeSources, 'BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY')
+  const vpnHeaderName = (pickFrom(activeSources, 'BACKOFFICE_VPN_HEADER_NAME') || 'x-backoffice-vpn-token').toLowerCase()
+  const existingVpnSecret = pickFrom(activeSources, 'BACKOFFICE_VPN_HEADER_SECRET')
   const vpnHeaderSecret =
     existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
-  const willSyncVercel = !dryRun && syncVercel && Boolean(vercelToken)
 
   let tailscaleStatus = null
   if (!dryRun && (oauthSecret || apiKey)) {
     tailscaleStatus = await verifyTailscale({
-      tailnet,
+      tailnet: isProdMode ? (pickProd('BACKOFFICE_TAILSCALE_TAILNET', 'TAILSCALE_TAILNET') || '-') : tailnet,
       clientId: oauthClientId,
       clientSecret: oauthSecret,
       apiKey,
@@ -3078,8 +3169,9 @@ async function main() {
   let ownerBootstrapped = false
   let ownerEmailDelivered = false
   if (!dryRun && bootstrapOwner && existsSync(BOOTSTRAP_SCRIPT)) {
-    const bootArgs = [BOOTSTRAP_SCRIPT, '--email', ownerEmail, '--backoffice-url', backofficeUrl]
-    if (willSyncVercel) bootArgs.push('--production')
+    const bootUrl = isProdMode ? (prodPublicBackofficeUrl || backofficeUrl) : backofficeUrl
+    const bootArgs = [BOOTSTRAP_SCRIPT, '--email', ownerEmail, '--backoffice-url', bootUrl]
+    if (isProdMode) bootArgs.push('--production')
     if (resetOwner) bootArgs.push('--reset')
     const out = execFileSync(process.execPath, bootArgs, {
       cwd: ROOT,
@@ -3117,6 +3209,16 @@ async function main() {
     : strictExactIpFlag
       ? '1'
       : pick('BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', 'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP')
+  const prodAllowCgnat = disallowCgnatAsnFlag
+    ? '0'
+    : allowCgnatAsnFlag
+      ? '1'
+      : pickProd('BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN', 'EGGY_BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN')
+  const prodStrictExactIp = noStrictExactIpFlag
+    ? '0'
+    : strictExactIpFlag
+      ? '1'
+      : pickProd('BACKOFFICE_TAILSCALE_STRICT_EXACT_IP', 'EGGY_BACKOFFICE_TAILSCALE_STRICT_EXACT_IP')
   const ownerEnv = readEnvFile(OWNER_ENV_PATH)
   const ownerEnvEmail = (ownerEnv.get('BACKOFFICE_OWNER_EMAIL') || '').trim().toLowerCase()
   const ownerEnvMatchesEmail = !ownerEnvEmail || ownerEnvEmail === ownerEmail
@@ -3127,12 +3229,12 @@ async function main() {
   const ownerEnvTotp = ownerEnvMatchesEmail
     ? (ownerEnv.get('BACKOFFICE_OWNER_TOTP_SECRET_HEX') || '').trim()
     : ''
-  const rawPickedOwnerHash = pick('BACKOFFICE_OWNER_PASSWORD_HASH')
+  const rawPickedOwnerHash = pickFrom(activeSources, 'BACKOFFICE_OWNER_PASSWORD_HASH')
   if (!ownerBootstrapped && rawPickedOwnerHash && !rawPickedOwnerHash.startsWith('scrypt$')) {
     throw new Error('Invalid BACKOFFICE_OWNER_PASSWORD_HASH: expected an scrypt$ password verifier.')
   }
   const pickedOwnerHash = rawPickedOwnerHash.startsWith('scrypt$') ? rawPickedOwnerHash : ''
-  const pickedOwnerTotp = pick('BACKOFFICE_OWNER_TOTP_SECRET_HEX')
+  const pickedOwnerTotp = pickFrom(activeSources, 'BACKOFFICE_OWNER_TOTP_SECRET_HEX')
   const resolvedOwnerHash = ownerBootstrapped
     ? ownerEnvHash || pickedOwnerHash
     : pickedOwnerHash || ownerEnvHash
@@ -3161,7 +3263,25 @@ async function main() {
     upsertEnvFile(ENV_PATH, envToSync)
   }
 
-  const vercelAllowCgnat = disallowCgnatAsnFlag
+  const vercelProdAllowCgnat = disallowCgnatAsnFlag
+    ? '0'
+    : allowCgnatAsnFlag
+      ? '1'
+      : explicitProcessCgnat === '0' || explicitProcessCgnat === '1'
+        ? explicitProcessCgnat
+        : prodAllowCgnat === '0' || prodAllowCgnat === '1'
+          ? prodAllowCgnat
+          : ''
+  const vercelProdStrictExactIp = noStrictExactIpFlag
+    ? '0'
+    : strictExactIpFlag
+      ? '1'
+      : explicitProcessStrict === '0' || explicitProcessStrict === '1'
+        ? explicitProcessStrict
+        : prodStrictExactIp === '0' || prodStrictExactIp === '1'
+          ? prodStrictExactIp
+          : ''
+  const vercelNonProdAllowCgnat = disallowCgnatAsnFlag
     ? '0'
     : allowCgnatAsnFlag
       ? '1'
@@ -3170,7 +3290,7 @@ async function main() {
         : allowCgnatAsn === '0' || allowCgnatAsn === '1'
           ? allowCgnatAsn
           : ''
-  const vercelStrictExactIp = noStrictExactIpFlag
+  const vercelNonProdStrictExactIp = noStrictExactIpFlag
     ? '0'
     : strictExactIpFlag
       ? '1'
@@ -3179,28 +3299,98 @@ async function main() {
         : strictExactIp === '0' || strictExactIp === '1'
           ? strictExactIp
           : ''
+
+  const prodTailnet = pickProd('BACKOFFICE_TAILSCALE_TAILNET', 'TAILSCALE_TAILNET') || '-'
+  const prodApiKey = pickProd('BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY')
+  const prodUpstashUrl = pickProd('UPSTASH_REDIS_REST_URL')
+  const prodUpstashToken = pickProd('UPSTASH_REDIS_REST_TOKEN')
+  if (willSyncVercel && Boolean(prodUpstashUrl) !== Boolean(prodUpstashToken)) {
+    throw new Error('UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN must both be set when configuring production Upstash Redis.')
+  }
+  const nonProdUpstashUrl = pick('UPSTASH_REDIS_REST_URL')
+  const nonProdUpstashToken = pick('UPSTASH_REDIS_REST_TOKEN')
+  if (willSyncVercel && Boolean(nonProdUpstashUrl) !== Boolean(nonProdUpstashToken)) {
+    throw new Error('UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN must both be set when configuring non-production Upstash Redis.')
+  }
+
   const vercelEnvToSync = {
-    ...envToSync,
+    ...(prodPublicBackofficeUrl ? { NEXT_PUBLIC_BACKOFFICE_URL: prodPublicBackofficeUrl } : {}),
+    BACKOFFICE_OWNER_EMAIL: ownerEmail,
+    BACKOFFICE_SUPERADMIN_EMAILS: ownerEmail,
+    BACKOFFICE_REQUIRE_VPN: '1',
+    BACKOFFICE_VPN_HEADER_NAME: vpnHeaderName,
+    BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret,
+    BACKOFFICE_TAILSCALE_TAILNET: prodTailnet,
+    ...(vercelProdStrictExactIp ? { BACKOFFICE_TAILSCALE_STRICT_EXACT_IP: vercelProdStrictExactIp } : {}),
+    ...(prodOAuth.clientId ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: prodOAuth.clientId } : {}),
+    ...(prodOAuth.secret ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: prodOAuth.secret } : {}),
+    ...(prodApiKey ? { BACKOFFICE_TAILSCALE_API_KEY: prodApiKey } : {}),
+    ...(resolvedOwnerHash ? { BACKOFFICE_OWNER_PASSWORD_HASH: resolvedOwnerHash } : {}),
+    ...(resolvedOwnerTotp ? { BACKOFFICE_OWNER_TOTP_SECRET_HEX: resolvedOwnerTotp } : {}),
+    BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
+    ...(vercelProdAllowCgnat ? { BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: vercelProdAllowCgnat } : {}),
   }
-  delete vercelEnvToSync.BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS
-  delete vercelEnvToSync.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN
-  delete vercelEnvToSync.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP
-  if (vercelStrictExactIp) {
-    vercelEnvToSync.BACKOFFICE_TAILSCALE_STRICT_EXACT_IP = vercelStrictExactIp
-  }
-  vercelEnvToSync.BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS = '1'
-  if (vercelAllowCgnat) {
-    vercelEnvToSync.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN = vercelAllowCgnat
+  const nonProdPublicUrl = pickNonLoopbackUrl(nonProdSources)
+  const vercelNonProdEnvToSync = {
+    ...(nonProdPublicUrl ? { NEXT_PUBLIC_BACKOFFICE_URL: nonProdPublicUrl } : {}),
+    BACKOFFICE_OWNER_EMAIL: ownerEmail,
+    BACKOFFICE_SUPERADMIN_EMAILS: ownerEmail,
+    BACKOFFICE_REQUIRE_VPN: '1',
+    BACKOFFICE_VPN_HEADER_NAME: (pick('BACKOFFICE_VPN_HEADER_NAME') || vpnHeaderName).toLowerCase(),
+    BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret,
+    BACKOFFICE_TAILSCALE_TAILNET: tailnet,
+    ...(vercelNonProdStrictExactIp ? { BACKOFFICE_TAILSCALE_STRICT_EXACT_IP: vercelNonProdStrictExactIp } : {}),
+    ...(localOAuth.clientId ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_ID: localOAuth.clientId } : {}),
+    ...(localOAuth.secret ? { BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: localOAuth.secret } : {}),
+    ...(pick('BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY')
+      ? { BACKOFFICE_TAILSCALE_API_KEY: pick('BACKOFFICE_TAILSCALE_API_KEY', 'TAILSCALE_API_KEY') }
+      : {}),
+    BACKOFFICE_TAILSCALE_ALLOW_PUBLIC_ENDPOINTS: '1',
+    ...(vercelNonProdAllowCgnat ? { BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN: vercelNonProdAllowCgnat } : {}),
   }
 
   const syncedVercelKeys = []
-  const projectRef = readFlag('--project') || pick('VERCEL_BACKOFFICE_PROJECT_ID', 'VERCEL_PROJECT_ID') || DEFAULT_PROJECT
-  const teamId = readFlag('--team') || pick('VERCEL_ORG_ID', 'VERCEL_TEAM_ID')
+  const projectRef = readFlag('--project') || pickProd('VERCEL_BACKOFFICE_PROJECT_ID', 'VERCEL_PROJECT_ID') || DEFAULT_PROJECT
+  const teamId = readFlag('--team') || pickProd('VERCEL_ORG_ID', 'VERCEL_TEAM_ID')
   if (willSyncVercel) {
+    if (prodUpstashUrl && prodUpstashToken) {
+      await upsertVercelPairedSensitiveEnvs({
+        token: vercelToken,
+        projectRef,
+        teamId,
+        target: ['production'],
+        entries: [
+          { key: 'UPSTASH_REDIS_REST_URL', value: prodUpstashUrl },
+          { key: 'UPSTASH_REDIS_REST_TOKEN', value: prodUpstashToken },
+        ],
+      })
+      syncedVercelKeys.push('UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN')
+    }
+    if (
+      nonProdUpstashUrl &&
+      nonProdUpstashToken &&
+      (nonProdUpstashUrl !== prodUpstashUrl || nonProdUpstashToken !== prodUpstashToken)
+    ) {
+      await upsertVercelPairedSensitiveEnvs({
+        token: vercelToken,
+        projectRef,
+        teamId,
+        target: ['preview', 'development'],
+        entries: [
+          { key: 'UPSTASH_REDIS_REST_URL', value: nonProdUpstashUrl },
+          { key: 'UPSTASH_REDIS_REST_TOKEN', value: nonProdUpstashToken },
+        ],
+      })
+    }
     for (const [key, value] of Object.entries(vercelEnvToSync)) {
       if (!value) continue
-      await upsertVercelSensitiveEnv({ token: vercelToken, projectRef, teamId, key, value })
-      syncedVercelKeys.push(key)
+      await upsertVercelSensitiveEnv({ token: vercelToken, projectRef, teamId, key, value, targets: ['production'] })
+      if (!syncedVercelKeys.includes(key)) syncedVercelKeys.push(key)
+    }
+    for (const [key, value] of Object.entries(vercelNonProdEnvToSync)) {
+      if (!value) continue
+      await upsertVercelSensitiveEnv({ token: vercelToken, projectRef, teamId, key, value, targets: ['preview', 'development'] })
+      if (!syncedVercelKeys.includes(key)) syncedVercelKeys.push(key)
     }
   }
 
@@ -5004,14 +5194,99 @@ export function resolveRuntimeStageLabel(host?: string | null): RuntimeStageLabe
   return 'PROD'
 }
 
-export function resolveBackofficeOrigin(): string {
+function isLoopbackBackofficeHost(rawHostname: string): boolean {
+  const h = rawHostname.trim().toLowerCase()
+  return (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '[::1]' ||
+    h === '::1' ||
+    h.endsWith('.localhost')
+  )
+}
+
+export function resolveBackofficeOrigin(request?: Request): string {
+  const isProd = process.env.NODE_ENV === 'production'
+  let reqUrl: URL | null = null
+  if (request) {
+    try {
+      reqUrl = new URL(request.url)
+    } catch {
+      reqUrl = null
+    }
+  }
+  if (
+    !isProd &&
+    reqUrl &&
+    isLoopbackBackofficeHost(reqUrl.hostname) &&
+    !request?.headers.get('x-forwarded-host')
+  ) {
+    return reqUrl.origin
+  }
   const configured = String(
     process.env.NEXT_PUBLIC_BACKOFFICE_URL || process.env.BACKOFFICE_URL || ''
   ).trim()
   if (configured.startsWith('https://') || configured.startsWith('http://')) {
-    return configured.replace(/\\/+$/, '')
+    try {
+      const cfgUrl = new URL(configured)
+      if (!isProd || !isLoopbackBackofficeHost(cfgUrl.hostname)) {
+        return cfgUrl.origin
+      }
+    } catch {
+      // Fall through
+    }
   }
-  return ${JSON.stringify(backofficeOrigin)}
+  if (request && (process.env.TRUST_PROXY === '1' || process.env.VERCEL === '1')) {
+    const forwardedHost = (
+      request.headers.get('x-forwarded-host') ||
+      request.headers.get('host') ||
+      ''
+    )
+      .split(',')[0]
+      ?.trim()
+    const forwardedProto = (
+      request.headers.get('x-forwarded-proto') ||
+      (reqUrl ? reqUrl.protocol.replace(':', '') : 'https')
+    )
+      .split(',')[0]
+      ?.trim()
+    if (forwardedHost && (forwardedProto === 'https' || forwardedProto === 'http')) {
+      try {
+        const fwdUrl = new URL(\`\${forwardedProto}://\${forwardedHost}\`)
+        if (!isProd || !isLoopbackBackofficeHost(fwdUrl.hostname)) {
+          return fwdUrl.origin
+        }
+      } catch {
+        // Fall through
+      }
+    }
+  }
+  const bakedDefault = ${JSON.stringify(backofficeOrigin)}
+  try {
+    const defUrl = new URL(bakedDefault)
+    if (!isProd || !isLoopbackBackofficeHost(defUrl.hostname)) {
+      return defUrl.origin
+    }
+  } catch {
+    // Fall through
+  }
+  if (reqUrl && (!isProd || !isLoopbackBackofficeHost(reqUrl.hostname))) {
+    return reqUrl.origin
+  }
+  const vercelHost = String(
+    process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || ''
+  ).trim()
+  if (vercelHost) {
+    try {
+      const vUrl = new URL(vercelHost.startsWith('http') ? vercelHost : \`https://\${vercelHost}\`)
+      if (!isProd || !isLoopbackBackofficeHost(vUrl.hostname)) {
+        return vUrl.origin
+      }
+    } catch {
+      // Fall through
+    }
+  }
+  return reqUrl ? reqUrl.origin : bakedDefault
 }
 
 /**
@@ -9415,7 +9690,8 @@ export async function inviteStaffMember(
   input: { name: string; email: string; role: StaffRole },
   actorEmail: string,
   actorRole: StaffRole = 'superadmin',
-  actorGuard?: StaffActorAuthGuard
+  actorGuard?: StaffActorAuthGuard,
+  request?: Request
 ): Promise<{
   staff: BackofficeStaffRow
   tempPassword: string
@@ -9511,7 +9787,7 @@ export async function inviteStaffMember(
   })
   appendBackofficeAudit(actorEmail, 'staff.invited', cleanEmail)
 
-  const origin = resolveBackofficeOrigin().replace(/\\/+$/, '')
+  const origin = resolveBackofficeOrigin(request).replace(/\\/+$/, '')
   const setupLoginUrl = \`\${origin}/login#bo_setup=1&email=\${encodeURIComponent(cleanEmail)}&pw=\${encodeURIComponent(tempPassword)}\`
   let emailSent = false
   const resendKey = process.env.RESEND_API_KEY?.trim()
@@ -18689,54 +18965,7 @@ import { resolveBackofficeOrigin } from '@/lib/site-config'
 export const runtime = 'nodejs'
 
 function resolveWebAuthnPublicUrl(request: Request): URL {
-  const reqUrl = new URL(request.url)
-  const isLoopbackReq =
-    reqUrl.hostname === 'localhost' ||
-    reqUrl.hostname === '127.0.0.1' ||
-    reqUrl.hostname === '[::1]'
-  if (
-    process.env.NODE_ENV !== 'production' &&
-    isLoopbackReq &&
-    !request.headers.get('x-forwarded-host')
-  ) {
-    return reqUrl
-  }
-  const configured = String(
-    process.env.NEXT_PUBLIC_BACKOFFICE_URL || process.env.BACKOFFICE_URL || ''
-  ).trim()
-  if (configured.startsWith('https://') || configured.startsWith('http://')) {
-    try {
-      return new URL(configured)
-    } catch {
-      // Fall through to proxy or default Backoffice origin
-    }
-  }
-  if (process.env.TRUST_PROXY === '1' || process.env.VERCEL === '1') {
-    const forwardedHost = (
-      request.headers.get('x-forwarded-host') ||
-      request.headers.get('host') ||
-      ''
-    )
-      .split(',')[0]
-      ?.trim()
-    const forwardedProto = (
-      request.headers.get('x-forwarded-proto') || reqUrl.protocol.replace(':', '')
-    )
-      .split(',')[0]
-      ?.trim()
-    if (forwardedHost && (forwardedProto === 'https' || forwardedProto === 'http')) {
-      try {
-        return new URL(\`\${forwardedProto}://\${forwardedHost}\`)
-      } catch {
-        // Fall through
-      }
-    }
-  }
-  try {
-    return new URL(resolveBackofficeOrigin())
-  } catch {
-    return reqUrl
-  }
+  return new URL(resolveBackofficeOrigin(request))
 }
 
 export async function GET(
@@ -19286,7 +19515,7 @@ export async function POST(
     const resetToken = createBackofficePasswordResetToken(staff)
     const resetUrl = new URL(
       \`/reset?token=\${encodeURIComponent(resetToken)}\`,
-      resolveBackofficeOrigin()
+      resolveBackofficeOrigin(request)
     ).toString()
     const resendKey = process.env.RESEND_API_KEY?.trim() || ''
     const resendFrom =
@@ -20123,7 +20352,8 @@ export async function POST(
             },
             viewer.user.email,
             actorRole,
-            actorGuard
+            actorGuard,
+            request
           )
           return NextResponse.json(
             {
