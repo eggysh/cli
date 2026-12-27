@@ -18,6 +18,7 @@ import { createHmac } from 'node:crypto'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { runCli } from '../src/cli.js'
 import {
@@ -120,14 +121,84 @@ test('eggy slack blocks secret CLI flags and supports --help, --dry-run, and --s
     assert.equal(scaffJson.writtenFiles.includes('eggy/SLACK_OPS_SETUP.md'), true)
     assert.equal(scaffJson.warnings.length > 0, true)
 
-    const runtimeCode = readFileSync(
-      join(workDir, 'eggy', 'scaffolding', 'slack-ops-runtime.ts'),
-      'utf8'
-    )
+    const runtimePath = join(workDir, 'eggy', 'scaffolding', 'slack-ops-runtime.ts')
+    const runtimeCode = readFileSync(runtimePath, 'utf8')
     assert.match(runtimeCode, /@license UNLICENSED/)
     assert.match(runtimeCode, /\[REDACTED_OTP\]/)
     assert.match(runtimeCode, /x-eggy-slack-timestamp/)
-    assert.match(runtimeCode, /candidates\.some/)
+
+    const runtimeMod = (await import(pathToFileURL(runtimePath).href)) as {
+      verifySlackBridgeSignature: (params: {
+        provider: 'github'
+        rawBody: string
+        headers: Headers
+        env: NodeJS.ProcessEnv
+      }) => { ok: boolean; status: number }
+    }
+    const sampleBody = JSON.stringify({ action: 'opened' })
+    const signBody = (sec: string) =>
+      `sha256=${createHmac('sha256', sec).update(sampleBody, 'utf8').digest('hex')}`
+    assert.equal(
+      runtimeMod.verifySlackBridgeSignature({
+        provider: 'github',
+        rawBody: sampleBody,
+        headers: new Headers({ 'x-hub-signature-256': signBody('gh_only_sec') }),
+        env: { GITHUB_WEBHOOK_SECRET: 'gh_only_sec' }
+      }).ok,
+      true
+    )
+    assert.equal(
+      runtimeMod.verifySlackBridgeSignature({
+        provider: 'github',
+        rawBody: sampleBody,
+        headers: new Headers({ 'x-hub-signature-256': signBody('bridge_only_sec') }),
+        env: { EGGY_SLACK_BRIDGE_SECRET: 'bridge_only_sec' }
+      }).ok,
+      true
+    )
+    assert.equal(
+      runtimeMod.verifySlackBridgeSignature({
+        provider: 'github',
+        rawBody: sampleBody,
+        headers: new Headers({ 'x-hub-signature-256': signBody('slack_gh_sec') }),
+        env: {
+          SLACK_GITHUB_WEBHOOK_SECRET: 'slack_gh_sec',
+          GITHUB_WEBHOOK_SECRET: 'gh_app_sec',
+          EGGY_SLACK_BRIDGE_SECRET: 'shared_bridge_sec'
+        }
+      }).ok,
+      true
+    )
+    assert.equal(
+      runtimeMod.verifySlackBridgeSignature({
+        provider: 'github',
+        rawBody: sampleBody,
+        headers: new Headers({ 'x-hub-signature-256': signBody('shared_bridge_sec') }),
+        env: {
+          GITHUB_WEBHOOK_SECRET: 'dedicated_gh_sec',
+          EGGY_SLACK_BRIDGE_SECRET: 'shared_bridge_sec'
+        }
+      }).status,
+      401
+    )
+    assert.equal(
+      runtimeMod.verifySlackBridgeSignature({
+        provider: 'github',
+        rawBody: sampleBody,
+        headers: new Headers({ 'x-hub-signature-256': 'sha256=deadbeef' }),
+        env: { SLACK_GITHUB_WEBHOOK_SECRET: 'slack_gh_sec' }
+      }).status,
+      401
+    )
+    assert.equal(
+      runtimeMod.verifySlackBridgeSignature({
+        provider: 'github',
+        rawBody: sampleBody,
+        headers: new Headers({ 'x-hub-signature-256': signBody('any') }),
+        env: {}
+      }).status,
+      503
+    )
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
@@ -726,7 +797,7 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
         runSlackWorkflow({
           cwd: workDir,
           yes: true,
-          noScaffold: true,
+          noScaffold: false,
           noSyncSecrets: true,
           noSyncVercel: true,
           noSyncWebhooks: true,
@@ -739,6 +810,7 @@ test('eggy slack fails preflight on Git-tracked .env before remote Slack mutatio
       /Refusing to write Slack secrets into Git-tracked file/
     )
     assert.equal(slackApiCalled, false)
+    assert.equal(existsSync(join(workDir, 'eggy', 'SLACK_OPS_SETUP.md')), false)
 
     spawnSync('git', ['rm', '--cached', '.env'], { cwd: workDir, stdio: 'ignore' })
     const fakeVercelToken = ['vtok', 'slack', 'hook', '500'].join('_')

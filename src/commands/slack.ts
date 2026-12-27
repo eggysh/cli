@@ -156,6 +156,7 @@ const SLACK_BRIDGE_SECRET_KEYS = [
 
 const SENSITIVE_SUBPROCESS_ENV_KEYS = [
   'SLACK_BOT_TOKEN',
+  'SLACK_GITHUB_WEBHOOK_SECRET',
   'VERCEL_TOKEN',
   'VERCEL_WEBHOOK_SECRET',
   'SENTRY_WEBHOOK_SECRET',
@@ -820,24 +821,22 @@ export function verifySlackBridgeSignature(params: {
     return { ok: false, status: 401, reason: 'Invalid Better Stack webhook signature.' }
   }
   if (provider === 'github') {
-    const candidates = Array.from(
-      new Set(
-        [(env.EGGY_SLACK_BRIDGE_SECRET || '').trim(), (env.GITHUB_WEBHOOK_SECRET || '').trim()].filter(
-          Boolean
-        )
-      )
-    )
-    if (candidates.length === 0) {
-      return { ok: false, status: 503, reason: 'EGGY_SLACK_BRIDGE_SECRET or GITHUB_WEBHOOK_SECRET not configured.' }
+    const secret = (
+      env.SLACK_GITHUB_WEBHOOK_SECRET ||
+      env.GITHUB_WEBHOOK_SECRET ||
+      env.EGGY_SLACK_BRIDGE_SECRET ||
+      ''
+    ).trim()
+    if (!secret) {
+      return {
+        ok: false,
+        status: 503,
+        reason: 'SLACK_GITHUB_WEBHOOK_SECRET, GITHUB_WEBHOOK_SECRET, or EGGY_SLACK_BRIDGE_SECRET not configured.'
+      }
     }
     const hubSig = (headers.get('x-hub-signature-256') || '').trim().replace(/^sha256=/i, '').toLowerCase()
-    const matched = Boolean(
-      hubSig &&
-        candidates.some((sec) =>
-          safeEqual(hubSig, createHmac('sha256', sec).update(rawBody, 'utf8').digest('hex').toLowerCase())
-        )
-    )
-    return matched
+    const expected = createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex').toLowerCase()
+    return hubSig && safeEqual(hubSig, expected)
       ? { ok: true, status: 200, reason: 'verified' }
       : { ok: false, status: 401, reason: 'Invalid x-hub-signature-256.' }
   }
@@ -1725,6 +1724,59 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     }
   }
 
+  const envPath = join(cwd, '.env')
+  const existingEnvText = existsSync(envPath) ? readFileSync(envPath, 'utf8') : ''
+  const existingEnvMap = parseEnvFile(existingEnvText)
+  let botToken = (env.SLACK_BOT_TOKEN || existingEnvMap.get('SLACK_BOT_TOKEN') || '').trim()
+
+  const targetEnvNames = options.allStages
+    ? ['.env', '.env.dev', '.env.stg', '.env.hot', '.env.prod']
+    : ['.env']
+  const slackTokenPrefix = `xox${'b-'}`
+  const runProvisionDestinationPreflight = (candidateToken: string): void => {
+    if (!candidateToken.startsWith(slackTokenPrefix)) {
+      throw new CliError("SLACK_BOT_TOKEN must be a valid Bot User OAuth Token starting with 'xoxb-'.")
+    }
+    if (existsSync(join(cwd, '.git'))) {
+      const gitCommandExitsZero = (gitArgs: string[]): boolean => {
+        try {
+          execFileSync('git', gitArgs, { cwd, stdio: 'ignore' })
+          return true
+        } catch {
+          return false
+        }
+      }
+      for (const envName of targetEnvNames) {
+        if (gitCommandExitsZero(['ls-files', '--error-unmatch', '--', envName])) {
+          throw new CliError(
+            `Refusing to write Slack secrets into Git-tracked file '${envName}'. Untrack and ignore it first.`
+          )
+        }
+        if (!gitCommandExitsZero(['check-ignore', '-q', '--', envName])) {
+          const gitignorePath = join(cwd, '.gitignore')
+          assertNotSymlinkTarget(gitignorePath, cwd)
+          const hadGitignore = existsSync(gitignorePath)
+          const prevIgnore = hadGitignore ? readFileSync(gitignorePath, 'utf8') : ''
+          const suffix = prevIgnore && !prevIgnore.endsWith('\n') ? '\n' : ''
+          writeFileSync(gitignorePath, `${prevIgnore}${suffix}${envName}\n`, 'utf8')
+          if (!gitCommandExitsZero(['check-ignore', '-q', '--', envName])) {
+            if (hadGitignore) writeFileSync(gitignorePath, prevIgnore, 'utf8')
+            throw new CliError(
+              `Refusing to write Slack secrets into '${envName}' because it is not ignored by Git (.gitignore negation detected).`
+            )
+          }
+        }
+      }
+    }
+    for (const envName of targetEnvNames) {
+      assertNotSymlinkTarget(join(cwd, envName), cwd)
+    }
+  }
+
+  if (!options.scaffoldOnly && botToken) {
+    runProvisionDestinationPreflight(botToken)
+  }
+
   if (!options.noScaffold) {
     for (const file of scaffoldFiles) {
       const absTarget = join(cwd, file.relPath)
@@ -1751,6 +1803,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
       SLACK_OWNER_USER_ID: '',
       SLACK_DEFAULT_CHANNEL_ID: '',
       SLACK_CHANNEL_MAP_JSON: '',
+      SLACK_GITHUB_WEBHOOK_SECRET: '',
       VERCEL_WEBHOOK_SECRET: '',
       SENTRY_WEBHOOK_SECRET: '',
       BETTERSTACK_WEBHOOK_SECRET: '',
@@ -1766,11 +1819,6 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
       writtenFiles.push('.env.example')
     }
   }
-
-  const envPath = join(cwd, '.env')
-  const existingEnvText = existsSync(envPath) ? readFileSync(envPath, 'utf8') : ''
-  const existingEnvMap = parseEnvFile(existingEnvText)
-  let botToken = (env.SLACK_BOT_TOKEN || existingEnvMap.get('SLACK_BOT_TOKEN') || '').trim()
 
   let browserOpened = false
   let openedBrowserUrl: string | null = null
@@ -1788,7 +1836,10 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         required: false
       })
     ).trim()
-    if (entered) botToken = entered
+    if (entered) {
+      runProvisionDestinationPreflight(entered)
+      botToken = entered
+    }
   }
 
   if (options.scaffoldOnly || !botToken) {
@@ -1827,51 +1878,6 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
       openedBrowserUrl,
       warnings
     }
-  }
-
-  const slackTokenPrefix = `xox${'b-'}`
-  if (!botToken.startsWith(slackTokenPrefix)) {
-    throw new CliError("SLACK_BOT_TOKEN must be a valid Bot User OAuth Token starting with 'xoxb-'.")
-  }
-
-  // Preflight local secret destination files BEFORE mutating Slack channels or remote webhooks
-  const targetEnvNames = options.allStages
-    ? ['.env', '.env.dev', '.env.stg', '.env.hot', '.env.prod']
-    : ['.env']
-  const hasRealGitDir = existsSync(join(cwd, '.git'))
-  if (hasRealGitDir) {
-    const gitCommandExitsZero = (gitArgs: string[]): boolean => {
-      try {
-        execFileSync('git', gitArgs, { cwd, stdio: 'ignore' })
-        return true
-      } catch {
-        return false
-      }
-    }
-    for (const envName of targetEnvNames) {
-      if (gitCommandExitsZero(['ls-files', '--error-unmatch', '--', envName])) {
-        throw new CliError(
-          `Refusing to write Slack secrets into Git-tracked file '${envName}'. Untrack and ignore it first.`
-        )
-      }
-      if (!gitCommandExitsZero(['check-ignore', '-q', '--', envName])) {
-        const gitignorePath = join(cwd, '.gitignore')
-        assertNotSymlinkTarget(gitignorePath, cwd)
-        const hadGitignore = existsSync(gitignorePath)
-        const prevIgnore = hadGitignore ? readFileSync(gitignorePath, 'utf8') : ''
-        const suffix = prevIgnore && !prevIgnore.endsWith('\n') ? '\n' : ''
-        writeFileSync(gitignorePath, `${prevIgnore}${suffix}${envName}\n`, 'utf8')
-        if (!gitCommandExitsZero(['check-ignore', '-q', '--', envName])) {
-          if (hadGitignore) writeFileSync(gitignorePath, prevIgnore, 'utf8')
-          throw new CliError(
-            `Refusing to write Slack secrets into '${envName}' because it is not ignored by Git (.gitignore negation detected).`
-          )
-        }
-      }
-    }
-  }
-  for (const envName of targetEnvNames) {
-    assertNotSymlinkTarget(join(cwd, envName), cwd)
   }
 
   // Resolve GitHub client once (non-fatal when offline/unauthenticated) for protection warning and repo webhook registration
@@ -2147,12 +2153,16 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         )
         desiredName = legacyPrefixedName
         const candidateFallback = existingByName.get(desiredName)
+        if (candidateFallback && !candidateFallback.isPrivate) {
+          throw new CliError(
+            `Refusing to provision Slack Operations Hub: required private channel '#${chSpec.name}' and fallback '#${desiredName}' both collide with existing public channels.`
+          )
+        }
         existing = candidateFallback?.isPrivate ? candidateFallback : undefined
       } else {
-        warnings.push(
-          `Existing channel #${desiredName} is public and cannot satisfy private channel requirement; skipping reuse.`
+        throw new CliError(
+          `Refusing to provision Slack Operations Hub: existing channel '#${desiredName}' is public and cannot satisfy the private channel requirement.`
         )
-        continue
       }
     }
 
@@ -2178,10 +2188,9 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           existing = fallbackExisting
           reusedChannels.push(desiredName)
         } else if (fallbackExisting?.id && requiresPrivate && !fallbackExisting.isPrivate) {
-          warnings.push(
-            `Fallback channel #${desiredName} is public and cannot satisfy private channel requirement.`
+          throw new CliError(
+            `Refusing to provision Slack Operations Hub: fallback channel '#${desiredName}' is public and cannot satisfy the private channel requirement.`
           )
-          continue
         } else {
           const fallbackCreated = await slackPost('conversations.create', {
             name: desiredName,
@@ -2194,6 +2203,10 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             warnings.push(
               `Channel #${chSpec.name} is unavailable (${String(created.error)}); created fallback #${desiredName}.`
             )
+          } else if (requiresPrivate) {
+            throw new CliError(
+              `Refusing to provision Slack Operations Hub: failed to create required private channel '#${chSpec.name}' or fallback '#${desiredName}' (${String(fallbackCreated.error || created.error || 'unknown')}).`
+            )
           } else {
             warnings.push(
               `Failed to create #${chSpec.name} or fallback #${desiredName}: ${String(fallbackCreated.error || created.error || 'unknown')}`
@@ -2201,6 +2214,10 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             continue
           }
         }
+      } else if (requiresPrivate) {
+        throw new CliError(
+          `Refusing to provision Slack Operations Hub: failed to create required private channel '#${desiredName}' (${String(created.error || 'unknown')}).`
+        )
       } else {
         warnings.push(`Failed to create #${desiredName}: ${String(created.error || 'unknown')}`)
         continue
@@ -2253,15 +2270,23 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
   const cleanMapJson = JSON.stringify(channelMap)
   envUpdates.SLACK_CHANNEL_MAP_JSON = cleanMapJson
 
-  const hadExistingBridgeSecret = Boolean(
-    (env.EGGY_SLACK_BRIDGE_SECRET || existingEnvMap.get('EGGY_SLACK_BRIDGE_SECRET') || '').trim()
-  )
+  const existingSlackGithubSecret = (
+    env.SLACK_GITHUB_WEBHOOK_SECRET ||
+    existingEnvMap.get('SLACK_GITHUB_WEBHOOK_SECRET') ||
+    ''
+  ).trim()
+  const hadExistingBridgeSecret = Boolean(existingSlackGithubSecret)
   const bridgeSecrets: Record<string, string> = {}
   for (const secretKey of SLACK_BRIDGE_SECRET_KEYS) {
     const existingVal = (env[secretKey] || existingEnvMap.get(secretKey) || '').trim()
     const finalVal = existingVal || randomBytes(32).toString('hex')
     bridgeSecrets[secretKey] = finalVal
     envUpdates[secretKey] = finalVal
+  }
+  if (!options.noSyncWebhooks || existingSlackGithubSecret) {
+    const ghHookSecret = existingSlackGithubSecret || randomBytes(32).toString('hex')
+    bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET = ghHookSecret
+    envUpdates.SLACK_GITHUB_WEBHOOK_SECRET = ghHookSecret
   }
   const existingResendWebhookSecret = (
     env.RESEND_WEBHOOK_SECRET ||
@@ -2417,12 +2442,17 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                 : null
               const vercelHasBridgeSecret = Boolean(
                 Array.isArray(envListBody?.envs) &&
-                  envListBody.envs.some((e) => e?.key === 'EGGY_SLACK_BRIDGE_SECRET')
+                  envListBody.envs.some(
+                    (e) =>
+                      e?.key === 'SLACK_GITHUB_WEBHOOK_SECRET' ||
+                      e?.key === 'GITHUB_WEBHOOK_SECRET' ||
+                      e?.key === 'EGGY_SLACK_BRIDGE_SECRET'
+                  )
               )
               if (vercelHasBridgeSecret) {
                 preserveExistingLiveBridgeSecret = true
-                delete bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET
-                delete envUpdates.EGGY_SLACK_BRIDGE_SECRET
+                delete bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET
+                delete envUpdates.SLACK_GITHUB_WEBHOOK_SECRET
               }
             }
             const syncMap: Record<string, string> = {
@@ -2453,7 +2483,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                 warnings.push(
                   `Failed to sync '${k}' to Vercel project '${resolvedVercelProjLabel}' (HTTP ${res.status}).`
                 )
-              } else if (k === 'EGGY_SLACK_BRIDGE_SECRET') {
+              } else if (k === 'SLACK_GITHUB_WEBHOOK_SECRET') {
                 vercelBridgeSecretSynced = true
               }
             }
@@ -2496,13 +2526,18 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             'dependabot_alert',
             'secret_scanning_alert'
           ]
+          const githubSigningSecret =
+            bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET || bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET
           if (existingHook?.id) {
-            const mergedEvents = Array.from(
-              new Set([
-                ...(Array.isArray(existingHook.events) ? existingHook.events : []),
-                ...hookEvents
-              ])
-            )
+            const mergedEvents =
+              Array.isArray(existingHook.events) && existingHook.events.includes('*')
+                ? ['*']
+                : Array.from(
+                    new Set([
+                      ...(Array.isArray(existingHook.events) ? existingHook.events : []),
+                      ...hookEvents
+                    ])
+                  )
             if (preserveExistingLiveBridgeSecret) {
               const patchEventsOnly = await ghClient.request(
                 `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
@@ -2527,7 +2562,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
               )
             } else {
               const probeBody = '[]'
-              const probeSig = `sha256=${createHmac('sha256', bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET)
+              const probeSig = `sha256=${createHmac('sha256', githubSigningSecret)
                 .update(probeBody, 'utf8')
                 .digest('hex')}`
               const probeRes = await fetchImpl(targetUrl, {
@@ -2559,7 +2594,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                   }
                 )
                 warnings.push(
-                  `Deferred rotating existing GitHub webhook secret for ${targetUrl} until the deployed receiver verifies EGGY_SLACK_BRIDGE_SECRET; redeploy and re-run 'eggy slack' to finalize rotation.`
+                  `Deferred rotating existing GitHub webhook secret for ${targetUrl} until the deployed receiver verifies SLACK_GITHUB_WEBHOOK_SECRET; redeploy and re-run 'eggy slack' to finalize rotation.`
                 )
               } else {
                 const patchHook = await ghClient.request(
@@ -2572,7 +2607,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                       config: {
                         url: targetUrl,
                         content_type: 'json',
-                        secret: bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET,
+                        secret: githubSigningSecret,
                         insecure_ssl: '0'
                       }
                     }
@@ -2599,7 +2634,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                   config: {
                     url: targetUrl,
                     content_type: 'json',
-                    secret: bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET,
+                    secret: githubSigningSecret,
                     insecure_ssl: '0'
                   }
                 }
@@ -2711,58 +2746,84 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         )
       } else {
         try {
-          const hookRes = await fetchImpl(`${vercelApiBase}/v1/webhooks${vercelTeamQs}`, {
-            method: 'POST',
+          const targetVercelWebhookUrl = `https://${appDomain}/api/webhooks/slack-bridge/vercel`
+          const listHooksRes = await fetchImpl(`${vercelApiBase}/v1/webhooks${vercelTeamQs}`, {
+            method: 'GET',
             headers: vercelHeaders,
-            body: JSON.stringify({
-              url: `https://${appDomain}/api/webhooks/slack-bridge/vercel`,
-              events: [
-                'deployment.created',
-                'deployment.succeeded',
-                'deployment.error',
-                'deployment.canceled',
-                'deployment.promoted'
-              ]
-            }),
             redirect: 'error',
             signal: AbortSignal.timeout(15_000)
-          })
-          if (hookRes.ok) {
-            const hookBody = (await hookRes.json().catch(() => null)) as { secret?: unknown } | null
-            const returnedSecret =
-              typeof hookBody?.secret === 'string' ? hookBody.secret.trim() : ''
-            let webhookSecretSynced = true
-            if (returnedSecret) {
-              bridgeSecrets.VERCEL_WEBHOOK_SECRET = returnedSecret
-              envUpdates.VERCEL_WEBHOOK_SECRET = returnedSecret
-              const secretUpsertRes = await upsertVercelEnvVarPrivate({
-                fetchFn: fetchImpl,
-                apiBase: vercelApiBase,
-                token: vercelToken,
-                projectRef: resolvedVercelProjId,
-                teamId: vercelTeamId,
-                key: 'VERCEL_WEBHOOK_SECRET',
-                value: returnedSecret,
-                targets: ['production', 'preview', 'development'],
-                timeoutMs: 15_000
-              })
-              if (!secretUpsertRes.ok) {
-                webhookSecretSynced = false
-                const projIdx = syncedVercelProjects.indexOf(resolvedVercelProjLabel)
-                if (projIdx >= 0) syncedVercelProjects.splice(projIdx, 1)
-                warnings.push(
-                  `Vercel webhook created, but failed to sync VERCEL_WEBHOOK_SECRET to Vercel project '${resolvedVercelProjLabel}' (HTTP ${secretUpsertRes.status}).`
-                )
+          }).catch(() => null)
+          const listHooksBody = listHooksRes?.ok
+            ? ((await listHooksRes.json().catch(() => null)) as
+                | Array<{ url?: unknown }>
+                | { webhooks?: Array<{ url?: unknown }> }
+                | null)
+            : null
+          const existingHooksList = Array.isArray(listHooksBody)
+            ? listHooksBody
+            : Array.isArray(listHooksBody?.webhooks)
+              ? listHooksBody.webhooks
+              : []
+          const alreadyHasVercelWebhook = existingHooksList.some(
+            (h) => typeof h?.url === 'string' && h.url === targetVercelWebhookUrl
+          )
+          if (alreadyHasVercelWebhook) {
+            vercelWebhookRegistered = true
+            registeredWebhooks.push('vercel')
+          } else {
+            const hookRes = await fetchImpl(`${vercelApiBase}/v1/webhooks${vercelTeamQs}`, {
+              method: 'POST',
+              headers: vercelHeaders,
+              body: JSON.stringify({
+                url: targetVercelWebhookUrl,
+                events: [
+                  'deployment.created',
+                  'deployment.succeeded',
+                  'deployment.error',
+                  'deployment.canceled',
+                  'deployment.promoted'
+                ]
+              }),
+              redirect: 'error',
+              signal: AbortSignal.timeout(15_000)
+            })
+            if (hookRes.ok) {
+              const hookBody = (await hookRes.json().catch(() => null)) as { secret?: unknown } | null
+              const returnedSecret =
+                typeof hookBody?.secret === 'string' ? hookBody.secret.trim() : ''
+              let webhookSecretSynced = true
+              if (returnedSecret) {
+                bridgeSecrets.VERCEL_WEBHOOK_SECRET = returnedSecret
+                envUpdates.VERCEL_WEBHOOK_SECRET = returnedSecret
+                const secretUpsertRes = await upsertVercelEnvVarPrivate({
+                  fetchFn: fetchImpl,
+                  apiBase: vercelApiBase,
+                  token: vercelToken,
+                  projectRef: resolvedVercelProjId,
+                  teamId: vercelTeamId,
+                  key: 'VERCEL_WEBHOOK_SECRET',
+                  value: returnedSecret,
+                  targets: ['production', 'preview', 'development'],
+                  timeoutMs: 15_000
+                })
+                if (!secretUpsertRes.ok) {
+                  webhookSecretSynced = false
+                  const projIdx = syncedVercelProjects.indexOf(resolvedVercelProjLabel)
+                  if (projIdx >= 0) syncedVercelProjects.splice(projIdx, 1)
+                  warnings.push(
+                    `Vercel webhook created, but failed to sync VERCEL_WEBHOOK_SECRET to Vercel project '${resolvedVercelProjLabel}' (HTTP ${secretUpsertRes.status}).`
+                  )
+                }
               }
+              if (webhookSecretSynced) {
+                vercelWebhookRegistered = true
+                registeredWebhooks.push('vercel')
+              }
+            } else if (hookRes.status === 402 || hookRes.status === 403) {
+              warnings.push(
+                'Vercel account webhooks require Vercel Pro/Team. Use the $0 GitHub deployment_status webhook fallback instead (already supported).'
+              )
             }
-            if (webhookSecretSynced) {
-              vercelWebhookRegistered = true
-              registeredWebhooks.push('vercel')
-            }
-          } else if (hookRes.status === 402 || hookRes.status === 403) {
-            warnings.push(
-              'Vercel account webhooks require Vercel Pro/Team. Use the $0 GitHub deployment_status webhook fallback instead (already supported).'
-            )
           }
         } catch (err) {
           warnings.push(
