@@ -1608,6 +1608,7 @@ export async function runPushWorkflow(
   }
 
   let wasPromotedFromDraft = false
+  let serverReadyTransitionAtMs = 0
   const preReadyCompletedCrCheckIds = new Set<number>()
   const preReadyCompletedCrStatusKeys = new Set<string>()
 
@@ -1724,6 +1725,9 @@ export async function runPushWorkflow(
           wasPromotedFromDraft &&
           check.status === 'completed' &&
           ((check.id !== undefined && preReadyCompletedCrCheckIds.has(check.id)) ||
+            (serverReadyTransitionAtMs > 0 &&
+              check.completedAtMs !== null &&
+              check.completedAtMs < serverReadyTransitionAtMs) ||
             isDraftSkippedCodeRabbitText(check.summary) ||
             (check.conclusion?.toLowerCase() === 'skipped' &&
               (!check.summary || /\bdraft\b/i.test(check.summary))))
@@ -1787,6 +1791,9 @@ export async function runPushWorkflow(
           wasPromotedFromDraft &&
           st.state !== 'pending' &&
           (preReadyCompletedCrStatusKeys.has(statusKey) ||
+            (serverReadyTransitionAtMs > 0 &&
+              st.updatedAtMs !== null &&
+              st.updatedAtMs < serverReadyTransitionAtMs) ||
             isDraftSkippedCodeRabbitText(st.description))
         if (isStaleDraftStatus) {
           continue
@@ -2025,11 +2032,11 @@ export async function runPushWorkflow(
     }
     if (prNodeId && client.graphql) {
       const readyRes = await client.graphql<{
-        markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } }
+        markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean; updatedAt?: string } }
       }>(
         `mutation($input: MarkPullRequestReadyForReviewInput!) {
           markPullRequestReadyForReview(input: $input) {
-            pullRequest { isDraft }
+            pullRequest { isDraft updatedAt }
           }
         }`,
         { input: { pullRequestId: prNodeId } }
@@ -2039,11 +2046,20 @@ export async function runPushWorkflow(
           `Failed to mark Pull Request #${prNumber} Ready for Review (${readyRes.errorMessage}).`
         )
       }
+      const serverUpdatedMs = parseIsoTimestampMs(
+        readyRes.data?.markPullRequestReadyForReview?.pullRequest?.updatedAt
+      )
+      if (serverUpdatedMs !== null) serverReadyTransitionAtMs = serverUpdatedMs
     } else {
-      await client.request(`${repoPath}/pulls/${prNumber}`, {
-        method: 'PATCH',
-        body: { draft: false }
-      })
+      const patchReadyRes = await client.request<{ updated_at?: unknown }>(
+        `${repoPath}/pulls/${prNumber}`,
+        {
+          method: 'PATCH',
+          body: { draft: false }
+        }
+      )
+      const serverUpdatedMs = parseIsoTimestampMs(patchReadyRes.data?.updated_at)
+      if (serverUpdatedMs !== null) serverReadyTransitionAtMs = serverUpdatedMs
     }
     prIsDraft = false
   }

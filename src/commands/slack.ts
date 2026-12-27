@@ -3,7 +3,7 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
-import { spawnSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
@@ -1827,32 +1827,28 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     : ['.env']
   const hasRealGitDir = existsSync(join(cwd, '.git'))
   if (hasRealGitDir) {
+    const gitCommandExitsZero = (gitArgs: string[]): boolean => {
+      try {
+        execFileSync('git', gitArgs, { cwd, stdio: 'ignore' })
+        return true
+      } catch {
+        return false
+      }
+    }
     for (const envName of targetEnvNames) {
-      const tracked = spawnSync('git', ['ls-files', '--error-unmatch', '--', envName], {
-        cwd,
-        stdio: 'ignore'
-      })
-      if (tracked.status === 0) {
+      if (gitCommandExitsZero(['ls-files', '--error-unmatch', '--', envName])) {
         throw new CliError(
           `Refusing to write Slack secrets into Git-tracked file '${envName}'. Untrack and ignore it first.`
         )
       }
-      const ignored = spawnSync('git', ['check-ignore', '-q', '--', envName], {
-        cwd,
-        stdio: 'ignore'
-      })
-      if (ignored.status !== 0) {
+      if (!gitCommandExitsZero(['check-ignore', '-q', '--', envName])) {
         const gitignorePath = join(cwd, '.gitignore')
         assertNotSymlinkTarget(gitignorePath, cwd)
         const hadGitignore = existsSync(gitignorePath)
         const prevIgnore = hadGitignore ? readFileSync(gitignorePath, 'utf8') : ''
         const suffix = prevIgnore && !prevIgnore.endsWith('\n') ? '\n' : ''
         writeFileSync(gitignorePath, `${prevIgnore}${suffix}${envName}\n`, 'utf8')
-        const recheck = spawnSync('git', ['check-ignore', '-q', '--', envName], {
-          cwd,
-          stdio: 'ignore'
-        })
-        if (recheck.status !== 0) {
+        if (!gitCommandExitsZero(['check-ignore', '-q', '--', envName])) {
           if (hadGitignore) writeFileSync(gitignorePath, prevIgnore, 'utf8')
           throw new CliError(
             `Refusing to write Slack secrets into '${envName}' because it is not ignored by Git (.gitignore negation detected).`
@@ -2268,9 +2264,9 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         const [owner, repoSlugPart] = repo.split('/')
         if (owner && repoSlugPart) {
           const targetUrl = `https://${appDomain}/api/webhooks/slack-bridge/github`
-          const hooksRes = await ghClient.request<Array<{ id?: number; config?: { url?: string } }>>(
-            `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks`
-          )
+          const hooksRes = await ghClient.request<
+            Array<{ id?: number; events?: string[]; config?: { url?: string } }>
+          >(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks`)
           const existingHook = Array.isArray(hooksRes.data)
             ? hooksRes.data.find((h) => h?.config?.url === targetUrl)
             : undefined
@@ -2283,16 +2279,23 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             'deployment_status',
             'workflow_run',
             'code_scanning_alert',
-            'dependabot_alert'
+            'dependabot_alert',
+            'secret_scanning_alert'
           ]
           if (existingHook?.id) {
+            const mergedEvents = Array.from(
+              new Set([
+                ...(Array.isArray(existingHook.events) ? existingHook.events : []),
+                ...hookEvents
+              ])
+            )
             const patchHook = await ghClient.request(
               `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
               {
                 method: 'PATCH',
                 body: {
                   active: true,
-                  events: hookEvents,
+                  events: mergedEvents,
                   config: {
                     url: targetUrl,
                     content_type: 'json',

@@ -4733,7 +4733,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
               parsedTimeoutMs !== undefined && Number.isFinite(parsedTimeoutMs) && parsedTimeoutMs > 0
                 ? Math.max(parsedTimeoutMs, 30_000)
                 : 30_000
-            pipedStdinText = await new Promise<string>((resolveStdin, rejectStdin) => {
+            pipedStdinText = await new Promise<string | undefined>((resolveStdin, rejectStdin) => {
               const chunks: Buffer[] = []
               let settled = false
               const cleanup = () => {
@@ -4750,7 +4750,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
                 if (settled) return
                 settled = true
                 cleanup()
-                resolveStdin(Buffer.concat(chunks).toString('utf8'))
+                resolveStdin(
+                  chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : undefined
+                )
               }
               const onErr = (err: Error) => {
                 if (settled) return

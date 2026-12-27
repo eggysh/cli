@@ -405,16 +405,16 @@ function validateSafeVercelRestApiBase(rawBase: string): string {
   try {
     parsed = new URL(trimmed)
   } catch {
-    throw new CliError(`Invalid VERCEL_API_BASE '${rawBase}': expected a valid HTTPS URL.`)
+    throw new CliError('Invalid VERCEL_API_BASE: expected a valid HTTPS URL.')
   }
   const bareHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
   const isLoopback = bareHost === 'localhost' || bareHost === '127.0.0.1' || bareHost === '::1'
   if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
-    throw new CliError(`Insecure VERCEL_API_BASE '${rawBase}': HTTPS is required for non-loopback hosts.`)
+    throw new CliError('Insecure VERCEL_API_BASE: HTTPS is required for non-loopback hosts.')
   }
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new CliError(
-      `Invalid VERCEL_API_BASE '${rawBase}': credentials, query strings, and fragments are not permitted.`
+      'Invalid VERCEL_API_BASE: credentials, query strings, and fragments are not permitted.'
     )
   }
   return trimmed

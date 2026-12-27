@@ -2639,6 +2639,7 @@ export async function runReleaseWorkflow(
   }
 
   let releasePromotedFromDraft = false
+  let serverReleaseReadyTransitionAtMs = 0
   const preReadyCompletedReleaseCrIds = new Set<number>()
   const preReadyCompletedReleaseCrStatusKeys = new Set<string>()
 
@@ -2707,6 +2708,10 @@ export async function runReleaseWorkflow(
           releasePromotedFromDraft &&
           check.status === 'completed' &&
           ((check.id !== undefined && preReadyCompletedReleaseCrIds.has(check.id)) ||
+            (serverReleaseReadyTransitionAtMs > 0 &&
+              check.completedAtMs !== undefined &&
+              check.completedAtMs !== null &&
+              check.completedAtMs < serverReleaseReadyTransitionAtMs) ||
             isDraftSkippedCodeRabbitText(check.summary) ||
             (check.conclusion?.toLowerCase() === 'skipped' &&
               (!check.summary || /\bdraft\b/i.test(check.summary))))
@@ -2756,6 +2761,9 @@ export async function runReleaseWorkflow(
           releasePromotedFromDraft &&
           st.state !== 'pending' &&
           (preReadyCompletedReleaseCrStatusKeys.has(statusKey) ||
+            (serverReleaseReadyTransitionAtMs > 0 &&
+              st.updatedAtMs !== null &&
+              st.updatedAtMs < serverReleaseReadyTransitionAtMs) ||
             isDraftSkippedCodeRabbitText(st.description))
         if (isStaleDraftStatus) continue
         codeRabbitCheckSeen = true
@@ -4147,11 +4155,11 @@ export async function runReleaseWorkflow(
     let markedReady = false
     if (prNodeId && client.graphql) {
       const readyGql = await client.graphql<{
-        markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } }
+        markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean; updatedAt?: string } }
       }>(
         `mutation($pullRequestId: ID!) {
           markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) {
-            pullRequest { isDraft }
+            pullRequest { isDraft updatedAt }
           }
         }`,
         { pullRequestId: prNodeId }
@@ -4162,10 +4170,14 @@ export async function runReleaseWorkflow(
       ) {
         markedReady = true
         prIsDraft = false
+        const serverUpdatedMs = parseReleaseIsoTimestampMs(
+          readyGql.data?.markPullRequestReadyForReview?.pullRequest?.updatedAt
+        )
+        if (serverUpdatedMs !== null) serverReleaseReadyTransitionAtMs = serverUpdatedMs
       }
     }
     if (!markedReady) {
-      const patchReady = await client.request<{ draft?: unknown }>(
+      const patchReady = await client.request<{ draft?: unknown; updated_at?: unknown }>(
         `${repoPath}/pulls/${prNumber}`,
         { method: 'PATCH', body: { draft: false } }
       )
@@ -4175,6 +4187,8 @@ export async function runReleaseWorkflow(
         )
       }
       prIsDraft = false
+      const serverUpdatedMs = parseReleaseIsoTimestampMs(patchReady.data?.updated_at)
+      if (serverUpdatedMs !== null) serverReleaseReadyTransitionAtMs = serverUpdatedMs
     }
   }
 
