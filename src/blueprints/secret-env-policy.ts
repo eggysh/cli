@@ -511,7 +511,13 @@ async function upsertVercelEnvVarPrivateLocked(
       failed?: unknown
     } | null
     if (Array.isArray(bodyJson?.failed) && bodyJson.failed.length > 0) {
-      return { accepted: false, status: 422 }
+      const isTargetConflict = bodyJson.failed.every((item: unknown) => {
+        const errCode = String(
+          (item as { error?: { code?: unknown } } | null)?.error?.code ?? ''
+        )
+        return /CONFLICT|ALREADY_EXISTS/i.test(errCode)
+      })
+      return { accepted: false, status: isTargetConflict ? 409 : 422 }
     }
     return { accepted: true, status: resp.status }
   }
@@ -1117,7 +1123,7 @@ async function upsertVercelEnvVarPrivateLocked(
     let verdict = await isAcceptedVercelPostResponse(res)
     if (
       !verdict.accepted &&
-      (verdict.status === 400 || verdict.status === 409 || verdict.status === 422) &&
+      (verdict.status === 400 || verdict.status === 409) &&
       !reconcileAttempted
     ) {
       const snap = await reconcileConflictingEntries()
@@ -1135,7 +1141,7 @@ async function upsertVercelEnvVarPrivateLocked(
     }
     if (
       !verdict.accepted &&
-      (verdict.status === 400 || verdict.status === 409 || verdict.status === 422)
+      (verdict.status === 400 || verdict.status === 409)
     ) {
       const subsetListRes = await fetchImpl(`${apiBase}/v9/projects/${projPath}/env${teamQs}`, {
         method: 'GET',
