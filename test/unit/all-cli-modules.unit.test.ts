@@ -428,7 +428,7 @@ test('Unit Tests: presets/*, blueprints/*, templates.ts, & scaffolds/runnable-pr
   assert.ok(
     backofficeScaffold
       .buildBackofficeProvisionScriptMjs({ brandName: 'Unit Demo', repoName: 'unit-demo' })
-      .includes('upsertVercelSensitiveEnv')
+      .includes("targetGroups: [['production']]")
   )
   assert.match(integrationsRuntime.buildIntegrationsBlueprintTs(), /verifyTurnstileChallenge/)
   assert.match(provisionScripts.buildProvisionAuthMfaScriptMjs('unit-demo'), /AUTH_SECRET/)

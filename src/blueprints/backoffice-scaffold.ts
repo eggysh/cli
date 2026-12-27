@@ -2940,13 +2940,15 @@ async function verifyTailscale({ tailnet, clientId, clientSecret, apiKey }) {
   }
 }
 
-async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value }) {
+async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value, targetGroups: customTargetGroups }) {
   const isPlain = PLAIN_KEYS.has(key) || key.startsWith('NEXT_PUBLIC_')
   const envType = isPlain ? 'plain' : 'sensitive'
   const teamQs = teamId ? \`&teamId=\${encodeURIComponent(teamId)}\` : ''
-  const targetGroups = envType === 'sensitive'
-    ? [['production'], ['preview', 'development']]
-    : [['production', 'preview', 'development']]
+  const targetGroups =
+    customTargetGroups ??
+    (envType === 'sensitive'
+      ? [['production'], ['preview', 'development']]
+      : [['production', 'preview', 'development']])
 
   for (const target of targetGroups) {
     const res = await fetch(
@@ -3064,6 +3066,145 @@ async function main() {
   const vpnHeaderSecret =
     existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
   const willSyncVercel = !dryRun && syncVercel && Boolean(vercelToken)
+  const projectRef = readFlag('--project') || pick('VERCEL_BACKOFFICE_PROJECT_ID', 'VERCEL_PROJECT_ID') || DEFAULT_PROJECT
+  const teamId = readFlag('--team') || pick('VERCEL_ORG_ID', 'VERCEL_TEAM_ID')
+
+  const normalizeUpstashUrl = (raw) => {
+    try {
+      const u = new URL(String(raw || '').trim())
+      return \`\${u.origin}\${u.pathname.replace(/\\/+$/, '')}\`
+    } catch {
+      return String(raw || '').trim().replace(/\\/+$/, '')
+    }
+  }
+  const prodSources = [
+    process.env,
+    readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.production.local')),
+    readEnvFile(join(ROOT, '.env.production.local')),
+    readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.production')),
+    readEnvFile(join(ROOT, '.env.production')),
+  ]
+  const nonProdSources = [
+    readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.development.local')),
+    readEnvFile(join(ROOT, '.env.development.local')),
+    readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.development')),
+    readEnvFile(join(ROOT, '.env.development')),
+    boLocalEnv,
+    localEnv,
+    boEnv,
+    dotEnv,
+  ]
+  const pickFromSources = (sources, key) => {
+    for (const src of sources) {
+      const raw = src instanceof Map ? src.get(key) : src[key]
+      const val = String(raw || '').trim()
+      if (val) return val
+    }
+    return ''
+  }
+  const prodUpstashUrl = pickFromSources(prodSources, 'UPSTASH_REDIS_REST_URL')
+  const prodUpstashToken = pickFromSources(prodSources, 'UPSTASH_REDIS_REST_TOKEN')
+  if (willSyncVercel) {
+    if (Boolean(prodUpstashUrl) !== Boolean(prodUpstashToken)) {
+      throw new Error(
+        'Both UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN must be configured together for Vercel production Backoffice sync.'
+      )
+    }
+    const nonProdUpstashUrls = new Set(
+      nonProdSources
+        .map((src) => String((src instanceof Map ? src.get('UPSTASH_REDIS_REST_URL') : src.UPSTASH_REDIS_REST_URL) || '').trim())
+        .filter(Boolean)
+        .map(normalizeUpstashUrl)
+    )
+    const nonProdUpstashTokens = new Set(
+      nonProdSources
+        .map((src) => String((src instanceof Map ? src.get('UPSTASH_REDIS_REST_TOKEN') : src.UPSTASH_REDIS_REST_TOKEN) || '').trim())
+        .filter(Boolean)
+    )
+    if (
+      !resetOwner &&
+      !prodUpstashUrl &&
+      !prodUpstashToken &&
+      (nonProdUpstashUrls.size > 0 || nonProdUpstashTokens.size > 0)
+    ) {
+      throw new Error(
+        'Refusing Vercel production Backoffice sync because Upstash Redis is configured only in shared or non-production .env files without isolated production credentials.'
+      )
+    }
+    if (
+      (prodUpstashUrl && nonProdUpstashUrls.has(normalizeUpstashUrl(prodUpstashUrl))) ||
+      (prodUpstashToken && nonProdUpstashTokens.has(prodUpstashToken))
+    ) {
+      throw new Error(
+        'Refusing Vercel production Backoffice sync because production Upstash credentials match a shared or non-production .env store.'
+      )
+    }
+    if (!resetOwner) {
+      const envListQs = teamId ? \`?teamId=\${encodeURIComponent(teamId)}\` : ''
+      const envListRes = await fetch(
+        \`https://api.vercel.com/v9/projects/\${encodeURIComponent(projectRef)}/env\${envListQs}\`,
+        {
+          headers: { Authorization: \`Bearer \${vercelToken}\`, Accept: 'application/json' },
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        }
+      )
+      if (!envListRes.ok) {
+        throw new Error(
+          \`Unable to inspect Vercel environment configuration for '\${projectRef}' (HTTP \${envListRes.status}).\`
+        )
+      }
+      const envListJson = await envListRes.json().catch(() => null)
+      const existingEnvs = Array.isArray(envListJson?.envs) ? envListJson.envs : []
+      for (const entry of existingEnvs) {
+        if (!entry || (entry.key !== 'UPSTASH_REDIS_REST_URL' && entry.key !== 'UPSTASH_REDIS_REST_TOKEN')) continue
+        const targets = Array.isArray(entry.target) ? entry.target : []
+        const hasProd = targets.includes('production')
+        const hasNonProd = targets.includes('preview') || targets.includes('development')
+        if (hasProd && hasNonProd) {
+          throw new Error(
+            \`Refusing Vercel production Backoffice sync because Vercel '\${entry.key}' is shared across production and preview/development targets.\`
+          )
+        }
+        if (!prodUpstashUrl && hasProd) {
+          throw new Error(
+            'Refusing Vercel production Backoffice sync because Vercel production already configures Upstash Redis without isolated local production Upstash credentials.'
+          )
+        }
+        if (prodUpstashUrl && prodUpstashToken && hasNonProd) {
+          let resolvedVal = entry.type === 'plain' && typeof entry.value === 'string' ? entry.value : null
+          if (resolvedVal === null && entry.type !== 'sensitive' && typeof entry.id === 'string' && entry.id) {
+            const detailRes = await fetch(
+              \`https://api.vercel.com/v1/projects/\${encodeURIComponent(projectRef)}/env/\${encodeURIComponent(entry.id)}\${envListQs}\`,
+              {
+                headers: { Authorization: \`Bearer \${vercelToken}\`, Accept: 'application/json' },
+                redirect: 'error',
+                signal: AbortSignal.timeout(10_000),
+              }
+            )
+            if (detailRes.ok) {
+              const detailJson = await detailRes.json().catch(() => null)
+              if (typeof detailJson?.value === 'string') resolvedVal = detailJson.value
+            }
+          }
+          if (resolvedVal === null) {
+            throw new Error(
+              \`Refusing Vercel production Backoffice sync because an opaque '\${entry.key}' record exists on preview/development whose isolation from production cannot be verified.\`
+            )
+          }
+          if (
+            (entry.key === 'UPSTASH_REDIS_REST_URL' &&
+              normalizeUpstashUrl(resolvedVal) === normalizeUpstashUrl(prodUpstashUrl)) ||
+            (entry.key === 'UPSTASH_REDIS_REST_TOKEN' && resolvedVal.trim() === prodUpstashToken)
+          ) {
+            throw new Error(
+              \`Refusing Vercel production Backoffice sync because preview/development on Vercel already shares production '\${entry.key}'.\`
+            )
+          }
+        }
+      }
+    }
+  }
 
   let tailscaleStatus = null
   if (!dryRun && (oauthSecret || apiKey)) {
@@ -3083,7 +3224,13 @@ async function main() {
     if (resetOwner) bootArgs.push('--reset')
     const out = execFileSync(process.execPath, bootArgs, {
       cwd: ROOT,
-      env: { ...process.env, BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret },
+      env: {
+        ...process.env,
+        BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret,
+        ...(willSyncVercel && !resetOwner
+          ? { UPSTASH_REDIS_REST_URL: prodUpstashUrl, UPSTASH_REDIS_REST_TOKEN: prodUpstashToken }
+          : {}),
+      },
       encoding: 'utf8',
     })
     ownerBootstrapped = true
@@ -3194,9 +3341,27 @@ async function main() {
   }
 
   const syncedVercelKeys = []
-  const projectRef = readFlag('--project') || pick('VERCEL_BACKOFFICE_PROJECT_ID', 'VERCEL_PROJECT_ID') || DEFAULT_PROJECT
-  const teamId = readFlag('--team') || pick('VERCEL_ORG_ID', 'VERCEL_TEAM_ID')
   if (willSyncVercel) {
+    if (prodUpstashUrl && prodUpstashToken) {
+      await upsertVercelSensitiveEnv({
+        token: vercelToken,
+        projectRef,
+        teamId,
+        key: 'UPSTASH_REDIS_REST_URL',
+        value: prodUpstashUrl,
+        targetGroups: [['production']],
+      })
+      syncedVercelKeys.push('UPSTASH_REDIS_REST_URL')
+      await upsertVercelSensitiveEnv({
+        token: vercelToken,
+        projectRef,
+        teamId,
+        key: 'UPSTASH_REDIS_REST_TOKEN',
+        value: prodUpstashToken,
+        targetGroups: [['production']],
+      })
+      syncedVercelKeys.push('UPSTASH_REDIS_REST_TOKEN')
+    }
     for (const [key, value] of Object.entries(vercelEnvToSync)) {
       if (!value) continue
       await upsertVercelSensitiveEnv({ token: vercelToken, projectRef, teamId, key, value })
