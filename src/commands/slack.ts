@@ -2481,20 +2481,24 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                     envs?: Array<{ key?: string }>
                   } | null)
                 : null
-              const vercelHasBridgeSecret = Boolean(
+              const vercelHasEggyBridgeKey = Boolean(
                 Array.isArray(envListBody?.envs) &&
-                  envListBody.envs.some(
-                    (e) =>
-                      e?.key === 'SLACK_GITHUB_WEBHOOK_SECRET' ||
-                      e?.key === 'GITHUB_WEBHOOK_SECRET' ||
-                      e?.key === 'EGGY_SLACK_BRIDGE_SECRET'
-                  )
+                  envListBody.envs.some((e) => e?.key === 'EGGY_SLACK_BRIDGE_SECRET')
+              )
+              const vercelHasBridgeSecret = Boolean(
+                vercelHasEggyBridgeKey ||
+                  (Array.isArray(envListBody?.envs) &&
+                    envListBody.envs.some(
+                      (e) =>
+                        e?.key === 'SLACK_GITHUB_WEBHOOK_SECRET' ||
+                        e?.key === 'GITHUB_WEBHOOK_SECRET'
+                    ))
               )
               if (vercelHasBridgeSecret) {
                 preserveExistingLiveBridgeSecret = true
                 delete bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET
                 delete envUpdates.SLACK_GITHUB_WEBHOOK_SECRET
-                if (!hadExistingEggyBridgeSecret) {
+                if (!hadExistingEggyBridgeSecret && vercelHasEggyBridgeKey) {
                   delete bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET
                   delete envUpdates.EGGY_SLACK_BRIDGE_SECRET
                 }
