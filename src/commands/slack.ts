@@ -2253,6 +2253,9 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
   const cleanMapJson = JSON.stringify(channelMap)
   envUpdates.SLACK_CHANNEL_MAP_JSON = cleanMapJson
 
+  const hadExistingBridgeSecret = Boolean(
+    (env.EGGY_SLACK_BRIDGE_SECRET || existingEnvMap.get('EGGY_SLACK_BRIDGE_SECRET') || '').trim()
+  )
   const bridgeSecrets: Record<string, string> = {}
   for (const secretKey of SLACK_BRIDGE_SECRET_KEYS) {
     const existingVal = (env[secretKey] || existingEnvMap.get(secretKey) || '').trim()
@@ -2269,12 +2272,34 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     envUpdates.RESEND_WEBHOOK_SECRET = existingResendWebhookSecret
   }
 
+  let existingGitHubHook:
+    | { id?: number; events?: string[]; config?: { url?: string } }
+    | undefined
+  let githubHookFetchFailedMsg = ''
+  if (!options.noSyncWebhooks && appDomain && repo && ghClient) {
+    const [owner, repoSlugPart] = repo.split('/')
+    if (owner && repoSlugPart) {
+      const targetUrl = `https://${appDomain}/api/webhooks/slack-bridge/github`
+      try {
+        const hooksRes = await ghClient.request<
+          Array<{ id?: number; events?: string[]; config?: { url?: string } }>
+        >(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks`)
+        if (hooksRes.ok && Array.isArray(hooksRes.data)) {
+          existingGitHubHook = hooksRes.data.find((h) => h?.config?.url === targetUrl)
+        }
+      } catch (err) {
+        githubHookFetchFailedMsg = err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
+
   // Sync clean encrypted env vars to verified Vercel receiver BEFORE rotating outbound webhook secrets
   const syncedVercelProjects: string[] = []
   let vercelWebhookRegistered = false
   let resolvedVercelProjId = ''
   let resolvedVercelProjLabel = ''
   let vercelBridgeSecretSynced = false
+  let preserveExistingLiveBridgeSecret = false
   let vercelApiBase = ''
   let vercelTeamId: string | null = null
   let vercelTeamQs = ''
@@ -2376,6 +2401,30 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             )
           } else {
             resolvedVercelProjId = proj.id
+            if (existingGitHubHook?.id && !hadExistingBridgeSecret) {
+              const envListRes = await fetchImpl(
+                `${vercelApiBase}/v9/projects/${encodeURIComponent(proj.id)}/env${vercelTeamQs}`,
+                {
+                  headers: vercelHeaders,
+                  redirect: 'error',
+                  signal: AbortSignal.timeout(15_000)
+                }
+              ).catch(() => null)
+              const envListBody = envListRes?.ok
+                ? ((await envListRes.json().catch(() => null)) as {
+                    envs?: Array<{ key?: string }>
+                  } | null)
+                : null
+              const vercelHasBridgeSecret = Boolean(
+                Array.isArray(envListBody?.envs) &&
+                  envListBody.envs.some((e) => e?.key === 'EGGY_SLACK_BRIDGE_SECRET')
+              )
+              if (vercelHasBridgeSecret) {
+                preserveExistingLiveBridgeSecret = true
+                delete bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET
+                delete envUpdates.EGGY_SLACK_BRIDGE_SECRET
+              }
+            }
             const syncMap: Record<string, string> = {
               SLACK_BOT_TOKEN: botToken,
               ...(ownerUserId ? { SLACK_OWNER_USER_ID: ownerUserId } : {}),
@@ -2428,15 +2477,13 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
   if (!options.noSyncWebhooks && appDomain) {
     if (repo && ghClient) {
       try {
+        if (githubHookFetchFailedMsg) {
+          throw new Error(githubHookFetchFailedMsg)
+        }
         const [owner, repoSlugPart] = repo.split('/')
         if (owner && repoSlugPart) {
           const targetUrl = `https://${appDomain}/api/webhooks/slack-bridge/github`
-          const hooksRes = await ghClient.request<
-            Array<{ id?: number; events?: string[]; config?: { url?: string } }>
-          >(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks`)
-          const existingHook = Array.isArray(hooksRes.data)
-            ? hooksRes.data.find((h) => h?.config?.url === targetUrl)
-            : undefined
+          const existingHook = existingGitHubHook
           const hookEvents = [
             'pull_request',
             'pull_request_review',
@@ -2450,17 +2497,49 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             'secret_scanning_alert'
           ]
           if (existingHook?.id) {
-            if (vercelToken && !vercelBridgeSecretSynced) {
+            const mergedEvents = Array.from(
+              new Set([
+                ...(Array.isArray(existingHook.events) ? existingHook.events : []),
+                ...hookEvents
+              ])
+            )
+            if (preserveExistingLiveBridgeSecret) {
+              const patchEventsOnly = await ghClient.request(
+                `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
+                {
+                  method: 'PATCH',
+                  body: {
+                    active: true,
+                    events: mergedEvents
+                  }
+                }
+              )
+              if (patchEventsOnly.ok) {
+                registeredWebhooks.push('github')
+              } else {
+                warnings.push(
+                  `Could not reconcile existing GitHub repository webhook events (HTTP ${patchEventsOnly.status}).`
+                )
+              }
+            } else if (vercelToken && !vercelBridgeSecretSynced) {
               warnings.push(
                 `Skipped rotating existing GitHub repository webhook secret for ${targetUrl} because Vercel receiver secret sync did not succeed.`
               )
-            } else {
-              const mergedEvents = Array.from(
-                new Set([
-                  ...(Array.isArray(existingHook.events) ? existingHook.events : []),
-                  ...hookEvents
-                ])
+            } else if (vercelToken && !hadExistingBridgeSecret) {
+              await ghClient.request(
+                `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
+                {
+                  method: 'PATCH',
+                  body: {
+                    active: true,
+                    events: mergedEvents
+                  }
+                }
               )
+              warnings.push(
+                `Synced new EGGY_SLACK_BRIDGE_SECRET to Vercel, but deferred rotating existing GitHub webhook secret for ${targetUrl} until a new Vercel deployment serves it; redeploy and re-run 'eggy slack' to finalize rotation.`
+              )
+            } else {
               const patchHook = await ghClient.request(
                 `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
                 {
