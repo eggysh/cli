@@ -2525,7 +2525,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
               warnings.push(
                 `Skipped rotating existing GitHub repository webhook secret for ${targetUrl} because Vercel receiver secret sync did not succeed.`
               )
-            } else if (vercelToken) {
+            } else {
               const probeBody = '[]'
               const probeSig = `sha256=${createHmac('sha256', bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET)
                 .update(probeBody, 'utf8')
@@ -2559,7 +2559,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                   }
                 )
                 warnings.push(
-                  `Synced EGGY_SLACK_BRIDGE_SECRET to Vercel, but deferred rotating existing GitHub webhook secret for ${targetUrl} until the deployed receiver verifies it; redeploy and re-run 'eggy slack' to finalize rotation.`
+                  `Deferred rotating existing GitHub webhook secret for ${targetUrl} until the deployed receiver verifies EGGY_SLACK_BRIDGE_SECRET; redeploy and re-run 'eggy slack' to finalize rotation.`
                 )
               } else {
                 const patchHook = await ghClient.request(
@@ -2585,30 +2585,6 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                     `Could not reconcile existing GitHub repository webhook secret (HTTP ${patchHook.status}); update ${targetUrl} secret manually.`
                   )
                 }
-              }
-            } else {
-              const patchHook = await ghClient.request(
-                `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${encodeURIComponent(String(existingHook.id))}`,
-                {
-                  method: 'PATCH',
-                  body: {
-                    active: true,
-                    events: mergedEvents,
-                    config: {
-                      url: targetUrl,
-                      content_type: 'json',
-                      secret: bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET,
-                      insecure_ssl: '0'
-                    }
-                  }
-                }
-              )
-              if (patchHook.ok) {
-                registeredWebhooks.push('github')
-              } else {
-                warnings.push(
-                  `Could not reconcile existing GitHub repository webhook secret (HTTP ${patchHook.status}); update ${targetUrl} secret manually.`
-                )
               }
             }
           } else {
