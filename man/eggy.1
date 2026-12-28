@@ -287,8 +287,8 @@ Fetch and prune remotes/tags, fast-forward local \fBmain\fR and \fBdev\fR, prune
 .B eggy deps \fR[\fIstatus|init-pool|rebase|promote\fR] [\fI<pr-number>\fR] [\fB\-\-all\fR] [\fB\-\-pool\fR] [\fB\-\-dry\-run\fR] [\fB\-\-json\fR]
 List, initialize (\fBchore/dependabot\fR), retarget (\fBmain\fR \(-> \fBdev\fR), rebase, and promote trusted dependency bot PRs (\fBdependabot[bot]\fR) onto \fBdev\fR (alias: \fBeggy dependabot\fR).
 .TP
-.B eggy rollback \fR[\fIvX.Y.Z\fR]
-Prepare an immutable, signed monotonic patch revert branch (\fBfix/rollback\-to\-<tag>\fR) and linked Issue without force-pushing or deleting tags.
+.B eggy rollback \fR[\fIvX.Y.Z\fR] [\fB\-\-revert\-commit\fR]
+Prepare an immutable, signed monotonic patch rollback branch (\fBfix/rollback\-to\-<tag>\fR restoring \fI<tag>\fR's tree, or \fB\-\-revert\-commit\fR to revert a single release commit) and linked Issue without force-pushing or deleting tags.
 .TP
 .B eggy login\fR, \fBeggy whoami\fR, \fBeggy logout \fR[\fB\-\-offline\fR]
 Authenticate your workstation with Eggy SaaS Cloud (\fBhttps://eggy.sh\fR) via OAuth Device Authorization Flow (\fB0600\fR symlink-guarded credentials storage and online session revocation).

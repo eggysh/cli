@@ -1179,13 +1179,14 @@ export const ROLLBACK_HELP = `Usage:
 Description:
   Prepare an auditable, signed monotonic patch rollback without force-pushing
   protected branches or deleting immutable SemVer tags:
-    1. Resolves the target release tag to revert (defaults to the latest vX.Y.Z tag).
-    2. Creates & assigns a governed rollback Issue and linked branch ('fix/rollback-<tag>').
-    3. Prepares a clean revert commit targeting the next monotonic patch release
-       so full Git audit history and signed tag immutability remain intact.
+    1. Resolves the target release tag to restore (defaults to the prior stable vX.Y.Z tag).
+    2. Creates & assigns a governed rollback Issue and linked branch ('fix/rollback-to-<tag>').
+    3. Restores the exact repository tree of <vX.Y.Z> (or reverts only that single release
+       commit when '--revert-commit' is passed) targeting the next monotonic patch release.
 
 Options:
   --repo <owner/repo>    Target GitHub repository (default: detected from origin)
+  --revert-commit        Revert only the single release commit <vX.Y.Z> instead of restoring <vX.Y.Z>'s full tree
   --dry-run              Preview target release tag, next monotonic patch version, and rollback branch locally
   --timeout-ms <ms>      Per-request HTTP timeout in milliseconds
   --json                 Output structured JSON result
