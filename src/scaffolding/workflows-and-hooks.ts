@@ -308,7 +308,7 @@ jobs:
           if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f package.json ]; then pnpm install; fi
           CLEAN_VER="\${RELEASE_TAG#v}"
           npm version "$CLEAN_VER" --no-git-tag-version --allow-same-version
-          pnpm run build --if-present
+          pnpm run --if-present build
           TARBALL=\$(pnpm pack --out "%s-%v.tgz" | tail -n 1)
           printf 'tarball=%s\\n' "$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest SLSA Sigstore provenance
@@ -434,7 +434,7 @@ jobs:
           if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f package.json ]; then pnpm install; fi
           CLEAN_VER="\${RELEASE_TAG#v}"
           npm version "$CLEAN_VER" --no-git-tag-version --allow-same-version
-          pnpm run build --if-present
+          pnpm run --if-present build
           TARBALL=\$(pnpm pack --out "%s-%v.tgz" | tail -n 1)
           printf 'tarball=%s\\n' "$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest signed build provenance (Sigstore / GitHub Attestations)
@@ -617,7 +617,7 @@ jobs:
           RELEASE_VERSION: \${{ needs.release.outputs.version }}
         run: |
           pnpm pkg set version="$RELEASE_VERSION"
-          pnpm run build --if-present
+          pnpm run --if-present build
           TARBALL="$(pnpm pack --out "%s-%v.tgz" | tail -n 1)"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest SLSA build provenance (Sigstore)
@@ -704,7 +704,7 @@ jobs:
           RELEASE_VERSION: \${{ needs.release.outputs.version }}
         run: |
           pnpm pkg set version="$RELEASE_VERSION"
-          pnpm run build --if-present
+          pnpm run --if-present build
           TARBALL="$(pnpm pack --out "%s-%v.tgz" | tail -n 1)"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest package provenance
@@ -927,7 +927,7 @@ ${validateStep}
           RELEASE_VERSION: \${{ needs.release.outputs.version }}
         run: |
           pnpm pkg set version="$RELEASE_VERSION"
-          pnpm run build --if-present
+          pnpm run --if-present build
           TARBALL="$(pnpm pack --out "%s-%v.tgz" | tail -n 1)"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest SLSA build provenance (Sigstore)
@@ -1014,7 +1014,7 @@ ${validateStep}
           RELEASE_VERSION: \${{ needs.release.outputs.version }}
         run: |
           pnpm pkg set version="$RELEASE_VERSION"
-          pnpm run build --if-present
+          pnpm run --if-present build
           TARBALL="$(pnpm pack --out "%s-%v.tgz" | tail -n 1)"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
       - name: Attest package provenance

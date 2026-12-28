@@ -508,9 +508,9 @@ export async function syncBranchOntoBaseZeroCommit(options: {
       }
     }
     if (failedRestoreIds.length > 0) {
-      throw new CliError(
-        `CRITICAL: Failed to restore GitHub Ruleset(s) ${failedRestoreIds.map((id) => `#${id}`).join(', ')} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via 'eggy init' or GitHub Repository Rulesets settings.`
-      )
+      const alertMsg = `CRITICAL: Failed to restore GitHub Ruleset(s) ${failedRestoreIds.map((id) => `#${id}`).join(', ')} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via 'eggy init' or GitHub Repository Rulesets settings.`
+      console.error(alertMsg)
+      throw new CliError(alertMsg)
     }
     if (innerError !== null) {
       throw innerError
@@ -5739,8 +5739,10 @@ export async function runReleaseWorkflow(
         }
       }
     }
-  } catch {
-    // Non-fatal best-effort sync of open release/v* staging branches
+  } catch (syncStageErr) {
+    if (syncStageErr instanceof CliError && syncStageErr.message.startsWith('CRITICAL:')) {
+      warnings.push(syncStageErr.message)
+    }
   }
 
   // Optional post-release CD & Package workflow verification (`--wait-deploy`) + anti-SSRF HTTPS health probe (`--health-check` / `--health-path`)

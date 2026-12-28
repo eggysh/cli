@@ -11065,10 +11065,8 @@ export function SiteLegalFooter({
           </a>
         </nav>
       </div>
-      <Dialog open={cookieOpen} onOpenChange={setCookieOpen} modal={false}>
+      <Dialog open={cookieOpen} onOpenChange={setCookieOpen} modal={false} showOverlay={false}>
         <DialogContent
-          showOverlay={false}
-          showCloseButton={false}
           className="fixed top-auto right-4 bottom-4 left-auto z-40 w-full max-w-sm translate-x-0 translate-y-0 rounded-2xl border border-border bg-popover p-4 text-xs text-popover-foreground shadow-lg sm:right-6 sm:bottom-6"
         >
           <div className="flex flex-col gap-3">

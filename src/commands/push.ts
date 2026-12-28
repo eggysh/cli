@@ -2729,7 +2729,11 @@ export async function runPushWorkflow(
             targetBranch: repoCfg.dependabotPoolBranch,
             protectedMainBranch: repoCfg.mainBranch,
             allowScopedRulesetWindow: true
-          }).catch(() => undefined)
+          }).catch((poolSyncErr: unknown) => {
+            if (poolSyncErr instanceof CliError && poolSyncErr.message.startsWith('CRITICAL:')) {
+              warnings.push(poolSyncErr.message)
+            }
+          })
         }
       }
     } else if (promoted.status === 'delegated-pending') {

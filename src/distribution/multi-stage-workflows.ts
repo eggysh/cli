@@ -326,7 +326,7 @@ jobs:
             exit 0
           fi
           if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile --ignore-scripts; else pnpm install --ignore-scripts; fi
-          pnpm run build --if-present
+          pnpm run --if-present build
           if node -e 'const p=require("./package.json");process.exit(p.scripts&&p.scripts.test?0:1)'; then
             pnpm test
           fi
