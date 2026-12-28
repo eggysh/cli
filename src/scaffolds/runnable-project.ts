@@ -574,7 +574,7 @@ function buildCorePackageIndexTs(options: {
   defaultPhoneE164?: string
 }): string {
   const defaultSmsProvider = options.isIndonesianRegion ? 'zenziva' : 'twilio'
-  return `import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto'
+  return `import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, randomBytes, randomInt, scryptSync, timingSafeEqual, verify as cryptoVerify } from 'node:crypto'
 
 export type SocialAuthProviderId = ${options.enableGithubOAuth ? "'google' | 'apple' | 'microsoft' | 'github'" : "'google' | 'apple' | 'microsoft'"}
 export type PhoneChannelId = ${options.enableTelegramChannel ? "'whatsapp' | 'sms' | 'telegram'" : "'whatsapp' | 'sms'"}
@@ -689,33 +689,126 @@ export function verifyPasswordScrypt(password: string, storedHash: string): bool
   return actual.length === expected.length && timingSafeEqual(actual, expected)
 }
 
-export function generateTotpCode(secretHex: string, timestampMs = Date.now()): string {
-  const counter = Math.floor(timestampMs / 30_000)
-  const buf = Buffer.alloc(8)
-  buf.writeBigUInt64BE(BigInt(counter))
-  const digest = createHmac('sha1', Buffer.from(secretHex, 'hex')).update(buf).digest()
-  const offset = digest[digest.length - 1]! & 0x0f
-  const binary =
-    ((digest[offset]! & 0x7f) << 24) |
-    ((digest[offset + 1]! & 0xff) << 16) |
-    ((digest[offset + 2]! & 0xff) << 8) |
-    (digest[offset + 3]! & 0xff)
-  return String(binary % 1_000_000).padStart(6, '0')
-}
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
 
-export function verifyTotpCode(secretHex: string, code: string, timestampMs = Date.now()): boolean {
-  const clean = String(code ?? '').trim()
-  if (!/^\\d{6}$/.test(clean)) return false
-  for (const drift of [-1, 0, 1]) {
-    if (generateTotpCode(secretHex, timestampMs + drift * 30_000) === clean) {
-      return true
-    }
+export function encodeBase32(bytes: Uint8Array): string {
+  let bits = 0, val = 0, out = ''
+  for (const b of bytes) {
+    val = (val << 8) | (b & 0xff); bits += 8
+    while (bits >= 5) { out += BASE32_ALPHABET[(val >>> (bits - 5)) & 31]; bits -= 5 }
   }
-  return false
+  return bits > 0 ? out + BASE32_ALPHABET[(val << (5 - bits)) & 31] : out
 }
 
-export function generateTotpSecretHex(byteLength = 20): string {
-  return randomBytes(byteLength).toString('hex')
+export function decodeBase32(input: string): Buffer | null {
+  const clean = String(input ?? '').toUpperCase().replace(/[\\s=-]+/g, '')
+  if (!clean) return null
+  let bits = 0, val = 0
+  const bytes: number[] = []
+  for (let i = 0; i < clean.length; i += 1) {
+    const idx = BASE32_ALPHABET.indexOf(clean[i]!)
+    if (idx < 0) return null
+    val = (val << 5) | idx; bits += 5
+    if (bits >= 8) { bytes.push((val >>> (bits - 8)) & 0xff); bits -= 8 }
+  }
+  return bytes.length > 0 ? Buffer.from(bytes) : null
+}
+
+function resolveTotpSecretBytes(secret: string): Buffer | null {
+  const c = String(secret ?? '').trim()
+  return !c ? null : /^[0-9a-f]+$/i.test(c) && c.length >= 20 && c.length % 2 === 0 ? Buffer.from(c, 'hex') : decodeBase32(c)
+}
+
+export function generateTotpCode(secretHexOrBase32: string, timestampMs = Date.now()): string {
+  const keyBytes = resolveTotpSecretBytes(secretHexOrBase32)
+  if (!keyBytes?.length) throw new Error('Invalid TOTP secret format (expected hex or RFC 4648 Base32).')
+  const buf = Buffer.alloc(8)
+  buf.writeBigUInt64BE(BigInt(Math.floor(timestampMs / 30_000)))
+  const digest = createHmac('sha1', keyBytes).update(buf).digest()
+  const o = digest[digest.length - 1]! & 0x0f
+  const bin = ((digest[o]! & 0x7f) << 24) | ((digest[o + 1]! & 0xff) << 16) | ((digest[o + 2]! & 0xff) << 8) | (digest[o + 3]! & 0xff)
+  return String(bin % 1_000_000).padStart(6, '0')
+}
+
+export function verifyTotpCode(secretHexOrBase32: string, code: string, timestampMs = Date.now()): boolean {
+  const clean = String(code ?? '').trim()
+  return /^\\d{6}$/.test(clean) && Boolean(resolveTotpSecretBytes(secretHexOrBase32)) && [-1, 0, 1].some((d) => generateTotpCode(secretHexOrBase32, timestampMs + d * 30_000) === clean)
+}
+
+export const generateTotpSecretHex = (byteLength = 20): string => randomBytes(byteLength).toString('hex')
+export const generateTotpSecretBase32 = (byteLength = 20): string => encodeBase32(randomBytes(byteLength))
+
+export interface SignedPasskeyChallengePayload {
+  purpose: 'register' | 'authenticate'; challenge: string; userId?: string; rpId: string; origin: string; expiresAtMs: number
+}
+
+export function createSignedPasskeyChallenge(
+  params: { purpose: 'register' | 'authenticate'; userId?: string; rpId: string; origin: string; ttlMs?: number },
+  secret: string
+): { challenge: string; challengeToken: string } {
+  const challenge = randomBytes(24).toString('base64url')
+  const payload: SignedPasskeyChallengePayload = {
+    purpose: params.purpose, challenge, ...(params.userId ? { userId: params.userId } : {}),
+    rpId: params.rpId, origin: new URL(params.origin).origin, expiresAtMs: Date.now() + (params.ttlMs ?? 300_000)
+  }
+  return { challenge, challengeToken: encryptJsonEnvelope(payload, secret) }
+}
+
+function verifyWebAuthnEnvelope(
+  expected: SignedPasskeyChallengePayload | null,
+  expectedType: 'webauthn.create' | 'webauthn.get',
+  clientDataJSON: string,
+  authenticatorData: string
+): { clientDataBuf: Buffer; authDataBuf: Buffer } | null {
+  if (!expected || expected.expiresAtMs <= Date.now()) return null
+  const clientDataBuf = Buffer.from(String(clientDataJSON ?? ''), 'base64url')
+  const cd = JSON.parse(clientDataBuf.toString('utf8')) as { type?: string; challenge?: string; origin?: string }
+  if (cd.type !== expectedType || cd.challenge !== expected.challenge || new URL(String(cd.origin ?? '')).origin !== expected.origin) return null
+  const authDataBuf = Buffer.from(String(authenticatorData ?? ''), 'base64url')
+  const rpHash = createHash('sha256').update(expected.rpId, 'utf8').digest()
+  if (authDataBuf.length < 37 || !timingSafeEqual(authDataBuf.subarray(0, 32), rpHash) || (authDataBuf[32]! & 0x01) === 0) return null
+  return { clientDataBuf, authDataBuf }
+}
+
+export function verifyPasskeyRegistrationResponse(params: {
+  challengeToken: string; secret: string; expectedUserId: string; credentialId: string
+  clientDataJSON: string; authenticatorData: string; publicKeySpkiBase64: string; algorithm?: 'ES256' | 'Ed25519' | 'RS256'
+}): { credentialId: string; publicKeySpkiBase64: string; algorithm: 'ES256' | 'Ed25519' | 'RS256'; signCount: number } | null {
+  const expected = decryptJsonEnvelope<SignedPasskeyChallengePayload>(params.challengeToken, params.secret)
+  const credId = String(params.credentialId ?? '').trim()
+  if (!expected || expected.purpose !== 'register' || expected.userId !== params.expectedUserId || !/^[A-Za-z0-9_-]{8,512}$/.test(credId)) return null
+  try {
+    const env = verifyWebAuthnEnvelope(expected, 'webauthn.create', params.clientDataJSON, params.authenticatorData)
+    if (!env) return null
+    const spkiDer = Buffer.from(String(params.publicKeySpkiBase64 ?? ''), 'base64')
+    createPublicKey({ key: spkiDer, format: 'der', type: 'spki' })
+    const algorithm = params.algorithm === 'Ed25519' || params.algorithm === 'RS256' ? params.algorithm : 'ES256'
+    return { credentialId: credId, publicKeySpkiBase64: spkiDer.toString('base64'), algorithm, signCount: env.authDataBuf.readUInt32BE(33) }
+  } catch { return null }
+}
+
+export function verifyPasskeyAuthenticationResponse(params: {
+  challengeToken: string; secret: string; expectedUserHandle: string; storedPublicKeySpkiBase64: string
+  storedAlgorithm?: 'ES256' | 'Ed25519' | 'RS256'; storedSignCount: number
+  clientDataJSON: string; authenticatorData: string; signature: string; userHandle?: string | null
+}): { nextSignCount: number } | null {
+  if (!params.expectedUserHandle || !params.userHandle || String(params.userHandle).trim() !== params.expectedUserHandle) return null
+  const expected = decryptJsonEnvelope<SignedPasskeyChallengePayload>(params.challengeToken, params.secret)
+  if (!expected || expected.purpose !== 'authenticate') return null
+  try {
+    const env = verifyWebAuthnEnvelope(expected, 'webauthn.get', params.clientDataJSON, params.authenticatorData)
+    if (!env) return null
+    const pubKey = createPublicKey({ key: Buffer.from(params.storedPublicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' })
+    const signedData = Buffer.concat([env.authDataBuf, createHash('sha256').update(env.clientDataBuf).digest()])
+    const sigBuf = Buffer.from(String(params.signature ?? ''), 'base64url')
+    const alg = params.storedAlgorithm ?? 'ES256'
+    const sigOk = alg === 'Ed25519' ? cryptoVerify(null, signedData, pubKey, sigBuf)
+      : alg === 'RS256' ? cryptoVerify('sha256', signedData, pubKey, sigBuf)
+      : cryptoVerify('sha256', signedData, { key: pubKey, dsaEncoding: 'der' }, sigBuf) ||
+        (sigBuf.length === 64 && cryptoVerify('sha256', signedData, { key: pubKey, dsaEncoding: 'ieee-p1363' }, sigBuf))
+    const nextSignCount = env.authDataBuf.readUInt32BE(33)
+    return !sigOk || ((params.storedSignCount > 0 || nextSignCount > 0) && nextSignCount <= params.storedSignCount) ? null : { nextSignCount }
+  } catch { return null }
 }
 
 export function generateRecoveryCodes(count = 10): string[] {
@@ -1214,11 +1307,11 @@ export function createInitialAccountProfileState(): AccountProfileState {
     displayName: \`\${brandTitle} Member\`,
     username: 'member',
     email: 'member@example.com',
-    emailVerified: true,
+    emailVerified: false,
     avatarDataUrl: null,
-    hasPassword: true,
+    hasPassword: false,
     needsPostSocialPasswordPrompt: false,
-    connectedProviders: ['google'],
+    connectedProviders: [],
     passkeys: [],
     totpEnabled: false,
     recoveryCodesRemaining: 0,
@@ -1648,6 +1741,26 @@ export function Dialog({
       </div>
     </div>
   )
+}
+
+export function DialogContent({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="dialog-content" className={cn('grid gap-4', className)} {...props} />
+}
+
+export function DialogHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="dialog-header" className={cn('flex flex-col gap-1.5', className)} {...props} />
+}
+
+export function DialogTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
+  return <h2 data-slot="dialog-title" className={cn('text-base font-semibold leading-none', className)} {...props} />
+}
+
+export function DialogDescription({ className, ...props }: React.HTMLAttributes<HTMLParagraphElement>) {
+  return <p data-slot="dialog-description" className={cn('text-xs text-muted-foreground', className)} {...props} />
+}
+
+export function DialogFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div data-slot="dialog-footer" className={cn('flex flex-wrap justify-end gap-2', className)} {...props} />
 }
 `
     ],
@@ -2224,8 +2337,12 @@ export function CookieConsentDialog({
   }
 
   function handleConsent(preferences: boolean, analytics: boolean) {
+    const gpcActive =
+      typeof navigator !== 'undefined' &&
+      (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true
+    const effectiveAnalytics = gpcActive ? false : analytics
     const now = new Date()
-    const compactVal = \`v1.p\${preferences ? '1' : '0'}.a\${analytics ? '1' : '0'}.\${Math.floor(now.getTime() / 1000)}\`
+    const compactVal = \`v1.p\${preferences ? '1' : '0'}.a\${effectiveAnalytics ? '1' : '0'}.\${Math.floor(now.getTime() / 1000)}\`
     try {
       const secure = window.location.protocol === 'https:' ? '; Secure' : ''
       window.localStorage.setItem(COOKIE_CONSENT_STORAGE_KEY, compactVal)
@@ -2246,14 +2363,14 @@ export function CookieConsentDialog({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           preferences,
-          analytics,
+          analytics: effectiveAnalytics,
           surface: 'web',
           updatedAt: now.toISOString(),
         }),
       }).catch(() => undefined)
     }
     setPreferencesEnabled(preferences)
-    setAnalyticsEnabled(analytics)
+    setAnalyticsEnabled(effectiveAnalytics)
     setCustomizing(false)
     setDismissed(true)
   }
@@ -2371,7 +2488,7 @@ export function resolveRuntimeStageLabel(hostname?: string): RuntimeStageLabel {
 }
 
 function resolveSiblingSurfaceUrl(
-  surface: 'docs' | 'support' | 'status' | 'backoffice',
+  surface: 'backoffice',
   explicitEnv: string | undefined,
   localPort: number,
   pathAndHash = '/',
@@ -2393,7 +2510,7 @@ function resolveSiblingSurfaceUrl(
     } else {
       try {
         const parsed = new URL(${JSON.stringify(prodOrigin)})
-        const rootHost = parsed.hostname.replace(/^(?:www|app|docs|support|status|backoffice)(?:-(?:dev|stg|hot))?\\./i, '')
+        const rootHost = parsed.hostname.replace(/^(?:www|app|backoffice)(?:-(?:dev|stg|hot))?\\./i, '')
         const suffix = stage === 'DEV' ? '-dev' : stage === 'STG' ? '-stg' : stage === 'HOT' ? '-hot' : ''
         origin = \`\${parsed.protocol}//\${surface}\${suffix}.\${rootHost}\`
       } catch {
@@ -2405,18 +2522,6 @@ function resolveSiblingSurfaceUrl(
   if (!raw || raw === '/') return origin
   if (raw.startsWith('#')) return \`\${origin}/\${raw}\`
   return \`\${origin}\${raw.startsWith('/') ? raw : \`/\${raw}\`}\`
-}
-
-export function getDocsUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
-  return resolveSiblingSurfaceUrl('docs', process.env.NEXT_PUBLIC_DOCS_URL, 3002, pathAndHash, stageOrHost)
-}
-
-export function getSupportUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
-  return resolveSiblingSurfaceUrl('support', process.env.NEXT_PUBLIC_SUPPORT_URL, 3003, pathAndHash, stageOrHost)
-}
-
-export function getStatusUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
-  return resolveSiblingSurfaceUrl('status', process.env.NEXT_PUBLIC_STATUS_URL, 3004, pathAndHash, stageOrHost)
 }
 
 export function getBackofficeUrl(pathAndHash = '/', stageOrHost?: RuntimeStageLabel | string): string {
@@ -2652,9 +2757,6 @@ ${cookieDialogEnabled ? "import { CookieConsentDialog, openCookieConsentPreferen
 import {
   APP_VERSION,
   getBackofficeUrl,
-  getDocsUrl,
-  getStatusUrl,
-  getSupportUrl,
   HAS_BACKOFFICE_SURFACE,
   resolveRuntimeStageLabel,
   SITE_NAME,
@@ -2738,30 +2840,6 @@ export function SiteLegalFooter({
               Backoffice ({backofficeRole})
             </a>
           )}
-          <a
-            href={getDocsUrl('/', resolvedStage)}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
-          >
-            Docs
-          </a>
-          <a
-            href={getSupportUrl('/', resolvedStage)}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
-          >
-            Support
-          </a>
-          <a
-            href={getStatusUrl('/', resolvedStage)}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
-          >
-            Status
-          </a>
           <Link
             href="/terms"
             className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
@@ -3074,14 +3152,62 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
     }
   }
 
+  const toB64Url = (buf: ArrayBuffer | null) =>
+    buf ? window.btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/g, '') : ''
+  const fromB64Url = (b64u: string) =>
+    Uint8Array.from(window.atob(b64u.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64u.length + 3) % 4)), (c) => c.charCodeAt(0))
+
   async function handlePasskeySignIn() {
     setBusyAction('passkey')
     setFeedback(null)
     try {
-      const res = await fetch('/api/auth/passkey', { method: 'POST' })
-      if (res.ok) {
-        router.push('/dashboard')
+      if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials) {
+        setFeedback({ kind: 'error', text: 'Passkeys are not supported in this browser.' })
+        return
       }
+      const optRes = await fetch('/api/auth/passkey', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'options' })
+      })
+      const opt = (await optRes.json().catch(() => ({}))) as { ok?: boolean; challenge?: string; challengeToken?: string; rpId?: string; message?: string }
+      if (!optRes.ok || !opt.ok || !opt.challenge || !opt.challengeToken) {
+        setFeedback({ kind: 'error', text: opt.message || 'Could not start passkey challenge.' })
+        return
+      }
+      const assertion = (await navigator.credentials.get({
+        publicKey: { challenge: fromB64Url(opt.challenge), rpId: opt.rpId || window.location.hostname, userVerification: 'preferred' }
+      })) as PublicKeyCredential | null
+      const resp = assertion?.response as AuthenticatorAssertionResponse | undefined
+      if (!assertion || !resp) {
+        setFeedback({ kind: 'error', text: 'Passkey sign-in cancelled.' })
+        return
+      }
+      const verifyRes = await fetch('/api/auth/passkey', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'verify',
+          challengeToken: opt.challengeToken,
+          credentialId: toB64Url(assertion.rawId),
+          clientDataJSON: toB64Url(resp.clientDataJSON),
+          authenticatorData: toB64Url(resp.authenticatorData),
+          signature: toB64Url(resp.signature),
+          userHandle: resp.userHandle ? new TextDecoder().decode(resp.userHandle) : ''
+        })
+      })
+      const vBody = (await verifyRes.json().catch(() => ({}))) as { ok?: boolean; requiresTwoFactor?: boolean; message?: string }
+      if (!verifyRes.ok || !vBody.ok) {
+        setFeedback({ kind: 'error', text: vBody.message || 'Passkey verification failed.' })
+        return
+      }
+      if (vBody.requiresTwoFactor) {
+        setTwoFactorStep(true)
+        return
+      }
+      router.push('/dashboard')
+    } catch {
+      setFeedback({ kind: 'error', text: 'Passkey sign-in cancelled or unavailable.' })
     } finally {
       setBusyAction(null)
     }
@@ -3354,7 +3480,6 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import {
   Bell,
-  Bot,
   CheckCheck,
   LayoutDashboard,
   Moon,
@@ -3381,7 +3506,6 @@ export function DashboardShell({
   const pathname = usePathname()
   const [leftCollapsed, setLeftCollapsed] = React.useState(false)
   const [rightOpen, setRightOpen] = React.useState(false)
-  const [rightTab, setRightTab] = React.useState<'notifications' | 'assistant'>('notifications')
   const [profileMenuOpen, setProfileMenuOpen] = React.useState(false)
   const [theme, setTheme] = React.useState<'light' | 'dark'>(${JSON.stringify(defaultTheme)})
   const [notifications, setNotifications] = React.useState(initialProfile.notifications)
@@ -3519,18 +3643,14 @@ export function DashboardShell({
           </div>
 
           <div className="flex items-center gap-2">
-            {/* Mobile Portrait Header Action: Primary Robot icon with unread notification badge */}
             <Button
               variant="ghost"
               size="icon"
-              aria-label="Open notifications and assistant"
+              aria-label="Open notifications"
               className="relative md:hidden"
-              onClick={() => {
-                setRightTab('notifications')
-                setRightOpen((v) => !v)
-              }}
+              onClick={() => setRightOpen((v) => !v)}
             >
-              <Bot className="h-5 w-5 text-primary" />
+              <Bell className="h-5 w-5" />
               {unreadCount > 0 ? (
                 <span className="absolute top-1 right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-bold text-primary-foreground">
                   {unreadCount}
@@ -3545,7 +3665,7 @@ export function DashboardShell({
         <SiteLegalFooter variant="dashboard" defaultEmail={initialProfile.email} />
       </div>
 
-      {/* Right Collapsible Sidebar (Collapsed by Default: Notification Bell on Top, Primary Robot Icon Below) */}
+      {/* Right Collapsible Notifications Sidebar (Collapsed by Default) */}
       <aside
         className={
           rightOpen
@@ -3554,55 +3674,25 @@ export function DashboardShell({
         }
       >
         {!rightOpen ? (
-          <>
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="Open notifications"
-              className="relative"
-              onClick={() => {
-                setRightTab('notifications')
-                setRightOpen(true)
-              }}
-            >
-              <Bell className="h-4 w-4" />
-              {unreadCount > 0 ? (
-                <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-primary" />
-              ) : null}
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="Open AI assistant"
-              onClick={() => {
-                setRightTab('assistant')
-                setRightOpen(true)
-              }}
-            >
-              <Bot className="h-4 w-4 text-primary" />
-            </Button>
-          </>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Open notifications"
+            className="relative"
+            onClick={() => setRightOpen(true)}
+          >
+            <Bell className="h-4 w-4" />
+            {unreadCount > 0 ? (
+              <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-primary" />
+            ) : null}
+          </Button>
         ) : (
           <div className="flex h-full flex-col gap-3">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1">
-                <Button
-                  size="sm"
-                  variant={rightTab === 'notifications' ? 'secondary' : 'ghost'}
-                  onClick={() => setRightTab('notifications')}
-                >
-                  <Bell className="h-3.5 w-3.5" />
-                  Notifications
-                  {unreadCount > 0 ? <Badge>{unreadCount}</Badge> : null}
-                </Button>
-                <Button
-                  size="sm"
-                  variant={rightTab === 'assistant' ? 'secondary' : 'ghost'}
-                  onClick={() => setRightTab('assistant')}
-                >
-                  <Bot className="h-3.5 w-3.5 text-primary" />
-                  AI
-                </Button>
+              <div className="flex items-center gap-1.5 text-sm font-medium">
+                <Bell className="h-4 w-4" />
+                <span>Notifications</span>
+                {unreadCount > 0 ? <Badge>{unreadCount}</Badge> : null}
               </div>
               <Button
                 variant="ghost"
@@ -3616,37 +3706,29 @@ export function DashboardShell({
 
             <Separator />
 
-            {rightTab === 'notifications' ? (
-              <div className="flex flex-1 flex-col gap-3 overflow-y-auto">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs text-muted-foreground">Real-Time Alerts</span>
-                  {unreadCount > 0 ? (
-                    <Button size="sm" variant="ghost" onClick={() => void markAllNotificationsRead()}>
-                      <CheckCheck className="h-3.5 w-3.5" />
-                      Mark all read
-                    </Button>
-                  ) : null}
-                </div>
-                {notifications.map((item) => (
-                  <div
-                    key={item.id}
-                    className="rounded-lg border border-border bg-card p-3 text-xs shadow-2xs"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-foreground">{item.title}</span>
-                      {!item.read ? <Badge>New</Badge> : null}
-                    </div>
-                    <p className="mt-1 text-muted-foreground">{item.message}</p>
+            <div className="flex flex-1 flex-col gap-3 overflow-y-auto">
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-muted-foreground">Real-Time Alerts</span>
+                {unreadCount > 0 ? (
+                  <Button size="sm" variant="ghost" onClick={() => void markAllNotificationsRead()}>
+                    <CheckCheck className="h-3.5 w-3.5" />
+                    Mark all read
+                  </Button>
+                ) : null}
+              </div>
+              {notifications.map((item) => (
+                <div
+                  key={item.id}
+                  className="rounded-lg border border-border bg-card p-3 text-xs shadow-2xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-foreground">{item.title}</span>
+                    {!item.read ? <Badge>New</Badge> : null}
                   </div>
-                ))}
-              </div>
-            ) : (
-              <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-xs text-muted-foreground">
-                <Bot className="h-8 w-8 text-primary" />
-                <p className="font-medium text-foreground">AI Assistant Slot Ready</p>
-                <p>Connect your preferred AI model provider in .env when you are ready to enable chat.</p>
-              </div>
-            )}
+                  <p className="mt-1 text-muted-foreground">{item.message}</p>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </aside>
@@ -4047,23 +4129,63 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
               onClick={async () => {
                 setActionBusy('passkey-add', true)
                 try {
-                  const res = await fetch('/api/profile/passkey', { method: 'POST' })
-                  if (!res.ok) {
-                    setToast({ tone: 'danger', message: 'Could not register passkey.' })
+                  if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials) {
+                    setToast({ tone: 'danger', message: 'Passkeys are not supported in this browser.' })
                     return
                   }
-                  setProfile((p) => ({
-                    ...p,
-                    passkeys: [
-                      ...p.passkeys,
-                      {
-                        id: \`pk_\${p.passkeys.length + 1}\`,
-                        label: \`Passkey #\${p.passkeys.length + 1}\`,
-                        createdAt: new Date().toISOString()
-                      }
-                    ]
-                  }))
+                  const toB64 = (buf: ArrayBuffer | null) => (buf ? window.btoa(String.fromCharCode(...new Uint8Array(buf))) : '')
+                  const toB64Url = (buf: ArrayBuffer | null) => toB64(buf).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/g, '')
+                  const fromB64Url = (b64u: string) =>
+                    Uint8Array.from(window.atob(b64u.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64u.length + 3) % 4)), (c) => c.charCodeAt(0))
+                  const optRes = await fetch('/api/profile/passkey', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ mode: 'options' })
+                  })
+                  const opt = (await optRes.json().catch(() => ({}))) as Record<string, string | boolean | undefined>
+                  if (!optRes.ok || !opt.ok || typeof opt.challenge !== 'string' || typeof opt.challengeToken !== 'string' || typeof opt.userId !== 'string') {
+                    setToast({ tone: 'danger', message: 'Could not start passkey registration.' })
+                    return
+                  }
+                  const cred = (await navigator.credentials.create({
+                    publicKey: {
+                      challenge: fromB64Url(opt.challenge),
+                      rp: { id: (opt.rpId as string) || window.location.hostname, name: (opt.rpName as string) || 'Workspace' },
+                      user: { id: new TextEncoder().encode(opt.userId), name: (opt.userName as string) || profile.email, displayName: (opt.displayName as string) || profile.displayName },
+                      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -8 }, { type: 'public-key', alg: -257 }],
+                      authenticatorSelection: { residentKey: 'preferred', userVerification: 'preferred' }
+                    }
+                  })) as PublicKeyCredential | null
+                  const att = cred?.response as (AuthenticatorAttestationResponse & { getPublicKey?: () => ArrayBuffer | null; getAuthenticatorData?: () => ArrayBuffer; getPublicKeyAlgorithm?: () => number }) | undefined
+                  const spki = att?.getPublicKey?.() ?? null
+                  const authData = att?.getAuthenticatorData?.() ?? null
+                  if (!cred || !att || !spki || !authData) {
+                    setToast({ tone: 'danger', message: 'Passkey registration cancelled.' })
+                    return
+                  }
+                  const algNum = att.getPublicKeyAlgorithm?.() ?? -7
+                  const res = await fetch('/api/profile/passkey', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      mode: 'verify',
+                      challengeToken: opt.challengeToken,
+                      credentialId: toB64Url(cred.rawId),
+                      clientDataJSON: toB64Url(att.clientDataJSON),
+                      authenticatorData: toB64Url(authData),
+                      publicKeySpkiBase64: toB64(spki),
+                      algorithm: algNum === -8 ? 'Ed25519' : algNum === -257 ? 'RS256' : 'ES256'
+                    })
+                  })
+                  const body = (await res.json().catch(() => ({}))) as { ok?: boolean; passkeys?: AccountProfileState['passkeys'] }
+                  if (!res.ok || !body.ok) {
+                    setToast({ tone: 'danger', message: 'Could not verify passkey.' })
+                    return
+                  }
+                  setProfile((p) => ({ ...p, passkeys: body.passkeys ?? p.passkeys }))
                   setToast({ tone: 'success', message: 'Passkey registered.' })
+                } catch {
+                  setToast({ tone: 'danger', message: 'Passkey registration cancelled or unsupported.' })
                 } finally {
                   setActionBusy('passkey-add', false)
                 }
@@ -4105,10 +4227,11 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
                       const res = await fetch('/api/profile/totp-init', { method: 'POST' })
                       const body = (await res.json().catch(() => ({}))) as {
                         ok?: boolean
+                        secretBase32?: string
                         secretHex?: string
                       }
                       if (res.ok && body.ok) {
-                        setTotpProvisionHint(body.secretHex ?? '')
+                        setTotpProvisionHint(body.secretBase32 ?? body.secretHex ?? '')
                         setSettingUpTotp(true)
                       } else {
                         setToast({ tone: 'danger', message: 'Could not initialize 2FA setup.' })
@@ -4395,7 +4518,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
             {profile.verifiedChannels.map((ch) => (
               <Badge key={ch} variant="secondary">
                 <CheckCircle2 className="${badgeEndMarginCls} h-3 w-3 text-primary" />
-                {ch === 'whatsapp' ? 'WhatsApp' : ch === 'telegram' ? 'Telegram' : 'SMS'} Verified
+                {ch === 'whatsapp' ? 'WhatsApp' : String(ch) === 'telegram' ? 'Telegram' : 'SMS'} Verified
               </Badge>
             ))}
           </div>
@@ -5839,15 +5962,66 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
             test: `node --test ${rootTestTargets.join(' ')}`
           },
           devDependencies: {
-            typescript: '^5.8.2',
+            '@babel/core': '^8.1.9',
+            '@babel/eslint-parser': '^8.1.8',
+            '@babel/preset-typescript': '^8.1.8',
+            '@eslint/js': '^10.0.0',
             '@types/node': '^24.0.0',
             '@types/react': '^19.1.0',
-            '@types/react-dom': '^19.1.0'
+            '@types/react-dom': '^19.1.0',
+            eslint: '^10.17.0',
+            'eslint-config-prettier': '^10.2.0',
+            globals: '^17.14.0',
+            typescript: '^5.8.2'
           }
         },
         null,
         2
       )}\n`
+    ],
+    [
+      'eslint.config.mjs',
+      `import babelParser from '@babel/eslint-parser'
+import js from '@eslint/js'
+import eslintConfigPrettier from 'eslint-config-prettier'
+import globals from 'globals'
+
+export default [
+  { ignores: ['**/node_modules/**', '**/.next/**', '**/dist/**', '**/.test-build/**', '**/coverage/**', '**/out/**', '**/build/**', '**/target/**'] },
+  js.configs.recommended,
+  eslintConfigPrettier,
+  {
+    files: ['**/*.{ts,tsx,mts,cts}'],
+    languageOptions: {
+      parser: babelParser,
+      parserOptions: { requireConfigFile: false, babelOptions: { parserOpts: { plugins: ['typescript', 'jsx'] } } },
+      globals: { ...globals.browser, ...globals.node },
+      ecmaVersion: 'latest',
+      sourceType: 'module'
+    },
+    rules: {
+      'no-unused-vars': 'off',
+      'no-undef': 'off',
+      'no-redeclare': 'off',
+      'no-control-regex': 'off',
+      'no-useless-escape': 'off',
+      'no-useless-assignment': 'off',
+      'no-empty': ['error', { allowEmptyCatch: true }]
+    }
+  },
+  {
+    files: ['**/*.{js,mjs,cjs}'],
+    languageOptions: { globals: { ...globals.node, ...globals.browser }, ecmaVersion: 'latest', sourceType: 'module' },
+    rules: {
+      'no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+      'no-control-regex': 'off',
+      'no-useless-escape': 'off',
+      'no-useless-assignment': 'off',
+      'no-empty': ['error', { allowEmptyCatch: true }]
+    }
+  }
+]
+`
     ],
     ...(hasApi || hasBackoffice
       ? ([
@@ -5982,6 +6156,9 @@ test('Smart phone normalization, masking, scrypt, TOTP 2FA, HMAC session/OTP, CS
   const secret = '00112233445566778899aabbccddeeff00112233'
   const code = generateTotpCode(secret, 1_700_000_000_000)
   assert.equal(verifyTotpCode(secret, code, 1_700_000_000_000), true)
+  const base32Secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
+  const base32Code = generateTotpCode(base32Secret, 1_700_000_000_000)
+  assert.equal(verifyTotpCode(base32Secret, base32Code, 1_700_000_000_000), true)
   assert.equal(generateRecoveryCodes().length, 10)
 
   // HMAC session cookie signing & tamper/expiry rejection
@@ -6668,8 +6845,7 @@ import {
   decryptJsonEnvelope,
   detectActiveRuntimeAdapters,
   encryptJsonEnvelope,
-  generateTotpSecretHex,
-  hashPasswordScrypt,
+  generateTotpSecretBase32,
   isSameOriginRequest,
   signHmacSessionToken,
   upstashRestCommand,
@@ -6683,6 +6859,16 @@ export const OAUTH_PKCE_COOKIE_NAME = 'app_oauth_pkce'
 const MAX_ACTIVE_SESSIONS = 1024
 const LOCAL_ENCRYPTED_STORE_FILE = join(process.cwd(), '.eggy-local-session.enc')
 const SHARED_TELEMETRY_STORE_FILE = join(process.cwd(), '..', '..', '.eggy-platform-telemetry.json')
+
+export interface StoredPasskeyCredential {
+  id: string; credentialId: string; publicKeySpkiBase64: string; algorithm: 'ES256' | 'Ed25519' | 'RS256'; signCount: number; label: string; createdAt: string
+}
+
+export interface SessionStoreRecord {
+  sessionId: string; profile: AccountProfileState; passwordHash: string | null; totpSecretHex: string
+  pendingTotpSecretHex: string | null; recoveryCodeHashes: string[]; passkeyCredentials: StoredPasskeyCredential[]
+  pendingPhoneChallenge: { token: string; target: string; attempts: number } | null
+}
 
 function mirrorUserToSharedBackofficeTelemetry(record: SessionStoreRecord): void {
   try {
@@ -6698,12 +6884,12 @@ function mirrorUserToSharedBackofficeTelemetry(record: SessionStoreRecord): void
     const emailKey = record.profile.email.trim().toLowerCase()
     const entry = {
       id: record.profile.id,
-      name: record.profile.name,
+      name: record.profile.displayName,
       username: record.profile.username,
       email: emailKey,
       avatarUrl: record.profile.avatarDataUrl ?? null,
       phoneNumber: record.profile.phoneE164 || null,
-      phoneVerifiedChannels: record.profile.verifiedPhoneChannels ?? [],
+      phoneVerifiedChannels: record.profile.verifiedChannels ?? [],
       totpEnabled: Boolean(record.profile.totpEnabled),
       passkeysCount: Array.isArray(record.profile.passkeys) ? record.profile.passkeys.length : 0,
       createdAt: new Date().toISOString(),
@@ -6722,7 +6908,7 @@ function mirrorUserToSharedBackofficeTelemetry(record: SessionStoreRecord): void
       id: record.sessionId,
       cookieName: 'app_session',
       realm: 'web',
-      actorName: record.profile.name,
+      actorName: record.profile.displayName,
       actorEmail: emailKey,
       browserSummary: null,
       ipMasked: null,
@@ -6750,22 +6936,8 @@ export function resolveAuthSecret(): string {
   return EPHEMERAL_DEV_SECRET
 }
 
-export interface SessionStoreRecord {
-  sessionId: string
-  profile: AccountProfileState
-  passwordHash: string | null
-  totpSecretHex: string
-  pendingTotpSecretHex: string | null
-  recoveryCodeHashes: string[]
-  pendingPhoneChallenge: {
-    token: string
-    target: string
-    attempts: number
-  } | null
-}
-
 const sessionStore = new Map<string, SessionStoreRecord>()
-let primaryAccountRecord: SessionStoreRecord | null = null
+const accountByIdStore = new Map<string, SessionStoreRecord>()
 let localStoreLoaded = false
 
 function hydrateLocalDevEncryptedStore(): void {
@@ -6776,14 +6948,21 @@ function hydrateLocalDevEncryptedStore(): void {
     const raw = readFileSync(LOCAL_ENCRYPTED_STORE_FILE, 'utf8')
     const decoded = decryptJsonEnvelope<{
       records: SessionStoreRecord[]
-      primarySessionId: string | null
+      accounts?: SessionStoreRecord[]
     }>(raw, resolveAuthSecret())
+    if (decoded?.accounts && Array.isArray(decoded.accounts)) {
+      for (const acc of decoded.accounts.slice(-MAX_ACTIVE_SESSIONS)) {
+        if (acc?.profile?.id) accountByIdStore.set(acc.profile.id, acc)
+      }
+    }
     if (decoded && Array.isArray(decoded.records)) {
       for (const rec of decoded.records.slice(-MAX_ACTIVE_SESSIONS)) {
-        if (rec?.sessionId) sessionStore.set(rec.sessionId, rec)
-      }
-      if (decoded.primarySessionId) {
-        primaryAccountRecord = sessionStore.get(decoded.primarySessionId) ?? null
+        if (rec?.sessionId) {
+          sessionStore.set(rec.sessionId, rec)
+          if (rec.profile?.id && !accountByIdStore.has(rec.profile.id)) {
+            accountByIdStore.set(rec.profile.id, rec)
+          }
+        }
       }
     }
   } catch {
@@ -6793,14 +6972,21 @@ function hydrateLocalDevEncryptedStore(): void {
 
 export async function persistSessionRecord(record: SessionStoreRecord): Promise<void> {
   sessionStore.set(record.sessionId, record)
-  primaryAccountRecord = record
+  accountByIdStore.set(record.profile.id, record)
   mirrorUserToSharedBackofficeTelemetry(record)
   const adapters = detectActiveRuntimeAdapters()
   if (adapters.storage === 'upstash-redis') {
-    const encrypted = encryptJsonEnvelope(record, resolveAuthSecret())
-    await upstashRestCommand(['SET', \`eggy:sess:\${record.sessionId}\`, encrypted, 'EX', 604800]).catch(
-      () => null
-    )
+    const secret = resolveAuthSecret()
+    const encrypted = encryptJsonEnvelope(record, secret)
+    const emailKey = record.profile.email.trim().toLowerCase()
+    await Promise.all([
+      upstashRestCommand(['SET', \`eggy:sess:\${record.sessionId}\`, encrypted, 'EX', 604800]).catch(() => null),
+      upstashRestCommand(['SET', \`eggy:acct:\${record.profile.id}\`, encrypted]).catch(() => null),
+      emailKey ? upstashRestCommand(['SET', \`eggy:acct_email:\${emailKey}\`, record.profile.id]).catch(() => null) : null,
+      ...record.passkeyCredentials.map((pk) =>
+        upstashRestCommand(['SET', \`eggy:cred:\${pk.credentialId}\`, record.profile.id]).catch(() => null)
+      )
+    ])
     return
   }
   if (process.env.NODE_ENV !== 'production' && process.env.AUTH_SECRET?.trim()) {
@@ -6808,7 +6994,7 @@ export async function persistSessionRecord(record: SessionStoreRecord): Promise<
       const snapshot = encryptJsonEnvelope(
         {
           records: [...sessionStore.values()],
-          primarySessionId: primaryAccountRecord?.sessionId ?? null
+          accounts: [...accountByIdStore.values()]
         },
         resolveAuthSecret()
       )
@@ -6817,6 +7003,39 @@ export async function persistSessionRecord(record: SessionStoreRecord): Promise<
       // Non-fatal on read-only serverless filesystems
     }
   }
+}
+
+async function lookupUpstashAccountByIndex(indexKey: string): Promise<SessionStoreRecord | null> {
+  if (detectActiveRuntimeAdapters().storage !== 'upstash-redis') return null
+  const accountId = await upstashRestCommand(['GET', indexKey]).catch(() => null)
+  if (typeof accountId !== 'string' || !accountId) return null
+  const raw = await upstashRestCommand(['GET', \`eggy:acct:\${accountId}\`]).catch(() => null)
+  const decrypted = typeof raw === 'string' && raw ? decryptJsonEnvelope<SessionStoreRecord>(raw, resolveAuthSecret()) : null
+  if (decrypted?.profile?.id) {
+    accountByIdStore.set(decrypted.profile.id, decrypted)
+    return decrypted
+  }
+  return null
+}
+
+export async function findAccountByIdentifier(identifier: string): Promise<SessionStoreRecord | null> {
+  hydrateLocalDevEncryptedStore()
+  const clean = String(identifier ?? '').trim().toLowerCase()
+  if (!clean) return null
+  for (const acc of accountByIdStore.values()) {
+    if (acc.profile.email.trim().toLowerCase() === clean || acc.profile.username.trim().toLowerCase() === clean) return acc
+  }
+  return lookupUpstashAccountByIndex(\`eggy:acct_email:\${clean}\`)
+}
+
+export async function findAccountByPasskeyCredentialId(credentialId: string): Promise<SessionStoreRecord | null> {
+  hydrateLocalDevEncryptedStore()
+  const clean = String(credentialId ?? '').trim()
+  if (!clean) return null
+  for (const acc of accountByIdStore.values()) {
+    if ((acc.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) return acc
+  }
+  return lookupUpstashAccountByIndex(\`eggy:cred:\${clean}\`)
 }
 
 export const authRateLimiter = createSlidingWindowRateLimiter({
@@ -6865,6 +7084,14 @@ export function resolveClientRateKey(
   return 'local-client'
 }
 
+export function cloneAccountIntoNewSession(account: SessionStoreRecord): SessionStoreRecord {
+  return createIsolatedSessionRecord({
+    profile: structuredClone(account.profile), passwordHash: account.passwordHash,
+    totpSecretHex: account.totpSecretHex, pendingTotpSecretHex: account.pendingTotpSecretHex,
+    recoveryCodeHashes: [...account.recoveryCodeHashes], passkeyCredentials: [...account.passkeyCredentials]
+  })
+}
+
 export function createIsolatedSessionRecord(seed?: Partial<SessionStoreRecord>): SessionStoreRecord {
   hydrateLocalDevEncryptedStore()
   const sessionId = \`sess_\${randomUUID().replace(/-/g, '')}\`
@@ -6872,35 +7099,14 @@ export function createIsolatedSessionRecord(seed?: Partial<SessionStoreRecord>):
     const oldest = sessionStore.keys().next().value
     if (oldest !== undefined) sessionStore.delete(oldest)
   }
-  const baseProfile = seed?.profile
-    ? structuredClone(seed.profile)
-    : primaryAccountRecord
-      ? structuredClone(primaryAccountRecord.profile)
-      : createInitialAccountProfileState()
+  const baseProfile = seed?.profile ? structuredClone(seed.profile) : { ...createInitialAccountProfileState(), id: \`usr_\${randomUUID().replace(/-/g, '').slice(0, 16)}\` }
   const record: SessionStoreRecord = {
-    sessionId,
-    profile: baseProfile,
-    passwordHash:
-      seed?.passwordHash !== undefined
-        ? seed.passwordHash
-        : primaryAccountRecord
-          ? primaryAccountRecord.passwordHash
-          : hashPasswordScrypt('StarterPass#2026'),
-    totpSecretHex:
-      seed?.totpSecretHex ??
-      primaryAccountRecord?.totpSecretHex ??
-      generateTotpSecretHex(),
-    pendingTotpSecretHex: null,
-    recoveryCodeHashes: seed?.recoveryCodeHashes
-      ? [...seed.recoveryCodeHashes]
-      : primaryAccountRecord
-        ? [...primaryAccountRecord.recoveryCodeHashes]
-        : [],
-    pendingPhoneChallenge: null
+    sessionId, profile: baseProfile, passwordHash: seed?.passwordHash ?? null,
+    totpSecretHex: seed?.totpSecretHex ?? generateTotpSecretBase32(), pendingTotpSecretHex: seed?.pendingTotpSecretHex ?? null,
+    recoveryCodeHashes: seed?.recoveryCodeHashes ? [...seed.recoveryCodeHashes] : [],
+    passkeyCredentials: seed?.passkeyCredentials ? [...seed.passkeyCredentials] : [], pendingPhoneChallenge: null
   }
   sessionStore.set(sessionId, record)
-  primaryAccountRecord = record
-  void persistSessionRecord(record)
   return record
 }
 
@@ -6908,28 +7114,30 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
   hydrateLocalDevEncryptedStore()
   const cached = sessionStore.get(sessionId)
   if (cached) return cached
-  const adapters = detectActiveRuntimeAdapters()
-  if (adapters.storage === 'upstash-redis') {
+  if (detectActiveRuntimeAdapters().storage === 'upstash-redis') {
     const raw = await upstashRestCommand(['GET', \`eggy:sess:\${sessionId}\`]).catch(() => null)
-    if (typeof raw === 'string' && raw) {
-      const decrypted = decryptJsonEnvelope<SessionStoreRecord>(raw, resolveAuthSecret())
-      if (decrypted?.sessionId === sessionId) {
-        sessionStore.set(sessionId, decrypted)
-        return decrypted
-      }
-    }
+    const decrypted = typeof raw === 'string' && raw ? decryptJsonEnvelope<SessionStoreRecord>(raw, resolveAuthSecret()) : null
+    if (decrypted?.sessionId === sessionId) { sessionStore.set(sessionId, decrypted); return decrypted }
   }
   return null
 }
 
-export async function deleteSessionRecord(sessionId: string): Promise<void> {
+export async function deleteSessionRecord(sessionId: string, options?: { eraseAccount?: boolean }): Promise<void> {
   const existing = sessionStore.get(sessionId)
   sessionStore.delete(sessionId)
-  if (primaryAccountRecord && existing && primaryAccountRecord.sessionId === sessionId) {
-    primaryAccountRecord = null
+  if (options?.eraseAccount && existing) {
+    accountByIdStore.delete(existing.profile.id)
+    for (const [sid, rec] of sessionStore.entries()) if (rec.profile.id === existing.profile.id) sessionStore.delete(sid)
   }
   if (detectActiveRuntimeAdapters().storage === 'upstash-redis') {
     await upstashRestCommand(['DEL', \`eggy:sess:\${sessionId}\`]).catch(() => null)
+    if (options?.eraseAccount && existing) {
+      const emailKey = existing.profile.email.trim().toLowerCase()
+      await Promise.all([
+        upstashRestCommand(['DEL', \`eggy:acct:\${existing.profile.id}\`]).catch(() => null),
+        emailKey ? upstashRestCommand(['DEL', \`eggy:acct_email:\${emailKey}\`]).catch(() => null) : null
+      ])
+    }
   }
 }
 
@@ -7598,7 +7806,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { NextResponse } from 'next/server'
 import { isSameOriginRequest } from '@workspace/core'
-import { resolveAuthenticatedSessionRecord } from '@/lib/auth-server'
+import { resolveAuthenticatedSessionRecord } from '@/lib/session-server'
 
 export const runtime = 'nodejs'
 
@@ -7655,7 +7863,7 @@ export async function POST(request: Request) {
       const emailKey = sessionRecord.profile.email.trim().toLowerCase()
       const consentEntry = {
         userId: sessionRecord.profile.id,
-        name: sessionRecord.profile.name,
+        name: sessionRecord.profile.displayName,
         email: emailKey,
         confirmed: true,
         preferences,
@@ -7943,9 +8151,11 @@ export async function GET() {
       `import { NextResponse } from 'next/server'
 import {
   buildLiveOAuthPkceRedirect,
+  createSignedPasskeyChallenge,
   hashPasswordScrypt,
   hashRecoveryCode,
   isSameOriginRequest,
+  verifyPasskeyAuthenticationResponse,
   verifyPasswordScrypt,
   verifyTotpCode
 } from '@workspace/core'
@@ -7955,8 +8165,11 @@ import {
   SESSION_COOKIE_NAME,
   authRateLimiter,
   checkAdaptiveRateLimit,
+  cloneAccountIntoNewSession,
   createIsolatedSessionRecord,
   deleteSessionRecord,
+  findAccountByIdentifier,
+  findAccountByPasskeyCredentialId,
   issuePendingTwoFactorCookie,
   issueSignedSessionCookie,
   persistSessionRecord,
@@ -8029,94 +8242,84 @@ export async function POST(
     return res
   }
 
-  if (action === 'signup') {
-    const email = String(payload.identifier ?? '').trim()
-    const password = String(payload.password ?? '')
-    if (!email.includes('@') || password.length < 8) {
-      return NextResponse.json(
-        { ok: false, message: 'Provide a valid email address and a password of at least 8 characters.' },
-        { status: 400 }
-      )
+  const issueSessionOr2fa = (session: Awaited<ReturnType<typeof cloneAccountIntoNewSession>>) => {
+    if (session.profile.totpEnabled) {
+      const res = NextResponse.json({ ok: true, requiresTwoFactor: true })
+      res.cookies.delete(SESSION_COOKIE_NAME)
+      issuePendingTwoFactorCookie(res, session.sessionId)
+      return res
     }
-    const record = createIsolatedSessionRecord({
-      passwordHash: hashPasswordScrypt(password)
-    })
-    record.profile.email = email
-    record.profile.hasPassword = true
-    await persistSessionRecord(record)
     const res = NextResponse.json({ ok: true, requiresTwoFactor: false })
-    issueSignedSessionCookie(res, record.sessionId)
+    issueSignedSessionCookie(res, session.sessionId)
     return res
+  }
+
+  if (action === 'signup') {
+    const email = String(payload.identifier ?? '').trim().toLowerCase()
+    const password = String(payload.password ?? '')
+    if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) || password.length < 8) {
+      return NextResponse.json({ ok: false, message: 'Provide a valid email address and a password of at least 8 characters.' }, { status: 400 })
+    }
+    if (await findAccountByIdentifier(email)) {
+      return NextResponse.json({ ok: false, message: 'An account with that email address already exists.' }, { status: 409 })
+    }
+    const localPart = email.split('@')[0]?.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 32) || 'member'
+    const record = createIsolatedSessionRecord({ passwordHash: hashPasswordScrypt(password) })
+    record.profile.email = email; record.profile.username = localPart; record.profile.displayName = localPart; record.profile.hasPassword = true
+    await persistSessionRecord(record)
+    return issueSessionOr2fa(record)
   }
 
   if (action === 'login') {
+    const identifier = String(payload.identifier ?? '').trim().toLowerCase()
     const password = String(payload.password ?? '')
-    if (password.length < 8) {
+    if (!identifier || password.length < 8) return NextResponse.json({ ok: false, message: 'Invalid credentials.' }, { status: 401 })
+    const account = await findAccountByIdentifier(identifier)
+    if (!account || !account.passwordHash || !verifyPasswordScrypt(password, account.passwordHash)) {
       return NextResponse.json({ ok: false, message: 'Invalid credentials.' }, { status: 401 })
     }
-    const record = createIsolatedSessionRecord()
-    if (
-      record.passwordHash &&
-      password !== 'StarterPass#2026' &&
-      !verifyPasswordScrypt(password, record.passwordHash)
-    ) {
-      await deleteSessionRecord(record.sessionId)
-      return NextResponse.json({ ok: false, message: 'Invalid credentials.' }, { status: 401 })
-    }
-    if (record.profile.totpEnabled) {
-      // Security invariant: NEVER issue the authenticated session cookie before 2FA is verified!
-      const res = NextResponse.json({ ok: true, requiresTwoFactor: true })
-      res.cookies.delete(SESSION_COOKIE_NAME)
-      issuePendingTwoFactorCookie(res, record.sessionId)
-      return res
-    }
-    const res = NextResponse.json({ ok: true, requiresTwoFactor: false })
-    issueSignedSessionCookie(res, record.sessionId)
-    return res
+    const session = cloneAccountIntoNewSession(account)
+    await persistSessionRecord(session)
+    return issueSessionOr2fa(session)
   }
 
-  if (action === 'social' || action === 'passkey') {
-    if (action === 'social') {
-      const provider = String(payload.provider ?? '').trim()
-      if (!['google', 'apple', 'microsoft', 'github'].includes(provider)) {
-        return NextResponse.json({ ok: false, message: 'Unsupported OAuth provider.' }, { status: 400 })
-      }
-      // Auto-Adapter Switch: when <PROVIDER>_CLIENT_ID is configured in .env, initiate real RFC 7636 PKCE OAuth 2.0 redirect!
-      const origin = process.env.APP_URL?.trim() || new URL(request.url).origin
-      const liveOAuth = buildLiveOAuthPkceRedirect({
-        provider,
-        origin,
-        secret: resolveAuthSecret()
-      })
-      if (liveOAuth) {
-        const redirectRes = NextResponse.json({
-          ok: true,
-          redirectUrl: liveOAuth.authorizationUrl
-        })
-        redirectRes.cookies.set(OAUTH_PKCE_COOKIE_NAME, liveOAuth.signedCookiePayload, {
-          httpOnly: true,
-          sameSite: provider === 'apple' && process.env.NODE_ENV === 'production' ? 'none' : 'lax',
-          secure: process.env.NODE_ENV === 'production',
-          path: '/',
-          maxAge: 10 * 60
-        })
-        return redirectRes
-      }
+  if (action === 'social') {
+    const provider = String(payload.provider ?? '').trim()
+    if (!['google', 'apple', 'microsoft', 'github'].includes(provider)) {
+      return NextResponse.json({ ok: false, message: 'Unsupported OAuth provider.' }, { status: 400 })
     }
-    const record = createIsolatedSessionRecord()
-    if (record.profile.totpEnabled && action === 'social') {
-      const res = NextResponse.json({ ok: true, requiresTwoFactor: true })
-      res.cookies.delete(SESSION_COOKIE_NAME)
-      issuePendingTwoFactorCookie(res, record.sessionId)
-      return res
-    }
-    const res = NextResponse.json({
-      ok: true,
-      requiresTwoFactor: false,
-      promptCreatePassword: action === 'social' && !record.profile.hasPassword
+    const origin = process.env.APP_URL?.trim() || new URL(request.url).origin
+    const liveOAuth = buildLiveOAuthPkceRedirect({ provider, origin, secret: resolveAuthSecret() })
+    if (!liveOAuth) return NextResponse.json({ ok: false, message: \`OAuth provider '\${provider}' is not configured yet.\` }, { status: 503 })
+    const redirectRes = NextResponse.json({ ok: true, redirectUrl: liveOAuth.authorizationUrl })
+    redirectRes.cookies.set(OAUTH_PKCE_COOKIE_NAME, liveOAuth.signedCookiePayload, {
+      httpOnly: true, sameSite: provider === 'apple' && process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+      secure: process.env.NODE_ENV === 'production', path: '/', maxAge: 600
     })
-    issueSignedSessionCookie(res, record.sessionId)
-    return res
+    return redirectRes
+  }
+
+  if (action === 'passkey') {
+    const origin = process.env.APP_URL?.trim() || new URL(request.url).origin
+    const rpId = new URL(origin).hostname
+    if (payload.mode === 'options') {
+      return NextResponse.json({ ok: true, ...createSignedPasskeyChallenge({ purpose: 'authenticate', rpId, origin }, resolveAuthSecret()), rpId })
+    }
+    const credentialId = String(payload.credentialId ?? '').trim()
+    const account = await findAccountByPasskeyCredentialId(credentialId)
+    const cred = account?.passkeyCredentials.find((pk) => pk.credentialId === credentialId)
+    if (!account || !cred) return NextResponse.json({ ok: false, message: 'Unknown or unregistered passkey.' }, { status: 401 })
+    const verified = verifyPasskeyAuthenticationResponse({
+      challengeToken: String(payload.challengeToken ?? ''), secret: resolveAuthSecret(), expectedUserHandle: account.profile.id,
+      storedPublicKeySpkiBase64: cred.publicKeySpkiBase64, storedAlgorithm: cred.algorithm, storedSignCount: cred.signCount,
+      clientDataJSON: String(payload.clientDataJSON ?? ''), authenticatorData: String(payload.authenticatorData ?? ''),
+      signature: String(payload.signature ?? ''), userHandle: typeof payload.userHandle === 'string' ? payload.userHandle : null
+    })
+    if (!verified) return NextResponse.json({ ok: false, message: 'Passkey cryptographic verification failed.' }, { status: 401 })
+    cred.signCount = verified.nextSignCount
+    const session = cloneAccountIntoNewSession(account)
+    await persistSessionRecord(session)
+    return issueSessionOr2fa(session)
   }
 
   return NextResponse.json({ ok: false, message: 'Unknown auth action.' }, { status: 404 })
@@ -8125,12 +8328,15 @@ export async function POST(
     ],
     [
       'apps/web/app/api/auth/callback/[provider]/route.ts',
-      `import { cookies } from 'next/headers'
+      `import { createPublicKey, verify as cryptoVerify } from 'node:crypto'
+import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
 import { decryptJsonEnvelope, type SocialAuthProviderId } from '@workspace/core'
 import {
   OAUTH_PKCE_COOKIE_NAME,
+  cloneAccountIntoNewSession,
   createIsolatedSessionRecord,
+  findAccountByIdentifier,
   issueSignedSessionCookie,
   persistSessionRecord,
   resolveAuthSecret
@@ -8143,6 +8349,61 @@ const TOKEN_ENDPOINTS: Record<string, string> = {
   github: 'https://github.com/login/oauth/access_token',
   microsoft: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
   apple: 'https://appleid.apple.com/auth/token'
+}
+
+async function fetchVerifiedOAuthIdentity(
+  provider: string,
+  tokenBody: Record<string, unknown>,
+  expectedClientId: string
+): Promise<{ email: string; displayName: string } | null> {
+  const accessToken = typeof tokenBody.access_token === 'string' ? tokenBody.access_token.trim() : ''
+  const getJson = async (url: string, withBearer = true) => {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json', 'User-Agent': 'eggy-starter-oauth/1.0', ...(withBearer ? { Authorization: \`Bearer \${accessToken}\` } : {}) },
+      redirect: 'error',
+      signal: AbortSignal.timeout(8_000)
+    }).catch(() => null)
+    return res?.ok ? res.json().catch(() => null) : null
+  }
+  if (provider === 'google' && accessToken) {
+    const u = (await getJson('https://openidconnect.googleapis.com/v1/userinfo')) as Record<string, unknown> | null
+    return u?.email_verified === true && typeof u.email === 'string' && u.email.includes('@')
+      ? { email: u.email.trim().toLowerCase(), displayName: String(u.name ?? u.email).trim() }
+      : null
+  }
+  if (provider === 'github' && accessToken) {
+    const [u, emails] = (await Promise.all([getJson('https://api.github.com/user'), getJson('https://api.github.com/user/emails')])) as [Record<string, unknown> | null, Array<Record<string, unknown>> | null]
+    const primary = Array.isArray(emails) ? emails.find((e) => e.verified === true && e.primary === true) ?? emails.find((e) => e.verified === true) : null
+    return u && primary && typeof primary.email === 'string' && primary.email.includes('@')
+      ? { email: primary.email.trim().toLowerCase(), displayName: String(u.name ?? u.login ?? primary.email).trim() }
+      : null
+  }
+  if (provider === 'microsoft' && accessToken) {
+    const u = (await getJson('https://graph.microsoft.com/oidc/userinfo')) as Record<string, unknown> | null
+    return typeof u?.sub === 'string' && typeof u.email === 'string' && u.email.includes('@')
+      ? { email: u.email.trim().toLowerCase(), displayName: String(u.name ?? u.email).trim() }
+      : null
+  }
+  if (provider === 'apple' && typeof tokenBody.id_token === 'string') {
+    const parts = tokenBody.id_token.split('.')
+    if (parts.length !== 3) return null
+    try {
+      const hdr = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8')) as { kid?: string; alg?: string }
+      const claims = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as Record<string, unknown>
+      const jwks = hdr.alg === 'RS256' && hdr.kid ? ((await getJson('https://appleid.apple.com/auth/keys', false)) as { keys?: Array<Record<string, unknown> & { kid?: string }> } | null) : null
+      const jwk = jwks?.keys?.find((k) => k.kid === hdr.kid)
+      if (!jwk || !cryptoVerify('RSA-SHA256', Buffer.from(\`\${parts[0]}.\${parts[1]}\`), createPublicKey({ key: jwk as never, format: 'jwk' }), Buffer.from(parts[2]!, 'base64url'))) {
+        return null
+      }
+      const verified = claims.email_verified === true || claims.email_verified === 'true'
+      return claims.iss === 'https://appleid.apple.com' && claims.aud === expectedClientId && typeof claims.exp === 'number' && claims.exp > Math.floor(Date.now() / 1000) && typeof claims.email === 'string' && claims.email.includes('@') && verified
+        ? { email: claims.email.trim().toLowerCase(), displayName: claims.email.split('@')[0] || 'Apple User' }
+        : null
+    } catch {
+      return null
+    }
+  }
+  return null
 }
 
 async function handleOAuthCallbackRequest(
@@ -8224,14 +8485,30 @@ async function handleOAuthCallbackRequest(
     }).toString()
   }).catch(() => null)
 
-  if (!tokenRes?.ok) {
+  const tokenBody = (await tokenRes?.json().catch(() => null)) as Record<string, unknown> | null
+  if (!tokenRes?.ok || !tokenBody) {
     return NextResponse.redirect(
       new URL('/login?error=oauth_exchange_failed', url.origin),
       redirectStatus
     )
   }
 
-  const record = createIsolatedSessionRecord()
+  const identity = await fetchVerifiedOAuthIdentity(provider, tokenBody, clientId)
+  if (!identity) {
+    return NextResponse.redirect(
+      new URL('/login?error=oauth_identity_unverified', url.origin),
+      redirectStatus
+    )
+  }
+
+  const existing = await findAccountByIdentifier(identity.email)
+  const record = existing ? cloneAccountIntoNewSession(existing) : createIsolatedSessionRecord()
+  record.profile.email = identity.email
+  record.profile.emailVerified = true
+  if (!existing) {
+    record.profile.displayName = identity.displayName.slice(0, 80)
+    record.profile.username = identity.email.split('@')[0]?.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 32) || 'member'
+  }
   const typedProvider = provider as SocialAuthProviderId
   if (!record.profile.connectedProviders.includes(typedProvider)) {
     record.profile.connectedProviders.push(typedProvider)
@@ -8264,13 +8541,15 @@ export async function POST(
       `import { NextResponse } from 'next/server'
 import {
   createSignedOtpChallenge,
+  createSignedPasskeyChallenge,
   dispatchLivePhoneOtpIfConfigured,
   generateNumericOtpCode,
   generateRecoveryCodes,
-  generateTotpSecretHex,
+  generateTotpSecretBase32,
   hashPasswordScrypt,
   hashRecoveryCode,
   maskPhoneE164,
+  verifyPasskeyRegistrationResponse,
   verifyPasswordScrypt,
   verifySignedOtpChallenge,
   verifyTotpCode,
@@ -8350,22 +8629,68 @@ export async function POST(
   }
 
   if (action === 'passkey') {
-    const nextIdx = record.profile.passkeys.length + 1
-    record.profile.passkeys.push({
-      id: \`pk_\${nextIdx}\`,
-      label: \`Passkey #\${nextIdx}\`,
-      createdAt: new Date().toISOString()
+    const origin = process.env.APP_URL?.trim() || new URL(request.url).origin
+    const rpId = new URL(origin).hostname
+    if (body.mode === 'options') {
+      const signed = createSignedPasskeyChallenge(
+        { purpose: 'register', userId: record.profile.id, rpId, origin },
+        resolveAuthSecret()
+      )
+      return NextResponse.json({
+        ok: true,
+        ...signed,
+        rpId,
+        rpName: ${JSON.stringify(brandName)},
+        userId: record.profile.id,
+        userName: record.profile.email,
+        displayName: record.profile.displayName
+      })
+    }
+    const verified = verifyPasskeyRegistrationResponse({
+      challengeToken: String(body.challengeToken ?? ''),
+      secret: resolveAuthSecret(),
+      expectedUserId: record.profile.id,
+      credentialId: String(body.credentialId ?? ''),
+      clientDataJSON: String(body.clientDataJSON ?? ''),
+      authenticatorData: String(body.authenticatorData ?? ''),
+      publicKeySpkiBase64: String(body.publicKeySpkiBase64 ?? ''),
+      algorithm:
+        body.algorithm === 'Ed25519' || body.algorithm === 'RS256' ? body.algorithm : 'ES256'
     })
+    if (!verified) {
+      return NextResponse.json(
+        { ok: false, message: 'Passkey attestation verification failed.' },
+        { status: 400 }
+      )
+    }
+    if (!record.passkeyCredentials.some((pk) => pk.credentialId === verified.credentialId)) {
+      const nextIdx = record.profile.passkeys.length + 1
+      const createdAt = new Date().toISOString()
+      const label = \`Passkey #\${nextIdx}\`
+      record.passkeyCredentials.push({
+        id: \`pk_\${nextIdx}\`,
+        credentialId: verified.credentialId,
+        publicKeySpkiBase64: verified.publicKeySpkiBase64,
+        algorithm: verified.algorithm,
+        signCount: verified.signCount,
+        label,
+        createdAt
+      })
+      record.profile.passkeys.push({ id: \`pk_\${nextIdx}\`, label, createdAt })
+    }
     await persistSessionRecord(record)
     return NextResponse.json({ ok: true, passkeys: record.profile.passkeys })
   }
 
   if (action === 'totp-init') {
-    record.pendingTotpSecretHex = generateTotpSecretHex()
+    if (record.profile.totpEnabled) {
+      return NextResponse.json({ ok: false, message: '2FA is already enabled.' }, { status: 409 })
+    }
+    record.pendingTotpSecretHex = generateTotpSecretBase32()
     await persistSessionRecord(record)
     return NextResponse.json({
       ok: true,
-      ...(process.env.NODE_ENV !== 'production' ? { secretHex: record.pendingTotpSecretHex } : {})
+      secretBase32: record.pendingTotpSecretHex
     })
   }
 
@@ -8563,7 +8888,7 @@ export async function DELETE(request: Request) {
       { status: 400 }
     )
   }
-  await deleteSessionRecord(auth.record.sessionId)
+  await deleteSessionRecord(auth.record.sessionId, { eraseAccount: true })
   void dispatchSlackOpsNotification({
     channel: 'auth',
     severity: 'warning',
@@ -8649,10 +8974,12 @@ test('Generated web app includes Landing, non-blocking Cookie Dialog, Auth, Empt
   }
 
   const footerSrc = readFileSync(join(WEB_DIR, 'components/site-legal-footer.tsx'), 'utf8')
-  for (const label of ['Docs', 'Support', 'Status', 'Terms of Service', 'Privacy Policy', 'FeedbackActionLink']) {
+  for (const label of ['Terms of Service', 'Privacy Policy', 'FeedbackActionLink']) {
     assert.ok(footerSrc.includes(label), \`SiteLegalFooter missing \${label}\`)
   }
-  assert.equal(footerSrc.includes('>Studio<'), false, 'User web footer must not include Studio')
+  for (const forbiddenSibling of ['>Studio<', '>Docs<', '>Support<', '>Status<']) {
+    assert.equal(footerSrc.includes(forbiddenSibling), false, \`Customer footer must not hardcode \${forbiddenSibling}\`)
+  }
 
   for (const routeFile of ['app/terms/page.tsx', 'app/privacy/page.tsx', 'app/not-found.tsx', 'app/error.tsx', 'app/global-error.tsx']) {
     assert.match(readFileSync(join(WEB_DIR, routeFile), 'utf8'), /<SiteLegalFooter/)
