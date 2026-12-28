@@ -64,11 +64,12 @@
     "check:security": "node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs",
     "lint": "eslint --max-warnings=0 \"src/**/*.ts\" \"test/**/*.ts\" \"scripts/**/*.mjs\" eslint.config.mjs",
     "typecheck": "tsc --noEmit",
-    "test:unit": "rm -rf .test-build && tsc -p tsconfig.json --noEmit false --outDir .test-build && node --test \".test-build/test/*.test.js\" \".test-build/test/unit/*.test.js\" && rm -rf .test-build",
-    "test:integration": "rm -rf .test-build && tsc -p tsconfig.json --noEmit false --outDir .test-build && node --test \".test-build/test/integration/*.test.js\" && rm -rf .test-build",
-    "test:e2e": "rm -rf .test-build && tsc -p tsconfig.json --noEmit false --outDir .test-build && node --test \".test-build/test/e2e/*.test.js\" && rm -rf .test-build",
-    "test": "rm -rf .test-build && tsc -p tsconfig.json --noEmit false --outDir .test-build && node --test \".test-build/test/**/*.test.js\" && rm -rf .test-build",
-    "verify": "pnpm check:security && pnpm lint && pnpm typecheck && pnpm build && pnpm test"
+    "test:unit": "node scripts/run-compiled-tests.mjs --project tsconfig.json --emit-override --default \".test-build/test/*.test.js\" --default \".test-build/test/unit/*.test.js\"",
+    "test:integration": "node scripts/run-compiled-tests.mjs --project tsconfig.json --emit-override --default \".test-build/test/integration/*.test.js\"",
+    "test:e2e": "node scripts/run-compiled-tests.mjs --project tsconfig.json --emit-override --default \".test-build/test/e2e/*.test.js\"",
+    "test": "node scripts/run-compiled-tests.mjs --project tsconfig.json --emit-override --default \".test-build/test/**/*.test.js\"",
+    "verify:fast": "pnpm check:security && pnpm lint && pnpm build && pnpm test:unit",
+    "verify": "pnpm check:security && pnpm lint && pnpm build && pnpm test"
   },
   "packageManager": "pnpm@12.30.1",
   "devDependencies": {
