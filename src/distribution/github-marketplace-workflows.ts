@@ -2163,7 +2163,7 @@ jobs:
             pnpm install
           fi
           if [ -f package.json ]; then
-            pnpm run build --if-present
+            pnpm run --if-present build
           fi
           node scripts/verify-marketplace-readiness.mjs
           if [ -f package.json ] && node -e 'const p=require("./package.json");process.exit(p.scripts&&p.scripts.test?0:1)'; then
@@ -2663,7 +2663,7 @@ jobs:
           else
             pnpm install
           fi
-          pnpm run build --if-present
+          pnpm run --if-present build
           GHPKG_NPMRC="\$(mktemp "\${RUNNER_TEMP:-/tmp}/npmrc.ghpkg.XXXXXX")"
           GHPKG_TMP_DIR="\$(mktemp -d "\${RUNNER_TEMP:-/tmp}/ghpkg.mkt.XXXXXX")"
           cleanup_ghpkg() {

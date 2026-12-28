@@ -80,8 +80,11 @@ test('STEP-019 (C-03): all 5 distribution workflows omit hardcoded pnpm v12 and 
     )
   }
 
-  // Verify `npm-stage-pipeline` job omits `registry-url` on `actions/setup-node` so tokenless npm OIDC Trusted Publishing works
+  // Verify `npm-stage-pipeline` job omits `registry-url` on `actions/setup-node` and places `--if-present` before script name
   assert.match(npmYaml, /npm-stage-pipeline:/, 'npm-stages.yml must define npm-stage-pipeline job')
+  assert.match(npmYaml, /pnpm run --if-present build/, 'npm-stages.yml must place --if-present before build')
+  assert.doesNotMatch(npmYaml, /pnpm run build --if-present/)
+  assert.doesNotMatch(mktYaml, /pnpm run build --if-present/)
   assert.doesNotMatch(
     npmYaml,
     /registry-url:/,
@@ -229,13 +232,17 @@ test('STEP-019 (C-17): eggy rollback restores target <tag> tree by default, pick
       'utf8'
     )
 
-    // v1.0.0
+    // v1.0.0 tracks local.db
     writeFileSync(join(work, 'app.ts'), 'export const version = "1.0.0"\n', 'utf8')
+    writeFileSync(join(work, 'local.db'), 'historical-v1-db\n', 'utf8')
     execFileSync('git', ['add', '.'], { cwd: work, env: gitEnv })
     execFileSync('git', ['commit', '-m', 'feat!: launch v1.0.0'], { cwd: work, env: gitEnv })
     execFileSync('git', ['tag', 'v1.0.0'], { cwd: work, env: gitEnv })
 
-    // v1.1.0 adds extra.ts and modifies app.ts
+    // v1.1.0 untrack + gitignore local.db, add extra.ts, and modify app.ts
+    execFileSync('git', ['rm', '--cached', 'local.db'], { cwd: work, env: gitEnv })
+    rmSync(join(work, 'local.db'), { force: true })
+    writeFileSync(join(work, '.gitignore'), 'local.db\n', 'utf8')
     writeFileSync(join(work, 'app.ts'), 'export const version = "1.1.0"\n', 'utf8')
     writeFileSync(join(work, 'extra.ts'), 'export const broken = true\n', 'utf8')
     execFileSync('git', ['add', '.'], { cwd: work, env: gitEnv })
@@ -265,6 +272,25 @@ test('STEP-019 (C-17): eggy rollback restores target <tag> tree by default, pick
       0
     )
     assert.equal((JSON.parse(dryDefaultOut.join('\n')) as { targetTag: string }).targetTag, 'v1.1.0')
+
+    // 1b. If an untracked gitignored file ('local.db') exists locally and v1.0.0 tracked 'local.db', refuse tree reset before overwriting!
+    writeFileSync(join(work, 'local.db'), 'precious-untracked-local-sqlite-data\n', 'utf8')
+    const collideErr: string[] = []
+    assert.equal(
+      await runCli(['rollback', 'v1.0.0', '--repo', 'mnrendra/rb-demo', '--json'], {
+        cwd: work,
+        env: testEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: (l) => collideErr.push(l)
+      }),
+      1
+    )
+    assert.match(collideErr.join('\n'), /gitignored local file\(s\) would be overwritten.*local\.db/)
+    assert.equal(readFileSync(join(work, 'local.db'), 'utf8'), 'precious-untracked-local-sqlite-data\n')
+    rmSync(join(work, 'local.db'), { force: true })
+    execFileSync('git', ['checkout', 'dev'], { cwd: work, env: gitEnv, stdio: 'ignore' })
 
     // 2. Explicit `eggy rollback v1.0.0` restores the exact v1.0.0 tree (NOT `git revert v1.0.0`!)
     const rbOut: string[] = []
@@ -386,19 +412,32 @@ test('STEP-019 (C-10 & P1-10): lightweight tag never inherits mergeCommitVerifie
       apiUrl: `http://127.0.0.1:${rsPort}`,
       graphqlUrl: `http://127.0.0.1:${rsPort}/graphql`
     })
-    await assert.rejects(
-      () =>
-        syncBranchOntoBaseZeroCommit({
-          client,
-          repoPath: '/repos/acme/demo',
-          baseBranch: 'main',
-          baseSha: '2'.repeat(40),
-          targetBranch: 'dev',
-          allowScopedRulesetWindow: true
-        }),
-      (err: unknown) =>
-        err instanceof CliError &&
-        /CRITICAL: Failed to restore GitHub Ruleset\(s\) #99/.test(err.message)
+    const loggedConsoleErrors: string[] = []
+    const origConsoleError = console.error
+    console.error = (...args: unknown[]) => {
+      loggedConsoleErrors.push(args.map((a) => String(a)).join(' '))
+    }
+    try {
+      await assert.rejects(
+        () =>
+          syncBranchOntoBaseZeroCommit({
+            client,
+            repoPath: '/repos/acme/demo',
+            baseBranch: 'main',
+            baseSha: '2'.repeat(40),
+            targetBranch: 'dev',
+            allowScopedRulesetWindow: true
+          }),
+        (err: unknown) =>
+          err instanceof CliError &&
+          /CRITICAL: Failed to restore GitHub Ruleset\(s\) #99/.test(err.message)
+      )
+    } finally {
+      console.error = origConsoleError
+    }
+    assert.ok(
+      loggedConsoleErrors.some((m) => /CRITICAL: Failed to restore GitHub Ruleset\(s\) #99/.test(m)),
+      'Must emit direct console.error diagnostic so best-effort callers never silence Ruleset restoration failures'
     )
 
     // 2. C-10: Lightweight tag (`object.type === 'commit'`) reports `tagVerified === false`

@@ -447,6 +447,158 @@ declare module 'lucide-react' {
       userHandle: 'usr_alice_01'
     })
     assert.deepEqual(authVerified, { nextSignCount: 2 })
+
+    // 5. Behavioral verification of authoritative account state vs thin session envelopes, atomic email claim, sibling session revocation on erasure, OAuth 2FA/unverified-link guards, and password recovery
+    const authRouteSrc = readFileSync(
+      join(sandbox, 'apps/web/app/api/auth/[action]/route.ts'),
+      'utf8'
+    )
+    assert.match(authRouteSrc, /claimAccountEmailAtomically/)
+    assert.match(authRouteSrc, /api\.resend\.com\/emails/)
+    assert.match(authRouteSrc, /persistCanonicalAccountOnly\(account, \{ rotateSessions: true \}\)/)
+    assert.match(oauthCallbackSrc, /account_unverified_link_blocked/)
+    assert.match(oauthCallbackSrc, /issuePendingTwoFactorCookie/)
+
+    // Compile & execute emitted session-server.ts against a live loopback Upstash mock!
+    const upstashKv = new Map<string, string>()
+    const { createServer } = await import('node:http')
+    const upstashSrv = createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+      const cmd = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Array<string | number>
+      const op = String(cmd[0] ?? '').toUpperCase()
+      if (op === 'SET') {
+        const k = String(cmd[1])
+        const v = String(cmd[2])
+        const hasNx = cmd.some((x) => String(x).toUpperCase() === 'NX')
+        if (hasNx && upstashKv.has(k)) {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ result: null }))
+          return
+        }
+        upstashKv.set(k, v)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ result: 'OK' }))
+        return
+      }
+      if (op === 'GET') {
+        const val = upstashKv.get(String(cmd[1])) ?? null
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ result: val }))
+        return
+      }
+      if (op === 'DEL') {
+        let count = 0
+        for (const k of cmd.slice(1)) {
+          if (upstashKv.delete(String(k))) count += 1
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ result: count }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ result: 1 }))
+    })
+    await new Promise<void>((r) => upstashSrv.listen(0, '127.0.0.1', () => r()))
+    const upPort = (upstashSrv.address() as { port: number }).port
+
+    try {
+      const probeDir = join(sandbox, '.session-probe')
+      const { mkdirSync: mkDir } = await import('node:fs')
+      mkDir(probeDir, { recursive: true })
+      const sessSrc = readFileSync(join(sandbox, 'apps/web/lib/session-server.ts'), 'utf8')
+        .replace(/import\s+['"]server-only['"];?/g, '')
+        .replace("from 'react'", "from './shim-react.mjs'")
+        .replace("from 'next/headers'", "from './shim-headers.mjs'")
+        .replace("from 'next/server'", "from './shim-server.mjs'")
+        .replace("from '@workspace/core'", "from '../packages/core/src/index.ts'")
+      writeFileSync(join(probeDir, 'shim-react.mjs'), 'export const cache = (fn) => fn;\n', 'utf8')
+      writeFileSync(join(probeDir, 'shim-headers.mjs'), 'export const cookies = async () => ({ get: () => undefined });\n', 'utf8')
+      writeFileSync(join(probeDir, 'shim-server.mjs'), 'export class NextResponse extends Response {}\n', 'utf8')
+      writeFileSync(join(probeDir, 'session-server.ts'), sessSrc, 'utf8')
+
+      // Patch http://127.0.0.1:<upPort> to work with https:// check via fetch override in isolated child script
+      writeFileSync(
+        join(probeDir, 'verify-session-invariants.mts'),
+        `import assert from 'node:assert/strict'
+const origFetch = globalThis.fetch
+globalThis.fetch = (input: any, init?: any) => {
+  const u = String(input).replace('https://upstash.mock.local', 'http://127.0.0.1:${upPort}')
+  return origFetch(u, init)
+}
+process.env.AUTH_SECRET = ${JSON.stringify(secret)}
+process.env.DATABASE_URL = 'postgresql://user:pass@db.acme.example:5432/app'
+process.env.UPSTASH_REDIS_REST_URL = 'https://upstash.mock.local'
+process.env.UPSTASH_REDIS_REST_TOKEN = 'upstash_mock_tok_1234567890'
+
+const sess = await import('./session-server.ts')
+
+// (a) Concurrent atomic email claim: only 1 of 2 concurrent signups wins
+const [c1, c2] = await Promise.all([
+  sess.claimAccountEmailAtomically('concurrent@acme.example', 'usr_winner'),
+  sess.claimAccountEmailAtomically('concurrent@acme.example', 'usr_loser')
+])
+assert.equal(Number(c1) + Number(c2), 1, 'Exactly one concurrent email claim must succeed')
+
+// (b) Authoritative security state: older Session A notification save MUST NOT overwrite Session B TOTP/password/passkey
+const acctSeed = sess.createIsolatedSessionRecord({ passwordHash: 'hash_v1' })
+acctSeed.profile.id = 'usr_winner'
+acctSeed.profile.email = 'concurrent@acme.example'
+acctSeed.profile.hasPassword = true
+acctSeed.passkeyCredentials.push({
+  id: 'pk_1',
+  credentialId: 'cred_erase_check',
+  publicKeySpkiBase64: 'spki',
+  algorithm: 'ES256',
+  signCount: 1,
+  label: 'Key 1',
+  createdAt: new Date().toISOString()
+})
+await sess.persistSessionRecord(acctSeed, { updateSecurity: true })
+
+const sessionA = sess.cloneAccountIntoNewSession(acctSeed)
+await sess.persistSessionRecord(sessionA, { sessionOnly: true })
+const staleLoadedA = await sess.getSessionRecordById(sessionA.sessionId)
+assert.ok(staleLoadedA)
+assert.equal(staleLoadedA.profile.totpEnabled, false)
+
+const sessionB = sess.cloneAccountIntoNewSession(acctSeed)
+await sess.persistSessionRecord(sessionB, { sessionOnly: true })
+const liveB = await sess.getSessionRecordById(sessionB.sessionId)
+assert.ok(liveB)
+liveB.profile.totpEnabled = true
+liveB.passwordHash = 'hash_v2_updated'
+await sess.persistSessionRecord(liveB, { updateSecurity: true })
+
+// Older staleLoadedA saves display name without updateSecurity -> MUST NOT overwrite totpEnabled or passwordHash!
+staleLoadedA.profile.displayName = 'Updated From Session A'
+await sess.persistSessionRecord(staleLoadedA)
+
+const reloaded = await sess.findAccountByIdentifier('concurrent@acme.example')
+assert.ok(reloaded)
+assert.equal(reloaded.profile.displayName, 'Updated From Session A')
+assert.equal(reloaded.profile.totpEnabled, true, 'Stale session save must never overwrite enabled TOTP')
+assert.equal(reloaded.passwordHash, 'hash_v2_updated', 'Stale session save must never overwrite updated passwordHash')
+
+// (c) Account erasure revokes sibling Session A & removes credential index!
+await sess.deleteSessionRecord(sessionB.sessionId, { eraseAccount: true })
+assert.equal(await sess.getSessionRecordById(sessionA.sessionId), null, 'Sibling session A must be revoked after account erasure')
+assert.equal(await sess.findAccountByIdentifier('concurrent@acme.example'), null)
+assert.equal(await sess.findAccountByPasskeyCredentialId('cred_erase_check'), null)
+`,
+        'utf8'
+      )
+      const { execFile } = await import('node:child_process')
+      const { promisify } = await import('node:util')
+      const execFileAsync = promisify(execFile)
+      await execFileAsync(
+        process.execPath,
+        ['--experimental-strip-types', join(probeDir, 'verify-session-invariants.mts')],
+        { cwd: sandbox, encoding: 'utf8', env: childEnv }
+      )
+    } finally {
+      await new Promise<void>((r) => upstashSrv.close(() => r()))
+    }
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }

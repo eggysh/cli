@@ -3061,9 +3061,14 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
   const [feedback, setFeedback] = React.useState<{ kind: 'success' | 'error'; text: string } | null>(null)
   const [showCreatePasswordPrompt, setShowCreatePasswordPrompt] = React.useState(false)
   const [postSocialPassword, setPostSocialPassword] = React.useState('')
+  const [resetToken, setResetToken] = React.useState('')
 
   React.useEffect(() => {
     setSecondaryProvider(detectSecondaryOAuthProviderFromUserAgent(window.navigator.userAgent))
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('twoFactor') === '1') setTwoFactorStep(true)
+    const tok = params.get('token')
+    if (tok) setResetToken(tok)
   }, [])
 
   async function submitCredentials(e: React.FormEvent) {
@@ -3074,7 +3079,7 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
       const res = await fetch(\`/api/auth/\${mode}\`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier, password })
+        body: JSON.stringify({ identifier, password, ...(mode === 'reset' ? { token: resetToken } : {}) })
       })
       const body = (await res.json()) as { ok?: boolean; requiresTwoFactor?: boolean; message?: string }
       if (!res.ok || !body.ok) {
@@ -3401,6 +3406,11 @@ export function AuthCard({ mode }: { mode: 'login' | 'signup' | 'forgot' | 'rese
                       <>
                         <KeyRound className="h-4 w-4" />
                         Create Account
+                      </>
+                    ) : mode === 'reset' ? (
+                      <>
+                        <KeyRound className="h-4 w-4" />
+                        Update Password
                       </>
                     ) : (
                       <>
@@ -6936,92 +6946,224 @@ export function resolveAuthSecret(): string {
   return EPHEMERAL_DEV_SECRET
 }
 
-const sessionStore = new Map<string, SessionStoreRecord>()
-const accountByIdStore = new Map<string, SessionStoreRecord>()
+export class DurableSessionStorageError extends Error {
+  constructor(message = 'Durable authentication storage is temporarily unavailable.') {
+    super(message); this.name = 'DurableSessionStorageError'
+  }
+}
+
+type CanonicalAccountRecord = SessionStoreRecord & { sessionEpoch?: number }
+interface ThinSessionEnvelope {
+  sessionId: string; accountId: string; sessionEpoch: number
+  pendingPhoneChallenge: SessionStoreRecord['pendingPhoneChallenge']
+}
+
+const thinSessionStore = new Map<string, ThinSessionEnvelope>()
+const accountByIdStore = new Map<string, CanonicalAccountRecord>()
+const claimedEmailToAccountId = new Map<string, string>()
 let localStoreLoaded = false
+
+function hasUpstashSessionStore(): boolean {
+  const a = detectActiveRuntimeAdapters()
+  return a.rateLimit === 'upstash-redis' || a.storage === 'upstash-redis'
+}
+
+function assertDurableStorageReady(): boolean {
+  const useUpstash = hasUpstashSessionStore()
+  if (!useUpstash && (process.env.NODE_ENV === 'production' || detectActiveRuntimeAdapters().storage === 'prisma-postgres')) {
+    throw new DurableSessionStorageError('Configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for durable web authentication storage.')
+  }
+  return useUpstash
+}
+
+async function upstashCommandStrict(command: Array<string | number>): Promise<unknown> {
+  const url = String(process.env.UPSTASH_REDIS_REST_URL ?? '').trim().replace(/\\/+$/, '')
+  const token = String(process.env.UPSTASH_REDIS_REST_TOKEN ?? '').trim()
+  if (!url.startsWith('https://') || !token) throw new DurableSessionStorageError('Upstash Redis credentials are missing or invalid.')
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(4_000),
+      headers: { Authorization: \`Bearer \${token}\`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(command)
+    })
+  } catch {
+    throw new DurableSessionStorageError('Unable to reach Upstash Redis session store.')
+  }
+  const body = (await res.json().catch(() => null)) as { result?: unknown; error?: unknown } | null
+  if (!res.ok || !body || body.error) throw new DurableSessionStorageError('Upstash Redis session command failed.')
+  return body.result ?? null
+}
 
 function hydrateLocalDevEncryptedStore(): void {
   if (localStoreLoaded || process.env.NODE_ENV === 'production') return
   localStoreLoaded = true
   if (!existsSync(LOCAL_ENCRYPTED_STORE_FILE)) return
   try {
-    const raw = readFileSync(LOCAL_ENCRYPTED_STORE_FILE, 'utf8')
-    const decoded = decryptJsonEnvelope<{
-      records: SessionStoreRecord[]
-      accounts?: SessionStoreRecord[]
-    }>(raw, resolveAuthSecret())
-    if (decoded?.accounts && Array.isArray(decoded.accounts)) {
-      for (const acc of decoded.accounts.slice(-MAX_ACTIVE_SESSIONS)) {
-        if (acc?.profile?.id) accountByIdStore.set(acc.profile.id, acc)
+    const decoded = decryptJsonEnvelope<{ sessions?: ThinSessionEnvelope[]; accounts?: CanonicalAccountRecord[] }>(
+      readFileSync(LOCAL_ENCRYPTED_STORE_FILE, 'utf8'), resolveAuthSecret()
+    )
+    for (const acc of (decoded?.accounts ?? []).slice(-MAX_ACTIVE_SESSIONS)) {
+      if (acc?.profile?.id) {
+        accountByIdStore.set(acc.profile.id, acc)
+        const em = acc.profile.email.trim().toLowerCase()
+        if (em) claimedEmailToAccountId.set(em, acc.profile.id)
       }
     }
-    if (decoded && Array.isArray(decoded.records)) {
-      for (const rec of decoded.records.slice(-MAX_ACTIVE_SESSIONS)) {
-        if (rec?.sessionId) {
-          sessionStore.set(rec.sessionId, rec)
-          if (rec.profile?.id && !accountByIdStore.has(rec.profile.id)) {
-            accountByIdStore.set(rec.profile.id, rec)
-          }
-        }
-      }
+    for (const env of (decoded?.sessions ?? []).slice(-MAX_ACTIVE_SESSIONS)) {
+      if (env?.sessionId && env.accountId && accountByIdStore.has(env.accountId)) thinSessionStore.set(env.sessionId, env)
     }
   } catch {
     // Ignore stale dev encrypted file when AUTH_SECRET rotated
   }
 }
 
-export async function persistSessionRecord(record: SessionStoreRecord): Promise<void> {
-  sessionStore.set(record.sessionId, record)
-  accountByIdStore.set(record.profile.id, record)
-  mirrorUserToSharedBackofficeTelemetry(record)
-  const adapters = detectActiveRuntimeAdapters()
-  if (adapters.storage === 'upstash-redis') {
-    const secret = resolveAuthSecret()
-    const encrypted = encryptJsonEnvelope(record, secret)
-    const emailKey = record.profile.email.trim().toLowerCase()
-    await Promise.all([
-      upstashRestCommand(['SET', \`eggy:sess:\${record.sessionId}\`, encrypted, 'EX', 604800]).catch(() => null),
-      upstashRestCommand(['SET', \`eggy:acct:\${record.profile.id}\`, encrypted]).catch(() => null),
-      emailKey ? upstashRestCommand(['SET', \`eggy:acct_email:\${emailKey}\`, record.profile.id]).catch(() => null) : null,
-      ...record.passkeyCredentials.map((pk) =>
-        upstashRestCommand(['SET', \`eggy:cred:\${pk.credentialId}\`, record.profile.id]).catch(() => null)
-      )
-    ])
-    return
-  }
-  if (process.env.NODE_ENV !== 'production' && process.env.AUTH_SECRET?.trim()) {
-    try {
-      const snapshot = encryptJsonEnvelope(
-        {
-          records: [...sessionStore.values()],
-          accounts: [...accountByIdStore.values()]
-        },
-        resolveAuthSecret()
-      )
-      writeFileSync(LOCAL_ENCRYPTED_STORE_FILE, snapshot, { encoding: 'utf8', mode: 0o600 })
-    } catch {
-      // Non-fatal on read-only serverless filesystems
-    }
+function flushLocalDevEncryptedStore(): void {
+  if (process.env.NODE_ENV === 'production' || !process.env.AUTH_SECRET?.trim()) return
+  try {
+    const snapshot = encryptJsonEnvelope({ sessions: [...thinSessionStore.values()], accounts: [...accountByIdStore.values()] }, resolveAuthSecret())
+    writeFileSync(LOCAL_ENCRYPTED_STORE_FILE, snapshot, { encoding: 'utf8', mode: 0o600 })
+  } catch {
+    // Non-fatal on read-only serverless filesystems
   }
 }
 
-async function lookupUpstashAccountByIndex(indexKey: string): Promise<SessionStoreRecord | null> {
-  if (detectActiveRuntimeAdapters().storage !== 'upstash-redis') return null
-  const accountId = await upstashRestCommand(['GET', indexKey]).catch(() => null)
-  if (typeof accountId !== 'string' || !accountId) return null
-  const raw = await upstashRestCommand(['GET', \`eggy:acct:\${accountId}\`]).catch(() => null)
-  const decrypted = typeof raw === 'string' && raw ? decryptJsonEnvelope<SessionStoreRecord>(raw, resolveAuthSecret()) : null
-  if (decrypted?.profile?.id) {
+export async function loadAccountRecordById(accountId: string): Promise<CanonicalAccountRecord | null> {
+  hydrateLocalDevEncryptedStore()
+  if (!accountId) return null
+  if (hasUpstashSessionStore()) {
+    const raw = await upstashCommandStrict(['GET', \`eggy:acct:\${accountId}\`])
+    if (typeof raw !== 'string' || !raw) { accountByIdStore.delete(accountId); return null }
+    const decrypted = decryptJsonEnvelope<CanonicalAccountRecord>(raw, resolveAuthSecret())
+    if (!decrypted?.profile?.id) return null
     accountByIdStore.set(decrypted.profile.id, decrypted)
+    const em = decrypted.profile.email.trim().toLowerCase()
+    if (em) claimedEmailToAccountId.set(em, decrypted.profile.id)
     return decrypted
   }
-  return null
+  return accountByIdStore.get(accountId) ?? null
+}
+
+export async function claimAccountEmailAtomically(email: string, accountId: string): Promise<boolean> {
+  hydrateLocalDevEncryptedStore()
+  const emailKey = email.trim().toLowerCase()
+  if (!emailKey) return false
+  const useUpstash = assertDurableStorageReady()
+  const localOwner = claimedEmailToAccountId.get(emailKey)
+  if (localOwner && localOwner !== accountId) return false
+  for (const acc of accountByIdStore.values()) {
+    if (acc.profile.email.trim().toLowerCase() === emailKey && acc.profile.id !== accountId) return false
+  }
+  claimedEmailToAccountId.set(emailKey, accountId)
+  if (useUpstash) {
+    try {
+      const nx = await upstashCommandStrict(['SET', \`eggy:acct_email:\${emailKey}\`, accountId, 'NX'])
+      if (nx !== 'OK') {
+        if (claimedEmailToAccountId.get(emailKey) === accountId) claimedEmailToAccountId.delete(emailKey)
+        return false
+      }
+    } catch (err) {
+      if (claimedEmailToAccountId.get(emailKey) === accountId) claimedEmailToAccountId.delete(emailKey)
+      throw err
+    }
+  }
+  return true
+}
+
+export async function releaseClaimedAccountEmail(email: string, accountId: string): Promise<void> {
+  const emailKey = email.trim().toLowerCase()
+  if (claimedEmailToAccountId.get(emailKey) === accountId) claimedEmailToAccountId.delete(emailKey)
+  if (hasUpstashSessionStore() && emailKey) {
+    const cur = await upstashCommandStrict(['GET', \`eggy:acct_email:\${emailKey}\`]).catch(() => null)
+    if (cur === accountId) await upstashCommandStrict(['DEL', \`eggy:acct_email:\${emailKey}\`]).catch(() => null)
+  }
+}
+
+export async function persistCanonicalAccountOnly(account: CanonicalAccountRecord, options?: { rotateSessions?: boolean }): Promise<void> {
+  const useUpstash = assertDurableStorageReady()
+  const nextAcct: CanonicalAccountRecord = { ...structuredClone(account), sessionEpoch: (account.sessionEpoch ?? 0) + (options?.rotateSessions ? 1 : 0) }
+  const emailKey = nextAcct.profile.email.trim().toLowerCase()
+  if (useUpstash) {
+    const encAcct = encryptJsonEnvelope(nextAcct, resolveAuthSecret())
+    const results = await Promise.all([
+      upstashCommandStrict(['SET', \`eggy:acct:\${nextAcct.profile.id}\`, encAcct]),
+      ...(emailKey ? [upstashCommandStrict(['SET', \`eggy:acct_email:\${emailKey}\`, nextAcct.profile.id])] : []),
+      ...nextAcct.passkeyCredentials.map((pk) => upstashCommandStrict(['SET', \`eggy:cred:\${pk.credentialId}\`, nextAcct.profile.id]))
+    ])
+    if (results.some((r) => r !== 'OK')) throw new DurableSessionStorageError('Failed to persist account record.')
+  }
+  accountByIdStore.set(nextAcct.profile.id, nextAcct)
+  if (emailKey) claimedEmailToAccountId.set(emailKey, nextAcct.profile.id)
+  if (options?.rotateSessions) {
+    for (const [sid, env] of thinSessionStore.entries()) if (env.accountId === nextAcct.profile.id) thinSessionStore.delete(sid)
+  }
+  mirrorUserToSharedBackofficeTelemetry(nextAcct); flushLocalDevEncryptedStore()
+}
+
+export async function persistSessionRecord(
+  record: SessionStoreRecord,
+  options?: { updateSecurity?: boolean; rotateOtherSessions?: boolean; sessionOnly?: boolean }
+): Promise<void> {
+  const useUpstash = assertDurableStorageReady()
+  const existingAcct = await loadAccountRecordById(record.profile.id)
+  const nextEpoch = (existingAcct?.sessionEpoch ?? 0) + (options?.rotateOtherSessions ? 1 : 0)
+  const canonical: CanonicalAccountRecord =
+    options?.sessionOnly && existingAcct
+      ? existingAcct
+      : !options?.updateSecurity && existingAcct
+        ? {
+            ...structuredClone(existingAcct), sessionId: record.sessionId, sessionEpoch: nextEpoch,
+            profile: {
+              ...structuredClone(record.profile), id: existingAcct.profile.id, hasPassword: existingAcct.profile.hasPassword,
+              totpEnabled: existingAcct.profile.totpEnabled, recoveryCodesRemaining: existingAcct.profile.recoveryCodesRemaining,
+              passkeys: structuredClone(existingAcct.profile.passkeys), emailVerified: existingAcct.profile.emailVerified || record.profile.emailVerified
+            }
+          }
+        : { ...structuredClone(record), sessionEpoch: nextEpoch }
+  const envelope: ThinSessionEnvelope = {
+    sessionId: record.sessionId, accountId: canonical.profile.id,
+    sessionEpoch: canonical.sessionEpoch ?? 0, pendingPhoneChallenge: record.pendingPhoneChallenge
+  }
+  if (useUpstash) {
+    const secret = resolveAuthSecret()
+    const writes: Array<Promise<unknown>> = [upstashCommandStrict(['SET', \`eggy:sess:\${record.sessionId}\`, encryptJsonEnvelope(envelope, secret), 'EX', 604800])]
+    if (!options?.sessionOnly || !existingAcct) {
+      const emailKey = canonical.profile.email.trim().toLowerCase()
+      writes.push(upstashCommandStrict(['SET', \`eggy:acct:\${canonical.profile.id}\`, encryptJsonEnvelope(canonical, secret)]))
+      if (emailKey) writes.push(upstashCommandStrict(['SET', \`eggy:acct_email:\${emailKey}\`, canonical.profile.id]))
+      for (const pk of canonical.passkeyCredentials) writes.push(upstashCommandStrict(['SET', \`eggy:cred:\${pk.credentialId}\`, canonical.profile.id]))
+    }
+    if ((await Promise.all(writes)).some((r) => r !== 'OK')) throw new DurableSessionStorageError('Durable session or credential persistence failed.')
+  }
+  if (thinSessionStore.size >= MAX_ACTIVE_SESSIONS && !thinSessionStore.has(record.sessionId)) {
+    const oldest = thinSessionStore.keys().next().value
+    if (oldest !== undefined) thinSessionStore.delete(oldest)
+  }
+  if (options?.rotateOtherSessions) {
+    for (const [sid, env] of thinSessionStore.entries()) if (env.accountId === canonical.profile.id && sid !== record.sessionId) thinSessionStore.delete(sid)
+  }
+  thinSessionStore.set(record.sessionId, envelope)
+  accountByIdStore.set(canonical.profile.id, canonical)
+  const emailKey = canonical.profile.email.trim().toLowerCase()
+  if (emailKey) claimedEmailToAccountId.set(emailKey, canonical.profile.id)
+  Object.assign(record, structuredClone(canonical), { sessionId: envelope.sessionId, pendingPhoneChallenge: envelope.pendingPhoneChallenge })
+  mirrorUserToSharedBackofficeTelemetry(record); flushLocalDevEncryptedStore()
+}
+
+async function lookupUpstashAccountByIndex(indexKey: string): Promise<CanonicalAccountRecord | null> {
+  if (!hasUpstashSessionStore()) return null
+  const accountId = await upstashCommandStrict(['GET', indexKey]).catch(() => null)
+  return typeof accountId === 'string' && accountId ? loadAccountRecordById(accountId) : null
 }
 
 export async function findAccountByIdentifier(identifier: string): Promise<SessionStoreRecord | null> {
   hydrateLocalDevEncryptedStore()
   const clean = String(identifier ?? '').trim().toLowerCase()
   if (!clean) return null
+  if (hasUpstashSessionStore()) {
+    const fromIdx = await lookupUpstashAccountByIndex(\`eggy:acct_email:\${clean}\`)
+    if (fromIdx) return fromIdx
+  }
   for (const acc of accountByIdStore.values()) {
     if (acc.profile.email.trim().toLowerCase() === clean || acc.profile.username.trim().toLowerCase() === clean) return acc
   }
@@ -7032,6 +7174,10 @@ export async function findAccountByPasskeyCredentialId(credentialId: string): Pr
   hydrateLocalDevEncryptedStore()
   const clean = String(credentialId ?? '').trim()
   if (!clean) return null
+  if (hasUpstashSessionStore()) {
+    const fromIdx = await lookupUpstashAccountByIndex(\`eggy:cred:\${clean}\`)
+    if (fromIdx) return fromIdx
+  }
   for (const acc of accountByIdStore.values()) {
     if ((acc.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) return acc
   }
@@ -7085,60 +7231,74 @@ export function resolveClientRateKey(
 }
 
 export function cloneAccountIntoNewSession(account: SessionStoreRecord): SessionStoreRecord {
-  return createIsolatedSessionRecord({
+  const epoch = (account as CanonicalAccountRecord).sessionEpoch ?? 0
+  const rec = createIsolatedSessionRecord({
     profile: structuredClone(account.profile), passwordHash: account.passwordHash,
     totpSecretHex: account.totpSecretHex, pendingTotpSecretHex: account.pendingTotpSecretHex,
     recoveryCodeHashes: [...account.recoveryCodeHashes], passkeyCredentials: [...account.passkeyCredentials]
   })
+  ;(rec as CanonicalAccountRecord).sessionEpoch = epoch
+  return rec
 }
 
 export function createIsolatedSessionRecord(seed?: Partial<SessionStoreRecord>): SessionStoreRecord {
   hydrateLocalDevEncryptedStore()
   const sessionId = \`sess_\${randomUUID().replace(/-/g, '')}\`
-  if (sessionStore.size >= MAX_ACTIVE_SESSIONS) {
-    const oldest = sessionStore.keys().next().value
-    if (oldest !== undefined) sessionStore.delete(oldest)
-  }
   const baseProfile = seed?.profile ? structuredClone(seed.profile) : { ...createInitialAccountProfileState(), id: \`usr_\${randomUUID().replace(/-/g, '').slice(0, 16)}\` }
-  const record: SessionStoreRecord = {
+  return {
     sessionId, profile: baseProfile, passwordHash: seed?.passwordHash ?? null,
     totpSecretHex: seed?.totpSecretHex ?? generateTotpSecretBase32(), pendingTotpSecretHex: seed?.pendingTotpSecretHex ?? null,
     recoveryCodeHashes: seed?.recoveryCodeHashes ? [...seed.recoveryCodeHashes] : [],
     passkeyCredentials: seed?.passkeyCredentials ? [...seed.passkeyCredentials] : [], pendingPhoneChallenge: null
   }
-  sessionStore.set(sessionId, record)
-  return record
 }
 
 export async function getSessionRecordById(sessionId: string): Promise<SessionStoreRecord | null> {
   hydrateLocalDevEncryptedStore()
-  const cached = sessionStore.get(sessionId)
-  if (cached) return cached
-  if (detectActiveRuntimeAdapters().storage === 'upstash-redis') {
-    const raw = await upstashRestCommand(['GET', \`eggy:sess:\${sessionId}\`]).catch(() => null)
-    const decrypted = typeof raw === 'string' && raw ? decryptJsonEnvelope<SessionStoreRecord>(raw, resolveAuthSecret()) : null
-    if (decrypted?.sessionId === sessionId) { sessionStore.set(sessionId, decrypted); return decrypted }
+  let envelope: ThinSessionEnvelope | null = thinSessionStore.get(sessionId) ?? null
+  if (hasUpstashSessionStore()) {
+    const raw = await upstashCommandStrict(['GET', \`eggy:sess:\${sessionId}\`]).catch(() => null)
+    if (typeof raw !== 'string' || !raw) { thinSessionStore.delete(sessionId); return null }
+    const dec = decryptJsonEnvelope<ThinSessionEnvelope & Partial<SessionStoreRecord>>(raw, resolveAuthSecret())
+    if (!dec || dec.sessionId !== sessionId) return null
+    envelope = {
+      sessionId, accountId: typeof dec.accountId === 'string' ? dec.accountId : (dec.profile?.id ?? ''),
+      sessionEpoch: typeof dec.sessionEpoch === 'number' ? dec.sessionEpoch : 0, pendingPhoneChallenge: dec.pendingPhoneChallenge ?? null
+    }
+    thinSessionStore.set(sessionId, envelope)
   }
-  return null
+  if (!envelope || !envelope.accountId) return null
+  const account = await loadAccountRecordById(envelope.accountId)
+  if (!account || (account.sessionEpoch ?? 0) !== (envelope.sessionEpoch ?? 0)) {
+    thinSessionStore.delete(sessionId)
+    if (hasUpstashSessionStore()) void upstashCommandStrict(['DEL', \`eggy:sess:\${sessionId}\`]).catch(() => null)
+    return null
+  }
+  return { ...structuredClone(account), sessionId: envelope.sessionId, pendingPhoneChallenge: envelope.pendingPhoneChallenge }
 }
 
 export async function deleteSessionRecord(sessionId: string, options?: { eraseAccount?: boolean }): Promise<void> {
-  const existing = sessionStore.get(sessionId)
-  sessionStore.delete(sessionId)
-  if (options?.eraseAccount && existing) {
-    accountByIdStore.delete(existing.profile.id)
-    for (const [sid, rec] of sessionStore.entries()) if (rec.profile.id === existing.profile.id) sessionStore.delete(sid)
-  }
-  if (detectActiveRuntimeAdapters().storage === 'upstash-redis') {
-    await upstashRestCommand(['DEL', \`eggy:sess:\${sessionId}\`]).catch(() => null)
-    if (options?.eraseAccount && existing) {
-      const emailKey = existing.profile.email.trim().toLowerCase()
-      await Promise.all([
-        upstashRestCommand(['DEL', \`eggy:acct:\${existing.profile.id}\`]).catch(() => null),
-        emailKey ? upstashRestCommand(['DEL', \`eggy:acct_email:\${emailKey}\`]).catch(() => null) : null
-      ])
+  const useUpstash = options?.eraseAccount ? assertDurableStorageReady() : hasUpstashSessionStore()
+  const live = await getSessionRecordById(sessionId).catch(() => null)
+  const fallbackAcctId = thinSessionStore.get(sessionId)?.accountId ?? ''
+  const targetAcct = live ?? (fallbackAcctId ? await loadAccountRecordById(fallbackAcctId) : null)
+  if (options?.eraseAccount) {
+    if (!targetAcct) throw new DurableSessionStorageError('Account record could not be loaded for erasure.')
+    const acctId = targetAcct.profile.id
+    const emailKey = targetAcct.profile.email.trim().toLowerCase()
+    const siblingSids = [sessionId, ...[...thinSessionStore.entries()].filter(([, env]) => env.accountId === acctId).map(([sid]) => sid)]
+    if (useUpstash) {
+      await upstashCommandStrict(['DEL', \`eggy:acct:\${acctId}\`, ...(emailKey ? [\`eggy:acct_email:\${emailKey}\`] : []), ...targetAcct.passkeyCredentials.map((pk) => \`eggy:cred:\${pk.credentialId}\`), ...[...new Set(siblingSids)].map((sid) => \`eggy:sess:\${sid}\`)])
     }
+    accountByIdStore.delete(acctId)
+    if (emailKey && claimedEmailToAccountId.get(emailKey) === acctId) claimedEmailToAccountId.delete(emailKey)
+    for (const sid of siblingSids) thinSessionStore.delete(sid)
+    flushLocalDevEncryptedStore()
+    return
   }
+  thinSessionStore.delete(sessionId)
+  if (useUpstash) await upstashCommandStrict(['DEL', \`eggy:sess:\${sessionId}\`]).catch(() => null)
+  flushLocalDevEncryptedStore()
 }
 
 export function issueSignedSessionCookie(response: NextResponse, sessionId: string): void {
@@ -8152,6 +8312,8 @@ export async function GET() {
 import {
   buildLiveOAuthPkceRedirect,
   createSignedPasskeyChallenge,
+  decryptJsonEnvelope,
+  encryptJsonEnvelope,
   hashPasswordScrypt,
   hashRecoveryCode,
   isSameOriginRequest,
@@ -8160,11 +8322,13 @@ import {
   verifyTotpCode
 } from '@workspace/core'
 import {
+  DurableSessionStorageError,
   OAUTH_PKCE_COOKIE_NAME,
   PENDING_2FA_COOKIE_NAME,
   SESSION_COOKIE_NAME,
   authRateLimiter,
   checkAdaptiveRateLimit,
+  claimAccountEmailAtomically,
   cloneAccountIntoNewSession,
   createIsolatedSessionRecord,
   deleteSessionRecord,
@@ -8172,7 +8336,10 @@ import {
   findAccountByPasskeyCredentialId,
   issuePendingTwoFactorCookie,
   issueSignedSessionCookie,
+  loadAccountRecordById,
+  persistCanonicalAccountOnly,
   persistSessionRecord,
+  releaseClaimedAccountEmail,
   resolveAuthSecret,
   resolveAuthenticatedSessionRecord,
   resolveClientRateKey,
@@ -8185,6 +8352,7 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ action: string }> }
 ) {
+  try {
   if (!isSameOriginRequest(request)) {
     return NextResponse.json({ ok: false, message: 'Cross-origin request forbidden.' }, { status: 403 })
   }
@@ -8205,11 +8373,64 @@ export async function POST(
     return res
   }
 
-  if (action === 'forgot' || action === 'reset') {
-    return NextResponse.json({
-      ok: true,
-      message: 'If an account matches that address, a password reset link has been sent.'
-    })
+  if (action === 'forgot') {
+    const email = String(payload.identifier ?? '').trim().toLowerCase()
+    if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) {
+      return NextResponse.json({ ok: false, message: 'Provide a valid email address.' }, { status: 400 })
+    }
+    const resendKey = process.env.RESEND_API_KEY?.trim() ?? ''
+    const resendFrom = process.env.RESEND_FROM_EMAIL?.trim() ?? ''
+    if (!resendKey || !resendFrom) {
+      return NextResponse.json(
+        { ok: false, message: 'Password reset email delivery is not configured on this deployment (set RESEND_API_KEY and RESEND_FROM_EMAIL).' },
+        { status: 503 }
+      )
+    }
+    const account = await findAccountByIdentifier(email)
+    if (account) {
+      const origin = process.env.APP_URL?.trim() || new URL(request.url).origin
+      const token = encryptJsonEnvelope(
+        { purpose: 'pwd-reset', accountId: account.profile.id, pwdStamp: (account.passwordHash ?? '').slice(-16), exp: Date.now() + 900_000 },
+        resolveAuthSecret()
+      )
+      const resetUrl = \`\${origin.replace(/\\/+$/, '')}/reset?token=\${encodeURIComponent(token)}\`
+      const mailRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(8_000),
+        headers: { Authorization: \`Bearer \${resendKey}\`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from: resendFrom,
+          to: [account.profile.email],
+          subject: 'Reset your password',
+          text: \`Reset your password using this single-use link (expires in 15 minutes): \${resetUrl}\`
+        })
+      }).catch(() => null)
+      if (!mailRes?.ok) {
+        return NextResponse.json({ ok: false, message: 'Password reset email delivery failed. Please try again shortly.' }, { status: 502 })
+      }
+    }
+    return NextResponse.json({ ok: true, message: 'If an account matches that address, a password reset link has been sent.' })
+  }
+
+  if (action === 'reset') {
+    const token = String(payload.token ?? '').trim()
+    const newPassword = String(payload.password ?? '')
+    if (!token || newPassword.length < 8) {
+      return NextResponse.json({ ok: false, message: 'Provide a valid reset token and a new password of at least 8 characters.' }, { status: 400 })
+    }
+    const claims = decryptJsonEnvelope<{ purpose?: string; accountId?: string; pwdStamp?: string; exp?: number }>(token, resolveAuthSecret())
+    if (!claims || claims.purpose !== 'pwd-reset' || typeof claims.accountId !== 'string' || typeof claims.exp !== 'number' || claims.exp <= Date.now()) {
+      return NextResponse.json({ ok: false, message: 'Invalid or expired password reset token.' }, { status: 400 })
+    }
+    const account = await loadAccountRecordById(claims.accountId)
+    if (!account || (account.passwordHash ?? '').slice(-16) !== (claims.pwdStamp ?? '')) {
+      return NextResponse.json({ ok: false, message: 'Invalid or already-used password reset token.' }, { status: 400 })
+    }
+    account.passwordHash = hashPasswordScrypt(newPassword)
+    account.profile.hasPassword = true
+    await persistCanonicalAccountOnly(account, { rotateSessions: true })
+    return NextResponse.json({ ok: true, message: 'Password updated. You can now sign in with your new password.' })
   }
 
   if (action === 'verify-2fa') {
@@ -8235,7 +8456,7 @@ export async function POST(
     if (!totpValid && !recoveryMatched) {
       return NextResponse.json({ ok: false, message: 'Invalid verification code.' }, { status: 400 })
     }
-    await persistSessionRecord(pending)
+    await persistSessionRecord(pending, { updateSecurity: recoveryMatched, sessionOnly: !recoveryMatched })
     const res = NextResponse.json({ ok: true, requiresTwoFactor: false })
     res.cookies.delete(PENDING_2FA_COOKIE_NAME)
     issueSignedSessionCookie(res, pending.sessionId)
@@ -8260,13 +8481,18 @@ export async function POST(
     if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) || password.length < 8) {
       return NextResponse.json({ ok: false, message: 'Provide a valid email address and a password of at least 8 characters.' }, { status: 400 })
     }
-    if (await findAccountByIdentifier(email)) {
-      return NextResponse.json({ ok: false, message: 'An account with that email address already exists.' }, { status: 409 })
-    }
     const localPart = email.split('@')[0]?.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 32) || 'member'
     const record = createIsolatedSessionRecord({ passwordHash: hashPasswordScrypt(password) })
     record.profile.email = email; record.profile.username = localPart; record.profile.displayName = localPart; record.profile.hasPassword = true
-    await persistSessionRecord(record)
+    if (!(await claimAccountEmailAtomically(email, record.profile.id))) {
+      return NextResponse.json({ ok: false, message: 'An account with that email address already exists.' }, { status: 409 })
+    }
+    try {
+      await persistSessionRecord(record, { updateSecurity: true })
+    } catch (err) {
+      await releaseClaimedAccountEmail(email, record.profile.id)
+      throw err
+    }
     return issueSessionOr2fa(record)
   }
 
@@ -8279,7 +8505,7 @@ export async function POST(
       return NextResponse.json({ ok: false, message: 'Invalid credentials.' }, { status: 401 })
     }
     const session = cloneAccountIntoNewSession(account)
-    await persistSessionRecord(session)
+    await persistSessionRecord(session, { sessionOnly: true })
     return issueSessionOr2fa(session)
   }
 
@@ -8318,11 +8544,17 @@ export async function POST(
     if (!verified) return NextResponse.json({ ok: false, message: 'Passkey cryptographic verification failed.' }, { status: 401 })
     cred.signCount = verified.nextSignCount
     const session = cloneAccountIntoNewSession(account)
-    await persistSessionRecord(session)
+    await persistSessionRecord(session, { updateSecurity: true })
     return issueSessionOr2fa(session)
   }
 
   return NextResponse.json({ ok: false, message: 'Unknown auth action.' }, { status: 404 })
+  } catch (err) {
+    if (err instanceof DurableSessionStorageError) {
+      return NextResponse.json({ ok: false, message: err.message }, { status: 503 })
+    }
+    throw err
+  }
 }
 `
     ],
@@ -8333,12 +8565,17 @@ import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
 import { decryptJsonEnvelope, type SocialAuthProviderId } from '@workspace/core'
 import {
+  DurableSessionStorageError,
   OAUTH_PKCE_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  claimAccountEmailAtomically,
   cloneAccountIntoNewSession,
   createIsolatedSessionRecord,
   findAccountByIdentifier,
+  issuePendingTwoFactorCookie,
   issueSignedSessionCookie,
   persistSessionRecord,
+  releaseClaimedAccountEmail,
   resolveAuthSecret
 } from '@/lib/session-server'
 
@@ -8501,24 +8738,65 @@ async function handleOAuthCallbackRequest(
     )
   }
 
-  const existing = await findAccountByIdentifier(identity.email)
-  const record = existing ? cloneAccountIntoNewSession(existing) : createIsolatedSessionRecord()
-  record.profile.email = identity.email
-  record.profile.emailVerified = true
-  if (!existing) {
-    record.profile.displayName = identity.displayName.slice(0, 80)
-    record.profile.username = identity.email.split('@')[0]?.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 32) || 'member'
-  }
-  const typedProvider = provider as SocialAuthProviderId
-  if (!record.profile.connectedProviders.includes(typedProvider)) {
-    record.profile.connectedProviders.push(typedProvider)
-  }
-  await persistSessionRecord(record)
+  try {
+    let existing = await findAccountByIdentifier(identity.email)
+    if (existing && !existing.profile.emailVerified && existing.passwordHash) {
+      return NextResponse.redirect(
+        new URL('/login?error=account_unverified_link_blocked', url.origin),
+        redirectStatus
+      )
+    }
+    let claimedNewEmail = false
+    let record = existing ? cloneAccountIntoNewSession(existing) : createIsolatedSessionRecord()
+    if (!existing) {
+      if (!(await claimAccountEmailAtomically(identity.email, record.profile.id))) {
+        existing = await findAccountByIdentifier(identity.email)
+        if (!existing || (!existing.profile.emailVerified && existing.passwordHash)) {
+          return NextResponse.redirect(
+            new URL('/login?error=account_unverified_link_blocked', url.origin),
+            redirectStatus
+          )
+        }
+        record = cloneAccountIntoNewSession(existing)
+      } else {
+        claimedNewEmail = true
+      }
+    }
+    record.profile.email = identity.email
+    record.profile.emailVerified = true
+    if (!existing) {
+      record.profile.displayName = identity.displayName.slice(0, 80)
+      record.profile.username = identity.email.split('@')[0]?.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 32) || 'member'
+    }
+    const typedProvider = provider as SocialAuthProviderId
+    if (!record.profile.connectedProviders.includes(typedProvider)) {
+      record.profile.connectedProviders.push(typedProvider)
+    }
+    try {
+      await persistSessionRecord(record, { updateSecurity: !existing })
+    } catch (err) {
+      if (claimedNewEmail) await releaseClaimedAccountEmail(identity.email, record.profile.id)
+      throw err
+    }
 
-  const res = NextResponse.redirect(new URL('/dashboard', url.origin), redirectStatus)
-  res.cookies.delete(OAUTH_PKCE_COOKIE_NAME)
-  issueSignedSessionCookie(res, record.sessionId)
-  return res
+    if (record.profile.totpEnabled) {
+      const twoFaRes = NextResponse.redirect(new URL('/login?twoFactor=1', url.origin), redirectStatus)
+      twoFaRes.cookies.delete(OAUTH_PKCE_COOKIE_NAME)
+      twoFaRes.cookies.delete(SESSION_COOKIE_NAME)
+      issuePendingTwoFactorCookie(twoFaRes, record.sessionId)
+      return twoFaRes
+    }
+
+    const res = NextResponse.redirect(new URL('/dashboard', url.origin), redirectStatus)
+    res.cookies.delete(OAUTH_PKCE_COOKIE_NAME)
+    issueSignedSessionCookie(res, record.sessionId)
+    return res
+  } catch (err) {
+    if (err instanceof DurableSessionStorageError) {
+      return NextResponse.redirect(new URL('/login?error=storage_unavailable', url.origin), redirectStatus)
+    }
+    throw err
+  }
 }
 
 export async function GET(
@@ -8557,6 +8835,7 @@ import {
   type SocialAuthProviderId
 } from '@workspace/core'
 import {
+  DurableSessionStorageError,
   PENDING_2FA_COOKIE_NAME,
   SESSION_COOKIE_NAME,
   deleteSessionRecord,
@@ -8583,6 +8862,7 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ action: string }> }
 ) {
+  try {
   const auth = await requireAuthenticatedSession(request, { requireCsrf: true })
   if ('errorResponse' in auth) return auth.errorResponse
   const { record } = auth
@@ -8678,7 +8958,7 @@ export async function POST(
       })
       record.profile.passkeys.push({ id: \`pk_\${nextIdx}\`, label, createdAt })
     }
-    await persistSessionRecord(record)
+    await persistSessionRecord(record, { updateSecurity: true })
     return NextResponse.json({ ok: true, passkeys: record.profile.passkeys })
   }
 
@@ -8687,7 +8967,7 @@ export async function POST(
       return NextResponse.json({ ok: false, message: '2FA is already enabled.' }, { status: 409 })
     }
     record.pendingTotpSecretHex = generateTotpSecretBase32()
-    await persistSessionRecord(record)
+    await persistSessionRecord(record, { updateSecurity: true })
     return NextResponse.json({
       ok: true,
       secretBase32: record.pendingTotpSecretHex
@@ -8707,7 +8987,7 @@ export async function POST(
     const secret = resolveAuthSecret()
     record.recoveryCodeHashes = recoveryCodes.map((c) => hashRecoveryCode(c, secret))
     record.profile.recoveryCodesRemaining = recoveryCodes.length
-    await persistSessionRecord(record)
+    await persistSessionRecord(record, { updateSecurity: true })
     void dispatchSlackOpsNotification({
       channel: 'auth',
       severity: 'info',
@@ -8733,7 +9013,7 @@ export async function POST(
     record.profile.recoveryCodesRemaining = 0
     record.recoveryCodeHashes = []
     record.pendingTotpSecretHex = null
-    await persistSessionRecord(record)
+    await persistSessionRecord(record, { updateSecurity: true })
     void dispatchSlackOpsNotification({
       channel: 'auth',
       severity: 'warning',
@@ -8864,7 +9144,7 @@ export async function POST(
     }
     record.passwordHash = hashPasswordScrypt(newPassword)
     record.profile.hasPassword = true
-    await persistSessionRecord(record)
+    await persistSessionRecord(record, { updateSecurity: true, rotateOtherSessions: true })
     void dispatchSlackOpsNotification({
       channel: 'auth',
       severity: 'info',
@@ -8876,37 +9156,50 @@ export async function POST(
   }
 
   return NextResponse.json({ ok: false, message: 'Unknown profile action.' }, { status: 404 })
+  } catch (err) {
+    if (err instanceof DurableSessionStorageError) {
+      return NextResponse.json({ ok: false, message: err.message }, { status: 503 })
+    }
+    throw err
+  }
 }
 
 export async function DELETE(request: Request) {
-  const auth = await requireAuthenticatedSession(request, { requireCsrf: true })
-  if ('errorResponse' in auth) return auth.errorResponse
-  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
-  if (body.confirm !== 'DELETE') {
-    return NextResponse.json(
-      { ok: false, message: 'Confirmation token DELETE is required.' },
-      { status: 400 }
-    )
+  try {
+    const auth = await requireAuthenticatedSession(request, { requireCsrf: true })
+    if ('errorResponse' in auth) return auth.errorResponse
+    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+    if (body.confirm !== 'DELETE') {
+      return NextResponse.json(
+        { ok: false, message: 'Confirmation token DELETE is required.' },
+        { status: 400 }
+      )
+    }
+    await deleteSessionRecord(auth.record.sessionId, { eraseAccount: true })
+    void dispatchSlackOpsNotification({
+      channel: 'auth',
+      severity: 'warning',
+      source: 'profile-security',
+      title: 'Account Deleted (Right to Erasure)',
+      summary: 'User completed confirmed self-service account deletion.'
+    }).catch(() => undefined)
+    const res = NextResponse.json({ ok: true })
+    res.cookies.delete(SESSION_COOKIE_NAME)
+    res.cookies.delete(PENDING_2FA_COOKIE_NAME)
+    return res
+  } catch (err) {
+    if (err instanceof DurableSessionStorageError) {
+      return NextResponse.json({ ok: false, message: err.message }, { status: 503 })
+    }
+    throw err
   }
-  await deleteSessionRecord(auth.record.sessionId, { eraseAccount: true })
-  void dispatchSlackOpsNotification({
-    channel: 'auth',
-    severity: 'warning',
-    source: 'profile-security',
-    title: 'Account Deleted (Right to Erasure)',
-    summary: 'User completed confirmed self-service account deletion.'
-  }).catch(() => undefined)
-  const res = NextResponse.json({ ok: true })
-  res.cookies.delete(SESSION_COOKIE_NAME)
-  res.cookies.delete(PENDING_2FA_COOKIE_NAME)
-  return res
 }
 `
     ],
     [
       'apps/web/app/api/notifications/route.ts',
       `import { NextResponse } from 'next/server'
-import { persistSessionRecord, requireAuthenticatedSession } from '@/lib/session-server'
+import { DurableSessionStorageError, persistSessionRecord, requireAuthenticatedSession } from '@/lib/session-server'
 
 export const runtime = 'nodejs'
 
@@ -8917,14 +9210,16 @@ export async function GET(request: Request) {
 }
 
 export async function PATCH(request: Request) {
-  const auth = await requireAuthenticatedSession(request, { requireCsrf: true })
-  if ('errorResponse' in auth) return auth.errorResponse
-  auth.record.profile.notifications = auth.record.profile.notifications.map((n) => ({
-    ...n,
-    read: true
-  }))
-  await persistSessionRecord(auth.record)
-  return NextResponse.json({ ok: true })
+  try {
+    const auth = await requireAuthenticatedSession(request, { requireCsrf: true })
+    if ('errorResponse' in auth) return auth.errorResponse
+    auth.record.profile.notifications = auth.record.profile.notifications.map((n) => ({ ...n, read: true }))
+    await persistSessionRecord(auth.record)
+    return NextResponse.json({ ok: true })
+  } catch (err) {
+    if (err instanceof DurableSessionStorageError) return NextResponse.json({ ok: false, message: err.message }, { status: 503 })
+    throw err
+  }
 }
 `
     ],
