@@ -1,17 +1,12 @@
-@eggy/COPYRIGHT_AND_AUTHOR.md
-@eggy/LEGAL_COMPLIANCE.md
-@eggy/EGGYSH_LATEST_VERSION_POLICY.md
-@eggy/GITFLOW_STRICT.md
-@eggy/AI_AUTOPILOT.md
-@eggy/PRODUCTION_READINESS.md
-@eggy/SECRET_ENV_POLICY.md
-@eggy/THIRD_PARTY_STACK.md
-
 # AGENTS.md
 
 Instructions for AI coding agents working in **@eggysh/cli** (a zero-runtime-dependency, 100% deterministic non-AI Node 24 TypeScript ESM CLI providing the `eggy` command for creating, hardening, protecting, and scaffolding world-class production GitHub repositories).
 
-> **CENTRALIZED EGGY AI & ARCHITECTURE HUB (`eggy/`):** All AI autopilot rules, production readiness invariants, mandatory immediate latest-version policy for `https://github.com/eggysh` sources ([eggy/EGGYSH_LATEST_VERSION_POLICY.md](./eggy/EGGYSH_LATEST_VERSION_POLICY.md)), and `$0` Free-Tier 3rd-party scaffolding catalogs live inside [`eggy/`](./eggy/README.md).
+On-demand domain specifications (read when editing the relevant area):
+- [eggy/LEGAL_COMPLIANCE.md](./eggy/LEGAL_COMPLIANCE.md) — Mandatory Pre-Execution Legal Confirmation Gate
+- [eggy/COPYRIGHT_AND_AUTHOR.md](./eggy/COPYRIGHT_AND_AUTHOR.md) — Copyright Eggy & Author Muhammad Rendra header rules
+- [eggy/EGGYSH_LATEST_VERSION_POLICY.md](./eggy/EGGYSH_LATEST_VERSION_POLICY.md) — Immediate latest-version policy for `eggysh/*` & `@eggysh/*`
+- [eggy/GITFLOW_STRICT.md](./eggy/GITFLOW_STRICT.md), [eggy/PRODUCTION_READINESS.md](./eggy/PRODUCTION_READINESS.md), [eggy/SECRET_ENV_POLICY.md](./eggy/SECRET_ENV_POLICY.md), [eggy/AI_AUTOPILOT.md](./eggy/AI_AUTOPILOT.md), & [eggy/THIRD_PARTY_STACK.md](./eggy/THIRD_PARTY_STACK.md)
 
 ## Repository Layout
 

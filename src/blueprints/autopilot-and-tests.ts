@@ -122,7 +122,7 @@ const TEXT_EXTS = new Set([
 const CODE_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 
 const FORBIDDEN_SECRET_PATH_RE =
-  /(?:^|\\/)(\\.env(?:\\.[^/]+)?|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|(?:credentials|auth)\\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;
+  /(?:^|\\/)(\\.env[^/]*|[^/]+\\.env|\\.dev\\.vars|master\\.key|\\.netrc|\\.pypirc|\\.git-credentials|\\.htpasswd|kubeconfig|(?:credentials|auth)\\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\\.json|[^/]*\\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i;
 const FORBIDDEN_DEEPSEC_PATH_RE = /(?:^|\\/)\\.deepsec(?:\\/|$)/i;
 const FORBIDDEN_TRACKED_RUNTIME_STORE_RE =
   /(?:^|\\/)(\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(?:\\.[^/]+)?|\\.eggy-platform-telemetry\\.json)$/i;
@@ -205,6 +205,10 @@ function collectConfiguredStaffStorePaths() {
   const addLiteralCandidate = (rawLiteral) => {
     const trimmed = String(rawLiteral || "").trim();
     if (!trimmed) return;
+    if (/[\\\`$]/.test(trimmed)) {
+      fail(\`BACKOFFICE_STAFF_STORE_PATH ('\${trimmed}') must not contain shell expansion characters (\\\` or $).\`);
+      return;
+    }
     const absLex = resolve(ROOT_DIR, trimmed);
     let absParentWrite;
     let absReal;
@@ -343,7 +347,7 @@ const HARDCODED_SECRET_RE =
   /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\\r?\\n|\\s)+[A-Za-z0-9+/=]{24,}|"private_key"\\s*:\\s*"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\\\n|\\r?\\n)[A-Za-z0-9+/=]{24,}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(?:auth|client)-[A-Za-z0-9_-]{10,}|AKIA(?!IOSFODNN7EXAMPLE)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https:\\/\\/hooks\\.slack\\.com\\/services\\/T[A-Z0-9]{8,}\\/B[A-Z0-9]{8,}\\/[A-Za-z0-9]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|\\bre_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}\\b|\\bsbp_[a-f0-9]{40}\\b)/;
 const TROJAN_BIDI_RE = /[\\u202A-\\u202E\\u2066-\\u2069]/;
 const UNSAFE_EVAL_RE = /\\b(?:eval\\s*\\(|new\\s+Function\\s*\\()/;
-const UNSAFE_SHELL_TRUE_RE = /\\bshell\\s*:\\s*true\\b/;
+const UNSAFE_SHELL_TRUE_RE = /(?:^|[{,\\s])shell\\s*:\\s*true\\b/m;
 const CLIENT_EXPOSED_SECRET_RE =
   /(?:^|[\\s"'\\\`])(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_SERVICE_ROLE|_API_KEY|_AUTH_TOKEN|_BOT_TOKEN|_ACCESS_TOKEN)\\b/;
 const VERCEL_ENV_ENDPOINT_RE = /\\/v\\d+\\/projects\\/[^\\n]*\\/env\\b/;
@@ -370,6 +374,7 @@ try {
   const trackedRaw = execFileSync("git", ["ls-files", "-z"], {
     cwd: ROOT_DIR,
     encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "ignore"],
   });
   for (const rel of trackedRaw.split("\\0")) {
@@ -427,7 +432,7 @@ function walk(dir, prefix = "") {
     if (buf.length > 5 * 1024 * 1024 || buf.includes(0)) continue;
     const text = buf.toString("utf8");
 
-    if (TROJAN_BIDI_RE.test(text) && !isTestOrVerifierPath(rel)) {
+    if (TROJAN_BIDI_RE.test(text)) {
       fail(\`\${rel}: bidirectional Unicode control character (Trojan Source CVE-2021-42574) detected.\`);
     }
     if (!isTestOrVerifierPath(rel) && HARDCODED_SECRET_RE.test(text)) {
@@ -440,30 +445,27 @@ function walk(dir, prefix = "") {
     ) {
       fail(\`\${rel}: secret/credential variable uses a client-exposed public prefix (NEXT_PUBLIC_*/VITE_*/EXPO_PUBLIC_*); move secrets to server-only private env vars per eggy/SECRET_ENV_POLICY.md.\`);
     }
-    if (
-      CODE_EXTS.has(ext) &&
-      !isTestOrVerifierPath(rel) &&
-      !rel.startsWith("eggy/scaffolding/") &&
-      !rel.includes("/blueprints/")
-    ) {
-      if (VERCEL_ENV_ENDPOINT_RE.test(text) && VERCEL_ENCRYPTED_TYPE_RE.test(text)) {
-        fail(\`\${rel}: Vercel env API call uses 'type: "encrypted"' instead of 'type: "sensitive"'; follow eggy/scaffolding/secret-env-policy.ts (eggy/SECRET_ENV_POLICY.md).\`);
-      }
-      if (GH_PLAIN_VARIABLE_SECRET_RE.test(text)) {
-        fail(\`\${rel}: 'gh variable set' used for a secret/token; use 'gh secret set' via stdin instead (eggy/SECRET_ENV_POLICY.md).\`);
-      }
+    if (CODE_EXTS.has(ext) && !isTestOrVerifierPath(rel)) {
       if (UNSAFE_EVAL_RE.test(text)) {
         fail(\`\${rel}: forbidden dynamic code execution ('eval' or 'new Function') detected.\`);
       }
       if (UNSAFE_SHELL_TRUE_RE.test(text) && /child_process/.test(text)) {
         fail(\`\${rel}: forbidden 'shell: true' subprocess execution detected; use execFile/spawn with fixed argument arrays.\`);
       }
-      if (
-        text.includes("dangerouslySetInnerHTML") &&
-        !text.includes("application/ld+json") &&
-        !text.includes("\\\\u003c")
-      ) {
-        fail(\`\${rel}: unescaped 'dangerouslySetInnerHTML' detected.\`);
+      if (!rel.startsWith("eggy/scaffolding/") && !rel.includes("/blueprints/")) {
+        if (VERCEL_ENV_ENDPOINT_RE.test(text) && VERCEL_ENCRYPTED_TYPE_RE.test(text)) {
+          fail(\`\${rel}: Vercel env API call uses 'type: "encrypted"' instead of 'type: "sensitive"'; follow eggy/scaffolding/secret-env-policy.ts (eggy/SECRET_ENV_POLICY.md).\`);
+        }
+        if (GH_PLAIN_VARIABLE_SECRET_RE.test(text)) {
+          fail(\`\${rel}: 'gh variable set' used for a secret/token; use 'gh secret set' via stdin instead (eggy/SECRET_ENV_POLICY.md).\`);
+        }
+        if (
+          text.includes("dangerouslySetInnerHTML") &&
+          !text.includes("application/ld+json") &&
+          !text.includes("\\\\u003c")
+        ) {
+          fail(\`\${rel}: unescaped 'dangerouslySetInnerHTML' detected.\`);
+        }
       }
     }
   }

@@ -12,6 +12,7 @@ import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import * as authTypes from '../../src/auth-types.js'
 import * as authMod from '../../src/auth.js'
 import * as backendPreset from '../../src/backend-preset.js'
 import * as autopilotAndTests from '../../src/blueprints/autopilot-and-tests.js'
@@ -25,7 +26,9 @@ import * as secretEnvPolicy from '../../src/blueprints/secret-env-policy.js'
 import * as branchHygiene from '../../src/branch-hygiene.js'
 import * as cliHelpCatalog from '../../src/cli-help-catalog.js'
 import * as cliMod from '../../src/cli.js'
+import * as cloudGitopsTypes from '../../src/cloud-gitops-types.js'
 import * as cloudProviders from '../../src/cloud-providers.js'
+import * as cloudTagSigner from '../../src/cloud-tag-signer.js'
 import * as cmdClone from '../../src/commands/clone.js'
 import * as cmdCloud from '../../src/commands/cloud.js'
 import * as cmdCommit from '../../src/commands/commit.js'
@@ -43,6 +46,10 @@ import * as cmdSlack from '../../src/commands/slack.js'
 import * as cmdStash from '../../src/commands/stash.js'
 import * as cmdTask from '../../src/commands/task.js'
 import * as cmdVercel from '../../src/commands/vercel.js'
+import * as desktopProtocol from '../../src/desktop-protocol.js'
+import * as distGithubMarketplace from '../../src/distribution/github-marketplace-workflows.js'
+import * as distIndex from '../../src/distribution/index.js'
+import * as distMultiStage from '../../src/distribution/multi-stage-workflows.js'
 import * as eggyBlueprint from '../../src/eggy-blueprint.js'
 import * as eggyPresetToken from '../../src/eggy-preset-token.js'
 import * as enumsArchitecture from '../../src/enums/architecture.js'
@@ -52,23 +59,47 @@ import * as enumsIndex from '../../src/enums/index.js'
 import * as enumsIntegrations from '../../src/enums/integrations.js'
 import * as enumsRbac from '../../src/enums/rbac.js'
 import * as enumsShadcn from '../../src/enums/shadcn.js'
+import * as errorsMod from '../../src/errors.js'
 import * as featuresPreset from '../../src/features-preset.js'
 import * as gitMod from '../../src/git.js'
+import * as githubClientMod from '../../src/github-client.js'
 import * as githubMod from '../../src/github.js'
+import * as gitopsMod from '../../src/gitops.js'
+import * as governanceMod from '../../src/governance.js'
 import * as rootIndex from '../../src/index.js'
+import * as integrationsCatalog from '../../src/integrations-catalog.js'
 import * as manMod from '../../src/man.js'
+import * as messagingTypes from '../../src/messaging-types.js'
+import * as mfaWebauthn from '../../src/mfa-webauthn.js'
+import * as monitoringTypes from '../../src/monitoring-types.js'
+import * as notificationTypes from '../../src/notification-types.js'
+import * as oauthProviders from '../../src/oauth-providers.js'
+import * as oidcClient from '../../src/oidc-client.js'
+import * as orgTeamTypes from '../../src/org-team-types.js'
+import * as policyMod from '../../src/policy.js'
+import * as cloudLifecycleTypes from '../../src/presets/cloud-lifecycle-types.js'
 import * as distributionWorkflows from '../../src/presets/distribution-workflows.js'
 import * as presetsIndex from '../../src/presets/index.js'
 import * as presetCatalogsAndState from '../../src/presets/preset-catalogs-and-state.js'
+import * as presetCatalogs from '../../src/presets/preset-catalogs.js'
+import * as presetStateAndMatrix from '../../src/presets/preset-state-and-matrix.js'
 import * as presetTokenCodec from '../../src/presets/preset-token-codec.js'
 import * as publicSuffixList from '../../src/presets/public-suffix-list.js'
 import * as promptsMod from '../../src/prompts.js'
+import * as qrSvg from '../../src/qr-svg.js'
+import * as saasTypes from '../../src/saas-types.js'
+import * as scaffoldingRoot from '../../src/scaffolding.js'
+import * as scaffoldingActionPins from '../../src/scaffolding/action-pins-and-config.js'
+import * as scaffoldingGovernance from '../../src/scaffolding/governance-artifacts.js'
+import * as scaffoldingIndex from '../../src/scaffolding/index.js'
+import * as scaffoldingWorkflows from '../../src/scaffolding/workflows-and-hooks.js'
 import * as runnableProject from '../../src/scaffolds/runnable-project.js'
 import * as shadcnPreset from '../../src/shadcn-preset.js'
 import * as syncLinear from '../../src/sync-linear.js'
 import * as templatesMod from '../../src/templates.js'
 
 const DIRECTLY_TESTED_MODULES: Record<string, unknown> = {
+  'auth-types.ts': authTypes,
   'auth.ts': authMod,
   'backend-preset.ts': backendPreset,
   'blueprints/autopilot-and-tests.ts': autopilotAndTests,
@@ -82,7 +113,9 @@ const DIRECTLY_TESTED_MODULES: Record<string, unknown> = {
   'branch-hygiene.ts': branchHygiene,
   'cli-help-catalog.ts': cliHelpCatalog,
   'cli.ts': cliMod,
+  'cloud-gitops-types.ts': cloudGitopsTypes,
   'cloud-providers.ts': cloudProviders,
+  'cloud-tag-signer.ts': cloudTagSigner,
   'commands/clone.ts': cmdClone,
   'commands/cloud.ts': cmdCloud,
   'commands/commit.ts': cmdCommit,
@@ -100,6 +133,10 @@ const DIRECTLY_TESTED_MODULES: Record<string, unknown> = {
   'commands/stash.ts': cmdStash,
   'commands/task.ts': cmdTask,
   'commands/vercel.ts': cmdVercel,
+  'desktop-protocol.ts': desktopProtocol,
+  'distribution/github-marketplace-workflows.ts': distGithubMarketplace,
+  'distribution/index.ts': distIndex,
+  'distribution/multi-stage-workflows.ts': distMultiStage,
   'eggy-blueprint.ts': eggyBlueprint,
   'eggy-preset-token.ts': eggyPresetToken,
   'enums/architecture.ts': enumsArchitecture,
@@ -109,17 +146,40 @@ const DIRECTLY_TESTED_MODULES: Record<string, unknown> = {
   'enums/integrations.ts': enumsIntegrations,
   'enums/rbac.ts': enumsRbac,
   'enums/shadcn.ts': enumsShadcn,
+  'errors.ts': errorsMod,
   'features-preset.ts': featuresPreset,
   'git.ts': gitMod,
+  'github-client.ts': githubClientMod,
   'github.ts': githubMod,
+  'gitops.ts': gitopsMod,
+  'governance.ts': governanceMod,
   'index.ts': rootIndex,
+  'integrations-catalog.ts': integrationsCatalog,
   'man.ts': manMod,
+  'messaging-types.ts': messagingTypes,
+  'mfa-webauthn.ts': mfaWebauthn,
+  'monitoring-types.ts': monitoringTypes,
+  'notification-types.ts': notificationTypes,
+  'oauth-providers.ts': oauthProviders,
+  'oidc-client.ts': oidcClient,
+  'org-team-types.ts': orgTeamTypes,
+  'policy.ts': policyMod,
+  'presets/cloud-lifecycle-types.ts': cloudLifecycleTypes,
   'presets/distribution-workflows.ts': distributionWorkflows,
   'presets/index.ts': presetsIndex,
   'presets/preset-catalogs-and-state.ts': presetCatalogsAndState,
+  'presets/preset-catalogs.ts': presetCatalogs,
+  'presets/preset-state-and-matrix.ts': presetStateAndMatrix,
   'presets/preset-token-codec.ts': presetTokenCodec,
   'presets/public-suffix-list.ts': publicSuffixList,
   'prompts.ts': promptsMod,
+  'qr-svg.ts': qrSvg,
+  'saas-types.ts': saasTypes,
+  'scaffolding.ts': scaffoldingRoot,
+  'scaffolding/action-pins-and-config.ts': scaffoldingActionPins,
+  'scaffolding/governance-artifacts.ts': scaffoldingGovernance,
+  'scaffolding/index.ts': scaffoldingIndex,
+  'scaffolding/workflows-and-hooks.ts': scaffoldingWorkflows,
   'scaffolds/runnable-project.ts': runnableProject,
   'shadcn-preset.ts': shadcnPreset,
   'sync-linear.ts': syncLinear,
@@ -271,7 +331,7 @@ test('Unit Tests: commands/hotfix.ts & commands/login.ts strict target normaliza
 
 test('Unit Tests: cli-help-catalog.ts, man.ts, prompts.ts, sync-linear.ts, git.ts, github.ts, & index.ts', async () => {
   // cli-help-catalog.ts
-  assert.equal(cliHelpCatalog.CLI_COMMAND_CATALOG.length, 38)
+  assert.equal(cliHelpCatalog.CLI_COMMAND_CATALOG.length, 39)
   assert.match(cliHelpCatalog.readPackageVersion(), /^\d+\.\d+\.\d+/)
   assert.equal(cliHelpCatalog.suggestClosestCliCommand('comit'), 'commit')
   assert.equal(cliHelpCatalog.resolveCanonicalHelpTopic('hf'), 'hotfix')
@@ -423,8 +483,42 @@ test('Unit Tests: presets/*, blueprints/*, templates.ts, & scaffolds/runnable-pr
   assert.ok(
     backofficeScaffold
       .buildBackofficeOwnerBootstrapScriptMjs({ brandName: 'Unit Demo' })
-      .includes('Cannot run file-backed Backoffice owner bootstrap while UPSTASH_REDIS_REST_URL')
+      .includes('OWNER_BOOTSTRAP_UPSTASH_LUA')
   )
+  assert.equal(authMod.CliError, errorsMod.CliError)
+  assert.ok(new gitopsMod.GitOpsError('ssot-check') instanceof authMod.CliError)
+  assert.equal(authTypes.normalizeEmail(' Admin@Example.COM '), 'admin@example.com')
+  assert.ok(cloudTagSigner.CLOUD_TAG_SIGNER_USER_AGENT.includes('eggy'))
+  assert.equal(desktopProtocol.isValidLoopbackHostHeader('127.0.0.1:43110', 43110), true)
+  assert.equal(typeof distGithubMarketplace.buildHomebrewCaskFormulaRb, 'function')
+  assert.equal(typeof distIndex.buildHardenedOciDockerfile, 'function')
+  assert.equal(typeof distMultiStage.buildFourStageNpmStagesWorkflowYaml, 'function')
+  assert.equal(githubClientMod.formatInlineCode('main'), '`main`')
+  assert.equal(governanceMod.resolveKnownEggyAppId('eggysh'), 6149935)
+  assert.ok(integrationsCatalog.STUDIO_INTEGRATION_CATALOG.length > 0)
+  assert.ok(messagingTypes.COMMON_PHONE_COUNTRIES.length > 0)
+  assert.equal(mfaWebauthn.TOTP_DIGITS, 6)
+  assert.ok(notificationTypes.EMAIL_SUBSCRIPTION_TOPICS.length > 0)
+  assert.equal(oauthProviders.isSocialIdentityProviderId('google'), true)
+  assert.ok(oidcClient.DEFAULT_API_URL.startsWith('https://'))
+  assert.equal(orgTeamTypes.extractEmailLocalPart('dev@example.com'), 'dev')
+  assert.equal(policyMod.isValidPolicyBranch('main'), true)
+  assert.equal(typeof cloudLifecycleTypes.resolveSeoIndexingPolicy, 'function')
+  assert.ok(presetCatalogs.DESKTOP_ONLY_CLI_WARNING_TEXT.length > 0)
+  assert.equal(
+    presetStateAndMatrix.resolveMappedProjectTypeForArchitecture(
+      'fullstack',
+      presetStateAndMatrix.createDefaultCustomLayers()
+    ),
+    'fullstack'
+  )
+  assert.match(qrSvg.renderQrCodeSvg('https://eggy.sh'), /<svg/)
+  assert.equal(scaffoldingRoot.buildWorkflowFiles, scaffoldingWorkflows.buildWorkflowFiles)
+  assert.equal(scaffoldingIndex.buildServerEnvTemplate, scaffoldingGovernance.buildServerEnvTemplate)
+  assert.equal(scaffoldingActionPins.validateGitHubOwnerHandle('eggysh'), 'eggysh')
+  assert.equal(typeof cloudGitopsTypes, 'object')
+  assert.equal(typeof monitoringTypes, 'object')
+  assert.equal(typeof saasTypes, 'object')
   assert.ok(
     backofficeScaffold
       .buildBackofficeProvisionScriptMjs({ brandName: 'Unit Demo', repoName: 'unit-demo' })
@@ -543,4 +637,39 @@ test('Unit Tests: presets/*, blueprints/*, templates.ts, & scaffolds/runnable-pr
   assert.equal(typeof cmdStash.normalizeStashSelectorInput, 'function')
   assert.equal(typeof cmdTask.validateTaskTitleAndScope, 'function')
   assert.equal(typeof cmdVercel.validateVercelProjectName, 'function')
+})
+
+test('run-compiled-tests resolveSafeCompiledTestTargets maps .ts filters safely and locks outDir to .test-build', async () => {
+  const { pathToFileURL } = await import('node:url')
+  const runnerUrl = pathToFileURL(join(process.cwd(), 'scripts', 'run-compiled-tests.mjs')).href
+  const runnerMod = (await import(runnerUrl)) as {
+    resolveSafeCompiledTestTargets: (
+      rawArgs: string[],
+      defaultPatterns: string[]
+    ) => { targets: string[]; forwardedNodeTestFlags: string[] }
+  }
+  const defaults = ['.test-build/test/**/*.test.js']
+  const mapped = runnerMod.resolveSafeCompiledTestTargets(
+    ['--project', 'tsconfig.json', '--emit-override', '--', './test/cli.test.ts'],
+    defaults
+  )
+  assert.deepEqual(mapped.targets, ['.test-build/test/cli.test.js'])
+  const spaceFlag = runnerMod.resolveSafeCompiledTestTargets(
+    ['--', '--test-name-pattern', 'maps', '--test-concurrency', '1'],
+    defaults
+  )
+  assert.deepEqual(spaceFlag.targets, defaults)
+  assert.deepEqual(spaceFlag.forwardedNodeTestFlags, ['--test-name-pattern', 'maps', '--test-concurrency', '1'])
+  assert.throws(
+    () => runnerMod.resolveSafeCompiledTestTargets(['--', '--test-name-pattern'], defaults),
+    /Missing value for forwarded Node test flag/
+  )
+  assert.throws(
+    () => runnerMod.resolveSafeCompiledTestTargets(['--', ''], defaults),
+    /Refusing empty test target argument/
+  )
+  assert.throws(
+    () => runnerMod.resolveSafeCompiledTestTargets(['--out-dir', 'linked/output'], defaults),
+    /Custom --out-dir is forbidden/
+  )
 })

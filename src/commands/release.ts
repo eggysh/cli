@@ -62,6 +62,7 @@ import {
   buildStandardEggyPrDescription,
   detectInProgressGitOperation,
   detectLocalConflicts,
+  isNonBlockingCodeRabbitThread,
   isVerifiedCodeRabbitBotUser,
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl,
@@ -307,6 +308,41 @@ export interface ZeroCommitCliBranchSyncResult {
  * - Tier 2 (`targetBranch` has parallel unreleased commits): Computes exact 3-way merged trees on an ephemeral `__eggy-sync-tmp-*` scratch ref, mints 1-parent linear GitHub GPG-signed (`Verified`) commits directly on top of `baseSha`, and CAS-updates `targetBranch` with ZERO synthetic `chore: sync` merge commits.
  * - Tier 3 (HTTP 409 line-level conflict): Returns `{ status: 'conflict' }` safely without overwriting any commit.
  */
+export async function inspectRemoteTagSignature(options: {
+  client: ReturnType<typeof createGitHubClient>
+  repoPath: string
+  tagName: string
+  expectedCommitSha: string
+}): Promise<{ tagExists: boolean; tagPointsToMergeCommit: boolean; tagVerified: boolean }> {
+  const tagRefRes = await options.client.request<{ object?: { type?: unknown; sha?: unknown } }>(
+    `${options.repoPath}/git/ref/tags/${encodeRefPath(options.tagName)}`
+  )
+  if (!tagRefRes.ok || typeof tagRefRes.data?.object?.sha !== 'string') {
+    return { tagExists: false, tagPointsToMergeCommit: false, tagVerified: false }
+  }
+  const objType = String(tagRefRes.data.object.type || '')
+  const objSha = tagRefRes.data.object.sha
+  if (objType === 'tag') {
+    const tagObjRes = await options.client.request<{
+      object?: { sha?: unknown }
+      verification?: { verified?: unknown }
+    }>(`${options.repoPath}/git/tags/${encodeURIComponent(objSha)}`)
+    if (tagObjRes.ok && tagObjRes.data) {
+      return {
+        tagExists: true,
+        tagPointsToMergeCommit: tagObjRes.data.object?.sha === options.expectedCommitSha,
+        tagVerified: Boolean(tagObjRes.data.verification?.verified)
+      }
+    }
+    return { tagExists: true, tagPointsToMergeCommit: false, tagVerified: false }
+  }
+  return {
+    tagExists: true,
+    tagPointsToMergeCommit: objSha === options.expectedCommitSha,
+    tagVerified: false
+  }
+}
+
 export async function syncBranchOntoBaseZeroCommit(options: {
   client: ReturnType<typeof createGitHubClient>
   repoPath: string
@@ -407,6 +443,9 @@ export async function syncBranchOntoBaseZeroCommit(options: {
       process.on('SIGINT', onSigint)
       process.on('SIGTERM', onSigterm)
     }
+    const failedRestoreIds: number[] = []
+    let patchResult: { ok: boolean; err: string } = { ok: false, err: '' }
+    let innerError: unknown = null
     try {
       for (const item of matchedRs) {
         const rsId = item.id as number
@@ -438,7 +477,9 @@ export async function syncBranchOntoBaseZeroCommit(options: {
           body: { sha: nextSha, force }
         }
       )
-      return { ok: retried.ok, err: retried.ok ? '' : retried.errorMessage }
+      patchResult = { ok: retried.ok, err: retried.ok ? '' : retried.errorMessage }
+    } catch (err) {
+      innerError = err
     } finally {
       for (const snap of snapshots) {
         let restoredOk = false
@@ -455,10 +496,13 @@ export async function syncBranchOntoBaseZeroCommit(options: {
           }
         }
         if (!restoredOk) {
-          console.error(
-            `CRITICAL WARNING: Failed to restore GitHub Ruleset #${snap.id} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via \`eggy protect\` or GitHub Repository Rulesets settings.`
-          )
+          failedRestoreIds.push(snap.id)
         }
+      }
+      if (failedRestoreIds.length > 0) {
+        console.error(
+          `CRITICAL: Failed to restore GitHub Ruleset(s) ${failedRestoreIds.map((id) => `#${id}`).join(', ')} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via 'eggy init' or GitHub Repository Rulesets settings.`
+        )
       }
       if (typeof process !== 'undefined' && typeof process.off === 'function') {
         process.off('SIGINT', onSigint)
@@ -468,6 +512,15 @@ export async function syncBranchOntoBaseZeroCommit(options: {
         process.kill(process.pid, deferredSignal)
       }
     }
+    if (failedRestoreIds.length > 0) {
+      throw new CliError(
+        `CRITICAL: Failed to restore GitHub Ruleset(s) ${failedRestoreIds.map((id) => `#${id}`).join(', ')} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via 'eggy init' or GitHub Repository Rulesets settings.`
+      )
+    }
+    if (innerError !== null) {
+      throw innerError
+    }
+    return patchResult
   }
 
   for (let casAttempt = 0; casAttempt < 2; casAttempt += 1) {
@@ -4402,6 +4455,7 @@ export async function runReleaseWorkflow(
         if (thread.isResolved || thread.isOutdated) continue
         const firstComment = thread.comments?.nodes?.[0]
         if (!firstComment) continue
+        if (isNonBlockingCodeRabbitThread(firstComment.author?.login, firstComment.body)) continue
         const firstLine = stripReviewHtmlComments(firstComment.body)
           .split(/\r?\n/)
           .map((l) => l.trim())
@@ -4987,32 +5041,22 @@ export async function runReleaseWorkflow(
   let releaseNotesSource: ReleaseVerificationSummary['releaseNotesSource'] = 'existing-release'
 
   const inspectRemoteTagAndRelease = async (): Promise<void> => {
-    const [tagRefRes, relRes] = await Promise.all([
-      client.request<{ object?: { type?: unknown; sha?: unknown } }>(
-        `${repoPath}/git/ref/tags/${encodeRefPath(versionPlan.nextTag)}`
-      ),
+    const [tagInspection, relRes] = await Promise.all([
+      inspectRemoteTagSignature({
+        client,
+        repoPath,
+        tagName: versionPlan.nextTag,
+        expectedCommitSha: mergedSha
+      }),
       client.request<{ id?: unknown; draft?: unknown; html_url?: unknown }>(
         `${repoPath}/releases/tags/${encodeURIComponent(versionPlan.nextTag)}`
       )
     ])
 
-    if (tagRefRes.ok && typeof tagRefRes.data?.object?.sha === 'string') {
+    if (tagInspection.tagExists) {
       tagExists = true
-      const objType = String(tagRefRes.data.object.type || '')
-      const objSha = tagRefRes.data.object.sha
-      if (objType === 'tag') {
-        const tagObjRes = await client.request<{
-          object?: { sha?: unknown }
-          verification?: { verified?: unknown }
-        }>(`${repoPath}/git/tags/${encodeURIComponent(objSha)}`)
-        if (tagObjRes.ok && tagObjRes.data) {
-          tagPointsToMergeCommit = tagObjRes.data.object?.sha === mergedSha
-          tagVerified = Boolean(tagObjRes.data.verification?.verified)
-        }
-      } else {
-        tagPointsToMergeCommit = objSha === mergedSha
-        tagVerified = tagPointsToMergeCommit && mergeCommitVerified
-      }
+      tagPointsToMergeCommit = tagInspection.tagPointsToMergeCommit
+      tagVerified = tagInspection.tagVerified
     }
 
     if (relRes.ok) {
@@ -5096,11 +5140,27 @@ export async function runReleaseWorkflow(
   if (!tagExists) {
     usedCliFallbackTagCreation = true
     log(`Creating GitHub-verified cloud Git tag '${versionPlan.nextTag}' on ${mergedSha.slice(0, 7)}...`)
+    const tagObjCreate = await client.request<{
+      sha?: unknown
+      verification?: { verified?: unknown }
+    }>(`${repoPath}/git/tags`, {
+      method: 'POST',
+      body: {
+        tag: versionPlan.nextTag,
+        message: `release: ${versionPlan.nextTag}`,
+        object: mergedSha,
+        type: 'commit'
+      }
+    })
+    const annotatedTagSha =
+      tagObjCreate.ok && typeof tagObjCreate.data?.sha === 'string' && tagObjCreate.data.sha
+        ? tagObjCreate.data.sha
+        : null
     const tagRefCreate = await client.request(`${repoPath}/git/refs`, {
       method: 'POST',
       body: {
         ref: `refs/tags/${versionPlan.nextTag}`,
-        sha: mergedSha
+        sha: annotatedTagSha ?? mergedSha
       }
     })
     if (tagRefCreate.status === 422 || tagRefCreate.status === 403) {
@@ -5122,7 +5182,7 @@ export async function runReleaseWorkflow(
     } else {
       tagExists = true
       tagPointsToMergeCommit = true
-      tagVerified = mergeCommitVerified
+      tagVerified = annotatedTagSha ? Boolean(tagObjCreate.data?.verification?.verified) : false
     }
   }
 
@@ -5684,8 +5744,10 @@ export async function runReleaseWorkflow(
         }
       }
     }
-  } catch {
-    // Non-fatal best-effort sync of open release/v* staging branches
+  } catch (syncStageErr) {
+    if (syncStageErr instanceof CliError && syncStageErr.message.startsWith('CRITICAL:')) {
+      warnings.push(syncStageErr.message)
+    }
   }
 
   // Optional post-release CD & Package workflow verification (`--wait-deploy`) + anti-SSRF HTTPS health probe (`--health-check` / `--health-path`)

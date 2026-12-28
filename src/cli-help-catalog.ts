@@ -62,6 +62,7 @@ Cloud & Self-Hosted Provisioning:
 
 Eggy Studio Workspaces, Graph, Config & Observability:
   spaces [options]           Show 2-level Repository Owner (Personal / Team) -> Repository hierarchy & active repo
+  org [status] [options]     Inspect Self-Hosted Eggy Instance Organization metadata
   team <action> [options]    Manage Personal & Team Repository Owners (list, create, rename, invite, join, members, delete, sync-github)
   repo <action> [options]    Manage Repositories (<owner>/<repo>) & switch active Eggy Studio repository context
   graph [options]            Render multi-lane Git Branch Graph (--gui warns available on Eggy desktop app)
@@ -142,6 +143,7 @@ Options:
   --merger-plan <free|pro>     Mergify plan tier when --merger mergify (default: free)
   --gitops-mode <app|actions>  Scaffolding mode: app (default with --eggy) or actions (default with --eggy none)
   --eggy-preset <eBase62>      Apply a 9-character Base62 Eggy Preset-Token (e.g. eWcaxXOyy) from https://eggy.sh/create (alias: --preset)
+  --broker-url <https://...>   Override Eggy Cloud / OIDC broker origin URL (default: https://api.eggy.sh)
   --print-preset               Compute & print the ultra-short Eggy Preset-Token for the given flags and exit
   --project-type <type>        Project type: fullstack (default), frontend, backend, mobile, desktop, cli, npm-library, docker, github-app, github-action, or custom
   --custom-layers <csv>        Layers when --project-type custom: web,backend,mobile,desktop,package,docker,github-app,github-action,custom
@@ -1179,13 +1181,14 @@ export const ROLLBACK_HELP = `Usage:
 Description:
   Prepare an auditable, signed monotonic patch rollback without force-pushing
   protected branches or deleting immutable SemVer tags:
-    1. Resolves the target release tag to revert (defaults to the latest vX.Y.Z tag).
-    2. Creates & assigns a governed rollback Issue and linked branch ('fix/rollback-<tag>').
-    3. Prepares a clean revert commit targeting the next monotonic patch release
-       so full Git audit history and signed tag immutability remain intact.
+    1. Resolves the target release tag to restore (defaults to the prior stable vX.Y.Z tag).
+    2. Creates & assigns a governed rollback Issue and linked branch ('fix/rollback-to-<tag>').
+    3. Restores the exact repository tree of <vX.Y.Z> (or reverts only that single release
+       commit when '--revert-commit' is passed) targeting the next monotonic patch release.
 
 Options:
   --repo <owner/repo>    Target GitHub repository (default: detected from origin)
+  --revert-commit        Revert only the single release commit <vX.Y.Z> instead of restoring <vX.Y.Z>'s full tree
   --dry-run              Preview target release tag, next monotonic patch version, and rollback branch locally
   --timeout-ms <ms>      Per-request HTTP timeout in milliseconds
   --json                 Output structured JSON result
@@ -1524,6 +1527,13 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
     aliases: ['workspaces']
   },
   {
+    command: 'org',
+    category: 'workspace-and-cloud',
+    usage: 'eggy org [status] [--json]',
+    summary: 'Inspect Self-Hosted Eggy Instance Organization metadata',
+    aliases: ['orgs', 'organization']
+  },
+  {
     command: 'team',
     category: 'workspace-and-cloud',
     usage: 'eggy team <list|create|rename|invite|join|members|add-member|remove-member|delete|sync-github> [options]',
@@ -1596,8 +1606,8 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
   {
     command: 'billing',
     category: 'account-and-reference',
-    usage: 'eggy billing <status|plans|upgrade> [options]',
-    summary: 'Inspect workspace subscription tier, entitlements, or open billing checkout URL',
+    usage: 'eggy billing <status|plans|upgrade|cancel> [options]',
+    summary: 'Inspect workspace subscription tier, entitlements, upgrade checkout URL, or cancel subscription',
     aliases: ['plan']
   },
   {
@@ -1633,7 +1643,7 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
     category: 'account-and-reference',
     usage: 'eggy daemon <start|stop|status|register|unregister|run> [dir]',
     summary: 'Manage optional background local loopback IPC daemon for Eggy Desktop (v0.2.0+)',
-    aliases: []
+    aliases: ['bg']
   },
   {
     command: 'version',

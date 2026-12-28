@@ -3,21 +3,12 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { CliError } from '../auth.js'
 import {
   BACKEND_DATABASE_PROVIDERS,
   BACKEND_DATABASES,
-  BACKEND_ORMS
-} from '../backend-preset.js'
-import {
-  AUTH_OAUTH_PROVIDERS,
+  BACKEND_ORMS,
   COOLIFY_CLOUD_PROVIDERS,
-  CREATE_AI_MODELS,
   CREATE_AI_SDK_PROVIDERS,
-  CREATE_AI_THINKING_LEVELS,
   CREATE_ANALYTICS_PROVIDERS,
   CREATE_ANDROID_PLAY_TRACKS,
   CREATE_BILLING_PROVIDERS,
@@ -26,7 +17,6 @@ import {
   CREATE_DATABASE_ENGINES,
   CREATE_DATABASE_ORMS,
   CREATE_DATABASE_PROVIDERS,
-  CREATE_DEFAULT_THEMES,
   CREATE_DESKTOP_FRAMEWORKS,
   CREATE_DESKTOP_LINUX_STORES,
   CREATE_DESKTOP_TARGET_OS,
@@ -67,49 +57,51 @@ import {
   SHADCN_STYLES,
   SHADCN_TEMPLATES,
   SHADCN_THEMES,
+  SOCIAL_IDENTITY_PROVIDERS,
   STANDARD_ADDITIONAL_SUBDOMAINS,
-  type AuthOAuthProvider,
   type EggyCreateArchitecturePresetId,
   type EggyCreateDatabaseEngine,
   type EggyCreateDatabaseOrm,
   type EggyCreateDatabaseProvider,
   type EggyCreatePaymentGatewayId,
   type EggyCreateProdSubdomainMode,
-  type EggyCreateProgrammingLanguageId
+  type EggyCreateProgrammingLanguageId,
+  type SocialIdentityProviderId,
 } from '../enums/index.js'
 import {
   NAMED_SHADCN_PRESETS,
   validateShadcnConfiguration,
-  type ShadcnUiConfiguration
+  type ShadcnUiConfiguration,
 } from '../shadcn-preset.js'
 import {
-  buildRecommendedInitialAiPrompt,
   createDefaultDistributionConfig,
-  createDefaultEggyCreatePresetState,
-  createDefaultGovernanceSelection,
-  createDefaultNotificationSelection,
-  createDefaultPhoneProviderSelection,
-  createDefaultThirdPartySelection,
-  EXTRA_DB_ENGINES,
-  getCompatibleBackendDatabaseOptions,
-  getCompatibleCreateDatabaseOptions,
   MAX_PAYMENT_GATEWAYS,
   MAX_SOCIAL_AUTH_PROVIDERS,
-  sanitizeCustomLanguageLabel,
   sanitizeDistributionConfig,
-  sanitizeGitHubWebhookEventsCsv,
-  sanitizeSubdomainLabel,
   type EggyCreateAdditionalDatabase,
   type EggyCreateDistributionConfig,
   type EggyCreateGovernanceSelection,
   type EggyCreateNotificationSelection,
   type EggyCreatePhoneProviderSelection,
   type EggyCreatePresetState,
-  type EggyCreateThirdPartySelection
-} from './preset-catalogs-and-state.js'
+  type EggyCreateThirdPartySelection,
+} from './preset-catalogs.js'
+import {
+  createDefaultEggyCreatePresetState,
+  createDefaultGovernanceSelection,
+  createDefaultNotificationSelection,
+  createDefaultPhoneProviderSelection,
+  createDefaultThirdPartySelection,
+  getCompatibleCreateDatabaseOptions,
+  isValidGitHubAssigneeHandle,
+  sanitizeCustomLanguageLabel,
+  sanitizeGitBranchRefName,
+  sanitizeSubdomainLabel,
+  sanitizeVersionedBranchGlob,
+} from './preset-state-and-matrix.js'
 
 // ============================================================================
-// Ultra-Short Base62 Bitpacked Eggy Preset-Token (`e<Base62>`, e.g. `e09m`)
+// Ultra-Short Base62 Bitpacked Eggy Preset-Token (`e<Base62>`, e.g. `e3Kp`)
 // ============================================================================
 
 const BASE62_ALPHABET =
@@ -117,7 +109,7 @@ const BASE62_ALPHABET =
 
 const ALL_CREATE_ARCHITECTURES: readonly EggyCreateArchitecturePresetId[] = [
   ...EGGY_PRIMARY_PROJECT_TYPES,
-  'custom'
+  'custom',
 ]
 const LEGACY_CREATE_ARCHITECTURES_8: readonly EggyCreateArchitecturePresetId[] = [
   'fullstack',
@@ -127,9 +119,18 @@ const LEGACY_CREATE_ARCHITECTURES_8: readonly EggyCreateArchitecturePresetId[] =
   'desktop',
   'cli',
   'npm-library',
-  'custom'
+  'custom',
 ]
 const DEPLOYMENT_TARGETS = ['vercel', 'coolify', 'none'] as const
+const EXTRA_DB_ENGINES: ReadonlyArray<Exclude<EggyCreateDatabaseEngine, 'none'>> = [
+  'postgres',
+  'redis',
+  'mongodb',
+  'mysql',
+  'sqlite',
+  'cockroachdb',
+  'sqlserver',
+]
 
 function bigIntToBase62(num: bigint, minLength = 1): string {
   if (num <= 0n) {
@@ -147,13 +148,13 @@ function bigIntToBase62(num: bigint, minLength = 1): string {
 
 function base62ToBigInt(str: string): bigint {
   if (!str || !/^[0-9A-Za-z]+$/.test(str)) {
-    throw new CliError('Eggy preset token contains invalid Base62 characters.')
+    throw new Error('Eggy preset token contains invalid Base62 characters.')
   }
   let out = 0n
   for (let i = 0; i < str.length; i += 1) {
     const idx = BASE62_ALPHABET.indexOf(str[i]!)
     if (idx < 0) {
-      throw new CliError('Eggy preset token contains invalid Base62 characters.')
+      throw new Error('Eggy preset token contains invalid Base62 characters.')
     }
     out = out * 62n + BigInt(idx)
   }
@@ -243,24 +244,24 @@ const EXTRA_COMPAT_DB_TUPLES: ReadonlyArray<EggyCreateAdditionalDatabase> = (() 
   return list
 })()
 
-const SOCIAL_MAX3_COMBOS: ReadonlyArray<readonly AuthOAuthProvider[]> = (() => {
-  const n = AUTH_OAUTH_PROVIDERS.length
-  const out: Array<readonly AuthOAuthProvider[]> = [[]]
+const SOCIAL_MAX3_COMBOS: ReadonlyArray<readonly SocialIdentityProviderId[]> = (() => {
+  const n = SOCIAL_IDENTITY_PROVIDERS.length
+  const out: Array<readonly SocialIdentityProviderId[]> = [[]]
   for (let i = 0; i < n; i += 1) {
-    out.push([AUTH_OAUTH_PROVIDERS[i]!])
+    out.push([SOCIAL_IDENTITY_PROVIDERS[i]!])
   }
   for (let i = 0; i < n; i += 1) {
     for (let j = i + 1; j < n; j += 1) {
-      out.push([AUTH_OAUTH_PROVIDERS[i]!, AUTH_OAUTH_PROVIDERS[j]!])
+      out.push([SOCIAL_IDENTITY_PROVIDERS[i]!, SOCIAL_IDENTITY_PROVIDERS[j]!])
     }
   }
   for (let i = 0; i < n; i += 1) {
     for (let j = i + 1; j < n; j += 1) {
       for (let k = j + 1; k < n; k += 1) {
         out.push([
-          AUTH_OAUTH_PROVIDERS[i]!,
-          AUTH_OAUTH_PROVIDERS[j]!,
-          AUTH_OAUTH_PROVIDERS[k]!
+          SOCIAL_IDENTITY_PROVIDERS[i]!,
+          SOCIAL_IDENTITY_PROVIDERS[j]!,
+          SOCIAL_IDENTITY_PROVIDERS[k]!,
         ])
       }
     }
@@ -268,11 +269,10 @@ const SOCIAL_MAX3_COMBOS: ReadonlyArray<readonly AuthOAuthProvider[]> = (() => {
   return out
 })()
 
-function findSocialComboIndex(providers: readonly AuthOAuthProvider[]): number {
-  const canonical = AUTH_OAUTH_PROVIDERS.filter((id) => providers.includes(id)).slice(
-    0,
-    MAX_SOCIAL_AUTH_PROVIDERS
-  )
+function findSocialComboIndex(providers: readonly SocialIdentityProviderId[]): number {
+  const canonical = SOCIAL_IDENTITY_PROVIDERS.filter((id) =>
+    providers.includes(id)
+  ).slice(0, MAX_SOCIAL_AUTH_PROVIDERS)
   const key = canonical.join(',')
   const idx = SOCIAL_MAX3_COMBOS.findIndex((c) => c.join(',') === key)
   return idx >= 0 ? idx : 0
@@ -291,40 +291,43 @@ function findCompatDbTupleIndex(
 
 function findExtraCompatDbTupleIndex(extra: EggyCreateAdditionalDatabase): number {
   const idx = EXTRA_COMPAT_DB_TUPLES.findIndex(
-    (t) => t.engine === extra.engine && t.provider === extra.provider && t.orm === extra.orm
+    (t) =>
+      t.engine === extra.engine &&
+      t.provider === extra.provider &&
+      t.orm === extra.orm
   )
   return idx >= 0 ? idx : 0
 }
 
 const SPARSE_PATCH_FIELD_WIDTHS: readonly number[] = [
-  bitWidthOf(LEGACY_CREATE_ARCHITECTURES_8),
-  bitWidthOf(SHADCN_STYLES),
-  bitWidthOf(SHADCN_BASE_COLORS),
-  bitWidthOf(SHADCN_THEMES),
-  bitWidthOf(SHADCN_CHART_COLORS),
-  bitWidthOf(SHADCN_FONT_HEADINGS),
-  bitWidthOf(SHADCN_FONTS),
-  bitWidthOf(SHADCN_ICON_LIBRARIES),
-  bitWidthOf(SHADCN_RADII),
-  bitWidthOf(SHADCN_MENU_COLORS),
-  bitWidthOf(SHADCN_MENU_ACCENTS),
-  bitWidthOf(SHADCN_TEMPLATES),
-  bitWidthOf(SHADCN_BASES),
-  4,
-  bitWidthOf(DEPLOYMENT_TARGETS),
-  bitWidthOf(COOLIFY_CLOUD_PROVIDERS),
-  4,
-  bitWidthOf(COMPAT_DB_TUPLES) + 2,
-  5,
-  STANDARD_ADDITIONAL_SUBDOMAINS.length,
-  3,
-  bitWidthOf(SOCIAL_MAX3_COMBOS),
-  4,
-  6,
-  CREATE_PAYMENT_GATEWAYS.length,
-  4 + bitWidthOf(CREATE_NOTIFICATION_TRANSPORTS),
-  6,
-  14
+  bitWidthOf(LEGACY_CREATE_ARCHITECTURES_8), // 0: legacy v4 architecture (3)
+  bitWidthOf(SHADCN_STYLES), // 1: style (3)
+  bitWidthOf(SHADCN_BASE_COLORS), // 2: baseColor (3)
+  bitWidthOf(SHADCN_THEMES), // 3: theme (5)
+  bitWidthOf(SHADCN_CHART_COLORS), // 4: chartColor (5)
+  bitWidthOf(SHADCN_FONT_HEADINGS), // 5: heading (5)
+  bitWidthOf(SHADCN_FONTS), // 6: font (5)
+  bitWidthOf(SHADCN_ICON_LIBRARIES), // 7: iconLibrary (3)
+  bitWidthOf(SHADCN_RADII), // 8: radius (3)
+  bitWidthOf(SHADCN_MENU_COLORS), // 9: menuColor (2)
+  bitWidthOf(SHADCN_MENU_ACCENTS), // 10: menuAccent (1)
+  bitWidthOf(SHADCN_TEMPLATES), // 11: template (3)
+  bitWidthOf(SHADCN_BASES), // 12: base (2)
+  4, // 13: scBits (pointer | monorepo | rtl | lightTheme)
+  bitWidthOf(DEPLOYMENT_TARGETS), // 14: deployment.target (2)
+  bitWidthOf(COOLIFY_CLOUD_PROVIDERS), // 15: coolifyProvider (3)
+  4, // 16: dpBits
+  bitWidthOf(COMPAT_DB_TUPLES) + 2, // 17: primary db tuple + dbBits (9)
+  5, // 18: dmBits
+  STANDARD_ADDITIONAL_SUBDOMAINS.length, // 19: stdSubMask (6)
+  3, // 20: phBits
+  bitWidthOf(SOCIAL_MAX3_COMBOS), // 21: socialComboIdx (9)
+  4, // 22: auBits
+  6, // 23: sfBits
+  CREATE_PAYMENT_GATEWAYS.length, // 24: paymentGatewayMask (8)
+  4 + bitWidthOf(CREATE_NOTIFICATION_TRANSPORTS), // 25: notifPacked (6)
+  6, // 26: tpBools (6)
+  14, // 27: tpEnumsPacked (14)
 ]
 
 function packThirdPartyBools(tp: EggyCreateThirdPartySelection): number {
@@ -346,10 +349,21 @@ function packThirdPartyEnums(tp: EggyCreateThirdPartySelection): number {
   const q = Math.max(0, CREATE_QUEUE_PROVIDERS.indexOf(tp.queue))
   const b = Math.max(0, CREATE_BILLING_PROVIDERS.indexOf(tp.billing))
   const s = Math.max(0, CREATE_STORAGE_PROVIDERS.indexOf(tp.storage))
-  return m | (mo << 2) | (u << 4) | (a << 6) | (q << 8) | (b << 10) | (s << 12)
+  return (
+    m |
+    (mo << 2) |
+    (u << 4) |
+    (a << 6) |
+    (q << 8) |
+    (b << 10) |
+    (s << 12)
+  )
 }
 
-function unpackThirdParties(tpBools: number, tpEnums: number): EggyCreateThirdPartySelection {
+function unpackThirdParties(
+  tpBools: number,
+  tpEnums: number
+): EggyCreateThirdPartySelection {
   return {
     coderabbit: Boolean(tpBools & 1),
     codecov: Boolean(tpBools & 2),
@@ -363,7 +377,7 @@ function unpackThirdParties(tpBools: number, tpEnums: number): EggyCreateThirdPa
     analytics: CREATE_ANALYTICS_PROVIDERS[(tpEnums >> 6) & 3] ?? 'posthog',
     queue: CREATE_QUEUE_PROVIDERS[(tpEnums >> 8) & 3] ?? 'inngest',
     billing: CREATE_BILLING_PROVIDERS[(tpEnums >> 10) & 3] ?? 'polar',
-    storage: CREATE_STORAGE_PROVIDERS[(tpEnums >> 12) & 3] ?? 'cloudflare-r2'
+    storage: CREATE_STORAGE_PROVIDERS[(tpEnums >> 12) & 3] ?? 'cloudflare-r2',
   }
 }
 
@@ -394,7 +408,7 @@ class BitReader {
 
   constructor(withSentinel: bigint) {
     if (withSentinel < 1n) {
-      throw new CliError('Malformed Eggy preset token bitstream.')
+      throw new Error('Malformed Eggy preset token bitstream.')
     }
     let msb = 0
     let tmp = withSentinel
@@ -409,7 +423,7 @@ class BitReader {
 
   read(width: number): number {
     if (this.remainingBits < width) {
-      throw new CliError('Malformed Eggy preset token bitstream.')
+      throw new Error('Malformed Eggy preset token bitstream.')
     }
     const mask = (1n << BigInt(width)) - 1n
     const out = Number(this.value & mask)
@@ -420,7 +434,7 @@ class BitReader {
 
   readBigInt(width: number): bigint {
     if (this.remainingBits < width) {
-      throw new CliError('Malformed Eggy preset token bitstream.')
+      throw new Error('Malformed Eggy preset token bitstream.')
     }
     const mask = (1n << BigInt(width)) - 1n
     const out = this.value & mask
@@ -456,7 +470,7 @@ interface PresetFreeTextExtension {
   gov?: Partial<EggyCreateGovernanceSelection>
   php?: Partial<EggyCreatePhoneProviderSelection>
   tps?: Partial<EggyCreateThirdPartySelection>
-  dist?: Partial<EggyCreateDistributionConfig> | EggyCreateDistributionConfig
+  dist?: Record<string, Record<string, unknown>> | Partial<EggyCreateDistributionConfig> | EggyCreateDistributionConfig
 }
 
 export const EGGY_PRESET_TOKEN_LENGTH = 9
@@ -469,19 +483,32 @@ export function isEggyCreatePresetTokenFormat(rawToken: string): boolean {
   )
 }
 
-const V6_SPACE = 62n ** 8n
-const V6_SUBSPACE_B_SIZE = 2n ** 43n
-const V6_SUBSPACE_A_LIMIT = V6_SPACE - V6_SUBSPACE_B_SIZE
-const V6_MAX_INLINE_PAYLOAD = V6_SUBSPACE_A_LIMIT / 32n
-const V6_TIER1_LIMIT = 5_500_000_000_000n
-const V6_TIER2_LIMIT = V6_MAX_INLINE_PAYLOAD - 1n - V6_TIER1_LIMIT
+// ============================================================================
+// v6 Fixed 9-Character Cycle-Walking 48-Bit Feistel Bijection (`eXXXXXXXX`)
+// ============================================================================
+// Every emitted Eggy Preset-Token is ALWAYS 9 characters (`e` + 8 Base62 chars,
+// matching `shadcn`'s 9-char `b44FiwNyC` format):
+// - Subspace A (`[0, 62^8 - 2^43)`): 100% stateless offline bijection covering
+//   Recommended Defaults + 6.548 trillion single & multi-panel configurations
+//   across all 12 `/create` panels (including Custom Layers & Distribution)
+//   with a 5-bit offline tamper checksum.
+// - Subspace B (`[62^8 - 2^43, 62^8)`): 38-bit content-addressed digest + 5-bit
+//   offline tamper checksum for arbitrary free-text / 15+ panel configurations,
+//   backed by lossless canonical payload tokens + in-memory / local / API cache.
+
+const V6_SPACE = 62n ** 8n // 218,340,105,584,896
+const V6_SUBSPACE_B_SIZE = 2n ** 43n // 8,796,093,022,208 (38-bit digest + 5-bit checksum)
+const V6_SUBSPACE_A_LIMIT = V6_SPACE - V6_SUBSPACE_B_SIZE // 209,543,998,493,696 -> wait: exact BigInt subtraction
+const V6_MAX_INLINE_PAYLOAD = V6_SUBSPACE_A_LIMIT / 32n // 6,548,250,392,584 inline lossless states
+const V6_TIER1_LIMIT = 5_500_000_000_000n // 5.5 trillion Tier-1 (k=1..6) states
+const V6_TIER2_LIMIT = V6_MAX_INLINE_PAYLOAD - 1n - V6_TIER1_LIMIT // >1.048 trillion Tier-2 (k=7..16) states
 
 const V6_FEISTEL_MASK24 = 0xffffffn
 const V6_FEISTEL_ROUND_KEYS = [
   0x9e3779b9,
   0x85ebca6b,
   0xc2b2ae35,
-  0x27d4eb2f
+  0x27d4eb2f,
 ] as const
 
 function v6FeistelRoundFn(r24: bigint, roundKey: number): bigint {
@@ -568,92 +595,11 @@ export function isDefaultEggyCreatePresetToken(
 }
 
 const MAX_IN_MEMORY_PRESET_REGISTRY = 2048
-const MAX_DISK_PRESET_REGISTRY = 256
 const inMemoryPresetTokenRegistry = new Map<string, string>()
-
-function resolveCliPresetRegistryFilePath(): string {
-  const custom = process.env.EGGY_CONFIG_DIR?.trim()
-  const dir = custom
-    ? resolve(custom)
-    : join(resolve(process.env.HOME?.trim() || homedir()), '.config', 'eggy')
-  return join(dir, 'preset-tokens.json')
-}
-
-function readDiskPresetRegistryPayload(shortCode: string): string | null {
-  try {
-    const filePath = resolveCliPresetRegistryFilePath()
-    if (!existsSync(filePath) || lstatSync(filePath).isSymbolicLink()) {
-      return null
-    }
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<
-      string,
-      unknown
-    >
-    const raw = parsed?.[shortCode]
-    return typeof raw === 'string' && raw.length >= 10 && raw.length <= 4096
-      ? raw
-      : null
-  } catch {
-    return null
-  }
-}
-
-function persistDiskPresetRegistryEntry(
-  shortCode: string,
-  canonicalPayload: string
-): void {
-  try {
-    const filePath = resolveCliPresetRegistryFilePath()
-    const dir = dirname(filePath)
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
-    if (lstatSync(dir).isSymbolicLink()) return
-    let entries: Record<string, string> = {}
-    if (existsSync(filePath)) {
-      if (lstatSync(filePath).isSymbolicLink()) return
-      try {
-        const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<
-          string,
-          unknown
-        >
-        if (parsed && typeof parsed === 'object') {
-          for (const [k, v] of Object.entries(parsed)) {
-            if (
-              /^e[0-9A-Za-z]{8}$/.test(k) &&
-              typeof v === 'string' &&
-              v.length >= 10 &&
-              v.length <= 4096
-            ) {
-              entries[k] = v
-            }
-          }
-        }
-      } catch {
-        entries = {}
-      }
-    }
-    delete entries[shortCode]
-    entries[shortCode] = canonicalPayload
-    const keys = Object.keys(entries)
-    if (keys.length > MAX_DISK_PRESET_REGISTRY) {
-      for (const oldKey of keys.slice(0, keys.length - MAX_DISK_PRESET_REGISTRY)) {
-        delete entries[oldKey]
-      }
-    }
-    const tmpPath = `${filePath}.tmp-${process.pid}`
-    writeFileSync(tmpPath, `${JSON.stringify(entries)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600
-    })
-    renameSync(tmpPath, filePath)
-  } catch {
-    // Non-fatal cache write failure (e.g. read-only sandbox environment)
-  }
-}
 
 function storeInMemoryPresetRegistryEntry(
   shortCode: string,
-  canonicalPayload: string,
-  persistToDisk = true
+  canonicalPayload: string
 ): void {
   if (inMemoryPresetTokenRegistry.has(shortCode)) {
     inMemoryPresetTokenRegistry.delete(shortCode)
@@ -664,9 +610,6 @@ function storeInMemoryPresetRegistryEntry(
     }
   }
   inMemoryPresetTokenRegistry.set(shortCode, canonicalPayload)
-  if (persistToDisk) {
-    persistDiskPresetRegistryEntry(shortCode, canonicalPayload)
-  }
 }
 
 export function isRegistryBackedEggyPresetToken(rawToken: string): boolean {
@@ -685,13 +628,7 @@ export function getRegisteredEggyPresetTokenPayload(
   shortCode: string
 ): string | null {
   const trimmed = String(shortCode ?? '').trim()
-  const mem = inMemoryPresetTokenRegistry.get(trimmed)
-  if (mem) return mem
-  const disk = readDiskPresetRegistryPayload(trimmed)
-  if (disk && registerEggyPresetTokenPayload(trimmed, disk, false)) {
-    return inMemoryPresetTokenRegistry.get(trimmed) ?? null
-  }
-  return null
+  return inMemoryPresetTokenRegistry.get(trimmed) ?? null
 }
 
 const V5_GOV_WORKFLOW_MODES = ['split-actions', 'unified-action', 'app'] as const
@@ -705,7 +642,7 @@ const V5_SMS_GATEWAYS = [
   'vonage',
   'aws-sms',
   'custom-webhook',
-  'none'
+  'none',
 ] as const
 const V5_TG_GATEWAYS = ['telegram-bot', 'telegram-gateway', 'custom-webhook', 'none'] as const
 
@@ -753,7 +690,7 @@ const V5_ATOM_RADICES: readonly number[] = [
   40, // 38: tpRestOptionalExtras (4 * 5 * 2)
   2, // 39: gov.accountType (2 -> non-default radix = 1!)
   192, // 40: govRestModes (3 * 2 * 2 * 2 * 8)
-  3072 // 41: phoneProvidersPacked (3 * 4 * 8 * 4 * 8)
+  3072, // 41: phoneProvidersPacked (3 * 4 * 8 * 4 * 8)
 ]
 
 function v5Binom(n: number, r: number): bigint {
@@ -809,7 +746,10 @@ function packTpRestExtras(tp: EggyCreateThirdPartySelection): number {
   return (chatIdx * 5 + pmIdx) * 2 + regIdx
 }
 
-function unpackTpRestExtras(packed: number, target: EggyCreateThirdPartySelection): void {
+function unpackTpRestExtras(
+  packed: number,
+  target: EggyCreateThirdPartySelection
+): void {
   let v = packed
   const regIdx = v % 2
   v = Math.floor(v / 2)
@@ -853,7 +793,7 @@ function unpackGovRestModes(
     coolifyIngress: ingressBit === 1 ? 'cloudflare-tunnel' : 'traefik',
     syncFloatingTags: Boolean(bools & 1),
     publishGithubPackages: Boolean(bools & 2),
-    revokeOnPost: Boolean(bools & 4)
+    revokeOnPost: Boolean(bools & 4),
   }
 }
 
@@ -863,48 +803,48 @@ function buildInitialV5AtomDefaults(): number[] {
   const defGov = createDefaultGovernanceSelection()
   const defPhp = createDefaultPhoneProviderSelection()
   return [
-    Math.max(0, ALL_CREATE_ARCHITECTURES.indexOf(def.architecture)),
-    0,
-    Math.max(0, SHADCN_STYLES.indexOf(def.shadcn.style)),
-    Math.max(0, SHADCN_BASE_COLORS.indexOf(def.shadcn.baseColor)),
-    Math.max(0, SHADCN_THEMES.indexOf(def.shadcn.theme)),
-    Math.max(0, SHADCN_CHART_COLORS.indexOf(def.shadcn.chartColor)),
-    Math.max(0, SHADCN_FONT_HEADINGS.indexOf(def.shadcn.heading)),
-    Math.max(0, SHADCN_FONTS.indexOf(def.shadcn.font)),
-    Math.max(0, SHADCN_ICON_LIBRARIES.indexOf(def.shadcn.iconLibrary)),
-    Math.max(0, SHADCN_RADII.indexOf(def.shadcn.radius)),
-    Math.max(0, SHADCN_MENU_COLORS.indexOf(def.shadcn.menuColor)),
-    Math.max(0, SHADCN_MENU_ACCENTS.indexOf(def.shadcn.menuAccent)),
-    Math.max(0, SHADCN_TEMPLATES.indexOf(def.shadcn.template)),
-    Math.max(0, SHADCN_BASES.indexOf(def.shadcn.base)),
-    0b0011,
-    0,
-    1,
-    findCompatDbTupleIndex(def.database.engine, def.database.provider, def.database.orm),
-    3,
-    0,
-    0,
-    1 | 2 | 4 | 16,
-    0,
-    3,
-    findSocialComboIndex(def.socialProviders),
-    1 | 2 | 4 | 16,
-    31,
-    0,
-    7,
-    packThirdPartyBools(dTp),
-    Math.max(0, CREATE_MERGER_PROVIDERS.indexOf(dTp.merger)),
-    Math.max(0, CREATE_MONITORING_PROVIDERS.indexOf(dTp.monitoring)),
-    Math.max(0, CREATE_UPTIME_PROVIDERS.indexOf(dTp.uptime)),
-    Math.max(0, CREATE_ANALYTICS_PROVIDERS.indexOf(dTp.analytics)),
-    Math.max(0, CREATE_QUEUE_PROVIDERS.indexOf(dTp.queue)),
-    Math.max(0, CREATE_BILLING_PROVIDERS.indexOf(dTp.billing)),
-    Math.max(0, CREATE_STORAGE_PROVIDERS.indexOf(dTp.storage)),
-    Math.max(0, CREATE_AI_SDK_PROVIDERS.indexOf(dTp.aiSdk ?? 'none')),
-    packTpRestExtras(dTp),
-    0,
-    packGovRestModes(defGov),
-    packPhoneProviders(defPhp)
+    Math.max(0, ALL_CREATE_ARCHITECTURES.indexOf(def.architecture)), // 0
+    0, // 1: shadcnNamedMacro unused
+    Math.max(0, SHADCN_STYLES.indexOf(def.shadcn.style)), // 2
+    Math.max(0, SHADCN_BASE_COLORS.indexOf(def.shadcn.baseColor)), // 3
+    Math.max(0, SHADCN_THEMES.indexOf(def.shadcn.theme)), // 4
+    Math.max(0, SHADCN_CHART_COLORS.indexOf(def.shadcn.chartColor)), // 5
+    Math.max(0, SHADCN_FONT_HEADINGS.indexOf(def.shadcn.heading)), // 6
+    Math.max(0, SHADCN_FONTS.indexOf(def.shadcn.font)), // 7
+    Math.max(0, SHADCN_ICON_LIBRARIES.indexOf(def.shadcn.iconLibrary)), // 8
+    Math.max(0, SHADCN_RADII.indexOf(def.shadcn.radius)), // 9
+    Math.max(0, SHADCN_MENU_COLORS.indexOf(def.shadcn.menuColor)), // 10
+    Math.max(0, SHADCN_MENU_ACCENTS.indexOf(def.shadcn.menuAccent)), // 11
+    Math.max(0, SHADCN_TEMPLATES.indexOf(def.shadcn.template)), // 12
+    Math.max(0, SHADCN_BASES.indexOf(def.shadcn.base)), // 13
+    0b0011, // 14: scBits
+    0, // 15: deployCombo
+    1, // 16: dpBits
+    findCompatDbTupleIndex(def.database.engine, def.database.provider, def.database.orm), // 17
+    3, // 18: dbBits
+    0, // 19: extraDb0
+    0, // 20: extraDb1
+    1 | 2 | 4 | 16, // 21: dmPacked
+    0, // 22: stdSubMask
+    3, // 23: phBits
+    findSocialComboIndex(def.socialProviders), // 24
+    1 | 2 | 4 | 16, // 25: auBits5
+    31, // 26: sfBits
+    0, // 27: paymentChoice
+    7, // 28: notifPacked
+    packThirdPartyBools(dTp), // 29
+    Math.max(0, CREATE_MERGER_PROVIDERS.indexOf(dTp.merger)), // 30
+    Math.max(0, CREATE_MONITORING_PROVIDERS.indexOf(dTp.monitoring)), // 31
+    Math.max(0, CREATE_UPTIME_PROVIDERS.indexOf(dTp.uptime)), // 32
+    Math.max(0, CREATE_ANALYTICS_PROVIDERS.indexOf(dTp.analytics)), // 33
+    Math.max(0, CREATE_QUEUE_PROVIDERS.indexOf(dTp.queue)), // 34
+    Math.max(0, CREATE_BILLING_PROVIDERS.indexOf(dTp.billing)), // 35
+    Math.max(0, CREATE_STORAGE_PROVIDERS.indexOf(dTp.storage)), // 36
+    Math.max(0, CREATE_AI_SDK_PROVIDERS.indexOf(dTp.aiSdk ?? 'none')), // 37
+    packTpRestExtras(dTp), // 38
+    0, // 39: gov.accountType ('personal')
+    packGovRestModes(defGov), // 40
+    packPhoneProviders(defPhp), // 41
   ]
 }
 
@@ -929,11 +869,17 @@ function packTpOptionalExtras(tp: EggyCreateThirdPartySelection): number {
   const aiIdx = Math.max(0, CREATE_AI_SDK_PROVIDERS.indexOf(tp.aiSdk ?? 'none'))
   const chatIdx = Math.max(0, CREATE_CHATOPS_PROVIDERS.indexOf(tp.chatops ?? 'none'))
   const pmIdx = Math.max(0, CREATE_PM_PROVIDERS.indexOf(tp.projectManagement ?? 'none'))
-  const regIdx = Math.max(0, CREATE_CONTAINER_REGISTRIES.indexOf(tp.containerRegistry ?? 'none'))
-  return ((aiIdx * 4 + chatIdx) * 5 + pmIdx) * 2 + regIdx
+  const regIdx = Math.max(
+    0,
+    CREATE_CONTAINER_REGISTRIES.indexOf(tp.containerRegistry ?? 'none')
+  )
+  return (((aiIdx * 4 + chatIdx) * 5 + pmIdx) * 2 + regIdx)
 }
 
-function unpackTpOptionalExtras(packed: number, target: EggyCreateThirdPartySelection): void {
+function unpackTpOptionalExtras(
+  packed: number,
+  target: EggyCreateThirdPartySelection
+): void {
   let v = packed
   const regIdx = v % 2
   v = Math.floor(v / 2)
@@ -984,7 +930,7 @@ function unpackGovFlagsAndModes(
     coolifyIngress: ingressBit === 1 ? 'cloudflare-tunnel' : 'traefik',
     syncFloatingTags: Boolean(bools & 1),
     publishGithubPackages: Boolean(bools & 2),
-    revokeOnPost: Boolean(bools & 4)
+    revokeOnPost: Boolean(bools & 4),
   }
 }
 
@@ -994,7 +940,9 @@ function packPhoneProviders(php: EggyCreatePhoneProviderSelection): number {
   v = v * 8 + Math.max(0, V5_SMS_GATEWAYS.indexOf(php.smsGateway))
   v = v * 4 + Math.max(0, V5_TG_GATEWAYS.indexOf(php.telegramGateway))
   const alerts =
-    (php.securityAlerts ? 1 : 0) | (php.backupMfa ? 2 : 0) | (php.releaseAlerts ? 4 : 0)
+    (php.securityAlerts ? 1 : 0) |
+    (php.backupMfa ? 2 : 0) |
+    (php.releaseAlerts ? 4 : 0)
   return v * 8 + alerts
 }
 
@@ -1015,7 +963,7 @@ function unpackPhoneProviders(packed: number): EggyCreatePhoneProviderSelection 
     telegramGateway: V5_TG_GATEWAYS[tgIdx] ?? 'telegram-bot',
     securityAlerts: Boolean(alerts & 1),
     backupMfa: Boolean(alerts & 2),
-    releaseAlerts: Boolean(alerts & 4)
+    releaseAlerts: Boolean(alerts & 4),
   }
 }
 
@@ -1064,15 +1012,15 @@ const V6_NUM_ATOMS = 49
 
 const V6_ATOM_RADICES: readonly number[] = [
   ...V5_ATOM_RADICES.slice(0, 21),
-  64 * CREATE_PROD_SUBDOMAIN_MODES.length,
+  64 * CREATE_PROD_SUBDOMAIN_MODES.length, // 21: v6DmPacked (incl. enableHotfix bit 32)
   ...V5_ATOM_RADICES.slice(22, 42),
-  4096,
-  V6_CUSTOM_FRAMEWORKS_RADIX,
-  1 << CREATE_PROGRAMMING_LANGUAGES.length,
-  V6_DIST_MOBILE_DESKTOP_RADIX,
-  V6_DIST_NPM_DOCKER_RADIX,
-  V6_DIST_GH_CAT_APP_RADIX,
-  V6_DIST_GH_BRAND_RADIX
+  4096, // 42: clBits (12 booleans)
+  V6_CUSTOM_FRAMEWORKS_RADIX, // 43: webFwOverride + mobile/desktop/shell frameworks
+  1 << CREATE_PROGRAMMING_LANGUAGES.length, // 44: langMask
+  V6_DIST_MOBILE_DESKTOP_RADIX, // 45: mobile + desktop distribution enums/bools
+  V6_DIST_NPM_DOCKER_RADIX, // 46: npm + docker distribution enums/bools
+  V6_DIST_GH_CAT_APP_RADIX, // 47: github marketplace categories + app permissions + bools
+  V6_DIST_GH_BRAND_RADIX, // 48: github action branding icon + color
 ]
 
 function v6Tier1CombSpace(): bigint {
@@ -1346,20 +1294,25 @@ function buildInitialV6AtomDefaults(): number[] {
   const base42 = buildInitialV5AtomDefaults()
   const def = createDefaultEggyCreatePresetState()
   const defDist = createDefaultDistributionConfig()
-  base42[21] = 1 | 2 | 4 | 8 | 16 | 32
-  base42[26] = 63
+  base42[21] = 1 | 2 | 4 | 8 | 16 | 32 // stg + dev + api + backoffice + coolify + hotfix ON, prodMode='root'
+  base42[26] = 63 // landingPage + authPages + dashboard + profile + cookieDialog + backoffice ON
   return [
     ...base42,
-    0b000011100011,
-    packV6CustomFrameworks(def.customLayers, def.shadcn.template),
-    1,
-    packV6DistMobileDesktop(defDist),
-    packV6DistNpmDocker(defDist),
-    packV6DistGhCatApp(defDist),
-    packV6DistGhBrand(defDist)
+    0b000011100011, // 42: defaultClBits
+    packV6CustomFrameworks(def.customLayers, def.shadcn.template), // 43
+    1, // 44: defaultLangMask ('typescript')
+    packV6DistMobileDesktop(defDist), // 45
+    packV6DistNpmDocker(defDist), // 46
+    packV6DistGhCatApp(defDist), // 47
+    packV6DistGhBrand(defDist), // 48
   ]
 }
 
+/**
+ * Encodes the complete `/create` configuration into a canonical, self-contained,
+ * lossless payload token (`e<Base62>`, always >= 10 chars) used by the Preset Registry
+ * for heavy multi-panel or free-text configurations.
+ */
 export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): string {
   const defaults = createDefaultEggyCreatePresetState()
   const validShadcn = validateShadcnConfiguration(state.shadcn)
@@ -1395,7 +1348,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
       langMask |= 1 << i
     }
   }
-  const defaultLangMask = 1
+  const defaultLangMask = 1 // 'typescript'
 
   const customLangDiff =
     clBits !== defaultClBits ||
@@ -1435,7 +1388,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     COOLIFY_CLOUD_PROVIDERS.indexOf(state.deployment.coolifyProvider)
   )
   const deployCombo = dpTargetIdx * COOLIFY_CLOUD_PROVIDERS.length + dpProvIdx
-  const defaultDeployCombo = 0
+  const defaultDeployCombo = 0 // vercel + google-cloud
   const dpBits =
     (state.deployment.provisionVm ? 1 : 0) |
     (state.deployment.nestjsMau ? 2 : 0) |
@@ -1443,7 +1396,8 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     (state.deployment.nestjsObserve ? 8 : 0)
   const g2Dirty = deployCombo !== defaultDeployCombo || dpBits !== 1
 
-  const dbBits = (state.database.monorepo ? 1 : 0) | (state.database.strict ? 2 : 0)
+  const dbBits =
+    (state.database.monorepo ? 1 : 0) | (state.database.strict ? 2 : 0)
   const primaryDbTupleIdx = findCompatDbTupleIndex(
     state.database.engine,
     safeDbProvider,
@@ -1463,9 +1417,15 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     const prov = extraCompat.providers.includes(extra.provider)
       ? extra.provider
       : extraCompat.defaultProvider
-    const orm = extraCompat.orms.includes(extra.orm) ? extra.orm : extraCompat.defaultOrm
+    const orm = extraCompat.orms.includes(extra.orm)
+      ? extra.orm
+      : extraCompat.defaultOrm
     if (prov !== 'none' && orm !== 'none') {
-      cleanExtraDbs.push({ engine: extra.engine, provider: prov, orm })
+      cleanExtraDbs.push({
+        engine: extra.engine,
+        provider: prov,
+        orm,
+      })
     }
   }
   const g4Dirty = cleanExtraDbs.length > 0
@@ -1502,7 +1462,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     (enableBackoffice ? 8 : 0) |
     (enableCoolify ? 16 : 0)
   const dmPacked = dmBits | (prodModeIdx << 5)
-  const defaultDmPacked = 1 | 2 | 4 | 16
+  const defaultDmPacked = 1 | 2 | 4 | 16 // stg, dev, api, coolify ON; backoffice OFF; prodMode='root'
   const g5Dirty = dmPacked !== defaultDmPacked || stdSubMask !== 0
 
   const phBits =
@@ -1522,7 +1482,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     (state.additionalAuth.credentials ? 4 : 0) |
     (state.additionalAuth.allowUsernameLogin ? 8 : 0) |
     (passwordResetOn ? 16 : 0)
-  const defaultAuBits5 = 1 | 2 | 4 | 16
+  const defaultAuBits5 = 1 | 2 | 4 | 16 // 23
   const g8Dirty = auBits5 !== defaultAuBits5
 
   const sfBits =
@@ -1536,7 +1496,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
 
   const tp: EggyCreateThirdPartySelection = {
     ...createDefaultThirdPartySelection(),
-    ...(state.thirdParties ?? {})
+    ...(state.thirdParties ?? {}),
   }
   const dTp = createDefaultThirdPartySelection()
   const tpBools = packThirdPartyBools(tp)
@@ -1552,7 +1512,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
 
   const notif: EggyCreateNotificationSelection = {
     ...createDefaultNotificationSelection(),
-    ...(state.notifications ?? {})
+    ...(state.notifications ?? {}),
   }
   const notifBits =
     (notif.inAppCenter ? 1 : 0) |
@@ -1564,30 +1524,27 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     CREATE_NOTIFICATION_TRANSPORTS.indexOf(notif.realtimeTransport)
   )
   const notifPacked = notifBits | (notifTransportIdx << 4)
-  const defaultNotifPacked = 7
+  const defaultNotifPacked = 7 // inApp + webPush + email, transport=0 ('sse-builtin')
   const g11Dirty = notifPacked !== defaultNotifPacked
 
   const cleanPayments = CREATE_PAYMENT_GATEWAYS.filter((id) =>
     (state.paymentGateways ?? []).includes(id)
   ).slice(0, MAX_PAYMENT_GATEWAYS)
   const paymentChoice =
-    cleanPayments.length === 0 ? 0 : CREATE_PAYMENT_GATEWAYS.indexOf(cleanPayments[0]!) + 1
+    cleanPayments.length === 0
+      ? 0
+      : CREATE_PAYMENT_GATEWAYS.indexOf(cleanPayments[0]!) + 1
   const g12Dirty = paymentChoice !== 0
 
   const defGov = createDefaultGovernanceSelection()
-  const effGov: EggyCreateGovernanceSelection = {
-    ...defGov,
-    ...(state.governance ?? {}),
-    eggyAppSlug: 'eggysh',
-    brokerUrl: 'https://api.eggy.sh'
-  }
+  const effGov = normalizeGovernanceSelectionForCodec(state.governance, defGov)
   const govPacked = packGovFlagsAndModes(effGov)
   const defaultGovPacked = packGovFlagsAndModes(defGov)
 
   const defPhp = createDefaultPhoneProviderSelection()
   const effPhp: EggyCreatePhoneProviderSelection = {
     ...defPhp,
-    ...(state.phoneProviders ?? {})
+    ...(state.phoneProviders ?? {}),
   }
   const phpPacked = packPhoneProviders(effPhp)
   const defaultPhpPacked = packPhoneProviders(defPhp)
@@ -1628,7 +1585,11 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
   const cleanCoolifyRegion = String(state.deployment.coolifyRegion ?? '')
     .trim()
     .slice(0, 48)
-  if (cleanCoolifyRegion && cleanCoolifyRegion !== 'us-west1') {
+  if (
+    cleanCoolifyRegion &&
+    cleanCoolifyRegion !== 'us-west1' &&
+    /^[A-Za-z0-9._-]{1,48}$/.test(cleanCoolifyRegion)
+  ) {
     ext.crg = cleanCoolifyRegion
   }
 
@@ -1641,7 +1602,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     'commitDescription',
     'botAssignee',
     'coolifySshUser',
-    'coolifySshPort'
+    'coolifySshPort',
   ]
   const govDiff: Partial<EggyCreateGovernanceSelection> = {}
   for (const k of govTextKeys) {
@@ -1664,7 +1625,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     'resendSandbox',
     'monitoringPlan',
     'monitoringTracing',
-    'monitoringHealthCheck'
+    'monitoringHealthCheck',
   ] as const
   const tpsDiff: Partial<EggyCreateThirdPartySelection> = {}
   for (const k of planTpKeys) {
@@ -1682,7 +1643,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
       'desktop',
       'npm',
       'docker',
-      'githubMarketplace'
+      'githubMarketplace',
     ] as const) {
       const curSec = cleanDist[sec] as unknown as Record<string, unknown>
       const defSec = defDist[sec] as unknown as Record<string, unknown>
@@ -1697,7 +1658,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
       }
     }
     if (Object.keys(distDiff).length > 0) {
-      ext.dist = distDiff as unknown as EggyCreateDistributionConfig
+      ext.dist = distDiff
     }
   }
   const hasExt = Object.keys(ext).length > 0
@@ -1720,6 +1681,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     (hasExt ? 1 << 14 : 0)
 
   if (dirtyMask15 === 0) {
+    // Self-contained lossless payload padded to >= 10 chars (`e` + 9 Base62 digits)
     const w0 = new BitWriter()
     w0.write(0, 1)
     const p0 = w0.finishWithSentinel()
@@ -1727,6 +1689,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     return `e${bigIntToBase62((p0 << 8n) | BigInt(c0), 9)}`
   }
 
+  // Candidate 1: v5 Mode 1 (Bit-packed Group Mode with native gov/php/tps & 4-bit paymentChoice)
   const wg = new BitWriter()
   wg.write(dirtyMask15, 15)
   if (g0Dirty) {
@@ -1802,6 +1765,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
   }
   let bestV5Payload = wg.finishWithSentinel() * 3n + 2n
 
+  // Candidate 2: v5 Combinadic Non-Default-Radix Sparse Mode (Tier 1 k=1..6 & Tier 2 k=7..16 -> 4–9 chars like shadcn `b44FiwNyC`!)
   const combinadicUnsupportedLayerDiff =
     clBits !== defaultClBits ||
     state.customLayers.webFramework !== validShadcn.template ||
@@ -1818,48 +1782,48 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
         applyNamedMacroToV5Defaults(validShadcn.style, defs)
       }
       const curVals: number[] = [
-        Math.max(0, ALL_CREATE_ARCHITECTURES.indexOf(state.architecture)),
-        useNamedMacro ? Math.max(0, SHADCN_STYLES.indexOf(validShadcn.style)) + 1 : 0,
-        Math.max(0, SHADCN_STYLES.indexOf(validShadcn.style)),
-        Math.max(0, SHADCN_BASE_COLORS.indexOf(validShadcn.baseColor)),
-        Math.max(0, SHADCN_THEMES.indexOf(validShadcn.theme)),
-        Math.max(0, SHADCN_CHART_COLORS.indexOf(validShadcn.chartColor)),
-        Math.max(0, SHADCN_FONT_HEADINGS.indexOf(validShadcn.heading)),
-        Math.max(0, SHADCN_FONTS.indexOf(validShadcn.font)),
-        Math.max(0, SHADCN_ICON_LIBRARIES.indexOf(validShadcn.iconLibrary)),
-        Math.max(0, SHADCN_RADII.indexOf(validShadcn.radius)),
-        Math.max(0, SHADCN_MENU_COLORS.indexOf(validShadcn.menuColor)),
-        Math.max(0, SHADCN_MENU_ACCENTS.indexOf(validShadcn.menuAccent)),
-        Math.max(0, SHADCN_TEMPLATES.indexOf(validShadcn.template)),
-        Math.max(0, SHADCN_BASES.indexOf(validShadcn.base)),
-        scBits,
-        deployCombo,
-        dpBits,
-        primaryDbTupleIdx,
-        dbBits,
-        cleanExtraDbs[0] ? findExtraCompatDbTupleIndex(cleanExtraDbs[0]) + 1 : 0,
-        cleanExtraDbs[1] ? findExtraCompatDbTupleIndex(cleanExtraDbs[1]) + 1 : 0,
-        dmPacked,
-        stdSubMask,
-        phBits,
-        socialComboIdx,
-        auBits5,
-        sfBits,
-        paymentChoice,
-        notifPacked,
-        tpBools,
-        Math.max(0, CREATE_MERGER_PROVIDERS.indexOf(tp.merger)),
-        Math.max(0, CREATE_MONITORING_PROVIDERS.indexOf(tp.monitoring)),
-        Math.max(0, CREATE_UPTIME_PROVIDERS.indexOf(tp.uptime)),
-        Math.max(0, CREATE_ANALYTICS_PROVIDERS.indexOf(tp.analytics)),
-        Math.max(0, CREATE_QUEUE_PROVIDERS.indexOf(tp.queue)),
-        Math.max(0, CREATE_BILLING_PROVIDERS.indexOf(tp.billing)),
-        Math.max(0, CREATE_STORAGE_PROVIDERS.indexOf(tp.storage)),
-        Math.max(0, CREATE_AI_SDK_PROVIDERS.indexOf(tp.aiSdk ?? 'none')),
-        packTpRestExtras(tp),
-        effGov.accountType === 'organization' ? 1 : 0,
-        packGovRestModes(effGov),
-        phpPacked
+        Math.max(0, ALL_CREATE_ARCHITECTURES.indexOf(state.architecture)), // 0
+        useNamedMacro ? Math.max(0, SHADCN_STYLES.indexOf(validShadcn.style)) + 1 : 0, // 1
+        Math.max(0, SHADCN_STYLES.indexOf(validShadcn.style)), // 2
+        Math.max(0, SHADCN_BASE_COLORS.indexOf(validShadcn.baseColor)), // 3
+        Math.max(0, SHADCN_THEMES.indexOf(validShadcn.theme)), // 4
+        Math.max(0, SHADCN_CHART_COLORS.indexOf(validShadcn.chartColor)), // 5
+        Math.max(0, SHADCN_FONT_HEADINGS.indexOf(validShadcn.heading)), // 6
+        Math.max(0, SHADCN_FONTS.indexOf(validShadcn.font)), // 7
+        Math.max(0, SHADCN_ICON_LIBRARIES.indexOf(validShadcn.iconLibrary)), // 8
+        Math.max(0, SHADCN_RADII.indexOf(validShadcn.radius)), // 9
+        Math.max(0, SHADCN_MENU_COLORS.indexOf(validShadcn.menuColor)), // 10
+        Math.max(0, SHADCN_MENU_ACCENTS.indexOf(validShadcn.menuAccent)), // 11
+        Math.max(0, SHADCN_TEMPLATES.indexOf(validShadcn.template)), // 12
+        Math.max(0, SHADCN_BASES.indexOf(validShadcn.base)), // 13
+        scBits, // 14
+        deployCombo, // 15
+        dpBits, // 16
+        primaryDbTupleIdx, // 17
+        dbBits, // 18
+        cleanExtraDbs[0] ? findExtraCompatDbTupleIndex(cleanExtraDbs[0]) + 1 : 0, // 19
+        cleanExtraDbs[1] ? findExtraCompatDbTupleIndex(cleanExtraDbs[1]) + 1 : 0, // 20
+        dmPacked, // 21
+        stdSubMask, // 22
+        phBits, // 23
+        socialComboIdx, // 24
+        auBits5, // 25
+        sfBits, // 26
+        paymentChoice, // 27
+        notifPacked, // 28
+        tpBools, // 29
+        Math.max(0, CREATE_MERGER_PROVIDERS.indexOf(tp.merger)), // 30
+        Math.max(0, CREATE_MONITORING_PROVIDERS.indexOf(tp.monitoring)), // 31
+        Math.max(0, CREATE_UPTIME_PROVIDERS.indexOf(tp.uptime)), // 32
+        Math.max(0, CREATE_ANALYTICS_PROVIDERS.indexOf(tp.analytics)), // 33
+        Math.max(0, CREATE_QUEUE_PROVIDERS.indexOf(tp.queue)), // 34
+        Math.max(0, CREATE_BILLING_PROVIDERS.indexOf(tp.billing)), // 35
+        Math.max(0, CREATE_STORAGE_PROVIDERS.indexOf(tp.storage)), // 36
+        Math.max(0, CREATE_AI_SDK_PROVIDERS.indexOf(tp.aiSdk ?? 'none')), // 37
+        packTpRestExtras(tp), // 38
+        effGov.accountType === 'organization' ? 1 : 0, // 39
+        packGovRestModes(effGov), // 40
+        phpPacked, // 41
       ]
 
       const atoms: number[] = []
@@ -1976,9 +1940,6 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
   ) {
     return null
   }
-
-  // The inline layout has no slot for the Coolify region. Nondefault regions
-  // must take the canonical payload path, which preserves them via `ext.crg`.
   const cleanCoolifyRegion = String(state.deployment.coolifyRegion ?? '')
     .trim()
     .slice(0, 48)
@@ -1987,12 +1948,7 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
   }
 
   const defGov = createDefaultGovernanceSelection()
-  const effGov: EggyCreateGovernanceSelection = {
-    ...defGov,
-    ...(state.governance ?? {}),
-    eggyAppSlug: 'eggysh',
-    brokerUrl: 'https://api.eggy.sh'
-  }
+  const effGov = normalizeGovernanceSelectionForCodec(state.governance, defGov)
   const govTextKeys: ReadonlyArray<keyof EggyCreateGovernanceSelection> = [
     'mainBranch',
     'devBranch',
@@ -2002,7 +1958,7 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
     'commitDescription',
     'botAssignee',
     'coolifySshUser',
-    'coolifySshPort'
+    'coolifySshPort',
   ]
   for (const k of govTextKeys) {
     if (effGov[k] !== undefined && effGov[k] !== defGov[k]) {
@@ -2013,7 +1969,7 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
   const dTp = createDefaultThirdPartySelection()
   const tp: EggyCreateThirdPartySelection = {
     ...dTp,
-    ...(state.thirdParties ?? {})
+    ...(state.thirdParties ?? {}),
   }
   const planTpKeys = [
     'coderabbitPlan',
@@ -2027,7 +1983,7 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
     'resendSandbox',
     'monitoringPlan',
     'monitoringTracing',
-    'monitoringHealthCheck'
+    'monitoringHealthCheck',
   ] as const
   for (const k of planTpKeys) {
     if (tp[k] !== undefined && tp[k] !== dTp[k]) {
@@ -2047,6 +2003,8 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
     cleanDist.desktop.desktopAppId ||
     cleanDist.desktop.directDownloadUrl ||
     cleanDist.npm.packageName ||
+    cleanDist.npm.scopeMode !== defDist.npm.scopeMode ||
+    cleanDist.npm.packageScope !== defDist.npm.packageScope ||
     cleanDist.docker.imageNamespace ||
     cleanDist.githubMarketplace.appWebhookEvents !==
       defDist.githubMarketplace.appWebhookEvents
@@ -2145,7 +2103,7 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
 
   const notif: EggyCreateNotificationSelection = {
     ...createDefaultNotificationSelection(),
-    ...(state.notifications ?? {})
+    ...(state.notifications ?? {}),
   }
   const notifBits =
     (notif.inAppCenter ? 1 : 0) |
@@ -2169,7 +2127,7 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
   const defPhp = createDefaultPhoneProviderSelection()
   const effPhp: EggyCreatePhoneProviderSelection = {
     ...defPhp,
-    ...(state.phoneProviders ?? {})
+    ...(state.phoneProviders ?? {}),
   }
   const phpPacked = packPhoneProviders(effPhp)
 
@@ -2179,57 +2137,57 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
       applyNamedMacroToV5Defaults(validShadcn.style, defs)
     }
     const curVals: number[] = [
-      Math.max(0, ALL_CREATE_ARCHITECTURES.indexOf(state.architecture)),
+      Math.max(0, ALL_CREATE_ARCHITECTURES.indexOf(state.architecture)), // 0
       useNamedMacro
         ? Math.max(0, SHADCN_STYLES.indexOf(validShadcn.style)) + 1
-        : 0,
-      Math.max(0, SHADCN_STYLES.indexOf(validShadcn.style)),
-      Math.max(0, SHADCN_BASE_COLORS.indexOf(validShadcn.baseColor)),
-      Math.max(0, SHADCN_THEMES.indexOf(validShadcn.theme)),
-      Math.max(0, SHADCN_CHART_COLORS.indexOf(validShadcn.chartColor)),
-      Math.max(0, SHADCN_FONT_HEADINGS.indexOf(validShadcn.heading)),
-      Math.max(0, SHADCN_FONTS.indexOf(validShadcn.font)),
-      Math.max(0, SHADCN_ICON_LIBRARIES.indexOf(validShadcn.iconLibrary)),
-      Math.max(0, SHADCN_RADII.indexOf(validShadcn.radius)),
-      Math.max(0, SHADCN_MENU_COLORS.indexOf(validShadcn.menuColor)),
-      Math.max(0, SHADCN_MENU_ACCENTS.indexOf(validShadcn.menuAccent)),
-      Math.max(0, SHADCN_TEMPLATES.indexOf(validShadcn.template)),
-      Math.max(0, SHADCN_BASES.indexOf(validShadcn.base)),
-      scBits,
-      deployCombo,
-      dpBits,
-      primaryDbTupleIdx,
-      dbBits,
-      cleanExtraDbs[0] ? findExtraCompatDbTupleIndex(cleanExtraDbs[0]) + 1 : 0,
-      cleanExtraDbs[1] ? findExtraCompatDbTupleIndex(cleanExtraDbs[1]) + 1 : 0,
-      v6DmPacked,
-      stdSubMask,
-      phBits,
-      socialComboIdx,
-      auBits5,
-      sfBits,
-      paymentChoice,
-      notifPacked,
-      packThirdPartyBools(tp),
-      Math.max(0, CREATE_MERGER_PROVIDERS.indexOf(tp.merger)),
-      Math.max(0, CREATE_MONITORING_PROVIDERS.indexOf(tp.monitoring)),
-      Math.max(0, CREATE_UPTIME_PROVIDERS.indexOf(tp.uptime)),
-      Math.max(0, CREATE_ANALYTICS_PROVIDERS.indexOf(tp.analytics)),
-      Math.max(0, CREATE_QUEUE_PROVIDERS.indexOf(tp.queue)),
-      Math.max(0, CREATE_BILLING_PROVIDERS.indexOf(tp.billing)),
-      Math.max(0, CREATE_STORAGE_PROVIDERS.indexOf(tp.storage)),
-      Math.max(0, CREATE_AI_SDK_PROVIDERS.indexOf(tp.aiSdk ?? 'none')),
-      packTpRestExtras(tp),
-      effGov.accountType === 'organization' ? 1 : 0,
-      packGovRestModes(effGov),
-      phpPacked,
-      clBits,
-      packV6CustomFrameworks(state.customLayers, validShadcn.template),
-      langMask,
-      packV6DistMobileDesktop(cleanDist),
-      packV6DistNpmDocker(cleanDist),
-      packV6DistGhCatApp(cleanDist),
-      packV6DistGhBrand(cleanDist)
+        : 0, // 1
+      Math.max(0, SHADCN_STYLES.indexOf(validShadcn.style)), // 2
+      Math.max(0, SHADCN_BASE_COLORS.indexOf(validShadcn.baseColor)), // 3
+      Math.max(0, SHADCN_THEMES.indexOf(validShadcn.theme)), // 4
+      Math.max(0, SHADCN_CHART_COLORS.indexOf(validShadcn.chartColor)), // 5
+      Math.max(0, SHADCN_FONT_HEADINGS.indexOf(validShadcn.heading)), // 6
+      Math.max(0, SHADCN_FONTS.indexOf(validShadcn.font)), // 7
+      Math.max(0, SHADCN_ICON_LIBRARIES.indexOf(validShadcn.iconLibrary)), // 8
+      Math.max(0, SHADCN_RADII.indexOf(validShadcn.radius)), // 9
+      Math.max(0, SHADCN_MENU_COLORS.indexOf(validShadcn.menuColor)), // 10
+      Math.max(0, SHADCN_MENU_ACCENTS.indexOf(validShadcn.menuAccent)), // 11
+      Math.max(0, SHADCN_TEMPLATES.indexOf(validShadcn.template)), // 12
+      Math.max(0, SHADCN_BASES.indexOf(validShadcn.base)), // 13
+      scBits, // 14
+      deployCombo, // 15
+      dpBits, // 16
+      primaryDbTupleIdx, // 17
+      dbBits, // 18
+      cleanExtraDbs[0] ? findExtraCompatDbTupleIndex(cleanExtraDbs[0]) + 1 : 0, // 19
+      cleanExtraDbs[1] ? findExtraCompatDbTupleIndex(cleanExtraDbs[1]) + 1 : 0, // 20
+      v6DmPacked, // 21
+      stdSubMask, // 22
+      phBits, // 23
+      socialComboIdx, // 24
+      auBits5, // 25
+      sfBits, // 26
+      paymentChoice, // 27
+      notifPacked, // 28
+      packThirdPartyBools(tp), // 29
+      Math.max(0, CREATE_MERGER_PROVIDERS.indexOf(tp.merger)), // 30
+      Math.max(0, CREATE_MONITORING_PROVIDERS.indexOf(tp.monitoring)), // 31
+      Math.max(0, CREATE_UPTIME_PROVIDERS.indexOf(tp.uptime)), // 32
+      Math.max(0, CREATE_ANALYTICS_PROVIDERS.indexOf(tp.analytics)), // 33
+      Math.max(0, CREATE_QUEUE_PROVIDERS.indexOf(tp.queue)), // 34
+      Math.max(0, CREATE_BILLING_PROVIDERS.indexOf(tp.billing)), // 35
+      Math.max(0, CREATE_STORAGE_PROVIDERS.indexOf(tp.storage)), // 36
+      Math.max(0, CREATE_AI_SDK_PROVIDERS.indexOf(tp.aiSdk ?? 'none')), // 37
+      packTpRestExtras(tp), // 38
+      effGov.accountType === 'organization' ? 1 : 0, // 39
+      packGovRestModes(effGov), // 40
+      phpPacked, // 41
+      clBits, // 42
+      packV6CustomFrameworks(state.customLayers, validShadcn.template), // 43
+      langMask, // 44
+      packV6DistMobileDesktop(cleanDist), // 45
+      packV6DistNpmDocker(cleanDist), // 46
+      packV6DistGhCatApp(cleanDist), // 47
+      packV6DistGhBrand(cleanDist), // 48
     ]
 
     const atoms: number[] = []
@@ -2277,6 +2235,12 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
   return candDirect ?? candNamed
 }
 
+/**
+ * Encodes the complete `/create` configuration into a consistent, fixed 9-character,
+ * tamper-checked Base62 `Eggy's Preset-Token` (`^e[0-9A-Za-z]{8}$`, matching `shadcn`'s
+ * 9-character `b44FiwNyC` token length across every single configuration change).
+ * Security invariant: Never embeds personal phone numbers, domain PII, or secret API tokens.
+ */
 export function encodeEggyCreatePresetToken(state: EggyCreatePresetState): string {
   const inlinePayload = tryEncodeV6InlinePayload(state)
   if (inlinePayload !== null && inlinePayload < V6_MAX_INLINE_PAYLOAD) {
@@ -2294,29 +2258,28 @@ export function encodeEggyCreatePresetToken(state: EggyCreatePresetState): strin
 function decodeLegacyEggyV1PresetToken(trimmed: string): EggyCreatePresetState {
   const match = /^eggy1_([A-Za-z0-9_-]+)_([0-9a-f]{8})$/i.exec(trimmed)
   if (!match) {
-    throw new CliError(
-      "Invalid Eggy preset token format. Expected a short Base62 token (e.g. 'e09m')."
+    throw new Error(
+      "Invalid Eggy preset token format. Expected a short Base62 token (e.g. 'e3Kp')."
     )
   }
   const [, payloadB64 = '', checksumRaw = ''] = match
   const expectedChecksum = computeFnv1aHex8(`eggy1:${payloadB64}`)
   if (checksumRaw.toLowerCase() !== expectedChecksum) {
-    throw new CliError(
+    throw new Error(
       'Invalid Eggy preset token checksum. The token appears truncated or modified.'
     )
   }
   const b64 = payloadB64.replace(/-/g, '+').replace(/_/g, '/')
   const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
-  const bytes = Buffer.from(padded, 'base64')
-  let parsed: Record<string, unknown>
-  try {
-    const jsonText = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-    parsed = JSON.parse(jsonText) as Record<string, unknown>
-  } catch {
-    throw new CliError('Malformed legacy Eggy preset token payload.')
+  const binary = atob(padded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
   }
+  const jsonText = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  const parsed = JSON.parse(jsonText) as Record<string, unknown>
   if (!parsed || typeof parsed !== 'object' || parsed.v !== 1) {
-    throw new CliError('Unsupported Eggy preset token version.')
+    throw new Error('Unsupported Eggy preset token version.')
   }
 
   const defaults = createDefaultEggyCreatePresetState()
@@ -2361,18 +2324,15 @@ function decodeLegacyEggyV1PresetToken(trimmed: string): EggyCreatePresetState {
       mobileFramework: pick(clArr[2], CREATE_MOBILE_FRAMEWORKS, 'expo'),
       mobilePlatforms: pick(clArr[3], CREATE_MOBILE_PLATFORMS, 'both'),
       desktopFramework: pick(clArr[4], CREATE_DESKTOP_FRAMEWORKS, 'tauri'),
-      shellMode: pick(clArr[5], CREATE_SHELL_MODES, 'webview')
+      shellMode: pick(clArr[5], CREATE_SHELL_MODES, 'webview'),
     },
     shadcn: validateShadcnConfiguration({
       presetToken: typeof scArr[0] === 'string' ? scArr[0] : defaults.shadcn.presetCode,
-      base:
-        typeof scArr[1] === 'string'
-          ? (scArr[1] as ShadcnUiConfiguration['base'])
-          : 'base',
+      base: typeof scArr[1] === 'string' ? (scArr[1] as ShadcnUiConfiguration['base']) : 'base',
       template: pick(scArr[2], SHADCN_TEMPLATES, 'next'),
       pointer: Boolean(scBits & 1),
       monorepo: Boolean(scBits & 2),
-      rtl: Boolean(scBits & 4)
+      rtl: Boolean(scBits & 4),
     }),
     defaultTheme: scBits & 8 ? 'light' : 'dark',
     deployment: {
@@ -2382,7 +2342,7 @@ function decodeLegacyEggyV1PresetToken(trimmed: string): EggyCreatePresetState {
       provisionVm: Boolean(dpBits & 1),
       nestjsMau: Boolean(dpBits & 2),
       nestjsDevtools: Boolean(dpBits & 4),
-      nestjsObserve: Boolean(dpBits & 8)
+      nestjsObserve: Boolean(dpBits & 8),
     },
     database: {
       engine: dbEngine,
@@ -2391,29 +2351,27 @@ function decodeLegacyEggyV1PresetToken(trimmed: string): EggyCreatePresetState {
         : compatDb.defaultProvider,
       orm: compatDb.orms.includes(rawDbOrm) ? rawDbOrm : compatDb.defaultOrm,
       monorepo: Boolean(dbBits & 1),
-      strict: Boolean(dbBits & 2)
+      strict: Boolean(dbBits & 2),
     },
     domainConfig: {
       ...defaults.domainConfig,
       enableStaging: Boolean(dmBits & 1),
       enableDev: Boolean(dmBits & 2),
-      enableApi: Boolean(dmBits & 4)
+      enableApi: Boolean(dmBits & 4),
     },
     phoneChannels: {
       whatsapp: Boolean(phBits & 1),
       sms: Boolean(phBits & 2),
-      telegram: Boolean(phBits & 4)
+      telegram: Boolean(phBits & 4),
     },
-    socialProviders: AUTH_OAUTH_PROVIDERS.filter((id) => rawSocials.includes(id)).slice(
-      0,
-      MAX_SOCIAL_AUTH_PROVIDERS
-    ),
+    socialProviders: SOCIAL_IDENTITY_PROVIDERS.filter((id) =>
+      rawSocials.includes(id)
+    ).slice(0, MAX_SOCIAL_AUTH_PROVIDERS),
     additionalAuth: {
       passkeys: Boolean(auBits & 1),
       mfaTotp: Boolean(auBits & 2),
       credentials: Boolean(auBits & 4),
       allowUsernameLogin: Boolean(auBits & 8),
-      passwordReset: true
     },
     surfaces: {
       landingPage: Boolean(sfBits & 1),
@@ -2421,8 +2379,109 @@ function decodeLegacyEggyV1PresetToken(trimmed: string): EggyCreatePresetState {
       dashboard: Boolean(sfBits & 4),
       profile: Boolean(sfBits & 8),
       cookieDialog: Boolean(sfBits & 16),
-      backoffice: Boolean(sfBits & 32)
+      backoffice: Boolean(sfBits & 32),
+    },
+  }
+}
+
+function normalizeGovernanceSelectionForCodec(
+  raw: Partial<EggyCreateGovernanceSelection> | Record<string, unknown> | undefined,
+  baseGov: EggyCreateGovernanceSelection
+): EggyCreateGovernanceSelection {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...baseGov,
+      eggyAppSlug: 'eggysh',
+      brokerUrl: 'https://api.eggy.sh',
     }
+  }
+  const g = raw as Record<string, unknown>
+  const cleanBot =
+    typeof g.botAssignee === 'string' && isValidGitHubAssigneeHandle(g.botAssignee)
+      ? `@${g.botAssignee.trim().replace(/^@+/, '')}`
+      : baseGov.botAssignee
+  const cleanCommitMsg =
+    typeof g.commitMessage === 'string'
+      ? g.commitMessage.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 140).trim() ||
+        baseGov.commitMessage
+      : baseGov.commitMessage
+  const cleanCommitDesc =
+    typeof g.commitDescription === 'string'
+      ? g.commitDescription.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, '').trim().slice(0, 500).trim()
+      : baseGov.commitDescription
+  const cleanSshUser =
+    typeof g.coolifySshUser === 'string' && /^[a-z_][a-z0-9_-]{0,31}$/.test(g.coolifySshUser.trim())
+      ? g.coolifySshUser.trim()
+      : baseGov.coolifySshUser
+  const cleanSshPort =
+    typeof g.coolifySshPort === 'number' &&
+    Number.isInteger(g.coolifySshPort) &&
+    g.coolifySshPort >= 1 &&
+    g.coolifySshPort <= 65535
+      ? g.coolifySshPort
+      : baseGov.coolifySshPort
+
+  return {
+    ...baseGov,
+    accountType:
+      g.accountType === 'personal' || g.accountType === 'organization'
+        ? g.accountType
+        : baseGov.accountType,
+    workflowMode:
+      g.workflowMode === 'app' ||
+      g.workflowMode === 'split-actions' ||
+      g.workflowMode === 'unified-action'
+        ? g.workflowMode
+        : baseGov.workflowMode,
+    hashAlgorithm:
+      g.hashAlgorithm === 'sha-1' || g.hashAlgorithm === 'sha-256'
+        ? g.hashAlgorithm
+        : baseGov.hashAlgorithm,
+    mainBranch:
+      typeof g.mainBranch === 'string'
+        ? sanitizeGitBranchRefName(g.mainBranch, baseGov.mainBranch)
+        : baseGov.mainBranch,
+    devBranch:
+      typeof g.devBranch === 'string'
+        ? sanitizeGitBranchRefName(g.devBranch, baseGov.devBranch)
+        : baseGov.devBranch,
+    releaseBranch:
+      typeof g.releaseBranch === 'string'
+        ? sanitizeVersionedBranchGlob(
+            g.releaseBranch,
+            baseGov.releaseBranch ?? 'release/v*'
+          )
+        : baseGov.releaseBranch,
+    hotfixBranch:
+      typeof g.hotfixBranch === 'string'
+        ? sanitizeVersionedBranchGlob(g.hotfixBranch, baseGov.hotfixBranch)
+        : baseGov.hotfixBranch,
+    syncFloatingTags:
+      typeof g.syncFloatingTags === 'boolean'
+        ? g.syncFloatingTags
+        : baseGov.syncFloatingTags,
+    publishGithubPackages:
+      typeof g.publishGithubPackages === 'boolean'
+        ? g.publishGithubPackages
+        : baseGov.publishGithubPackages,
+    revokeOnPost:
+      typeof g.revokeOnPost === 'boolean' ? g.revokeOnPost : baseGov.revokeOnPost,
+    coolifyNetworkSecurity:
+      g.coolifyNetworkSecurity === 'tailscale' ||
+      g.coolifyNetworkSecurity === 'ufw-only'
+        ? g.coolifyNetworkSecurity
+        : baseGov.coolifyNetworkSecurity,
+    coolifyIngress:
+      g.coolifyIngress === 'traefik' || g.coolifyIngress === 'cloudflare-tunnel'
+        ? g.coolifyIngress
+        : baseGov.coolifyIngress,
+    commitMessage: cleanCommitMsg,
+    commitDescription: cleanCommitDesc,
+    botAssignee: cleanBot,
+    coolifySshUser: cleanSshUser,
+    coolifySshPort: cleanSshPort,
+    eggyAppSlug: 'eggysh',
+    brokerUrl: 'https://api.eggy.sh',
   }
 }
 
@@ -2472,14 +2531,24 @@ function applyPresetFreeTextExt(
       'coolify'
     )
   }
-  if (
+  const hasLegacyProdMode = Boolean(
     parsedExt.pm &&
-    (CREATE_PROD_SUBDOMAIN_MODES as readonly string[]).includes(parsedExt.pm)
+      (CREATE_PROD_SUBDOMAIN_MODES as readonly string[]).includes(parsedExt.pm)
+  )
+  if (hasLegacyProdMode) {
+    // Legacy payloads carried the production subdomain mode explicitly in `ext.pm`.
+    state.domainConfig.prodSubdomainMode = parsedExt.pm as EggyCreateProdSubdomainMode
+  }
+  // Current payloads encode the mode in the token atoms and only write `ext.pc`, so restore
+  // the custom production label whenever the decoded mode is `custom` (with or without `pm`).
+  if (
+    typeof parsedExt.pc === 'string' &&
+    (hasLegacyProdMode || state.domainConfig.prodSubdomainMode === 'custom')
   ) {
-    state.domainConfig.prodSubdomainMode = parsedExt.pm
-    if (typeof parsedExt.pc === 'string') {
-      state.domainConfig.prodCustomSubdomain = sanitizeSubdomainLabel(parsedExt.pc, 'app')
-    }
+    state.domainConfig.prodCustomSubdomain = sanitizeSubdomainLabel(
+      parsedExt.pc,
+      'app'
+    )
   }
   if (typeof parsedExt.pwr === 'boolean') {
     state.additionalAuth.passwordReset = parsedExt.pwr
@@ -2490,28 +2559,171 @@ function applyPresetFreeTextExt(
   ) {
     state.deployment.coolifyRegion = parsedExt.crg.trim()
   }
-  if (parsedExt.gov && typeof parsedExt.gov === 'object') {
-    state.governance = {
-      ...(state.governance ?? createDefaultGovernanceSelection()),
-      ...parsedExt.gov
-    }
-  }
-  if (parsedExt.php && typeof parsedExt.php === 'object') {
-    state.phoneProviders = {
-      ...(state.phoneProviders ?? createDefaultPhoneProviderSelection()),
-      ...parsedExt.php
-    }
-  }
-  if (parsedExt.tps && typeof parsedExt.tps === 'object') {
-    state.thirdParties = {
-      ...(state.thirdParties ?? createDefaultThirdPartySelection()),
-      ...parsedExt.tps
-    }
-  }
-  if (parsedExt.dist && typeof parsedExt.dist === 'object' && !Array.isArray(parsedExt.dist)) {
+  if (
+    parsedExt.dist &&
+    typeof parsedExt.dist === 'object' &&
+    !Array.isArray(parsedExt.dist)
+  ) {
     state.distribution = sanitizeDistributionConfig(
       parsedExt.dist as Partial<EggyCreateDistributionConfig>
     )
+  }
+  if (parsedExt.gov && typeof parsedExt.gov === 'object' && !Array.isArray(parsedExt.gov)) {
+    const baseGov = state.governance ?? createDefaultGovernanceSelection()
+    state.governance = normalizeGovernanceSelectionForCodec(
+      parsedExt.gov as Record<string, unknown>,
+      baseGov
+    )
+  }
+  if (parsedExt.php && typeof parsedExt.php === 'object' && !Array.isArray(parsedExt.php)) {
+    const basePhp = state.phoneProviders ?? createDefaultPhoneProviderSelection()
+    const p = parsedExt.php as Record<string, unknown>
+    const allowedSms = [
+      'auto',
+      'twilio',
+      'zenziva',
+      'telnyx',
+      'vonage',
+      'aws-sms',
+      'custom-webhook',
+      'none',
+    ] as const
+    const allowedWa = ['meta-cloud', 'twilio-whatsapp', 'custom-webhook', 'none'] as const
+    const allowedTg = ['telegram-bot', 'telegram-gateway', 'custom-webhook', 'none'] as const
+    const allowedRouting = ['geo-smart', 'whatsapp-first', 'sms-first'] as const
+
+    state.phoneProviders = {
+      routing: (allowedRouting as readonly string[]).includes(String(p.routing ?? ''))
+        ? (p.routing as EggyCreatePhoneProviderSelection['routing'])
+        : basePhp.routing,
+      whatsappGateway: (allowedWa as readonly string[]).includes(
+        String(p.whatsappGateway ?? '')
+      )
+        ? (p.whatsappGateway as EggyCreatePhoneProviderSelection['whatsappGateway'])
+        : basePhp.whatsappGateway,
+      smsGateway: (allowedSms as readonly string[]).includes(String(p.smsGateway ?? ''))
+        ? (p.smsGateway as EggyCreatePhoneProviderSelection['smsGateway'])
+        : basePhp.smsGateway,
+      telegramGateway: (allowedTg as readonly string[]).includes(
+        String(p.telegramGateway ?? '')
+      )
+        ? (p.telegramGateway as EggyCreatePhoneProviderSelection['telegramGateway'])
+        : basePhp.telegramGateway,
+      securityAlerts:
+        typeof p.securityAlerts === 'boolean'
+          ? p.securityAlerts
+          : basePhp.securityAlerts,
+      backupMfa: typeof p.backupMfa === 'boolean' ? p.backupMfa : basePhp.backupMfa,
+      releaseAlerts:
+        typeof p.releaseAlerts === 'boolean' ? p.releaseAlerts : basePhp.releaseAlerts,
+    }
+  }
+  if (parsedExt.tps && typeof parsedExt.tps === 'object' && !Array.isArray(parsedExt.tps)) {
+    const baseTp = state.thirdParties ?? createDefaultThirdPartySelection()
+    const t = parsedExt.tps as Record<string, unknown>
+    const nextTp: EggyCreateThirdPartySelection = {
+      ...baseTp,
+      coderabbit:
+        typeof t.coderabbit === 'boolean' ? t.coderabbit : baseTp.coderabbit,
+      codecov: typeof t.codecov === 'boolean' ? t.codecov : baseTp.codecov,
+      merger: (CREATE_MERGER_PROVIDERS as readonly string[]).includes(String(t.merger ?? ''))
+        ? (t.merger as EggyCreateThirdPartySelection['merger'])
+        : baseTp.merger,
+      resend: typeof t.resend === 'boolean' ? t.resend : baseTp.resend,
+      monitoring: (CREATE_MONITORING_PROVIDERS as readonly string[]).includes(
+        String(t.monitoring ?? '')
+      )
+        ? (t.monitoring as EggyCreateThirdPartySelection['monitoring'])
+        : baseTp.monitoring,
+      turnstile: typeof t.turnstile === 'boolean' ? t.turnstile : baseTp.turnstile,
+      uptime: (CREATE_UPTIME_PROVIDERS as readonly string[]).includes(String(t.uptime ?? ''))
+        ? (t.uptime as EggyCreateThirdPartySelection['uptime'])
+        : baseTp.uptime,
+      analytics: (CREATE_ANALYTICS_PROVIDERS as readonly string[]).includes(
+        String(t.analytics ?? '')
+      )
+        ? (t.analytics as EggyCreateThirdPartySelection['analytics'])
+        : baseTp.analytics,
+      cache: typeof t.cache === 'boolean' ? t.cache : baseTp.cache,
+      queue: (CREATE_QUEUE_PROVIDERS as readonly string[]).includes(String(t.queue ?? ''))
+        ? (t.queue as EggyCreateThirdPartySelection['queue'])
+        : baseTp.queue,
+      billing: (CREATE_BILLING_PROVIDERS as readonly string[]).includes(
+        String(t.billing ?? '')
+      )
+        ? (t.billing as EggyCreateThirdPartySelection['billing'])
+        : baseTp.billing,
+      storage: (CREATE_STORAGE_PROVIDERS as readonly string[]).includes(
+        String(t.storage ?? '')
+      )
+        ? (t.storage as EggyCreateThirdPartySelection['storage'])
+        : baseTp.storage,
+      e2e: typeof t.e2e === 'boolean' ? t.e2e : baseTp.e2e,
+      aiSdk: (CREATE_AI_SDK_PROVIDERS as readonly string[]).includes(String(t.aiSdk ?? ''))
+        ? (t.aiSdk as EggyCreateThirdPartySelection['aiSdk'])
+        : baseTp.aiSdk,
+      chatops: (CREATE_CHATOPS_PROVIDERS as readonly string[]).includes(
+        String(t.chatops ?? '')
+      )
+        ? (t.chatops as EggyCreateThirdPartySelection['chatops'])
+        : baseTp.chatops,
+      projectManagement: (CREATE_PM_PROVIDERS as readonly string[]).includes(
+        String(t.projectManagement ?? '')
+      )
+        ? (t.projectManagement as EggyCreateThirdPartySelection['projectManagement'])
+        : baseTp.projectManagement,
+      containerRegistry: (CREATE_CONTAINER_REGISTRIES as readonly string[]).includes(
+        String(t.containerRegistry ?? '')
+      )
+        ? (t.containerRegistry as EggyCreateThirdPartySelection['containerRegistry'])
+        : baseTp.containerRegistry,
+      coderabbitPlan:
+        t.coderabbitPlan === 'free' || t.coderabbitPlan === 'pro'
+          ? t.coderabbitPlan
+          : baseTp.coderabbitPlan,
+      coderabbitReviewDrafts:
+        typeof t.coderabbitReviewDrafts === 'boolean'
+          ? t.coderabbitReviewDrafts
+          : baseTp.coderabbitReviewDrafts,
+      codecovPlan:
+        t.codecovPlan === 'free' || t.codecovPlan === 'pro'
+          ? t.codecovPlan
+          : baseTp.codecovPlan,
+      codecovUseOidc:
+        typeof t.codecovUseOidc === 'boolean'
+          ? t.codecovUseOidc
+          : baseTp.codecovUseOidc,
+      codecovPatchTarget:
+        typeof t.codecovPatchTarget === 'number' &&
+        Number.isFinite(t.codecovPatchTarget)
+          ? Math.max(0, Math.min(100, Math.round(t.codecovPatchTarget)))
+          : baseTp.codecovPatchTarget,
+      resendPlan:
+        t.resendPlan === 'free' || t.resendPlan === 'pro'
+          ? t.resendPlan
+          : baseTp.resendPlan,
+      resendOutbound:
+        typeof t.resendOutbound === 'boolean'
+          ? t.resendOutbound
+          : baseTp.resendOutbound,
+      resendInbound:
+        typeof t.resendInbound === 'boolean' ? t.resendInbound : baseTp.resendInbound,
+      resendSandbox:
+        typeof t.resendSandbox === 'boolean' ? t.resendSandbox : baseTp.resendSandbox,
+      monitoringPlan:
+        t.monitoringPlan === 'free' || t.monitoringPlan === 'team'
+          ? t.monitoringPlan
+          : baseTp.monitoringPlan,
+      monitoringTracing:
+        typeof t.monitoringTracing === 'boolean'
+          ? t.monitoringTracing
+          : baseTp.monitoringTracing,
+      monitoringHealthCheck:
+        typeof t.monitoringHealthCheck === 'boolean'
+          ? t.monitoringHealthCheck
+          : baseTp.monitoringHealthCheck,
+    }
+    state.thirdParties = nextTp
   }
 }
 
@@ -2521,17 +2733,20 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
   const firstBit = reader.read(1)
   if (firstBit === 0) {
     if (!reader.isFinished()) {
-      throw new CliError('Malformed Eggy preset token default payload.')
+      throw new Error('Malformed Eggy preset token default payload.')
     }
     return state
   }
 
   const modeBit = reader.read(1)
   if (modeBit === 0) {
+    // Mode 1 (`0b01`): Sparse Patch Mode
     const count = reader.read(3) + 1
-    const shadcnDraft: Partial<ShadcnUiConfiguration> & { presetToken?: string } = {
+    const shadcnDraft: Partial<ShadcnUiConfiguration> & {
+      presetToken?: string
+    } = {
       ...state.shadcn,
-      presetToken: undefined
+      presetToken: undefined,
     }
     let shadcnTouched = false
     let tpBools = packThirdPartyBools(
@@ -2546,12 +2761,13 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
       const fId = reader.read(5)
       const width = SPARSE_PATCH_FIELD_WIDTHS[fId]
       if (!width) {
-        throw new CliError('Unsupported field ID in Eggy preset token.')
+        throw new Error('Unsupported field ID in Eggy preset token.')
       }
       const val = reader.read(width)
       switch (fId) {
         case 0:
-          state.architecture = LEGACY_CREATE_ARCHITECTURES_8[val] ?? state.architecture
+          state.architecture =
+            LEGACY_CREATE_ARCHITECTURES_8[val] ?? state.architecture
           break
         case 1:
           shadcnDraft.style = SHADCN_STYLES[val] ?? state.shadcn.style
@@ -2578,8 +2794,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
           shadcnTouched = true
           break
         case 7:
-          shadcnDraft.iconLibrary =
-            SHADCN_ICON_LIBRARIES[val] ?? state.shadcn.iconLibrary
+          shadcnDraft.iconLibrary = SHADCN_ICON_LIBRARIES[val] ?? state.shadcn.iconLibrary
           shadcnTouched = true
           break
         case 8:
@@ -2596,6 +2811,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
           break
         case 11:
           shadcnDraft.template = SHADCN_TEMPLATES[val] ?? state.shadcn.template
+          state.customLayers.webFramework = shadcnDraft.template
           shadcnTouched = true
           break
         case 12:
@@ -2630,7 +2846,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
             provider: tuple.provider,
             orm: tuple.orm,
             monorepo: Boolean(dbBits & 1),
-            strict: Boolean(dbBits & 2)
+            strict: Boolean(dbBits & 2),
           }
           break
         }
@@ -2653,7 +2869,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
           state.phoneChannels = {
             whatsapp: Boolean(val & 1),
             sms: Boolean(val & 2),
-            telegram: Boolean(val & 4)
+            telegram: Boolean(val & 4),
           }
           break
         case 21:
@@ -2665,7 +2881,6 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
             mfaTotp: Boolean(val & 2),
             credentials: Boolean(val & 4),
             allowUsernameLogin: Boolean(val & 8),
-            passwordReset: true
           }
           break
         case 23:
@@ -2675,7 +2890,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
             dashboard: Boolean(val & 4),
             profile: Boolean(val & 8),
             cookieDialog: Boolean(val & 16),
-            backoffice: Boolean(val & 32)
+            backoffice: Boolean(val & 32),
           }
           break
         case 24: {
@@ -2692,7 +2907,8 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
             webPushVapid: Boolean(val & 2),
             emailAlerts: Boolean(val & 4),
             desktopIpc: Boolean(val & 8),
-            realtimeTransport: CREATE_NOTIFICATION_TRANSPORTS[val >> 4] ?? 'sse-builtin'
+            realtimeTransport:
+              CREATE_NOTIFICATION_TRANSPORTS[val >> 4] ?? 'sse-builtin',
           }
           break
         case 26:
@@ -2707,7 +2923,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
     }
 
     if (!reader.isFinished()) {
-      throw new CliError('Malformed Eggy preset token sparse payload.')
+      throw new Error('Malformed Eggy preset token sparse payload.')
     }
     if (shadcnTouched) {
       state.shadcn = validateShadcnConfiguration(shadcnDraft)
@@ -2718,6 +2934,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
     return state
   }
 
+  // Mode 2 (`0b11`): Compact Group Bitstream
   const dirtyMask = reader.read(14)
 
   if (dirtyMask & (1 << 0)) {
@@ -2751,7 +2968,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
         desktopFramework,
         shellMode,
         programmingLanguages: langs.length > 0 ? langs : ['typescript'],
-        customProgrammingLanguages: []
+        customProgrammingLanguages: [],
       }
     }
   }
@@ -2786,7 +3003,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
       pointer: Boolean(scBits & 1),
       monorepo: Boolean(scBits & 2),
       rtl: Boolean(scBits & 4),
-      presetToken: undefined
+      presetToken: undefined,
     })
     state.defaultTheme = scBits & 8 ? 'light' : 'dark'
   }
@@ -2802,7 +3019,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
       provisionVm: Boolean(dpBits & 1),
       nestjsMau: Boolean(dpBits & 2),
       nestjsDevtools: Boolean(dpBits & 4),
-      nestjsObserve: Boolean(dpBits & 8)
+      nestjsObserve: Boolean(dpBits & 8),
     }
   }
 
@@ -2815,7 +3032,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
       provider: tuple.provider,
       orm: tuple.orm,
       monorepo: Boolean(dbBits & 1),
-      strict: Boolean(dbBits & 2)
+      strict: Boolean(dbBits & 2),
     }
   }
 
@@ -2846,7 +3063,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
       enableApi: Boolean(dmBits & 4),
       enableBackoffice: Boolean(dmBits & 8),
       enableCoolify: Boolean(dmBits & 16),
-      additionalSubdomains
+      additionalSubdomains,
     }
   }
 
@@ -2855,7 +3072,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
     state.phoneChannels = {
       whatsapp: Boolean(phBits & 1),
       sms: Boolean(phBits & 2),
-      telegram: Boolean(phBits & 4)
+      telegram: Boolean(phBits & 4),
     }
   }
 
@@ -2871,7 +3088,6 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
       mfaTotp: Boolean(auBits & 2),
       credentials: Boolean(auBits & 4),
       allowUsernameLogin: Boolean(auBits & 8),
-      passwordReset: true
     }
   }
 
@@ -2883,7 +3099,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
       dashboard: Boolean(sfBits & 4),
       profile: Boolean(sfBits & 8),
       cookieDialog: Boolean(sfBits & 16),
-      backoffice: Boolean(sfBits & 32)
+      backoffice: Boolean(sfBits & 32),
     }
   }
 
@@ -2900,7 +3116,8 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
       webPushVapid: Boolean(notifPacked & 2),
       emailAlerts: Boolean(notifPacked & 4),
       desktopIpc: Boolean(notifPacked & 8),
-      realtimeTransport: CREATE_NOTIFICATION_TRANSPORTS[notifPacked >> 4] ?? 'sse-builtin'
+      realtimeTransport:
+        CREATE_NOTIFICATION_TRANSPORTS[notifPacked >> 4] ?? 'sse-builtin',
     }
   }
 
@@ -2916,7 +3133,7 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
   if (dirtyMask & (1 << 13)) {
     const byteLen = reader.read(10)
     if (byteLen > 1024) {
-      throw new CliError('Malformed Eggy preset token extension.')
+      throw new Error('Malformed Eggy preset token extension.')
     }
     const extBytes = new Uint8Array(byteLen)
     for (let i = 0; i < byteLen; i += 1) {
@@ -2928,13 +3145,13 @@ function decodeEggyV4Payload(payloadV4: bigint): EggyCreatePresetState {
         new TextDecoder('utf-8', { fatal: true }).decode(extBytes)
       ) as PresetFreeTextExtension
     } catch {
-      throw new CliError('Malformed Eggy preset token extension payload.')
+      throw new Error('Malformed Eggy preset token extension payload.')
     }
     applyPresetFreeTextExt(state, parsedExt)
   }
 
   if (!reader.isFinished()) {
-    throw new CliError('Malformed Eggy preset token group payload.')
+    throw new Error('Malformed Eggy preset token group payload.')
   }
   return state
 }
@@ -2945,7 +3162,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
 
   if (mode3 === 0 || mode3 === 1) {
     if (payloadV5 < 3n) {
-      throw new CliError('Malformed Eggy v5 combinadic preset token.')
+      throw new Error('Malformed Eggy v5 combinadic preset token.')
     }
     const raw = payloadV5 / 3n - 1n
     let k: number
@@ -2978,13 +3195,15 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
       maxValSpace *= BigInt(V5_ATOM_RADICES[atomId]! - 1)
     }
     if (valAcc >= maxValSpace) {
-      throw new CliError('Malformed Eggy v5 combinadic value range.')
+      throw new Error('Malformed Eggy v5 combinadic value range.')
     }
 
     const defs = buildInitialV5AtomDefaults()
-    const shadcnDraft: Partial<ShadcnUiConfiguration> & { presetToken?: string } = {
+    const shadcnDraft: Partial<ShadcnUiConfiguration> & {
+      presetToken?: string
+    } = {
       ...state.shadcn,
-      presetToken: undefined
+      presetToken: undefined,
     }
     let shadcnTouched = false
     let extraDb0: EggyCreateAdditionalDatabase | null = null
@@ -3063,6 +3282,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
           break
         case 12:
           shadcnDraft.template = SHADCN_TEMPLATES[val] ?? state.shadcn.template
+          state.customLayers.webFramework = shadcnDraft.template
           shadcnTouched = true
           break
         case 13:
@@ -3097,7 +3317,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
             ...state.database,
             engine: tuple.engine,
             provider: tuple.provider,
-            orm: tuple.orm
+            orm: tuple.orm,
           }
           break
         }
@@ -3136,7 +3356,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
           state.phoneChannels = {
             whatsapp: Boolean(val & 1),
             sms: Boolean(val & 2),
-            telegram: Boolean(val & 4)
+            telegram: Boolean(val & 4),
           }
           break
         case 24:
@@ -3148,7 +3368,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
             mfaTotp: Boolean(val & 2),
             credentials: Boolean(val & 4),
             allowUsernameLogin: Boolean(val & 8),
-            passwordReset: Boolean(val & 16)
+            passwordReset: Boolean(val & 16),
           }
           break
         case 26:
@@ -3158,7 +3378,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
             dashboard: Boolean(val & 4),
             profile: Boolean(val & 8),
             cookieDialog: Boolean(val & 16),
-            backoffice: Boolean(val & 32)
+            backoffice: Boolean(val & 32),
           }
           break
         case 27:
@@ -3173,7 +3393,8 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
             webPushVapid: Boolean(val & 2),
             emailAlerts: Boolean(val & 4),
             desktopIpc: Boolean(val & 8),
-            realtimeTransport: CREATE_NOTIFICATION_TRANSPORTS[val >> 4] ?? 'sse-builtin'
+            realtimeTransport:
+              CREATE_NOTIFICATION_TRANSPORTS[val >> 4] ?? 'sse-builtin',
           }
           break
         case 29:
@@ -3241,7 +3462,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
     if (extraDb0 || extraDb1) {
       state.additionalDatabases = [
         ...(extraDb0 ? [extraDb0] : []),
-        ...(extraDb1 ? [extraDb1] : [])
+        ...(extraDb1 ? [extraDb1] : []),
       ]
     }
     if (tpTouched) {
@@ -3253,6 +3474,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
     return state
   }
 
+  // v5 Mode 2: Compact Group Bitstream
   const acc = payloadV5 / 3n
   const reader = new BitReader(acc)
   const dirtyMask15 = reader.read(15)
@@ -3291,7 +3513,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
         desktopFramework,
         shellMode,
         programmingLanguages: langs.length > 0 ? langs : ['typescript'],
-        customProgrammingLanguages: []
+        customProgrammingLanguages: [],
       }
     }
   }
@@ -3326,7 +3548,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
       pointer: Boolean(scBits & 1),
       monorepo: Boolean(scBits & 2),
       rtl: Boolean(scBits & 4),
-      presetToken: undefined
+      presetToken: undefined,
     })
     state.defaultTheme = scBits & 8 ? 'light' : 'dark'
   }
@@ -3342,7 +3564,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
       provisionVm: Boolean(dpBits & 1),
       nestjsMau: Boolean(dpBits & 2),
       nestjsDevtools: Boolean(dpBits & 4),
-      nestjsObserve: Boolean(dpBits & 8)
+      nestjsObserve: Boolean(dpBits & 8),
     }
   }
 
@@ -3355,7 +3577,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
       provider: tuple.provider,
       orm: tuple.orm,
       monorepo: Boolean(dbBits & 1),
-      strict: Boolean(dbBits & 2)
+      strict: Boolean(dbBits & 2),
     }
   }
 
@@ -3386,8 +3608,9 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
       enableApi: Boolean(dmPacked & 4),
       enableBackoffice: Boolean(dmPacked & 8),
       enableCoolify: Boolean(dmPacked & 16),
-      prodSubdomainMode: CREATE_PROD_SUBDOMAIN_MODES[(dmPacked >> 5) & 3] ?? 'root',
-      additionalSubdomains
+      prodSubdomainMode:
+        CREATE_PROD_SUBDOMAIN_MODES[(dmPacked >> 5) & 3] ?? 'root',
+      additionalSubdomains,
     }
   }
 
@@ -3396,7 +3619,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
     state.phoneChannels = {
       whatsapp: Boolean(phBits & 1),
       sms: Boolean(phBits & 2),
-      telegram: Boolean(phBits & 4)
+      telegram: Boolean(phBits & 4),
     }
   }
 
@@ -3412,7 +3635,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
       mfaTotp: Boolean(auBits5 & 2),
       credentials: Boolean(auBits5 & 4),
       allowUsernameLogin: Boolean(auBits5 & 8),
-      passwordReset: Boolean(auBits5 & 16)
+      passwordReset: Boolean(auBits5 & 16),
     }
   }
 
@@ -3424,7 +3647,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
       dashboard: Boolean(sfBits & 4),
       profile: Boolean(sfBits & 8),
       cookieDialog: Boolean(sfBits & 16),
-      backoffice: Boolean(sfBits & 32)
+      backoffice: Boolean(sfBits & 32),
     }
   }
 
@@ -3444,7 +3667,8 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
       webPushVapid: Boolean(notifPacked & 2),
       emailAlerts: Boolean(notifPacked & 4),
       desktopIpc: Boolean(notifPacked & 8),
-      realtimeTransport: CREATE_NOTIFICATION_TRANSPORTS[notifPacked >> 4] ?? 'sse-builtin'
+      realtimeTransport:
+        CREATE_NOTIFICATION_TRANSPORTS[notifPacked >> 4] ?? 'sse-builtin',
     }
   }
 
@@ -3475,7 +3699,7 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
   if (dirtyMask15 & (1 << 14)) {
     const byteLen = reader.read(10)
     if (byteLen > 1024) {
-      throw new CliError('Malformed Eggy preset token extension.')
+      throw new Error('Malformed Eggy preset token extension.')
     }
     const extBytes = new Uint8Array(byteLen)
     for (let i = 0; i < byteLen; i += 1) {
@@ -3487,13 +3711,13 @@ function decodeEggyV5Payload(payloadV5: bigint): EggyCreatePresetState {
         new TextDecoder('utf-8', { fatal: true }).decode(extBytes)
       ) as PresetFreeTextExtension
     } catch {
-      throw new CliError('Malformed Eggy preset token extension payload.')
+      throw new Error('Malformed Eggy preset token extension payload.')
     }
     applyPresetFreeTextExt(state, parsedExt)
   }
 
   if (!reader.isFinished()) {
-    throw new CliError('Malformed Eggy v5 preset token group payload.')
+    throw new Error('Malformed Eggy v5 preset token group payload.')
   }
   return state
 }
@@ -3528,7 +3752,7 @@ function decodeEggyV6InlinePayload(inlinePayload: bigint): EggyCreatePresetState
     rankInK = afterK % combSpace
     valAcc = afterK / combSpace
   } else {
-    throw new CliError(
+    throw new Error(
       'Invalid Eggy preset token checksum. The token appears truncated or modified.'
     )
   }
@@ -3539,7 +3763,7 @@ function decodeEggyV6InlinePayload(inlinePayload: bigint): EggyCreatePresetState
     maxValSpace *= BigInt(V6_ATOM_RADICES[atomId]! - 1)
   }
   if (valAcc >= maxValSpace) {
-    throw new CliError(
+    throw new Error(
       'Invalid Eggy preset token checksum. The token appears truncated or modified.'
     )
   }
@@ -3549,7 +3773,7 @@ function decodeEggyV6InlinePayload(inlinePayload: bigint): EggyCreatePresetState
     presetToken?: string
   } = {
     ...state.shadcn,
-    presetToken: undefined
+    presetToken: undefined,
   }
   let shadcnTouched = false
   let extraDb0: EggyCreateAdditionalDatabase | null = null
@@ -3666,7 +3890,7 @@ function decodeEggyV6InlinePayload(inlinePayload: bigint): EggyCreatePresetState
           ...state.database,
           engine: tuple.engine,
           provider: tuple.provider,
-          orm: tuple.orm
+          orm: tuple.orm,
         }
         break
       }
@@ -3706,12 +3930,12 @@ function decodeEggyV6InlinePayload(inlinePayload: bigint): EggyCreatePresetState
         state.phoneChannels = {
           whatsapp: Boolean(val & 1),
           sms: Boolean(val & 2),
-          telegram: Boolean(val & 4)
+          telegram: Boolean(val & 4),
         }
         break
       case 24:
         state.socialProviders = [
-          ...(SOCIAL_MAX3_COMBOS[val] ?? state.socialProviders)
+          ...(SOCIAL_MAX3_COMBOS[val] ?? state.socialProviders),
         ]
         break
       case 25:
@@ -3720,7 +3944,7 @@ function decodeEggyV6InlinePayload(inlinePayload: bigint): EggyCreatePresetState
           mfaTotp: Boolean(val & 2),
           credentials: Boolean(val & 4),
           allowUsernameLogin: Boolean(val & 8),
-          passwordReset: Boolean(val & 16)
+          passwordReset: Boolean(val & 16),
         }
         break
       case 26:
@@ -3730,7 +3954,7 @@ function decodeEggyV6InlinePayload(inlinePayload: bigint): EggyCreatePresetState
           dashboard: Boolean(val & 4),
           profile: Boolean(val & 8),
           cookieDialog: Boolean(val & 16),
-          backoffice: Boolean(val & 32)
+          backoffice: Boolean(val & 32),
         }
         break
       case 27:
@@ -3746,7 +3970,7 @@ function decodeEggyV6InlinePayload(inlinePayload: bigint): EggyCreatePresetState
           emailAlerts: Boolean(val & 4),
           desktopIpc: Boolean(val & 8),
           realtimeTransport:
-            CREATE_NOTIFICATION_TRANSPORTS[val >> 4] ?? 'sse-builtin'
+            CREATE_NOTIFICATION_TRANSPORTS[val >> 4] ?? 'sse-builtin',
         }
         break
       case 29:
@@ -3858,7 +4082,7 @@ function decodeEggyV6InlinePayload(inlinePayload: bigint): EggyCreatePresetState
   if (extraDb0 || extraDb1) {
     state.additionalDatabases = [
       ...(extraDb0 ? [extraDb0] : []),
-      ...(extraDb1 ? [extraDb1] : [])
+      ...(extraDb1 ? [extraDb1] : []),
     ]
   }
   if (tpTouched) {
@@ -3875,8 +4099,7 @@ function decodeEggyV6InlinePayload(inlinePayload: bigint): EggyCreatePresetState
 
 export function registerEggyPresetTokenPayload(
   shortCode: string,
-  payloadToken: string,
-  persistToDisk = true
+  payloadToken: string
 ): boolean {
   const cleanShort = String(shortCode ?? '').trim()
   const cleanPayload = String(payloadToken ?? '').trim()
@@ -3892,32 +4115,137 @@ export function registerEggyPresetTokenPayload(
   }
   try {
     const decoded = decodeNonV6EggyPresetToken(cleanPayload)
-    const inlineCheck = tryEncodeV6InlinePayload(decoded)
-    if (inlineCheck !== null && inlineCheck < V6_MAX_INLINE_PAYLOAD) {
-      return false
-    }
     const canonicalPayload = encodeEggyCreatePresetPayload(decoded)
-    const expectedShort = computeV6SubspaceBTokenFromPayload(canonicalPayload)
+    const expectedShort = encodeEggyCreatePresetToken(decoded)
     if (expectedShort !== cleanShort) {
       return false
     }
-    storeInMemoryPresetRegistryEntry(cleanShort, canonicalPayload, persistToDisk)
+    storeInMemoryPresetRegistryEntry(cleanShort, canonicalPayload)
     return true
   } catch {
     return false
   }
 }
 
+const PRESET_REGISTRY_REBIND_RE =
+  /\.(?:nip|sslip|xip|localtest|lvh)\.me$|\.(?:nip|sslip|xip)\.io$/i
+
+function isDisallowedPresetRegistryHost(rawHost: string): boolean {
+  let host = String(rawHost || '')
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+  while (host.endsWith('.')) host = host.slice(0, -1)
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.local') ||
+    host.endsWith('.localdomain') ||
+    PRESET_REGISTRY_REBIND_RE.test(host)
+  ) {
+    return true
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1])
+    const b = Number(ipv4Match[2])
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    )
+  }
+  if (host.includes(':')) {
+    const noZone = host.split('%')[0] ?? ''
+    const lastColon = noZone.lastIndexOf(':')
+    const lastPart = noZone.slice(lastColon + 1)
+    let normalized = noZone
+    if (lastPart.includes('.')) {
+      const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lastPart)
+      if (!m) return true
+      const o = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])]
+      if (o.some((n) => n > 255)) return true
+      normalized = `${noZone.slice(0, lastColon + 1)}${((o[0]! << 8) | o[1]!).toString(16)}:${((o[2]! << 8) | o[3]!).toString(16)}`
+    }
+    const halves = normalized.split('::')
+    if (halves.length > 2) return true
+    const parseHalf = (h: string): number[] | null => {
+      if (!h) return []
+      const res: number[] = []
+      for (const p of h.split(':')) {
+        if (!/^[0-9a-f]{1,4}$/i.test(p)) return null
+        res.push(Number.parseInt(p, 16))
+      }
+      return res
+    }
+    const head = parseHalf(halves[0]!)
+    const rest = halves.length === 2 ? parseHalf(halves[1]!) : []
+    if (!head || !rest) return true
+    const explicit = head.length + rest.length
+    const groups =
+      halves.length === 1
+        ? explicit === 8
+          ? head
+          : null
+        : explicit <= 7
+          ? [...head, ...new Array<number>(8 - explicit).fill(0), ...rest]
+          : null
+    if (!groups) return true
+    const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0] = groups
+    const isPrivateV4Hi = (hi: number) => {
+      const a = hi >> 8
+      const b = hi & 0xff
+      return (
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        a >= 224
+      )
+    }
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && (g5 === 0 || g5 === 0xffff)) {
+      return g5 === 0 && g6 === 0 ? true : isPrivateV4Hi(g6)
+    }
+    if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      return isPrivateV4Hi(g6)
+    }
+    if (g0 === 0x2002) {
+      return isPrivateV4Hi(g1)
+    }
+    return (
+      (g0 & 0xfe00) === 0xfc00 ||
+      (g0 & 0xffc0) === 0xfe80 ||
+      (g0 & 0xffc0) === 0xfec0 ||
+      (g0 & 0xff00) === 0xff00
+    )
+  }
+  return false
+}
+
 function resolveSafePresetRegistryEndpointBase(rawBaseUrl?: string): string {
-  const candidate = String(rawBaseUrl ?? 'https://api.eggy.sh').trim() || 'https://api.eggy.sh'
+  const candidate = String(rawBaseUrl ?? '').trim()
+  if (!candidate) {
+    if (typeof window !== 'undefined') return ''
+    return 'https://api.eggy.sh'
+  }
+  if (candidate === '/') return ''
   let parsed: URL
   try {
     parsed = new URL(candidate)
   } catch {
-    throw new CliError('Invalid Eggy Preset Registry URL.')
+    throw new Error('Invalid Eggy Preset Registry URL.')
   }
   if (parsed.username || parsed.password) {
-    throw new CliError('Eggy Preset Registry URL must not embed credentials.')
+    throw new Error('Eggy Preset Registry URL must not embed credentials.')
   }
   const host = parsed.hostname.toLowerCase()
   const isLoopback =
@@ -3926,23 +4254,12 @@ function resolveSafePresetRegistryEndpointBase(rawBaseUrl?: string): string {
     parsed.protocol !== 'https:' &&
     !(parsed.protocol === 'http:' && isLoopback)
   ) {
-    throw new CliError('Eggy Preset Registry URL must use HTTPS.')
+    throw new Error('Eggy Preset Registry URL must use HTTPS.')
   }
-  if (!isLoopback) {
-    const bare = host.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
-    if (
-      !bare ||
-      bare === 'localhost' ||
-      bare.endsWith('.localhost') ||
-      bare.endsWith('.local') ||
-      bare.endsWith('.localdomain') ||
-      bare.endsWith('.internal') ||
-      /\.(?:nip|sslip|xip|localtest|lvh)\.me$|\.(?:nip|sslip|xip)\.io$/i.test(bare) ||
-      /^(?:0|10|127|169\.254|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(bare) ||
-      bare.includes(':')
-    ) {
-      throw new CliError('Eggy Preset Registry URL points to a disallowed private or rebinding host.')
-    }
+  if (!isLoopback && isDisallowedPresetRegistryHost(host)) {
+    throw new Error(
+      'Eggy Preset Registry URL points to a disallowed private or rebinding host.'
+    )
   }
   return parsed.origin.replace(/\/+$/, '')
 }
@@ -3968,11 +4285,11 @@ export async function syncEggyPresetTokenToRegistryAsync(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Accept: 'application/json'
+        Accept: 'application/json',
       },
       body: JSON.stringify({ code: trimmed, payload }),
       redirect: 'error',
-      signal: AbortSignal.timeout(8_000)
+      signal: AbortSignal.timeout(8_000),
     })
     return res.ok
   } catch {
@@ -4005,7 +4322,7 @@ export async function resolveEggyCreatePresetTokenAsync(
           method: 'GET',
           headers: { Accept: 'application/json' },
           redirect: 'error',
-          signal: AbortSignal.timeout(8_000)
+          signal: AbortSignal.timeout(8_000),
         }
       )
       if (res.ok) {
@@ -4031,10 +4348,10 @@ export async function resolveEggyCreatePresetTokenAsync(
 export function decodeEggyCreatePresetToken(rawToken: string): EggyCreatePresetState {
   const trimmed = String(rawToken ?? '').trim()
   if (!trimmed) {
-    throw new CliError('Eggy preset token must not be empty.')
+    throw new Error('Eggy preset token must not be empty.')
   }
   if (trimmed.length > 4096) {
-    throw new CliError('Eggy preset token exceeds maximum allowed size.')
+    throw new Error('Eggy preset token exceeds maximum allowed size.')
   }
   if (/^eggy1_/i.test(trimmed)) {
     const legacyV1 = decodeLegacyEggyV1PresetToken(trimmed)
@@ -4045,7 +4362,7 @@ export function decodeEggyCreatePresetToken(rawToken: string): EggyCreatePresetS
     return legacyV1
   }
   if (!/^e[0-9A-Za-z]{3,2048}$/.test(trimmed)) {
-    throw new CliError(
+    throw new Error(
       `Invalid Eggy preset token format. Expected a 9-character Base62 token starting with 'e' (e.g. '${DEFAULT_EGGY_PRESET_TOKEN}').`
     )
   }
@@ -4055,17 +4372,44 @@ export function decodeEggyCreatePresetToken(rawToken: string): EggyCreatePresetS
   }
 
   if (trimmed.length === EGGY_PRESET_TOKEN_LENGTH) {
-    const decodedV6 = tryDecodeEggyV6FixedToken(trimmed)
-    if (decodedV6 !== null) {
-      return decodedV6
+    const permuted = base62ToBigInt(trimmed.slice(1))
+    const raw = v6FeistelUnpermute48(permuted)
+    if (raw < V6_MAX_INLINE_PAYLOAD * 32n) {
+      const checksum5 = Number(raw & 0x1fn)
+      const inlinePayload = raw >> 5n
+      if (
+        checksum5 ===
+        (computeFnv1a8(`e6a:${inlinePayload.toString(36)}`) & 0x1f)
+      ) {
+        const decodedV6 = decodeEggyV6InlinePayload(inlinePayload)
+        decodedV6.paymentGateways = (decodedV6.paymentGateways ?? []).slice(
+          0,
+          MAX_PAYMENT_GATEWAYS
+        )
+        return decodedV6
+      }
+    } else if (raw >= V6_SUBSPACE_A_LIMIT) {
+      const offsetB = raw - V6_SUBSPACE_A_LIMIT
+      const checksum5 = Number(offsetB & 0x1fn)
+      const digest38 = offsetB >> 5n
+      if (
+        checksum5 ===
+        (computeFnv1a8(`e6b:${digest38.toString(36)}`) & 0x1f)
+      ) {
+        const registeredPayload = inMemoryPresetTokenRegistry.get(trimmed)
+        if (!registeredPayload) {
+          throw new Error(
+            'Invalid or unrecognized Eggy preset token checksum. The token appears truncated, modified, or not yet synced.'
+          )
+        }
+        return decodeNonV6EggyPresetToken(registeredPayload)
+      }
     }
-    // Legacy V2-V5 tokens can also be nine characters long. Token length alone
-    // is not a version discriminator, so a token that fails every V6 checksum
-    // still gets a chance to decode through the legacy grouped payload path.
+
     try {
       return decodeNonV6EggyPresetToken(trimmed)
     } catch {
-      throw new CliError(
+      throw new Error(
         'Invalid Eggy preset token checksum. The token appears truncated or modified.'
       )
     }
@@ -4074,64 +4418,11 @@ export function decodeEggyCreatePresetToken(rawToken: string): EggyCreatePresetS
   return decodeNonV6EggyPresetToken(trimmed)
 }
 
-/**
- * Decodes a fixed nine-character V6 token. Returns `null` when the token does
- * not pass any V6 checksum (so callers can try legacy decoders), and throws
- * when the token is a checksum-valid V6 registry reference without a payload.
- */
-function tryDecodeEggyV6FixedToken(
-  trimmed: string
-): EggyCreatePresetState | null {
-  const permuted = base62ToBigInt(trimmed.slice(1))
-  const raw = v6FeistelUnpermute48(permuted)
-  if (raw < V6_MAX_INLINE_PAYLOAD * 32n) {
-    const checksum5 = Number(raw & 0x1fn)
-    const inlinePayload = raw >> 5n
-    if (
-      checksum5 !==
-      (computeFnv1a8(`e6a:${inlinePayload.toString(36)}`) & 0x1f)
-    ) {
-      return null
-    }
-    let decodedV6: EggyCreatePresetState
-    try {
-      decodedV6 = decodeEggyV6InlinePayload(inlinePayload)
-    } catch {
-      return null
-    }
-    decodedV6.paymentGateways = (decodedV6.paymentGateways ?? []).slice(
-      0,
-      MAX_PAYMENT_GATEWAYS
-    )
-    return decodedV6
-  }
-
-  if (raw >= V6_SUBSPACE_A_LIMIT) {
-    const offsetB = raw - V6_SUBSPACE_A_LIMIT
-    const checksum5 = Number(offsetB & 0x1fn)
-    const digest38 = offsetB >> 5n
-    if (
-      checksum5 !==
-      (computeFnv1a8(`e6b:${digest38.toString(36)}`) & 0x1f)
-    ) {
-      return null
-    }
-    const registeredPayload = getRegisteredEggyPresetTokenPayload(trimmed)
-    if (!registeredPayload) {
-      throw new CliError(
-        'Invalid or unrecognized Eggy preset token checksum. The token appears truncated, modified, or not yet synced.'
-      )
-    }
-    return decodeNonV6EggyPresetToken(registeredPayload)
-  }
-
-  return null
-}
-
 function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
 
   const combined = base62ToBigInt(trimmed.slice(1))
 
+  // Primary v5 ultra-short combinadic format (`e5:` 5-bit checksum + exact combinadic/sentinel range verification)
   const checksum5 = Number(combined & 0x1fn)
   const payload5 = combined >> 5n
   if (
@@ -4146,13 +4437,17 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       )
       return decodedV5
     } catch {
-      // Fall through to check legacy v4/v3/v2
+      // Fall through to check legacy v4/v3/v2 if v5 structural bounds did not match
     }
   }
 
+  // Backward-compatible v4 (`e4:` 8-bit checksum + exact sentinel bit length verification)
   const checksum8 = Number(combined & 0xffn)
   const payloadV4 = combined >> 8n
-  if (payloadV4 >= 2n && checksum8 === computeFnv1a8(`e4:${payloadV4.toString(36)}`)) {
+  if (
+    payloadV4 >= 2n &&
+    checksum8 === computeFnv1a8(`e4:${payloadV4.toString(36)}`)
+  ) {
     try {
       const decodedV4 = decodeEggyV4Payload(payloadV4)
       decodedV4.paymentGateways = (decodedV4.paymentGateways ?? []).slice(
@@ -4161,16 +4456,19 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       )
       return decodedV4
     } catch {
-      // Fall through to check legacy v3/v2
+      // Fall through to check legacy v3/v2 if v4 structural bit-length did not match
     }
   }
 
+  // Backward-compatible v3 (`e3:` 12-bit checksum)
   const checksum12 = Number(combined & 0xfffn)
   const payloadV3 = combined >> 12n
   const isV3Match =
-    payloadV3 >= 1n && checksum12 === computeFnv1a12(`e3:${payloadV3.toString(36)}`)
+    payloadV3 >= 1n &&
+    checksum12 === computeFnv1a12(`e3:${payloadV3.toString(36)}`)
 
   if (!isV3Match) {
+    // Check backward-compatible v2 (`e2:...` 16-bit checksum)
     const checksum16 = Number(combined & 0xffffn)
     const payloadV2 = combined >> 16n
     if (
@@ -4180,7 +4478,7 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
     ) {
       return createLegacyPreBackofficeDefaultState()
     }
-    throw new CliError(
+    throw new Error(
       'Invalid Eggy preset token checksum. The token appears truncated or modified.'
     )
   }
@@ -4207,7 +4505,9 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       const langMask = reader.read(CREATE_PROGRAMMING_LANGUAGES.length)
       const langs: EggyCreateProgrammingLanguageId[] = []
       for (let i = 0; i < CREATE_PROGRAMMING_LANGUAGES.length; i += 1) {
-        if (langMask & (1 << i)) langs.push(CREATE_PROGRAMMING_LANGUAGES[i]!)
+        if (langMask & (1 << i)) {
+          langs.push(CREATE_PROGRAMMING_LANGUAGES[i]!)
+        }
       }
       state.customLayers = {
         webFrontend: Boolean(clBits & 1),
@@ -4225,7 +4525,7 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
         desktopFramework,
         shellMode,
         programmingLanguages: langs.length > 0 ? langs : ['typescript'],
-        customProgrammingLanguages: []
+        customProgrammingLanguages: [],
       }
     }
   }
@@ -4248,7 +4548,7 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       template,
       pointer: Boolean(scBits & 1),
       monorepo: Boolean(scBits & 2),
-      rtl: Boolean(scBits & 4)
+      rtl: Boolean(scBits & 4),
     })
     state.defaultTheme = scBits & 8 ? 'light' : 'dark'
   }
@@ -4264,7 +4564,7 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       provisionVm: Boolean(dpBits & 1),
       nestjsMau: Boolean(dpBits & 2),
       nestjsDevtools: Boolean(dpBits & 4),
-      nestjsObserve: Boolean(dpBits & 8)
+      nestjsObserve: Boolean(dpBits & 8),
     }
   }
 
@@ -4279,7 +4579,7 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       provider: compat.providers.includes(rawProv) ? rawProv : compat.defaultProvider,
       orm: compat.orms.includes(rawOrm) ? rawOrm : compat.defaultOrm,
       monorepo: Boolean(dbBits & 1),
-      strict: Boolean(dbBits & 2)
+      strict: Boolean(dbBits & 2),
     }
   }
 
@@ -4316,7 +4616,7 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       enableApi: Boolean(dmBits & 4),
       enableBackoffice: Boolean(dmBits & 8),
       enableCoolify: Boolean(dmBits & 16),
-      additionalSubdomains
+      additionalSubdomains,
     }
   }
 
@@ -4325,15 +4625,17 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
     state.phoneChannels = {
       whatsapp: Boolean(phBits & 1),
       sms: Boolean(phBits & 2),
-      telegram: Boolean(phBits & 4)
+      telegram: Boolean(phBits & 4),
     }
   }
 
   if (dirtyMask & (1 << 7)) {
-    const socialMask = reader.read(AUTH_OAUTH_PROVIDERS.length)
-    const socials: AuthOAuthProvider[] = []
-    for (let i = 0; i < AUTH_OAUTH_PROVIDERS.length; i += 1) {
-      if (socialMask & (1 << i)) socials.push(AUTH_OAUTH_PROVIDERS[i]!)
+    const socialMask = reader.read(SOCIAL_IDENTITY_PROVIDERS.length)
+    const socials: SocialIdentityProviderId[] = []
+    for (let i = 0; i < SOCIAL_IDENTITY_PROVIDERS.length; i += 1) {
+      if (socialMask & (1 << i)) {
+        socials.push(SOCIAL_IDENTITY_PROVIDERS[i]!)
+      }
     }
     state.socialProviders = socials.slice(0, MAX_SOCIAL_AUTH_PROVIDERS)
   }
@@ -4345,7 +4647,6 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       mfaTotp: Boolean(auBits & 2),
       credentials: Boolean(auBits & 4),
       allowUsernameLogin: Boolean(auBits & 8),
-      passwordReset: true
     }
   }
 
@@ -4357,7 +4658,7 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       dashboard: Boolean(sfBits & 4),
       profile: Boolean(sfBits & 8),
       cookieDialog: Boolean(sfBits & 16),
-      backoffice: Boolean(sfBits & 32)
+      backoffice: Boolean(sfBits & 32),
     }
   }
 
@@ -4375,7 +4676,7 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       queue: reader.readEnum(CREATE_QUEUE_PROVIDERS, 'inngest'),
       billing: reader.readEnum(CREATE_BILLING_PROVIDERS, 'polar'),
       storage: reader.readEnum(CREATE_STORAGE_PROVIDERS, 'cloudflare-r2'),
-      e2e: reader.read(1) === 1
+      e2e: reader.read(1) === 1,
     }
   }
 
@@ -4390,14 +4691,14 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
       webPushVapid: Boolean(notifBits & 2),
       emailAlerts: Boolean(notifBits & 4),
       desktopIpc: Boolean(notifBits & 8),
-      realtimeTransport
+      realtimeTransport,
     }
   }
 
   if (dirtyMask & (1 << 12)) {
     const byteLen = reader.read(10)
     if (byteLen > 1024) {
-      throw new CliError('Malformed Eggy preset token extension.')
+      throw new Error('Malformed Eggy preset token extension.')
     }
     const extBytes = new Uint8Array(byteLen)
     for (let i = 0; i < byteLen; i += 1) {
@@ -4409,9 +4710,56 @@ function decodeNonV6EggyPresetToken(trimmed: string): EggyCreatePresetState {
         new TextDecoder('utf-8', { fatal: true }).decode(extBytes)
       ) as PresetFreeTextExtension
     } catch {
-      throw new CliError('Malformed Eggy preset token extension payload.')
+      throw new Error('Malformed Eggy preset token extension payload.')
     }
-    applyPresetFreeTextExt(state, parsedExt)
+    if (Array.isArray(parsedExt.langs)) {
+      state.customLayers.customProgrammingLanguages = parsedExt.langs
+        .map(sanitizeCustomLanguageLabel)
+        .filter(Boolean)
+        .slice(0, 8)
+    }
+    if (Array.isArray(parsedExt.subs)) {
+      const existing = state.domainConfig.additionalSubdomains ?? []
+      const merged = [...existing]
+      for (const s of parsedExt.subs) {
+        const clean = sanitizeSubdomainLabel(s, '')
+        if (clean && !merged.includes(clean)) merged.push(clean)
+      }
+      state.domainConfig.additionalSubdomains = merged.slice(0, 12)
+    }
+    if (typeof parsedExt.stg === 'string') {
+      state.domainConfig.stagingSubdomain = sanitizeSubdomainLabel(parsedExt.stg, 'stg')
+    }
+    if (typeof parsedExt.dev === 'string') {
+      state.domainConfig.devSubdomain = sanitizeSubdomainLabel(parsedExt.dev, 'dev')
+    }
+    if (typeof parsedExt.api === 'string') {
+      state.domainConfig.apiSubdomain = sanitizeSubdomainLabel(parsedExt.api, 'api')
+    }
+    if (typeof parsedExt.bof === 'string') {
+      state.domainConfig.backofficeSubdomain = sanitizeSubdomainLabel(
+        parsedExt.bof,
+        'backoffice'
+      )
+    }
+    if (typeof parsedExt.cfy === 'string') {
+      state.domainConfig.coolifySubdomain = sanitizeSubdomainLabel(
+        parsedExt.cfy,
+        'coolify'
+      )
+    }
+    if (
+      parsedExt.pm &&
+      (CREATE_PROD_SUBDOMAIN_MODES as readonly string[]).includes(parsedExt.pm)
+    ) {
+      state.domainConfig.prodSubdomainMode = parsedExt.pm
+      if (typeof parsedExt.pc === 'string') {
+        state.domainConfig.prodCustomSubdomain = sanitizeSubdomainLabel(
+          parsedExt.pc,
+          'app'
+        )
+      }
+    }
   }
 
   return state

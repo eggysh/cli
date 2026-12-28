@@ -369,14 +369,15 @@ Options:
 `
 
 export const BILLING_HELP = `Usage:
-  eggy billing <status|plans|upgrade> [options]
+  eggy billing <status|plans|upgrade|cancel> [options]
 
 Description:
-  Inspect your active Eggy SaaS subscription tier, repository seat entitlements, or generate
-  a secure checkout session URL (/billing).
+  Inspect your active Eggy SaaS subscription tier, repository seat entitlements, generate
+  a secure checkout session URL, or cancel your subscription (/billing).
 
 Options:
   --plan <free|pro|enterprise> Target plan for 'upgrade' (default: pro)
+  --immediate            Cancel immediately instead of at current billing period end
   --url <origin>         Eggy SaaS API origin override
   --timeout-ms <ms>      HTTP timeout in milliseconds
   --json                 Output structured JSON response
@@ -629,7 +630,7 @@ export async function runCloudParityCommand(
       else stdout('✅ Synced repository owners, repositories, and permissions from GitHub.')
       return 0
     }
-    if (action === 'list' || action === 'members') {
+    if (action === 'list') {
       const data = await requestEggyCloudJson<{ hierarchy?: HierarchySnapshotShape } & HierarchySnapshotShape>({
         ctx,
         path: '/platform/hierarchy',
@@ -647,6 +648,29 @@ export async function runCloudParityCommand(
         stdout(
           `• ${stripCtrl(t.name)} (@${stripCtrl(t.slug)}) [id=${stripCtrl(t.id)}, type=${ownerKind}, role=${stripCtrl(t.myRole ?? 'owner')}, canEditName=${t.canEditName !== false}]`
         )
+      }
+      return 0
+    }
+    if (action === 'members') {
+      let teamId = ((parsed.values.team as string | undefined) ?? parsed.positionals[1] ?? '').trim()
+      if (!teamId) {
+        const data = await requestEggyCloudJson<{ hierarchy?: HierarchySnapshotShape } & HierarchySnapshotShape>({
+          ctx, path: '/platform/hierarchy', platformUrlOverride: urlOverride, timeoutMs
+        })
+        const hierarchy = data.hierarchy ?? data
+        teamId = resolveActiveIdsFromHierarchy(hierarchy).activeTeamId ?? hierarchy.teams?.[0]?.id ?? ''
+      }
+      if (!teamId) throw new CliError('Usage: `eggy team members --team <team-id>`')
+      const res = await requestEggyCloudJson<{
+        members?: Array<{ userId?: string; username?: string; email?: string; role?: string }>
+      }>({ ctx, path: `/platform/teams/members?teamId=${encodeURIComponent(teamId)}`, platformUrlOverride: urlOverride, timeoutMs })
+      const members = res.members ?? []
+      if (parsed.values.json) stdout(JSON.stringify({ teamId, members }, null, 2))
+      else {
+        stdout(`Team Members for '${stripCtrl(teamId)}' (${members.length}):`)
+        for (const m of members) {
+          stdout(`  • @${stripCtrl(m.username ?? m.userId ?? 'member')} [role=${stripCtrl(m.role ?? 'member')}${m.email ? `, ${stripCtrl(m.email)}` : ''}]`)
+        }
       }
       return 0
     }
@@ -2060,6 +2084,7 @@ export async function runCloudParityCommand(
       strict: true,
       options: {
         plan: { type: 'string' },
+        immediate: { type: 'boolean' },
         url: { type: 'string' },
         'timeout-ms': { type: 'string' },
         json: { type: 'boolean' },
@@ -2073,7 +2098,7 @@ export async function runCloudParityCommand(
     if (action === 'plans') {
       const plans = [
         { id: 'free', name: 'Free Forever', price: 'Free', summary: 'Unlimited personal public GitOps & open-source CLI' },
-        { id: 'pro', name: 'Pro Studio', price: '$19/mo', summary: 'Multi-team private repos, cloud auto-merge, & 1-click Vercel env sync' },
+        { id: 'pro', name: 'Pro Studio', price: '$4/mo ($36/yr)', summary: 'Private repos, cloud auto-merge, & 1-click Vercel env sync' },
         { id: 'enterprise', name: 'Enterprise Sovereign', price: 'Custom', summary: 'Dedicated OIDC broker, SAML/OIDC SSO, & SLA' }
       ]
       if (parsed.values.json) stdout(JSON.stringify({ plans }, null, 2))
@@ -2121,7 +2146,16 @@ export async function runCloudParityCommand(
       else stdout(`Open Billing Checkout URL: ${stripCtrl(res.checkoutUrl ?? res.url ?? '')}`)
       return 0
     }
-    throw new CliError(`Unknown 'eggy billing' action '${stripCtrl(action)}'. Supported: status, plans, upgrade.`)
+    if (action === 'cancel') {
+      const atPeriodEnd = !parsed.values.immediate
+      const res = await requestEggyCloudJson<{ canceled?: boolean; status?: string; cancelAtPeriodEnd?: boolean }>({
+        ctx, path: '/billing/cancel', method: 'POST', body: { atPeriodEnd }, platformUrlOverride: urlOverride, timeoutMs
+      })
+      if (parsed.values.json) stdout(JSON.stringify(res, null, 2))
+      else stdout(atPeriodEnd ? '✅ Subscription scheduled to cancel at the end of the current billing period.' : '✅ Subscription canceled immediately.')
+      return 0
+    }
+    throw new CliError(`Unknown 'eggy billing' action '${stripCtrl(action)}'. Supported: status, plans, upgrade, cancel.`)
   }
 
   if (canonicalCommand === 'device') {

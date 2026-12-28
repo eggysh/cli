@@ -3,23 +3,23 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
-import { CliError } from './auth.js'
 import {
+  BACKEND_DATABASE_PROVIDERS,
+  BACKEND_DATABASES,
   BACKEND_DEPLOYMENT_PROVIDERS,
   BACKEND_FRAMEWORKS,
+  BACKEND_ORMS,
   BACKEND_PACKAGE_MANAGERS,
-  CLI_BACKEND_DATABASE_PROVIDERS as BACKEND_DATABASE_PROVIDERS,
-  CLI_BACKEND_DATABASES as BACKEND_DATABASES,
-  CLI_BACKEND_ORMS as BACKEND_ORMS,
   PLANNED_BACKEND_DEPLOYMENT_PROVIDERS,
+  type BackendDatabase,
+  type BackendDatabaseProvider,
   type BackendDeploymentProvider,
   type BackendFramework,
+  type BackendOrm,
   type BackendPackageManager,
-  type CliBackendDatabase as BackendDatabase,
-  type CliBackendDatabaseProvider as BackendDatabaseProvider,
-  type CliBackendOrm as BackendOrm,
-  type PlannedBackendDeploymentProvider
+  type PlannedBackendDeploymentProvider,
 } from './enums/index.js'
+import { GitOpsError } from './gitops.js'
 
 /**
  * Configurable Backend Architecture preset enumerables, validators, and scaffolding
@@ -41,7 +41,7 @@ export {
   type BackendFramework,
   type BackendOrm,
   type BackendPackageManager,
-  type PlannedBackendDeploymentProvider
+  type PlannedBackendDeploymentProvider,
 }
 
 export interface BackendConfiguration {
@@ -66,7 +66,7 @@ function assertBackendEnum<T extends string>(
   const clean = String(raw ?? '').trim().toLowerCase()
   const found = allowed.find((item) => item === clean)
   if (!found) {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend ${label} '${String(raw)}'. Allowed values: ${allowed.join(', ')}.`
     )
   }
@@ -142,27 +142,27 @@ export function validateBackendConfiguration(
   }
 
   if (database === 'none' && orm !== 'none') {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend configuration: ORM '${orm}' cannot be used when database is 'none'.`
     )
   }
   if (database === 'none' && databaseProvider !== 'none') {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend configuration: databaseProvider '${databaseProvider}' cannot be used when database is 'none'.`
     )
   }
   if (database !== 'none' && databaseProvider === 'none') {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend configuration: select a databaseProvider for database '${database}' (e.g. 'supabase' or 'self-hosted').`
     )
   }
   if ((databaseProvider === 'supabase' || databaseProvider === 'neon') && database !== 'postgres') {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend configuration: databaseProvider '${databaseProvider}' requires database 'postgres' (got '${database}').`
     )
   }
   if (databaseProvider === 'mongodb-atlas' && database !== 'mongodb') {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend configuration: databaseProvider 'mongodb-atlas' requires database 'mongodb' (got '${database}').`
     )
   }
@@ -170,12 +170,12 @@ export function validateBackendConfiguration(
     (databaseProvider === 'upstash-redis' || databaseProvider === 'redis-cloud') &&
     database !== 'redis'
   ) {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend configuration: databaseProvider '${databaseProvider}' requires database 'redis' (got '${database}').`
     )
   }
   if ((orm === 'ioredis' || orm === 'upstash-sdk' || orm === 'node-redis') && database !== 'redis') {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend configuration: Redis client '${orm}' requires database 'redis' (got '${database}').`
     )
   }
@@ -186,12 +186,12 @@ export function validateBackendConfiguration(
     orm !== 'node-redis' &&
     orm !== 'none'
   ) {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend configuration: database 'redis' requires 'ioredis', 'upstash-sdk', 'node-redis', or 'none' (got '${orm}').`
     )
   }
   if (orm === 'mongoose' && database !== 'mongodb') {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend configuration: ORM 'mongoose' requires database 'mongodb' (got '${database}').`
     )
   }
@@ -201,7 +201,7 @@ export function validateBackendConfiguration(
     database !== 'mysql' &&
     database !== 'sqlite'
   ) {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid backend configuration: ORM 'drizzle' supports 'postgres', 'mysql', or 'sqlite' (got '${database}').`
     )
   }
@@ -209,12 +209,18 @@ export function validateBackendConfiguration(
   let deployment: BackendDeploymentProvider = defaults.deployment
   if (input.deployment !== undefined) {
     const cleanDeploy = String(input.deployment).trim().toLowerCase()
-    if ((PLANNED_BACKEND_DEPLOYMENT_PROVIDERS as readonly string[]).includes(cleanDeploy)) {
-      throw new CliError(
+    if (
+      (PLANNED_BACKEND_DEPLOYMENT_PROVIDERS as readonly string[]).includes(cleanDeploy)
+    ) {
+      throw new GitOpsError(
         `Backend deployment provider '${cleanDeploy}' is planned for a future release; currently provided deployment target: ${BACKEND_DEPLOYMENT_PROVIDERS.join(', ')}.`
       )
     }
-    deployment = assertBackendEnum(input.deployment, BACKEND_DEPLOYMENT_PROVIDERS, 'deployment')
+    deployment = assertBackendEnum(
+      input.deployment,
+      BACKEND_DEPLOYMENT_PROVIDERS,
+      'deployment'
+    )
   }
 
   const nestjsDevtools =
@@ -343,6 +349,19 @@ export function buildPrismaSchemaContent(rawCfg: BackendConfiguration): string {
   const userIdRefField = isMongo
     ? '  userId    String   @map("user_id") @db.ObjectId'
     : '  userId    String   @map("user_id")'
+  const optionalUserIdRefField = isMongo
+    ? '  userId       String?  @map("user_id") @db.ObjectId'
+    : '  userId       String?  @map("user_id")'
+  const supportsScalarLists =
+    cfg.database === 'postgres' ||
+    cfg.database === 'cockroachdb' ||
+    cfg.database === 'mongodb'
+  const recoveryHashesField = supportsScalarLists
+    ? '  totpRecoveryHashes   String[]           @default([]) @map("totp_recovery_hashes")'
+    : '  totpRecoveryHashes   String?            @map("totp_recovery_hashes")'
+  const transportsField = supportsScalarLists
+    ? '  transports    String[]  @default([]) @map("transports")'
+    : '  transports    String?   @map("transports")'
 
   return `generator client {
   provider     = "prisma-client"
@@ -356,25 +375,33 @@ datasource db {
 
 model User {
 ${idField}
-  email               String         @unique
-  username            String         @unique
-  name                String
-  passwordHash        String?        @map("password_hash")
-  avatarUrl           String?        @map("avatar_url")
-  googleId            String?        @unique @map("google_id")
-  appleId             String?        @unique @map("apple_id")
-  microsoftId         String?        @unique @map("microsoft_id")
-  githubId            String?        @unique @map("github_id")
-  totpEnabled         Boolean        @default(false) @map("totp_enabled")
-  totpSecretEncrypted String?        @map("totp_secret_encrypted")
-  totpLastUsedStep    Int?           @map("totp_last_used_step")
-  totpRecoveryHashes  String?        @map("totp_recovery_hashes")
-  createdAt           DateTime       @default(now()) @map("created_at")
-  updatedAt           DateTime       @updatedAt @map("updated_at")
-  sessions            UserSession[]
-  passkeys            UserPasskey[]
-  mfaChallenges       MfaChallenge[]
-  oauthAccounts       UserOAuthAccount[]
+  email                String             @unique
+  emailVerifiedAt      DateTime?          @map("email_verified_at")
+  username             String             @unique
+  name                 String
+  passwordHash         String?            @map("password_hash")
+  avatarUrl            String?            @map("avatar_url")
+  googleId             String?            @unique @map("google_id")
+  googleEmail          String?            @map("google_email")
+  appleId              String?            @unique @map("apple_id")
+  microsoftId          String?            @unique @map("microsoft_id")
+  githubId             String?            @unique @map("github_id")
+  githubLogin          String?            @map("github_login")
+  totpEnabled          Boolean            @default(false) @map("totp_enabled")
+  totpSecretEncrypted  String?            @map("totp_secret_encrypted")
+  totpPendingEncrypted String?            @map("totp_pending_encrypted")
+  totpLastUsedStep     Int?               @map("totp_last_used_step")
+${recoveryHashesField}
+  totpVerifiedAt       DateTime?          @map("totp_verified_at")
+  createdAt            DateTime           @default(now()) @map("created_at")
+  updatedAt            DateTime           @updatedAt @map("updated_at")
+  sessions             UserSession[]
+  passkeys             UserPasskey[]
+  mfaChallenges        MfaChallenge[]
+  oauthAccounts        UserOAuthAccount[]
+  integrations         UserIntegration[]
+  notifications        UserNotification[]
+  pushSubscriptions    UserPushSubscription[]
 
   @@map("users")
 }
@@ -396,31 +423,56 @@ ${userIdRefField}
   @@map("user_oauth_accounts")
 }
 
+model UserIntegration {
+${idField}
+${userIdRefField}
+  providerId          String    @map("provider_id")
+  enabled             Boolean   @default(true) @map("enabled")
+  encryptedValues     String    @map("encrypted_values")
+  status              String    @default("configured") @map("status")
+  liveVerified        Boolean   @default(false) @map("live_verified")
+  verificationMessage String?   @map("verification_message")
+  lastVerifiedAt      DateTime? @map("last_verified_at")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, providerId])
+  @@index([userId])
+  @@index([providerId, verificationMessage])
+  @@map("user_integrations")
+}
+
 model UserSession {
 ${idField}
 ${userIdRefField}
   tokenHash String   @unique @map("token_hash")
+  userAgent String?  @map("user_agent")
+  ipAddress String?  @map("ip_address")
   expiresAt DateTime @map("expires_at")
   createdAt DateTime @default(now()) @map("created_at")
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+  @@index([expiresAt])
   @@map("user_sessions")
 }
 
 model UserPasskey {
 ${idField}
 ${userIdRefField}
-  name         String
-  credentialId String    @unique @map("credential_id")
-  publicKey    String    @map("public_key")
-  counter      Int       @default(0)
-  deviceType   String    @default("multiDevice") @map("device_type")
-  backedUp     Boolean   @default(false) @map("backed_up")
-  transports   String?
-  lastUsedAt   DateTime? @map("last_used_at")
-  createdAt    DateTime  @default(now()) @map("created_at")
-  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name          String    @default("Passkey") @map("name")
+  credentialId  String    @unique @map("credential_id")
+  publicKeySpki String    @map("public_key_spki")
+  coseAlgorithm Int       @default(-7) @map("cose_algorithm")
+  signCount     Int       @default(0) @map("sign_count")
+  deviceType    String    @default("multiDevice") @map("device_type")
+  backedUp      Boolean   @default(false) @map("backed_up")
+${transportsField}
+  aaguid        String?   @map("aaguid")
+  lastUsedAt    DateTime? @map("last_used_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@map("user_passkeys")
@@ -428,15 +480,60 @@ ${userIdRefField}
 
 model MfaChallenge {
 ${idField}
-${userIdRefField}
-  tokenHash String   @unique @map("token_hash")
-  nextPath  String   @default("/") @map("next_path")
-  expiresAt DateTime @map("expires_at")
-  createdAt DateTime @default(now()) @map("created_at")
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+${optionalUserIdRefField}
+  tokenHash    String   @unique @map("token_hash")
+  purpose      String   @default("login_mfa") @map("purpose")
+  challenge    String?  @map("challenge")
+  rpId         String?  @map("rp_id")
+  origin       String?  @map("origin")
+  nextPath     String?  @default("/") @map("next_path")
+  metadataJson String?  @map("metadata_json")
+  attempts     Int      @default(0) @map("attempts")
+  expiresAt    DateTime @map("expires_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+  user         User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+  @@index([expiresAt])
   @@map("mfa_challenges")
+}
+
+model UserNotification {
+${idField}
+${userIdRefField}
+  category       String    @default("system") @map("category")
+  severity       String    @default("info") @map("severity")
+  eventType      String    @map("event_type")
+  title          String    @map("title")
+  body           String    @map("body")
+  actionUrl      String?   @map("action_url")
+  actionLabel    String?   @map("action_label")
+  repository     String?   @map("repository")
+  metadataJson   String?   @map("metadata_json")
+  idempotencyKey String?   @map("idempotency_key")
+  readAt         DateTime? @map("read_at")
+  archivedAt     DateTime? @map("archived_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt])
+  @@map("user_notifications")
+}
+
+model UserPushSubscription {
+${idField}
+${userIdRefField}
+  endpointHash     String   @map("endpoint_hash")
+  encryptedPayload String   @map("encrypted_payload")
+  userAgent        String?  @map("user_agent")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, endpointHash])
+  @@index([userId])
+  @@map("user_push_subscriptions")
 }
 
 model ServiceRecord {
@@ -534,9 +631,9 @@ export function buildStandardVercelGitDeploymentEnabled(
     'build/*': false,
     'security/*': false,
     'revert/*': false,
-    'dependabot/*': false,
-    'renovate/*': false,
-    'stepsecurity/*': false
+    'dependabot/**': false,
+    'renovate/**': false,
+    'stepsecurity/**': false
   }
 }
 
@@ -583,7 +680,7 @@ export function buildBackendVercelJsonContent(
 export function buildBackendCoolifyDockerfile(rawCfg: BackendConfiguration): string {
   const cfg = validateBackendConfiguration(rawCfg)
   const prismaStep =
-    cfg.database !== 'none' && cfg.orm === 'prisma'
+    cfg.database !== 'none' && cfg.database !== 'redis' && cfg.orm === 'prisma'
       ? '\nRUN pnpm --filter api db:generate 2>/dev/null || npx prisma generate 2>/dev/null || true'
       : ''
   const copyBlock = cfg.monorepo
@@ -630,7 +727,161 @@ CMD ${startCmd}
 `
 }
 
-export function buildBackendDockerignoreContent(): string {
+function parseDockerignoreEnvStylePathValue(raw: string): string {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const quote = trimmed[0]
+  if (quote === '"' || quote === "'") {
+    let end = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === '\\') {
+        i += 1
+        continue
+      }
+      if (trimmed[i] === quote) {
+        end = i
+        break
+      }
+    }
+    if (end > 0) {
+      const rest = trimmed.slice(end + 1).trim()
+      if (!rest || rest.startsWith('#')) {
+        return trimmed.slice(1, end).trim()
+      }
+    }
+    return trimmed.replace(/^['"]|['"]$/g, '').trim()
+  }
+  for (let i = 1; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1]!)) {
+      return trimmed.slice(0, i - 1).trim()
+    }
+  }
+  return trimmed
+}
+
+function collapseLexicalSegments(raw: string): { escapedAboveRoot: boolean; segments: string[] } {
+  const parts = raw.split('/')
+  const segments: string[] = []
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (segments.length === 0) {
+        return { escapedAboveRoot: true, segments: [] }
+      }
+      segments.pop()
+      continue
+    }
+    segments.push(seg)
+  }
+  return { escapedAboveRoot: false, segments }
+}
+
+export function assertSafeBackofficeStaffStorePath(rawValue: string): string {
+  const rawStr = String(rawValue ?? '')
+  if (/[\0\r\n]/.test(rawStr)) {
+    throw new Error(
+      'BACKOFFICE_STAFF_STORE_PATH must not contain NUL or newline control characters.'
+    )
+  }
+  const parsed = parseDockerignoreEnvStylePathValue(rawStr)
+  if (/[`$]/.test(rawStr) || /[\0\r\n`$]/.test(parsed)) {
+    throw new Error(
+      'BACKOFFICE_STAFF_STORE_PATH must not contain shell expansion characters (` or $).'
+    )
+  }
+  return parsed
+}
+
+function resolveDockerignoreConfiguredStaffStoreRelPath(
+  rawStorePath?: string,
+  contextRoot?: string
+): string | null {
+  const cleaned = assertSafeBackofficeStaffStorePath(rawStorePath || '')
+  if (!cleaned) return null
+  const isPosixAbs = (p: string) => p.startsWith('/')
+  const isWinAbs = (p: string) => /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\')
+  const cleanedPosixAbs = isPosixAbs(cleaned)
+  const cleanedWinAbs = isWinAbs(cleaned)
+  let relCandidate: string
+  if (cleanedPosixAbs || cleanedWinAbs) {
+    const cleanRoot = String(contextRoot || '').trim()
+    const rootMatchesFlavor =
+      (cleanedPosixAbs && isPosixAbs(cleanRoot)) || (cleanedWinAbs && isWinAbs(cleanRoot))
+    if (!cleanRoot || !rootMatchesFlavor) {
+      throw new Error(
+        'An absolute contextRoot matching the path format is required when backofficeStaffStorePath is an absolute path.'
+      )
+    }
+    const normForSplit = (p: string) => (cleanedWinAbs ? p.replace(/\\/g, '/') : p)
+    const rootCollapsed = collapseLexicalSegments(normForSplit(cleanRoot)).segments
+    const targetCollapsed = collapseLexicalSegments(normForSplit(cleaned)).segments
+    if (
+      targetCollapsed.length < rootCollapsed.length ||
+      rootCollapsed.some((seg, idx) => {
+        const targetSeg = targetCollapsed[idx]!
+        if (idx === 0 && cleanedWinAbs && /^[A-Za-z]:$/.test(seg)) {
+          return targetSeg.toLowerCase() !== seg.toLowerCase()
+        }
+        return targetSeg !== seg
+      })
+    ) {
+      return null
+    }
+    relCandidate = targetCollapsed.slice(rootCollapsed.length).join('/')
+    if (!relCandidate) {
+      throw new Error(
+        'BACKOFFICE_STAFF_STORE_PATH must not resolve to the Docker build context root.'
+      )
+    }
+  } else {
+    const collapsed = collapseLexicalSegments(cleaned)
+    if (collapsed.escapedAboveRoot) return null
+    relCandidate = collapsed.segments.join('/')
+    if (!relCandidate) {
+      throw new Error(
+        'BACKOFFICE_STAFF_STORE_PATH must not resolve to the Docker build context root.'
+      )
+    }
+  }
+  if (
+    /[\r\n*?[\]\\]/.test(relCandidate) ||
+    relCandidate.startsWith('!') ||
+    relCandidate.startsWith('#') ||
+    relCandidate.trim() !== relCandidate
+  ) {
+    throw new Error(
+      'BACKOFFICE_STAFF_STORE_PATH contains characters that cannot be safely represented in .dockerignore.'
+    )
+  }
+  if (relCandidate === '.eggy-backoffice-staff.json') return null
+  return relCandidate
+}
+
+export function buildBackendDockerignoreContent(
+  options?:
+    | string
+    | {
+        backofficeStaffStorePath?: string
+        backofficeStaffStorePaths?: readonly string[]
+        contextRoot?: string
+      }
+): string {
+  const rawStorePaths: string[] = []
+  if (typeof options === 'string') {
+    rawStorePaths.push(options)
+  } else if (options && typeof options === 'object') {
+    if (options.backofficeStaffStorePath) rawStorePaths.push(options.backofficeStaffStorePath)
+    if (Array.isArray(options.backofficeStaffStorePaths)) {
+      rawStorePaths.push(...options.backofficeStaffStorePaths)
+    }
+  }
+  const contextRoot = typeof options === 'object' && options !== null ? options.contextRoot : undefined
+  const configuredRels = new Set<string>()
+  for (const raw of rawStorePaths) {
+    const rel = resolveDockerignoreConfiguredStaffStoreRelPath(raw, contextRoot)
+    if (rel) configuredRels.add(rel)
+  }
+  const configuredBlock = [...configuredRels].map((rel) => `${rel}\n${rel}.*\n`).join('')
   return `.git
 .github
 .githooks
@@ -640,9 +891,16 @@ export function buildBackendDockerignoreContent(): string {
 .deepsec
 .eggy-local-session.enc
 .eggy-backoffice-staff.json
-.eggy-platform-telemetry.json
+.eggy-backoffice-staff.json.*
+**/.eggy-backoffice-staff.json
+**/.eggy-backoffice-staff.json.*
+**/*.pending-owner.json
+${configuredBlock}.eggy-platform-telemetry.json
 *.pem
 *.key
+*.p8
+*.p12
+*.pfx
 node_modules
 **/node_modules
 .next
@@ -709,6 +967,11 @@ services:
       APP_URL: \${SERVICE_URL_APP:-https://app.example.com}
       AUTH_BASE_URL: \${SERVICE_URL_APP:-https://app.example.com}
       AUTH_SECRET: \${AUTH_SECRET:-}
+      ENCRYPTION_MASTER_KEY: \${ENCRYPTION_MASTER_KEY:-}
+      TOTP_ISSUER: \${TOTP_ISSUER:-${repoName}}
+      WEBAUTHN_RP_ID: \${WEBAUTHN_RP_ID:-}
+      WEBAUTHN_RP_NAME: \${WEBAUTHN_RP_NAME:-${repoName}}
+      WEBAUTHN_RELATED_ORIGINS: \${WEBAUTHN_RELATED_ORIGINS:-}
       DATABASE_URL: \${DATABASE_URL:-}
       DIRECT_URL: \${DIRECT_URL:-}
       RESEND_API_KEY: \${RESEND_API_KEY:-}
@@ -781,6 +1044,7 @@ jobs:
     env:
       TS_OAUTH_CLIENT_ID: \${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
       TS_OAUTH_SECRET: \${{ secrets.TAILSCALE_OAUTH_SECRET }}
+      TS_AUTH_KEY: \${{ secrets.TAILSCALE_AUTH_KEY }}
     steps:
       - name: Warn When Deploying Unprotected GitHub Repository
         if: \${{ github.event_name != 'delete' }}
@@ -814,20 +1078,20 @@ jobs:
               printf '> [!WARNING]\\n> **Unprotected GitHub Repository (Deploy Proceeding)**\\n> %s\\n\\n' "$MSG" >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
-      - name: Connect ephemeral Tailscale Zero-Trust node (when Coolify API is private on tailnet)
+      - name: Connect ephemeral Tailscale Zero-Trust node via OAuth (when Coolify API is private on tailnet)
         if: \${{ env.TS_OAUTH_CLIENT_ID != '' && env.TS_OAUTH_SECRET != '' }}
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -fsSL https://tailscale.com/install.sh | sh
-          sudo tailscaled --state=mem: &
-          sleep 2
-          TS_AUTH_FILE=$(mktemp)
-          chmod 600 "$TS_AUTH_FILE"
-          trap 'rm -f "$TS_AUTH_FILE"' EXIT
-          printf '%s?ephemeral=true&preauthorized=true' "$TS_OAUTH_SECRET" > "$TS_AUTH_FILE"
-          unset TS_OAUTH_SECRET
-          sudo tailscale up --auth-key="file:\${TS_AUTH_FILE}" --advertise-tags=tag:ci --accept-routes=false
-          rm -f "$TS_AUTH_FILE"
+        uses: tailscale/github-action@39453e845c2eb9bdd8fb9bf2fb2ad6b8be93640a # v3.2.0
+        with:
+          oauth-client-id: \${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+          oauth-secret: \${{ secrets.TAILSCALE_OAUTH_SECRET }}
+          tags: tag:ci
+          args: --accept-routes=false
+      - name: Connect ephemeral Tailscale Zero-Trust node via Auth Key (when TAILSCALE_AUTH_KEY is configured)
+        if: \${{ (env.TS_OAUTH_CLIENT_ID == '' || env.TS_OAUTH_SECRET == '') && env.TS_AUTH_KEY != '' }}
+        uses: tailscale/github-action@39453e845c2eb9bdd8fb9bf2fb2ad6b8be93640a # v3.2.0
+        with:
+          authkey: \${{ secrets.TAILSCALE_AUTH_KEY }}
+          args: --accept-routes=false
       - name: Trigger Coolify v4 Environment Deployment or Ephemeral Container Teardown
         id: target
         env:
@@ -851,6 +1115,7 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: \${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
           set -euo pipefail
+          unset TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET TS_AUTH_KEY || true
           escape_curl_cfg_val() {
             printf '%s' "$1" | tr -d '\\r\\n' | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'
           }
@@ -1094,14 +1359,70 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 10
+          version: \${{ (github.event_name == 'delete' || (github.event_name == 'pull_request' && github.event.action == 'closed')) && '10' || '' }}
       - name: Setup Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: \${{ github.event_name != 'delete' && !(github.event_name == 'pull_request' && github.event.action == 'closed') && 'pnpm' || '' }}
-      - name: Deploy Environment to Vercel or Teardown Ephemeral Alias / PR Preview
-        id: deploy
+      - name: Lookup Existing Ephemeral PR Preview URL
+        id: pr_prev
+        if: \${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          PR_NUMBER: \${{ github.event.pull_request.number }}
+          REPO_FULL_NAME: \${{ github.repository }}
+          GITHUB_API_BASE: \${{ github.api_url }}
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "\${PR_NUMBER:-}" | grep -Eq '^[0-9]+$'; then
+            printf 'prev_preview_url=\\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PREV_PREVIEW_URL="$(node -e '
+            const api = process.env.GITHUB_API_BASE || "https://api.github.com";
+            const repo = process.env.REPO_FULL_NAME || "";
+            const pr = process.env.PR_NUMBER || "";
+            const tok = process.env.GH_TOKEN || "";
+            if (!tok || !/^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/.test(repo) || !/^[0-9]+$/.test(pr)) process.exit(0);
+            (async () => {
+              const ghFetch = async (url, init, label) => {
+                let lastErr = "unknown error";
+                for (let attempt = 1; attempt <= 3; attempt += 1) {
+                  try {
+                    const res = await fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(10_000) });
+                    if (res.ok) return res;
+                    lastErr = "HTTP " + res.status;
+                    if (res.status < 500 && res.status !== 429) break;
+                  } catch (err) {
+                    lastErr = String(err?.name || err);
+                  }
+                  if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 2000));
+                }
+                throw new Error(label + " failed (" + lastErr + ")");
+              };
+              const marker = \`<!-- eggy-vercel-preview:pr-\${pr} -->\`;
+              let found = null;
+              for (let page = 1; page <= 20; page += 1) {
+                const res = await ghFetch(\`\${api}/repos/\${repo}/issues/\${pr}/comments?per_page=100&page=\${page}\`, {
+                  headers: { Authorization: \`Bearer \${tok}\`, Accept: "application/vnd.github+json", "User-Agent": "eggy-vercel-preview" }
+                }, "PR preview comment lookup");
+                const list = await res.json();
+                if (!Array.isArray(list) || list.length === 0) break;
+                found = list.find((c) => typeof c?.body === "string" && c.body.includes(marker)) || null;
+                if (found || list.length < 100) break;
+              }
+              const m = found?.body?.match(/<!-- eggy-vercel-preview-url:(https:\\/\\/[a-z0-9-]+\\.vercel\\.app) -->/);
+              if (m?.[1]) process.stdout.write(m[1]);
+            })().catch((err) => {
+              console.error("eggy: " + (err?.message || err) + "; refusing to treat the PR preview as absent so the recorded preview URL is neither replaced nor orphaned. Re-run this workflow.");
+              process.exit(1);
+            });
+          ')"
+          printf 'prev_preview_url=%s\\n' "$(printf '%s' "$PREV_PREVIEW_URL" | tr -d '\\r\\n')" >> "$GITHUB_OUTPUT"
+      - name: Pull Vercel Environment Metadata or Teardown Ephemeral Alias / PR Preview
+        id: pull
+        if: \${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         env:
           REF_NAME: \${{ github.ref_name }}
           EVENT_NAME: \${{ github.event_name }}
@@ -1110,11 +1431,7 @@ jobs:
           RELEASE_TAG_NAME: \${{ github.event.release.tag_name }}
           PR_NUMBER: \${{ github.event.pull_request.number }}
           PR_ACTION: \${{ github.event.action }}
-          PR_IS_DRAFT: \${{ github.event.pull_request.draft }}
-          PR_HEAD_SHA: \${{ github.event.pull_request.head.sha }}
-          REPO_FULL_NAME: \${{ github.repository }}
-          GITHUB_API_BASE: \${{ github.api_url }}
-          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          PREV_PREVIEW_URL: \${{ steps.pr_prev.outputs.prev_preview_url }}
           MAIN_BRANCH: "${safeMain}"
           DEV_BRANCH: "${safeDev}"
           VERCEL_TOKEN: \${{ secrets.VERCEL_TOKEN }}
@@ -1123,16 +1440,16 @@ jobs:
           VERCEL_STG_DOMAIN: \${{ secrets.VERCEL_STG_DOMAIN }}
           VERCEL_HOT_DOMAIN: \${{ secrets.VERCEL_HOT_DOMAIN }}
           VERCEL_DEV_DOMAIN: \${{ secrets.VERCEL_DEV_DOMAIN }}
-          VERCEL_HEALTHCHECK_URL: \${{ secrets.VERCEL_HEALTHCHECK_URL }}
         run: |
           set -euo pipefail
           if [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
             echo "::notice::Vercel secrets not yet configured; run 'eggy vercel' to link your Vercel project & sync 3rd-party integrations."
-            printf 'health_url=\\n' >> "$GITHUB_OUTPUT"
+            printf 'configured=false\\nshould_build=false\\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          printf 'configured=true\\n' >> "$GITHUB_OUTPUT"
           if [ "$EVENT_NAME" = "delete" ]; then
-            printf 'health_url=\\n' >> "$GITHUB_OUTPUT"
+            printf 'should_build=false\\n' >> "$GITHUB_OUTPUT"
             if [ "\${DELETED_REF_TYPE:-}" != "branch" ]; then
               exit 0
             fi
@@ -1151,140 +1468,32 @@ jobs:
             fi
             exit 0
           fi
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            printf 'health_url=\\n' >> "$GITHUB_OUTPUT"
-            if ! printf '%s' "\${PR_NUMBER:-}" | grep -Eq '^[0-9]+$'; then
-              exit 0
-            fi
-            PREV_PREVIEW_URL="$(node -e '
-              const api = process.env.GITHUB_API_BASE || "https://api.github.com";
-              const repo = process.env.REPO_FULL_NAME || "";
-              const pr = process.env.PR_NUMBER || "";
-              const tok = process.env.GH_TOKEN || "";
-              if (!tok || !/^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/.test(repo) || !/^[0-9]+$/.test(pr)) process.exit(0);
-              (async () => {
-                const res = await fetch(\`\${api}/repos/\${repo}/issues/\${pr}/comments?per_page=100\`, {
-                  headers: { Authorization: \`Bearer \${tok}\`, Accept: "application/vnd.github+json", "User-Agent": "eggy-vercel-preview" }
-                });
-                if (!res.ok) process.exit(0);
-                const list = await res.json();
-                const marker = \`<!-- eggy-vercel-preview:pr-\${pr} -->\`;
-                const found = Array.isArray(list) ? list.find((c) => typeof c?.body === "string" && c.body.includes(marker)) : null;
-                const m = found?.body?.match(/<!-- eggy-vercel-preview-url:(https:\\/\\/[a-z0-9-]+\\.vercel\\.app) -->/);
-                if (m?.[1]) process.stdout.write(m[1]);
-              })().catch(() => {});
-            ')"
-            if [ "\${PR_ACTION:-}" = "closed" ]; then
-              if [ -n "$PREV_PREVIEW_URL" ] && printf '%s' "$PREV_PREVIEW_URL" | grep -Eq '^https://[a-z0-9-]+\\.vercel\\.app$'; then
-                echo "Tearing down ephemeral PR #\${PR_NUMBER} Vercel preview '\${PREV_PREVIEW_URL}'..."
-                pnpm dlx vercel@latest remove "$PREV_PREVIEW_URL" --yes || true
-              fi
-              node -e '
-                const api = process.env.GITHUB_API_BASE || "https://api.github.com";
-                const repo = process.env.REPO_FULL_NAME || "";
-                const pr = process.env.PR_NUMBER || "";
-                const tok = process.env.GH_TOKEN || "";
-                if (!tok || !/^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/.test(repo) || !/^[0-9]+$/.test(pr)) process.exit(0);
-                (async () => {
-                  const res = await fetch(\`\${api}/repos/\${repo}/issues/\${pr}/comments?per_page=100\`, {
-                    headers: { Authorization: \`Bearer \${tok}\`, Accept: "application/vnd.github+json", "User-Agent": "eggy-vercel-preview" }
-                  });
-                  if (!res.ok) return;
-                  const list = await res.json();
-                  const marker = \`<!-- eggy-vercel-preview:pr-\${pr} -->\`;
-                  const found = Array.isArray(list) ? list.find((c) => typeof c?.id === "number" && typeof c?.body === "string" && c.body.includes(marker)) : null;
-                  if (!found) return;
-                  const body = [
-                    marker,
-                    "🧹 **Ephemeral Vercel Preview Torn Down**",
-                    "",
-                    \`The temporary preview deployment for Pull Request #\${pr} was automatically removed upon PR closure/merge.\`
-                  ].join("\\n");
-                  await fetch(\`\${api}/repos/\${repo}/issues/comments/\${found.id}\`, {
-                    method: "PATCH",
-                    headers: { Authorization: \`Bearer \${tok}\`, Accept: "application/vnd.github+json", "Content-Type": "application/json", "User-Agent": "eggy-vercel-preview" },
-                    body: JSON.stringify({ body })
-                  });
-                })().catch(() => {});
-              '
-              exit 0
-            fi
-            RAW_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo 'v0.0.1')"
-            CLEAN_VERSION="\${RAW_TAG#v}"
-            if ! printf '%s' "$CLEAN_VERSION" | grep -Eq '^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-              CLEAN_VERSION="0.0.1"
-            fi
-            export APP_VERSION="$CLEAN_VERSION"
-            export NEXT_PUBLIC_APP_VERSION="$CLEAN_VERSION"
-            export APP_ENV="preview"
-            export NEXT_PUBLIC_APP_ENV="preview"
-            pnpm dlx vercel@latest pull --yes --environment=preview
-            (unset VERCEL_TOKEN GH_TOKEN; pnpm dlx vercel@latest build)
-            DEPLOY_URL=$(pnpm dlx vercel@latest deploy --prebuilt --build-env NEXT_PUBLIC_APP_ENV=preview --build-env "NEXT_PUBLIC_APP_VERSION=\${CLEAN_VERSION}" --env APP_ENV=preview --env "APP_VERSION=\${CLEAN_VERSION}" | tail -n 1 | tr -d '\\r\\n')
-            if [ -n "$PREV_PREVIEW_URL" ] && [ "$PREV_PREVIEW_URL" != "$DEPLOY_URL" ] && printf '%s' "$PREV_PREVIEW_URL" | grep -Eq '^https://[a-z0-9-]+\\.vercel\\.app$'; then
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "\${PR_ACTION:-}" = "closed" ]; then
+            printf 'should_build=false\\n' >> "$GITHUB_OUTPUT"
+            if [ -n "\${PREV_PREVIEW_URL:-}" ] && printf '%s' "$PREV_PREVIEW_URL" | grep -Eq '^https://[a-z0-9-]+\\.vercel\\.app$'; then
+              echo "Tearing down ephemeral PR #\${PR_NUMBER} Vercel preview '\${PREV_PREVIEW_URL}'..."
               pnpm dlx vercel@latest remove "$PREV_PREVIEW_URL" --yes || true
             fi
-            printf 'deploy_url=%s\\n' "$DEPLOY_URL" >> "$GITHUB_OUTPUT"
-            export DEPLOY_URL
-            node -e '
-              const api = process.env.GITHUB_API_BASE || "https://api.github.com";
-              const repo = process.env.REPO_FULL_NAME || "";
-              const pr = process.env.PR_NUMBER || "";
-              const tok = process.env.GH_TOKEN || "";
-              const url = (process.env.DEPLOY_URL || "").trim();
-              const sha = (process.env.PR_HEAD_SHA || "").trim().slice(0, 7);
-              const isDraft = process.env.PR_IS_DRAFT === "true";
-              const devBr = process.env.DEV_BRANCH || "dev";
-              if (!tok || !/^https:\\/\\/[a-z0-9-]+\\.vercel\\.app$/.test(url) || !/^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/.test(repo) || !/^[0-9]+$/.test(pr)) process.exit(0);
-              (async () => {
-                const marker = \`<!-- eggy-vercel-preview:pr-\${pr} -->\`;
-                const urlMarker = \`<!-- eggy-vercel-preview-url:\${url} -->\`;
-                const modeLabel = isDraft ? "Draft PR Ephemeral Preview" : \`PR Ephemeral Preview (-> \${devBr})\`;
-                const body = [
-                  marker,
-                  urlMarker,
-                  \`🚀 **\${modeLabel} Ready**\`,
-                  "",
-                  \`- **Preview URL**: \${url}\`,
-                  \`- **Commit**: \\\`\${sha || "latest"}\\\` • **SEO Shield**: \\\`X-Robots-Tag: noindex, nofollow\\\`\`,
-                  \`- **Lifecycle**: Automatically replaced on new commits and destroyed when PR #\${pr} is squash-merged or closed.\`
-                ].join("\\n");
-                const listRes = await fetch(\`\${api}/repos/\${repo}/issues/\${pr}/comments?per_page=100\`, {
-                  headers: { Authorization: \`Bearer \${tok}\`, Accept: "application/vnd.github+json", "User-Agent": "eggy-vercel-preview" }
-                });
-                const list = listRes.ok ? await listRes.json() : [];
-                const found = Array.isArray(list) ? list.find((c) => typeof c?.id === "number" && typeof c?.body === "string" && c.body.includes(marker)) : null;
-                const endpoint = found ? \`\${api}/repos/\${repo}/issues/comments/\${found.id}\` : \`\${api}/repos/\${repo}/issues/\${pr}/comments\`;
-                await fetch(endpoint, {
-                  method: found ? "PATCH" : "POST",
-                  headers: { Authorization: \`Bearer \${tok}\`, Accept: "application/vnd.github+json", "Content-Type": "application/json", "User-Agent": "eggy-vercel-preview" },
-                  body: JSON.stringify({ body })
-                });
-              })().catch(() => {});
-            '
             exit 0
           fi
           RAW_TAG="\${RELEASE_TAG_NAME:-}"
-          if [ -z "$RAW_TAG" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] || [ -z "$RAW_TAG" ]; then
             RAW_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo 'v0.0.1')"
           fi
           CLEAN_VERSION="\${RAW_TAG#v}"
           if ! printf '%s' "$CLEAN_VERSION" | grep -Eq '^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             CLEAN_VERSION="0.0.1"
           fi
-          export APP_VERSION="$CLEAN_VERSION"
-          export NEXT_PUBLIC_APP_VERSION="$CLEAN_VERSION"
-          if [ "$EVENT_NAME" = "release" ] || [ "$REF_NAME" = "$MAIN_BRANCH" ]; then
-            export APP_ENV="production"
-            export NEXT_PUBLIC_APP_ENV="production"
+          IS_PROD="false"
+          STAGE_ENV="preview"
+          ALIAS_DOMAIN=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            pnpm dlx vercel@latest pull --yes --environment=preview
+          elif [ "$EVENT_NAME" = "release" ] || [ "$REF_NAME" = "$MAIN_BRANCH" ]; then
+            IS_PROD="true"
+            STAGE_ENV="production"
             pnpm dlx vercel@latest pull --yes --environment=production
-            (unset VERCEL_TOKEN GH_TOKEN; pnpm dlx vercel@latest build --prod)
-            DEPLOY_URL=$(pnpm dlx vercel@latest deploy --prebuilt --prod --build-env NEXT_PUBLIC_APP_ENV=production --build-env "NEXT_PUBLIC_APP_VERSION=\${CLEAN_VERSION}" --env APP_ENV=production --env "APP_VERSION=\${CLEAN_VERSION}" | tail -n 1 | tr -d '\\r\\n')
-            printf 'deploy_url=%s\\n' "$DEPLOY_URL" >> "$GITHUB_OUTPUT"
-            printf 'health_url=%s\\n' "$(printf '%s' "\${VERCEL_HEALTHCHECK_URL:-}" | tr -d '\\r\\n')" >> "$GITHUB_OUTPUT"
           else
-            STAGE_ENV="preview"
-            ALIAS_DOMAIN=""
             case "$REF_NAME" in
               release/*)
                 STAGE_ENV="staging"
@@ -1299,20 +1508,221 @@ jobs:
                 ALIAS_DOMAIN="$(printf '%s' "\${VERCEL_DEV_DOMAIN:-}" | tr -d '\\r\\n')"
                 ;;
             esac
-            export APP_ENV="$STAGE_ENV"
-            export NEXT_PUBLIC_APP_ENV="$STAGE_ENV"
             pnpm dlx vercel@latest pull --yes --environment=preview
-            (unset VERCEL_TOKEN GH_TOKEN; pnpm dlx vercel@latest build)
-            DEPLOY_URL=$(pnpm dlx vercel@latest deploy --prebuilt --build-env "NEXT_PUBLIC_APP_ENV=\${STAGE_ENV}" --build-env "NEXT_PUBLIC_APP_VERSION=\${CLEAN_VERSION}" --env "APP_ENV=\${STAGE_ENV}" --env "APP_VERSION=\${CLEAN_VERSION}" | tail -n 1 | tr -d '\\r\\n')
-            if [ -n "$ALIAS_DOMAIN" ] && [ -n "$DEPLOY_URL" ] && printf '%s' "$ALIAS_DOMAIN" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'; then
-              pnpm dlx vercel@latest alias set "$DEPLOY_URL" "$ALIAS_DOMAIN"
-              printf 'deploy_url=https://%s\\n' "$ALIAS_DOMAIN" >> "$GITHUB_OUTPUT"
-              printf 'health_url=https://%s/api/health\\n' "$ALIAS_DOMAIN" >> "$GITHUB_OUTPUT"
-            else
-              printf 'deploy_url=%s\\n' "$DEPLOY_URL" >> "$GITHUB_OUTPUT"
-              printf 'health_url=\\n' >> "$GITHUB_OUTPUT"
-            fi
           fi
+          {
+            printf 'should_build=true\\n'
+            printf 'is_prod=%s\\n' "$IS_PROD"
+            printf 'stage_env=%s\\n' "$STAGE_ENV"
+            printf 'clean_version=%s\\n' "$CLEAN_VERSION"
+            printf 'alias_domain=%s\\n' "$ALIAS_DOMAIN"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build Prebuilt Vercel Artifact (Zero-Token Build Isolation)
+        if: \${{ steps.pull.outputs.should_build == 'true' }}
+        env:
+          IS_PROD: \${{ steps.pull.outputs.is_prod }}
+          STAGE_ENV: \${{ steps.pull.outputs.stage_env }}
+          CLEAN_VERSION: \${{ steps.pull.outputs.clean_version }}
+        run: |
+          set -euo pipefail
+          export APP_VERSION="$CLEAN_VERSION"
+          export NEXT_PUBLIC_APP_VERSION="$CLEAN_VERSION"
+          export APP_ENV="$STAGE_ENV"
+          export NEXT_PUBLIC_APP_ENV="$STAGE_ENV"
+          if [ "$IS_PROD" = "true" ]; then
+            (unset VERCEL_TOKEN GH_TOKEN; pnpm dlx vercel@latest build --prod)
+          else
+            (unset VERCEL_TOKEN GH_TOKEN; pnpm dlx vercel@latest build)
+          fi
+      - name: Deploy Prebuilt Artifact to Vercel
+        id: deploy
+        if: \${{ steps.pull.outputs.should_build == 'true' }}
+        env:
+          EVENT_NAME: \${{ github.event_name }}
+          IS_PROD: \${{ steps.pull.outputs.is_prod }}
+          STAGE_ENV: \${{ steps.pull.outputs.stage_env }}
+          CLEAN_VERSION: \${{ steps.pull.outputs.clean_version }}
+          ALIAS_DOMAIN: \${{ steps.pull.outputs.alias_domain }}
+          PREV_PREVIEW_URL: \${{ steps.pr_prev.outputs.prev_preview_url }}
+          VERCEL_TOKEN: \${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: \${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: \${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_HEALTHCHECK_URL: \${{ secrets.VERCEL_HEALTHCHECK_URL }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_PROD" = "true" ]; then
+            DEPLOY_URL=$(pnpm dlx vercel@latest deploy --prebuilt --prod --build-env NEXT_PUBLIC_APP_ENV=production --build-env "NEXT_PUBLIC_APP_VERSION=\${CLEAN_VERSION}" --env APP_ENV=production --env "APP_VERSION=\${CLEAN_VERSION}" | tail -n 1 | tr -d '\\r\\n')
+            printf 'deploy_url=%s\\n' "$DEPLOY_URL" >> "$GITHUB_OUTPUT"
+            printf 'health_url=%s\\n' "$(printf '%s' "\${VERCEL_HEALTHCHECK_URL:-}" | tr -d '\\r\\n')" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          DEPLOY_URL=$(pnpm dlx vercel@latest deploy --prebuilt --build-env "NEXT_PUBLIC_APP_ENV=\${STAGE_ENV}" --build-env "NEXT_PUBLIC_APP_VERSION=\${CLEAN_VERSION}" --env "APP_ENV=\${STAGE_ENV}" --env "APP_VERSION=\${CLEAN_VERSION}" | tail -n 1 | tr -d '\\r\\n')
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "\${PREV_PREVIEW_URL:-}" ] && [ "$PREV_PREVIEW_URL" != "$DEPLOY_URL" ] && printf '%s' "$PREV_PREVIEW_URL" | grep -Eq '^https://[a-z0-9-]+\\.vercel\\.app$'; then
+              pnpm dlx vercel@latest remove "$PREV_PREVIEW_URL" --yes || true
+            fi
+            printf 'deploy_url=%s\\n' "$DEPLOY_URL" >> "$GITHUB_OUTPUT"
+            printf 'health_url=\\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "\${ALIAS_DOMAIN:-}" ] && [ -n "$DEPLOY_URL" ] && printf '%s' "$ALIAS_DOMAIN" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'; then
+            pnpm dlx vercel@latest alias set "$DEPLOY_URL" "$ALIAS_DOMAIN"
+            printf 'deploy_url=https://%s\\n' "$ALIAS_DOMAIN" >> "$GITHUB_OUTPUT"
+            printf 'health_url=https://%s/api/health\\n' "$ALIAS_DOMAIN" >> "$GITHUB_OUTPUT"
+          else
+            printf 'deploy_url=%s\\n' "$DEPLOY_URL" >> "$GITHUB_OUTPUT"
+            printf 'health_url=\\n' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Update Ephemeral Vercel Preview Comment on Pull Request
+        if: \${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.pull.outputs.configured == 'true' }}
+        env:
+          PR_NUMBER: \${{ github.event.pull_request.number }}
+          PR_ACTION: \${{ github.event.action }}
+          PR_IS_DRAFT: \${{ github.event.pull_request.draft }}
+          PR_HEAD_SHA: \${{ github.event.pull_request.head.sha }}
+          REPO_FULL_NAME: \${{ github.repository }}
+          GITHUB_API_BASE: \${{ github.api_url }}
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          DEV_BRANCH: "${safeDev}"
+          DEPLOY_URL: \${{ steps.deploy.outputs.deploy_url }}
+        run: |
+          set -euo pipefail
+          if [ "\${PR_ACTION:-}" = "closed" ]; then
+            node -e '
+              const api = process.env.GITHUB_API_BASE || "https://api.github.com";
+              const repo = process.env.REPO_FULL_NAME || "";
+              const pr = process.env.PR_NUMBER || "";
+              const tok = process.env.GH_TOKEN || "";
+              if (!tok || !/^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/.test(repo) || !/^[0-9]+$/.test(pr)) process.exit(0);
+              (async () => {
+                const ghFetch = async (url, init, label) => {
+                  let lastErr = "unknown error";
+                  for (let attempt = 1; attempt <= 3; attempt += 1) {
+                    try {
+                      const res = await fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(10_000) });
+                      if (res.ok) return res;
+                      lastErr = "HTTP " + res.status;
+                      if (res.status < 500 && res.status !== 429) break;
+                    } catch (err) {
+                      lastErr = String(err?.name || err);
+                    }
+                    if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 2000));
+                  }
+                  throw new Error(label + " failed (" + lastErr + ")");
+                };
+                const marker = \`<!-- eggy-vercel-preview:pr-\${pr} -->\`;
+                let found = null;
+                for (let page = 1; page <= 20; page += 1) {
+                  const res = await ghFetch(\`\${api}/repos/\${repo}/issues/\${pr}/comments?per_page=100&page=\${page}\`, {
+                    headers: { Authorization: \`Bearer \${tok}\`, Accept: "application/vnd.github+json", "User-Agent": "eggy-vercel-preview" }
+                  }, "PR preview comment lookup");
+                  const list = await res.json();
+                  if (!Array.isArray(list) || list.length === 0) break;
+                  found = list.find((c) => typeof c?.id === "number" && typeof c?.body === "string" && c.body.includes(marker)) || null;
+                  if (found || list.length < 100) break;
+                }
+                if (!found) return;
+                const body = [
+                  marker,
+                  "🧹 **Ephemeral Vercel Preview Torn Down**",
+                  "",
+                  \`The temporary preview deployment for Pull Request #\${pr} was automatically removed upon PR closure/merge.\`
+                ].join("\\n");
+                await ghFetch(\`\${api}/repos/\${repo}/issues/comments/\${found.id}\`, {
+                  method: "PATCH",
+                  headers: { Authorization: \`Bearer \${tok}\`, Accept: "application/vnd.github+json", "Content-Type": "application/json", "User-Agent": "eggy-vercel-preview" },
+                  body: JSON.stringify({ body })
+                }, "PR preview teardown comment update");
+              })().catch((err) => {
+                console.error("eggy: " + (err?.message || err) + "; the PR #" + pr + " preview comment may still show a stale preview URL/status. Re-run this workflow to refresh it.");
+                process.exit(1);
+              });
+            '
+            exit 0
+          fi
+          node -e '
+            const api = process.env.GITHUB_API_BASE || "https://api.github.com";
+            const repo = process.env.REPO_FULL_NAME || "";
+            const pr = process.env.PR_NUMBER || "";
+            const tok = process.env.GH_TOKEN || "";
+            const url = (process.env.DEPLOY_URL || "").trim();
+            const sha = (process.env.PR_HEAD_SHA || "").trim().slice(0, 7);
+            const isDraft = process.env.PR_IS_DRAFT === "true";
+            const devBr = process.env.DEV_BRANCH || "dev";
+            if (!tok || !/^https:\\/\\/[a-z0-9-]+\\.vercel\\.app$/.test(url) || !/^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/.test(repo) || !/^[0-9]+$/.test(pr)) process.exit(0);
+            (async () => {
+              const marker = \`<!-- eggy-vercel-preview:pr-\${pr} -->\`;
+              const urlMarker = \`<!-- eggy-vercel-preview-url:\${url} -->\`;
+              const modeLabel = isDraft ? "Draft PR Ephemeral Preview" : \`PR Ephemeral Preview (-> \${devBr})\`;
+              const body = [
+                marker,
+                urlMarker,
+                \`🚀 **\${modeLabel} Ready**\`,
+                "",
+                \`- **Preview URL**: \${url}\`,
+                \`- **Commit**: \\\`\${sha || "latest"}\\\` • **SEO Shield**: \\\`X-Robots-Tag: noindex, nofollow\\\`\`,
+                \`- **Lifecycle**: Automatically replaced on new commits and destroyed when PR #\${pr} is squash-merged or closed.\`
+              ].join("\\n");
+              const ghFetch = async (url, init, label) => {
+                let lastErr = "unknown error";
+                for (let attempt = 1; attempt <= 3; attempt += 1) {
+                  try {
+                    const res = await fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(10_000) });
+                    if (res.ok) return res;
+                    lastErr = "HTTP " + res.status;
+                    if (res.status < 500 && res.status !== 429) break;
+                  } catch (err) {
+                    lastErr = String(err?.name || err);
+                  }
+                  if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 2000));
+                }
+                throw new Error(label + " failed (" + lastErr + ")");
+              };
+              const writeHeaders = { Authorization: \`Bearer \${tok}\`, Accept: "application/vnd.github+json", "Content-Type": "application/json", "User-Agent": "eggy-vercel-preview" };
+              const findExisting = async () => {
+                for (let page = 1; page <= 20; page += 1) {
+                  const listRes = await ghFetch(\`\${api}/repos/\${repo}/issues/\${pr}/comments?per_page=100&page=\${page}\`, {
+                    headers: { Authorization: \`Bearer \${tok}\`, Accept: "application/vnd.github+json", "User-Agent": "eggy-vercel-preview" }
+                  }, "PR preview comment lookup");
+                  const list = await listRes.json();
+                  if (!Array.isArray(list) || list.length === 0) return null;
+                  const match = list.find((c) => typeof c?.id === "number" && typeof c?.body === "string" && c.body.includes(marker));
+                  if (match) return match;
+                  if (list.length < 100) return null;
+                }
+                return null;
+              };
+              // POST is not idempotent: a lost response may still have created the comment, so it is never
+              // blindly repeated. Every creation attempt re-runs the marker lookup first and PATCHes a match.
+              let lastPostErr = "unknown error";
+              for (let attempt = 1; attempt <= 3; attempt += 1) {
+                const found = await findExisting();
+                if (found) {
+                  await ghFetch(\`\${api}/repos/\${repo}/issues/comments/\${found.id}\`, {
+                    method: "PATCH",
+                    headers: writeHeaders,
+                    body: JSON.stringify({ body })
+                  }, "PR preview comment update");
+                  return;
+                }
+                let definitive = false;
+                try {
+                  const res = await fetch(\`\${api}/repos/\${repo}/issues/\${pr}/comments\`, { method: "POST", headers: writeHeaders, body: JSON.stringify({ body }), redirect: "error", signal: AbortSignal.timeout(10_000) });
+                  if (res.ok) return;
+                  lastPostErr = "HTTP " + res.status;
+                  definitive = res.status < 500 && res.status !== 429;
+                } catch (err) {
+                  lastPostErr = String(err?.name || err);
+                }
+                if (definitive) break;
+                if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 2000));
+              }
+              throw new Error("PR preview comment creation failed (" + lastPostErr + ")");
+            })().catch((err) => {
+              console.error("eggy: " + (err?.message || err) + "; the PR #" + pr + " preview comment was not updated. The new preview deployment " + url + " is NOT recorded in the comment; reconcile and remove it manually (vercel remove " + url + " --yes) even after a subsequent successful re-run, because reruns and PR closure only remove the previously recorded URL.");
+              process.exit(1);
+            });
+          '
       - name: Verify Post-Deploy Live Readiness (/api/health)
         env:
           TARGET_HEALTHCHECK_URL: \${{ steps.deploy.outputs.health_url }}
@@ -1353,7 +1763,7 @@ Provision and link your non-self-hosted Vercel cloud stack in one command with \
   - **NestJS Observe (\`--nestjs-observe\`):** Live route latency profiling, DI bootstrap diagnostics, and W3C \`traceparent\` correlation with Sentry & OpenTelemetry.
   - **NestJS Mau (\`--nestjs-mau\`):** Optional hybrid deployment hosting \`apps/api\` on Official NestJS Managed AWS Cloud (\`https://mau.nestjs.com\`) while \`apps/web\` runs on Vercel Edge/Serverless.
 - **Connected 3rd-Party Stack:** Upstash Redis & QStash, Inngest / Trigger.dev, Resend + Svix, Sentry + OpenTelemetry/Axiom, Better Stack Uptime / Checkly, Cloudflare Turnstile + R2 + DNS, PostHog / Plausible / Vercel Analytics, and Polar.sh / Stripe / Lemon Squeezy.
-- **Pre-Release AI Security Auditing (Vercel Labs Deepsec):** Run opt-in full-codebase audits before production releases with \`eggy vercel deepsec --max-cost-usd 10 --max-duration 30m\` or \`pnpm security:deepsec\` (\`pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m\`). Use free \`pnpm deepsec scan\` first, \`pnpm deepsec process\` + \`pnpm deepsec revalidate\` (or \`pnpm deepsec sandbox process\` on Vercel Sandboxes for large repos) for deep tracing, and \`pnpm deepsec export --format md-dir --out .deepsec/findings\` for remediation briefs. \`.deepsec/\` is strictly gitignored and blocked by \`scripts/verify-security.mjs\` and \`eggy commit\`.
+- **Pre-Release AI Security Auditing (Vercel Labs Deepsec):** Initialize or resume budgeted audits from the repository root with \`eggy vercel deepsec --max-cost-usd 10 --max-duration 30m\` or \`pnpm security:deepsec\` (\`pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m\`). For follow-up workspace commands, enter \`.deepsec\` first (\`cd .deepsec && pnpm deepsec scan\`, \`pnpm deepsec revalidate\`, \`pnpm deepsec sandbox process\` on Vercel Sandboxes for large repos, and \`pnpm deepsec export --format md-dir --out ./findings\` writing to \`.deepsec/findings\`). \`.deepsec/\` is strictly gitignored and blocked by \`scripts/verify-security.mjs\` and \`eggy commit\`.
 `
 }
 
@@ -1393,112 +1803,6 @@ export function buildBackendMauJsonContent(
     null,
     2
   )}\n`
-}
-
-export function buildBackendMauDeployWorkflowYaml(
-  rawCfg: BackendConfiguration,
-  mainBranch = 'main'
-): string {
-  const cfg = validateBackendConfiguration(rawCfg)
-  const safeBranch = String(mainBranch ?? 'main').replace(/[^A-Za-z0-9._/-]/g, '') || 'main'
-  const workingDir = cfg.monorepo ? 'apps/api' : '.'
-  return `name: NestJS Mau Production Deploy
-
-on:
-  push:
-    branches:
-      - ${safeBranch}
-  release:
-    types:
-      - published
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: nestjs-mau-production-deploy-${safeBranch}
-  cancel-in-progress: false
-
-jobs:
-  deploy-mau:
-    name: Deploy NestJS Backend to Official NestJS Mau Cloud
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Warn When Deploying Unprotected GitHub Repository
-        env:
-          GITHUB_API_BASE: \${{ github.api_url }}
-          REPO_FULL_NAME: \${{ github.repository }}
-          MAIN_BRANCH: "${safeBranch}"
-          IS_PRIVATE_REPO: \${{ github.event.repository.private }}
-          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ -z "\${GH_TOKEN:-}" ] || [ -z "\${REPO_FULL_NAME:-}" ]; then exit 0; fi
-          API_BASE="\${GITHUB_API_BASE%/}"
-          RESP=$(printf 'header = "Authorization: Bearer %s"\\nheader = "Accept: application/vnd.github+json"\\nheader = "User-Agent: eggy-deploy-guard"\\n' "$GH_TOKEN" | curl -sS --max-time 8 --config - "\${API_BASE}/repos/\${REPO_FULL_NAME}/branches/\${MAIN_BRANCH}" 2>/dev/null || true)
-          PROT=$(printf '%s' "$RESP" | jq -r 'if has("protected") then (.protected | tostring) else "" end' 2>/dev/null || true)
-          if [ "$PROT" = "false" ]; then
-            if [ "\${IS_PRIVATE_REPO:-}" = "true" ]; then
-              MSG="UNPROTECTED PRIVATE REPOSITORY: Branch '\${MAIN_BRANCH}' on '\${REPO_FULL_NAME}' is NOT protected on GitHub. Deployment proceeds under Eggy software guards — upgrade your GitHub account (Pro/Team) or make the repo public, then run 'eggy init' or '/eggy setup' to lock Branch & Tag Rulesets."
-            else
-              MSG="UNPROTECTED REPOSITORY: Branch '\${MAIN_BRANCH}' on '\${REPO_FULL_NAME}' is NOT protected on GitHub. Rulesets are \\$0 free on public repos — run 'eggy init' or '/eggy setup' to enable protection."
-            fi
-            echo "::warning title=Unprotected GitHub Repository (Deploy Proceeding)::\${MSG}"
-            if [ -n "\${GITHUB_STEP_SUMMARY:-}" ]; then
-              printf '> [!WARNING]\\n> **Unprotected GitHub Repository (Deploy Proceeding)**\\n> %s\\n\\n' "$MSG" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 10
-      - name: Setup Node.js 24
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: pnpm
-      - name: Install dependencies & build NestJS artifact
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm run build
-      - name: Deploy to NestJS Mau (https://mau.nestjs.com)
-        working-directory: ${workingDir}
-        env:
-          MAU_API_KEY: \${{ secrets.MAU_API_KEY }}
-          NESTJS_DEVTOOLS_API_KEY: \${{ secrets.NESTJS_DEVTOOLS_API_KEY }}
-        run: |
-          set -euo pipefail
-          if [ -z "$MAU_API_KEY" ]; then
-            echo "::notice::MAU_API_KEY secret is not configured yet; connect NestJS Mau in Eggy Studio (/integrations) or run 'eggy vercel --nestjs-mau'."
-            exit 0
-          fi
-          pnpm dlx @nestjs/mau@latest deploy --non-interactive
-`
-}
-
-export function buildNestJsMauGuideMarkdown(
-  repoName = 'eggy-app',
-  mainBranch = 'main'
-): string {
-  return `# Official NestJS Mau, Devtools & Observe Architecture (\`eggy/NESTJS_MAU_DEPLOYMENT.md\`)
-
-\`${repoName}\` is pre-configured for the official **NestJS Cloud & Diagnostics Suite**:
-
-1. **NestJS Mau (\`@nestjs/mau\` — \`https://mau.nestjs.com\`):**
-   - Official managed AWS cloud platform built by the NestJS core team for zero-ops NestJS microservices & APIs.
-   - Auto-deployed via \`.github/workflows/mau-deploy.yml\` whenever a verified Release merges into \`${mainBranch}\` using \`MAU_API_KEY\`.
-2. **NestJS Devtools (\`@nestjs/devtools-integration\`):**
-   - Enable \`snapshot: true\` in \`NestFactory.create(AppModule, { snapshot: true, rawBody: true })\` to inspect your live DI module/provider graph, run interactive Playground queries, and audit CI/CD graph diffs.
-3. **NestJS Observe (Runtime Performance & DI Diagnostics):**
-   - Set \`NESTJS_OBSERVE_ENABLED=true\` and \`NESTJS_DEVTOOLS_API_KEY\` to correlate DI bootstrap timings and slow route spans with Eggy's W3C \`traceparent\`, Sentry Envelope v7, and OpenTelemetry pipeline.
-4. **Secret Management (\`eggy/SECRET_ENV_POLICY.md\`):**
-   - Store \`MAU_API_KEY\`, \`NESTJS_DEVTOOLS_API_KEY\`, \`DATABASE_URL\`, \`AUTH_SECRET\`, and all provider keys exclusively in encrypted GitHub Actions Secrets (\`gh secret set\`) and Mau / AWS Secrets Manager — never plaintext CI variables or committed files.
-`
 }
 
 export function buildBackendEnvExampleContent(rawCfg: BackendConfiguration): string {
@@ -1574,6 +1878,230 @@ export function buildBackendEnvExampleContent(rawCfg: BackendConfiguration): str
   return lines.join('\n')
 }
 
+export function buildBackendMauDeployWorkflowYaml(
+  rawCfg: BackendConfiguration,
+  mainBranch = 'main'
+): string {
+  const cfg = validateBackendConfiguration(rawCfg)
+  const safeBranch = String(mainBranch ?? 'main').replace(/[^A-Za-z0-9._/-]/g, '') || 'main'
+  const workingDir = cfg.monorepo ? 'apps/api' : '.'
+  return `name: NestJS Mau Production Deploy
+
+on:
+  push:
+    branches:
+      - ${safeBranch}
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nestjs-mau-production-deploy-${safeBranch}
+  cancel-in-progress: false
+
+jobs:
+  deploy-mau:
+    name: Deploy NestJS Backend to Official NestJS Mau Cloud
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Warn When Deploying Unprotected GitHub Repository
+        env:
+          GITHUB_API_BASE: \${{ github.api_url }}
+          REPO_FULL_NAME: \${{ github.repository }}
+          MAIN_BRANCH: "${safeBranch}"
+          IS_PRIVATE_REPO: \${{ github.event.repository.private }}
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "\${GH_TOKEN:-}" ] || [ -z "\${REPO_FULL_NAME:-}" ]; then exit 0; fi
+          API_BASE="\${GITHUB_API_BASE%/}"
+          RESP=$(printf 'header = "Authorization: Bearer %s"\\nheader = "Accept: application/vnd.github+json"\\nheader = "User-Agent: eggy-deploy-guard"\\n' "$GH_TOKEN" | curl -sS --max-time 8 --config - "\${API_BASE}/repos/\${REPO_FULL_NAME}/branches/\${MAIN_BRANCH}" 2>/dev/null || true)
+          PROT=$(printf '%s' "$RESP" | jq -r 'if has("protected") then (.protected | tostring) else "" end' 2>/dev/null || true)
+          if [ "$PROT" = "false" ]; then
+            if [ "\${IS_PRIVATE_REPO:-}" = "true" ]; then
+              MSG="UNPROTECTED PRIVATE REPOSITORY: Branch '\${MAIN_BRANCH}' on '\${REPO_FULL_NAME}' is NOT protected on GitHub. Deployment proceeds under Eggy software guards — upgrade your GitHub account (Pro/Team) or make the repo public, then run 'eggy init' or '/eggy setup' to lock Branch & Tag Rulesets."
+            else
+              MSG="UNPROTECTED REPOSITORY: Branch '\${MAIN_BRANCH}' on '\${REPO_FULL_NAME}' is NOT protected on GitHub. Rulesets are \\$0 free on public repos — run 'eggy init' or '/eggy setup' to enable protection."
+            fi
+            echo "::warning title=Unprotected GitHub Repository (Deploy Proceeding)::\${MSG}"
+            if [ -n "\${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '> [!WARNING]\\n> **Unprotected GitHub Repository (Deploy Proceeding)**\\n> %s\\n\\n' "$MSG" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies & build NestJS artifact
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - name: Deploy to NestJS Mau (https://mau.nestjs.com)
+        working-directory: ${workingDir}
+        env:
+          MAU_API_KEY: \${{ secrets.MAU_API_KEY }}
+          NESTJS_DEVTOOLS_API_KEY: \${{ secrets.NESTJS_DEVTOOLS_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MAU_API_KEY" ]; then
+            echo "::notice::MAU_API_KEY secret is not configured yet; connect NestJS Mau in Eggy Studio (/integrations) or run 'eggy vercel --nestjs-mau'."
+            exit 0
+          fi
+          pnpm dlx @nestjs/mau@0.1.5 deploy --non-interactive
+`
+}
+
+export function buildNestJsMauGuideMarkdown(
+  repoName = 'eggy-app',
+  mainBranch = 'main'
+): string {
+  return `# Official NestJS Mau, Devtools & Observe Architecture (\`eggy/NESTJS_MAU_DEPLOYMENT.md\`)
+
+\`${repoName}\` is pre-configured for the official **NestJS Cloud & Diagnostics Suite**:
+
+1. **NestJS Mau (\`@nestjs/mau\` — \`https://mau.nestjs.com\`):**
+   - Official managed AWS cloud platform built by the NestJS core team for zero-ops NestJS microservices & APIs.
+   - Auto-deployed via \`.github/workflows/mau-deploy.yml\` whenever a verified Release merges into \`${mainBranch}\` using \`MAU_API_KEY\`.
+2. **NestJS Devtools (\`@nestjs/devtools-integration\`):**
+   - Enable \`snapshot: true\` in \`NestFactory.create(AppModule, { snapshot: true, rawBody: true })\` to inspect your live DI module/provider graph, run interactive Playground queries, and audit CI/CD graph diffs.
+3. **NestJS Observe (Runtime Performance & DI Diagnostics):**
+   - Set \`NESTJS_OBSERVE_ENABLED=true\` and \`NESTJS_DEVTOOLS_API_KEY\` to correlate DI bootstrap timings and slow route spans with Eggy's W3C \`traceparent\`, Sentry Envelope v7, and OpenTelemetry pipeline.
+4. **Secret Management (\`eggy/SECRET_ENV_POLICY.md\`):**
+   - Store \`MAU_API_KEY\`, \`NESTJS_DEVTOOLS_API_KEY\`, \`DATABASE_URL\`, \`AUTH_SECRET\`, and all provider keys exclusively in encrypted GitHub Actions Secrets (\`gh secret set\`) and Mau / AWS Secrets Manager — never plaintext CI variables or committed files.
+`
+}
+
+export function buildBackendEcosystemEnvLines(rawCfg: BackendConfiguration): string[] {
+  const cfg = validateBackendConfiguration(rawCfg)
+  const lines: string[] = []
+  if (cfg.nestjsDevtools) {
+    lines.push(
+      '# Official NestJS Devtools (@nestjs/devtools-integration DI Graph & Playground)',
+      'NESTJS_DEVTOOLS_ENABLED=true',
+      'NESTJS_DEVTOOLS_PORT=8000'
+    )
+  }
+  if (cfg.nestjsObserve) {
+    if (lines.length > 0) lines.push('')
+    lines.push(
+      '# Official NestJS Observe (Runtime Route Latency, DI Bootstrap Profiling & Cloud Graph)',
+      'NESTJS_OBSERVE_ENABLED=true',
+      'NESTJS_DEVTOOLS_API_KEY=',
+      'NESTJS_OBSERVE_SLOW_THRESHOLD_MS=250'
+    )
+  }
+  if (cfg.nestjsMau || cfg.deployment === 'mau') {
+    if (lines.length > 0) lines.push('')
+    lines.push(
+      '# Official NestJS Mau Managed Cloud Deployment (https://mau.nestjs.com)',
+      'MAU_API_KEY=',
+      'MAU_PROJECT_ENV=production'
+    )
+  }
+  return lines
+}
+
+export function buildBackendDatabaseEnvLines(rawCfg: BackendConfiguration): string[] {
+  const cfg = validateBackendConfiguration(rawCfg)
+  const ecosystemLines = buildBackendEcosystemEnvLines(cfg)
+  const appendEcosystem = (base: string[]) =>
+    ecosystemLines.length > 0
+      ? base.length > 0
+        ? [...base, '', ...ecosystemLines]
+        : [...ecosystemLines]
+      : base
+
+  if (cfg.database === 'none') {
+    return appendEcosystem([])
+  }
+  if (cfg.database === 'postgres' && cfg.databaseProvider === 'supabase') {
+    return appendEcosystem([
+      '# Supabase PostgreSQL (Pooled Supavisor port 6543 for runtime, Direct port 5432 for migrations)',
+      'DATABASE_URL="postgresql://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres?pgbouncer=true&connection_limit=1"',
+      'DIRECT_URL="postgresql://postgres.[PROJECT-REF]:[PASSWORD]@db.[PROJECT-REF].supabase.co:5432/postgres"',
+      'SUPABASE_PROJECT_REF=',
+      'NEXT_PUBLIC_SUPABASE_URL=',
+      'NEXT_PUBLIC_SUPABASE_ANON_KEY=',
+      'SUPABASE_SERVICE_ROLE_KEY='
+    ])
+  }
+  if (cfg.database === 'postgres' && cfg.databaseProvider === 'neon') {
+    return appendEcosystem([
+      '# Neon Serverless PostgreSQL (Pooled -pooler runtime + Direct unpooled migration URL)',
+      'DATABASE_URL="postgresql://[USER]:[PASSWORD]@[ENDPOINT]-pooler.[REGION].aws.neon.tech/neondb?sslmode=require&connect_timeout=15"',
+      'DIRECT_URL="postgresql://[USER]:[PASSWORD]@[ENDPOINT].[REGION].aws.neon.tech/neondb?sslmode=require"',
+      'NEON_PROJECT_ID=',
+      'NEON_BRANCH_ID='
+    ])
+  }
+  if (cfg.database === 'postgres') {
+    return appendEcosystem([
+      `# PostgreSQL (${cfg.databaseProvider})`,
+      'DATABASE_URL="postgresql://postgres:postgres@localhost:5432/app?schema=public"'
+    ])
+  }
+  if (cfg.database === 'mysql') {
+    return appendEcosystem([
+      `# MySQL (${cfg.databaseProvider})`,
+      'DATABASE_URL="mysql://root:password@localhost:3306/app"'
+    ])
+  }
+  if (cfg.database === 'sqlite') {
+    return appendEcosystem(['# SQLite', 'DATABASE_URL="file:./dev.db"'])
+  }
+  if (cfg.database === 'mongodb' && cfg.databaseProvider === 'mongodb-atlas') {
+    return appendEcosystem([
+      '# MongoDB Atlas (M0 Cluster — SRV Connection + Atlas Administration API v2)',
+      'DATABASE_URL="mongodb+srv://[USER]:[PASSWORD]@[CLUSTER].mongodb.net/app?retryWrites=true&w=majority&appName=eggy-app"',
+      'MONGODB_ATLAS_PROJECT_ID=',
+      'MONGODB_ATLAS_PUBLIC_KEY=',
+      'MONGODB_ATLAS_PRIVATE_KEY='
+    ])
+  }
+  if (cfg.database === 'mongodb') {
+    return appendEcosystem([
+      `# MongoDB (${cfg.databaseProvider})`,
+      'DATABASE_URL="mongodb://localhost:27017/app"'
+    ])
+  }
+  if (cfg.database === 'cockroachdb') {
+    return appendEcosystem([
+      `# CockroachDB (${cfg.databaseProvider})`,
+      'DATABASE_URL="postgresql://root@localhost:26257/defaultdb?sslmode=disable"'
+    ])
+  }
+  if (cfg.database === 'redis') {
+    return appendEcosystem(
+      cfg.databaseProvider === 'upstash-redis'
+        ? [
+            '# Upstash Serverless Redis (REST & TLS)',
+            'UPSTASH_REDIS_REST_URL=',
+            'UPSTASH_REDIS_REST_TOKEN=',
+            'REDIS_URL="rediss://default:[PASSWORD]@[HOST].upstash.io:6379"'
+          ]
+        : [
+            `# Redis (${cfg.databaseProvider})`,
+            'REDIS_URL="redis://localhost:6379"'
+          ]
+    )
+  }
+  return appendEcosystem([
+    `# SQL Server (${cfg.databaseProvider})`,
+    'DATABASE_URL="sqlserver://localhost:1433;database=app;user=sa;password=ChangeMe123!;encrypt=true"'
+  ])
+}
+
 export function buildBackendArchitectureMarkdown(rawCfg: BackendConfiguration): string {
   const cfg = validateBackendConfiguration(rawCfg)
   const initCmd = buildNestJsInitCommand(cfg)
@@ -1629,14 +2157,14 @@ ${dbSummary}
 
 \`scripts/verify-backend-architecture.mjs\` automatically enforces these invariants in CI and \`.githooks/pre-commit\`:
 
-1. **Exclusive \`pnpm\` Package Manager:** Never commit \`package-lock.json\` or \`yarn.lock\`. Use \`pnpm\` in every script, Vercel build command, and GitHub Actions workflow.
+1. **Exclusive \`pnpm\` Package Manager:** Never commit \`package-lock.json\` or \`yarn.lock\`. Use \`pnpm\` in every script, Dockerfile/Vercel build command, and GitHub Actions workflow.
 2. **Fail-Fast Environment Validation & NestJS Lifecycle Purity:**
    - Validate environment configuration at startup via \`ConfigModule.forRoot({ isGlobal: true, cache: true, validate })\`.
    - Organize every feature into dedicated NestJS modules, controllers, and injectable services with DTO validation (\`ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true })\`) and a global \`@Catch() AllExceptionsFilter\` emitting \`X-Request-Id\` correlation without stack-trace leakage.
    - Controllers MUST return serializable payloads or inject \`@Res({ passthrough: true })\` (**raw non-passthrough \`@Res()\` is strictly forbidden**).
    - Disable \`x-powered-by\`, configure \`trust proxy\`, emit security headers (\`Strict-Transport-Security\`, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`), restrict CORS to explicit origins, and pass \`{ bodyParser: false, rawBody: true }\` to \`NestFactory.create\` before calling \`app.useBodyParser(...)\` so Express's default \`100kb\` parser never runs ahead of custom limits while preserving \`rawBody\` for constant-time webhook HMAC verification.
 3. **Database, Migrations, Transactions, & Secret Safety:**
-   - Never hardcode credentials or commit \`.env\` / \`.env.local\` files.${cfg.databaseProvider === 'supabase' ? ' Use pooled `DATABASE_URL` (`:6543?pgbouncer=true`) with bounded serverless pool size (`max: 1` on Vercel) at runtime and `DIRECT_URL` (`:5432`) for migrations.' : ''}${cfg.orm === 'prisma' && cfg.database !== 'none' ? `\n   - Commit deterministic SQL migrations under \`${prismaDir}/migrations/\` (\`migration_lock.toml\`), deploy production schema changes via \`prisma migrate deploy\` (never \`prisma db push\` in production), wrap multi-step writes in \`prisma.$transaction(...)\`, and expose a live \`SELECT 1\` (\`$queryRaw\`) readiness probe.` : ''}
+   - Never hardcode credentials or commit \`.env\` / \`.env.local\` files.${cfg.databaseProvider === 'supabase' ? ' Use pooled `DATABASE_URL` (`:6543?pgbouncer=true`) with bounded serverless pool size (`max: 1` on Vercel) at runtime and `DIRECT_URL` (`:5432`) for migrations.' : ''}${cfg.orm === 'prisma' && cfg.database !== 'none' && cfg.database !== 'redis' ? `\n   - Commit deterministic SQL migrations under \`${prismaDir}/migrations/\` (\`migration_lock.toml\`), deploy production schema changes via \`prisma migrate deploy\` (never \`prisma db push\` in production), wrap multi-step writes in \`prisma.$transaction(...)\`, and expose a live \`SELECT 1\` (\`$queryRaw\`) readiness probe.` : ''}
 4. **Serverless Deployment & Cold-Start Resilience (\`${cfg.deployment}\`):** Keep serverless entrypoints free of unconditional \`app.listen(...)\` loops, cache the initialized NestJS HTTP adapter across warm invocations, \`await\` audit/database writes before returning responses, and evict rejected cold-start promises inside \`.catch((err) => { cachedListenerPromise = null; throw err })\`.
 `
 }
@@ -1644,9 +2172,7 @@ ${dbSummary}
 export function buildVerifyBackendArchitectureScript(rawCfg: BackendConfiguration): string {
   const cfg = validateBackendConfiguration(rawCfg)
   const expectedPrismaProvider =
-    cfg.database !== 'none' && cfg.database !== 'redis' && cfg.orm === 'prisma'
-      ? PRISMA_PROVIDER_MAP[cfg.database]
-      : null
+    cfg.database !== 'none' && cfg.database !== 'redis' && cfg.orm === 'prisma' ? PRISMA_PROVIDER_MAP[cfg.database] : null
   const prismaSchemaPath = cfg.monorepo ? 'apps/api/prisma/schema.prisma' : 'prisma/schema.prisma'
   const prismaConfigPath = cfg.monorepo ? 'apps/api/prisma.config.ts' : 'prisma.config.ts'
   const prismaMigrationLockPath = cfg.monorepo

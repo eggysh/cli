@@ -378,6 +378,18 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       return 0
     }
 
+    const rawLeadSubcommand = argv[0]!.trim().toLowerCase()
+    if (rawLeadSubcommand === 'doctor') {
+      argv = ['version', '--doctor', ...argv.slice(1)]
+    } else if (!rawLeadSubcommand.startsWith('-')) {
+      const matchedCatalogEntry = CLI_COMMAND_CATALOG.find((entry) =>
+        entry.aliases.includes(rawLeadSubcommand)
+      )
+      if (matchedCatalogEntry) {
+        argv = [matchedCatalogEntry.command, ...argv.slice(1)]
+      }
+    }
+
     if (argv[0] === 'help') {
       const rest = argv.slice(1)
       let parsedHelpArgs: ReturnType<typeof parseArgs>
@@ -866,6 +878,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             merger: { type: 'string' },
             'merger-plan': { type: 'string' },
             'gitops-mode': { type: 'string' },
+            'broker-url': { type: 'string' },
             'eggy-preset': { type: 'string' },
             preset: { type: 'string' },
             'print-preset': { type: 'boolean' },
@@ -1172,7 +1185,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         'notif-web-push',
         'notif-email',
         'notif-desktop-ipc',
-        'vercel-dedupe-builds'
+        'vercel-dedupe-builds',
+        'dedupe-builds'
       ] as const) {
         if (values[flagBase] && values[`no-${flagBase}`]) {
           throw new CliError(`Cannot specify both --${flagBase} and --no-${flagBase}.`)
@@ -2613,11 +2627,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             values['slack-on-conflict'] !== undefined
               ? normalizeSlackConflictPolicy(String(values['slack-on-conflict']))
               : undefined,
-          vercelDedupeBuilds: values['vercel-dedupe-builds']
-            ? true
-            : values['no-vercel-dedupe-builds']
-              ? false
-              : undefined,
+          vercelDedupeBuilds:
+            values['vercel-dedupe-builds'] || values['dedupe-builds']
+              ? true
+              : values['no-vercel-dedupe-builds'] || values['no-dedupe-builds']
+                ? false
+                : undefined,
           coolifyProvider: values['coolify-provider'] as string | undefined,
           coolifyHost: values['coolify-host'] as string | undefined,
           coolifyUser: values['coolify-user'] as string | undefined,
@@ -5709,6 +5724,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           strict: true,
           options: {
             repo: { type: 'string' },
+            'revert-commit': { type: 'boolean' },
             'dry-run': { type: 'boolean' },
             'timeout-ms': { type: 'string' },
             json: { type: 'boolean' },
@@ -5725,6 +5741,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         cwd: io?.cwd,
         repo: parsed.values.repo as string | undefined,
         targetTag: parsed.positionals[0],
+        revertCommit: Boolean(parsed.values['revert-commit']),
         dryRun: Boolean(parsed.values['dry-run']),
         timeoutMs: parsed.values['timeout-ms'] as string | undefined,
         env,

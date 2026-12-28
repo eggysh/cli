@@ -1112,9 +1112,34 @@ if [ "$EGGY_INGRESS_MODE" = "cloudflare-tunnel" ] && [ -n "$EGGY_CF_TUN_B64" ]; 
     fi
     rm -rf "$TMP_CF_DIR"
   fi
-  CF_TOK_DEC=$(printf '%s' "$EGGY_CF_TUN_B64" | base64 -d)
-  cloudflared service install "$CF_TOK_DEC" >/dev/null 2>&1 || true
-  unset CF_TOK_DEC
+  mkdir -p /etc/cloudflared
+  chmod 700 /etc/cloudflared
+  umask 077
+  printf 'TUNNEL_TOKEN=%s\n' "$(printf '%s' "$EGGY_CF_TUN_B64" | base64 -d)" > /etc/cloudflared/tunnel.env
+  chmod 600 /etc/cloudflared/tunnel.env
+  unset EGGY_CF_TUN_B64
+  if command -v systemctl >/dev/null 2>&1; then
+    CF_BIN_PATH=$(command -v cloudflared 2>/dev/null || echo "/usr/local/bin/cloudflared")
+    cat > /etc/systemd/system/cloudflared.service <<EOF
+[Unit]
+Description=Cloudflare Zero-Inbound-Port Edge Tunnel (Managed by Eggy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+TimeoutStartSec=0
+Type=notify
+EnvironmentFile=/etc/cloudflared/tunnel.env
+ExecStart=\${CF_BIN_PATH} --no-autoupdate tunnel run
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now cloudflared >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "[eggy-coolify] 6/7 Applying Zero-Trust firewall rules (blocking public :8000/:6001/:6002 across UFW/firewalld/iptables)..."
@@ -1168,7 +1193,19 @@ fi
 
 echo "[eggy-coolify] 7/7 Installing & verifying official Coolify v4 PaaS..."
 if [ ! -d /data/coolify/source ]; then
-  curl --proto '=https' --tlsv1.2 -fsSL https://cdn.coollabs.io/coolify/install.sh | bash
+  COOLIFY_INSTALL_TMP=$(mktemp)
+  chmod 600 "$COOLIFY_INSTALL_TMP"
+  curl --proto '=https' --tlsv1.2 -fsSL https://cdn.coollabs.io/coolify/install.sh -o "$COOLIFY_INSTALL_TMP"
+  if [ ! -s "$COOLIFY_INSTALL_TMP" ] || ! head -n 1 "$COOLIFY_INSTALL_TMP" | grep -Eq '^#!/(usr/)?bin/(env )?(ba)?sh'; then
+    rm -f "$COOLIFY_INSTALL_TMP"
+    echo "ERROR: Downloaded Coolify installer script failed integrity header verification." >&2
+    exit 1
+  fi
+  if [ -n "\${EGGY_COOLIFY_INSTALL_SHA256:-}" ]; then
+    printf '%s  %s\n' "$EGGY_COOLIFY_INSTALL_SHA256" "$COOLIFY_INSTALL_TMP" | sha256sum -c -
+  fi
+  bash "$COOLIFY_INSTALL_TMP"
+  rm -f "$COOLIFY_INSTALL_TMP"
 fi
 if command -v iptables >/dev/null 2>&1 && iptables -L DOCKER-USER >/dev/null 2>&1; then
   for blocked_port in 8000 6001 6002; do
@@ -2393,6 +2430,43 @@ unset TOK DATA
 `
 }
 
+async function destroyProvisionedCloudVmBestEffort(params: {
+  provider: CoolifyCloudProvider
+  resourceId: number | string | null | undefined
+  env: NodeJS.ProcessEnv
+  fetchImpl: typeof fetch
+  log: (msg: string) => void
+}): Promise<boolean> {
+  if (!params.resourceId) return false
+  const endpoint =
+    params.provider === 'digitalocean' && params.env.DIGITALOCEAN_ACCESS_TOKEN?.trim()
+      ? {
+          url: `https://api.digitalocean.com/v2/droplets/${encodeURIComponent(String(params.resourceId))}`,
+          token: params.env.DIGITALOCEAN_ACCESS_TOKEN.trim(),
+          label: 'DigitalOcean Droplet'
+        }
+      : params.provider === 'hetzner' && params.env.HCLOUD_TOKEN?.trim()
+        ? {
+            url: `https://api.hetzner.cloud/v1/servers/${encodeURIComponent(String(params.resourceId))}`,
+            token: params.env.HCLOUD_TOKEN.trim(),
+            label: 'Hetzner Cloud server'
+          }
+        : null
+  if (!endpoint) return false
+  try {
+    params.log(`Cleaning up unbootstrapped ${endpoint.label} #${params.resourceId} after bootstrap failure...`)
+    const res = await params.fetchImpl(endpoint.url, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${endpoint.token}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000)
+    })
+    return res.ok || res.status === 204
+  } catch {
+    return false
+  }
+}
+
 async function provisionCloudVmInstance(params: {
   provider: CoolifyCloudProvider
   instanceName: string
@@ -2409,7 +2483,7 @@ async function provisionCloudVmInstance(params: {
   exec: ExecRunner
   fetchImpl: typeof fetch
   log: (msg: string) => void
-}): Promise<{ ip: string; method: 'rest-api' | 'cloud-cli' }> {
+}): Promise<{ ip: string; method: 'rest-api' | 'cloud-cli'; resourceId?: number | null }> {
   const { provider, instanceName, region, instanceType, sshPublicKey, cloudInitYaml, fetchImpl, env, exec, cwd, log } = params
 
   if (provider === 'digitalocean' && env.DIGITALOCEAN_ACCESS_TOKEN?.trim()) {
@@ -2455,11 +2529,11 @@ async function provisionCloudVmInstance(params: {
     const dropData = (await dropRes.json()) as {
       droplet?: { id?: number; networks?: { v4?: Array<{ ip_address?: string; type?: string }> } }
     }
+    const dropletId = dropData.droplet?.id ?? null
     const immediateIp = dropData.droplet?.networks?.v4?.find((n) => n.type === 'public')?.ip_address
     if (immediateIp) {
-      return { ip: immediateIp, method: 'rest-api' }
+      return { ip: immediateIp, method: 'rest-api', resourceId: dropletId }
     }
-    const dropletId = dropData.droplet?.id
     if (!dropletId) {
       throw new CliError('DigitalOcean API response did not include droplet ID.')
     }
@@ -2476,9 +2550,16 @@ async function provisionCloudVmInstance(params: {
           droplet?: { networks?: { v4?: Array<{ ip_address?: string; type?: string }> } }
         }
         const pubIp = pollJson.droplet?.networks?.v4?.find((n) => n.type === 'public')?.ip_address
-        if (pubIp) return { ip: pubIp, method: 'rest-api' }
+        if (pubIp) return { ip: pubIp, method: 'rest-api', resourceId: dropletId }
       }
     }
+    await destroyProvisionedCloudVmBestEffort({
+      provider,
+      resourceId: dropletId,
+      env,
+      fetchImpl,
+      log
+    })
     throw new CliError('Timed out waiting for DigitalOcean Droplet public IPv4 assignment.')
   }
 
@@ -2520,13 +2601,20 @@ async function provisionCloudVmInstance(params: {
       throw new CliError(`Hetzner Cloud server creation failed (HTTP ${srvRes.status}).`)
     }
     const srvJson = (await srvRes.json()) as {
-      server?: { public_net?: { ipv4?: { ip?: string } } }
+      server?: { id?: number; public_net?: { ipv4?: { ip?: string } } }
     }
     const ip = srvJson.server?.public_net?.ipv4?.ip
     if (!ip) {
+      await destroyProvisionedCloudVmBestEffort({
+        provider,
+        resourceId: srvJson.server?.id ?? null,
+        env,
+        fetchImpl,
+        log
+      })
       throw new CliError('Hetzner Cloud API response did not include a public IPv4 address.')
     }
-    return { ip, method: 'rest-api' }
+    return { ip, method: 'rest-api', resourceId: srvJson.server?.id ?? null }
   }
 
   // Fallback to executing the audited provider CLI script (gcloud, aws, az, doctl, hcloud)
@@ -3308,6 +3396,7 @@ export async function runCoolifyWorkflow(
   }
   let coolifyApiConfigured = false
   let vmProvisioned = false
+  let provisionedResourceId: number | null = null
   let provisionMethod: 'rest-api' | 'cloud-cli' | 'existing-host' = 'existing-host'
 
   // 2. Acquire & verify SSH access (+ optional automated Cloud VM creation!) + execute hardened Coolify v4 bootstrap
@@ -3383,6 +3472,7 @@ export async function runCoolifyWorkflow(
       })
       host = validateCoolifyHostInput(provisioned.ip)
       vmProvisioned = true
+      provisionedResourceId = provisioned.resourceId ?? null
       provisionMethod = provisioned.method
 
       if (!userDomain && !hasExplicitRealAppDomain && ingress === 'traefik') {
@@ -3460,140 +3550,159 @@ export async function runCoolifyWorkflow(
       )
     }
 
-    if (hostFingerprint) {
-      log(`Verifying pinned server SSH host key fingerprint (${hostFingerprint})...`)
-      let scannedKey = ''
-      for (let attempt = 1; attempt <= maxBootRetries; attempt += 1) {
-        try {
-          scannedKey = exec('ssh-keyscan', ['-p', String(port), '-T', '10', '--', host], {
-            cwd,
-            env: safeLocalSubprocessEnv
-          })
-          if (scannedKey.trim()) break
-        } catch (scanErr) {
-          if (attempt >= maxBootRetries || !isTransientBootSshError(scanErr)) {
-            throw scanErr
+    const remoteCmd = user === 'root' ? 'bash -s' : 'sudo -n bash -s'
+    let bootstrapOut = ''
+    try {
+      if (hostFingerprint) {
+        log(`Verifying pinned server SSH host key fingerprint (${hostFingerprint})...`)
+        let scannedKey = ''
+        for (let attempt = 1; attempt <= maxBootRetries; attempt += 1) {
+          try {
+            scannedKey = exec('ssh-keyscan', ['-p', String(port), '-T', '10', '--', host], {
+              cwd,
+              env: safeLocalSubprocessEnv
+            })
+            if (scannedKey.trim()) break
+          } catch (scanErr) {
+            if (attempt >= maxBootRetries || !isTransientBootSshError(scanErr)) {
+              throw scanErr
+            }
+          }
+          if (attempt < maxBootRetries) {
+            log(`Waiting for new VM SSH daemon on ${host}:${port} (attempt ${attempt}/${maxBootRetries})...`)
+            await new Promise((r) => setTimeout(r, bootRetryDelayMs))
           }
         }
-        if (attempt < maxBootRetries) {
-          log(`Waiting for new VM SSH daemon on ${host}:${port} (attempt ${attempt}/${maxBootRetries})...`)
-          await new Promise((r) => setTimeout(r, bootRetryDelayMs))
+        const fpOut = exec('ssh-keygen', ['-lf', '-'], {
+          cwd,
+          env: safeLocalSubprocessEnv,
+          input: scannedKey
+        })
+        if (!fpOut.includes(hostFingerprint)) {
+          throw new CliError(
+            `SSH host key fingerprint mismatch for '${host}:${port}'! Expected '${hostFingerprint}', got '${fpOut.trim()}'. Aborting to prevent MITM interception.`
+          )
         }
-      }
-      const fpOut = exec('ssh-keygen', ['-lf', '-'], {
-        cwd,
-        env: safeLocalSubprocessEnv,
-        input: scannedKey
-      })
-      if (!fpOut.includes(hostFingerprint)) {
-        throw new CliError(
-          `SSH host key fingerprint mismatch for '${host}:${port}'! Expected '${hostFingerprint}', got '${fpOut.trim()}'. Aborting to prevent MITM interception.`
+        assertNotSymlinkTarget(knownHostsPath, knownHostsDir)
+        writeFileSync(knownHostsPath, scannedKey, { encoding: 'utf8', mode: 0o600 })
+      } else {
+        log(
+          `Using Trust-On-First-Use SSH host verification (${knownHostsPath}); pass '--host-fingerprint SHA256:...' for strict MITM pinning.`
         )
       }
-      assertNotSymlinkTarget(knownHostsPath, knownHostsDir)
-      writeFileSync(knownHostsPath, scannedKey, { encoding: 'utf8', mode: 0o600 })
-    } else {
-      log(
-        `Using Trust-On-First-Use SSH host verification (${knownHostsPath}); pass '--host-fingerprint SHA256:...' for strict MITM pinning.`
-      )
-    }
 
+      const sshBaseArgs = buildHardenedSshArgs({
+        sshKeyPath: keyInfo.keyPath,
+        port,
+        knownHostsPath
+      })
+
+      log(`Connecting to ${user}@${host}:${port} over SSH key authentication (preflight probe)...`)
+      const preflightProbe = [
+        'set -e',
+        'KERNEL=$(uname -s 2>/dev/null || echo Linux)',
+        'ARCH=$(uname -m 2>/dev/null || echo unknown)',
+        'DISTRO_ID="linux"',
+        'DISTRO_VER=""',
+        'if [ -f /etc/os-release ]; then . /etc/os-release; DISTRO_ID="${ID:-linux}"; DISTRO_VER="${VERSION_ID:-}"; fi',
+        'HAS_SUDO=0',
+        'if [ "$(id -u)" -eq 0 ] || sudo -n true 2>/dev/null; then HAS_SUDO=1; fi',
+        'RAM_MB=$(awk \'/MemTotal/ {printf "%d", $2/1024}\' /proc/meminfo 2>/dev/null || echo 0)',
+        'DISK_GB=$(df -Pk / 2>/dev/null | awk \'NR==2 {printf "%d", $4/1048576}\' || echo 0)',
+        'COOLIFY_INSTALLED=0',
+        'if [ -d /data/coolify/source ]; then COOLIFY_INSTALLED=1; fi',
+        'TS_IP=$(tailscale ip -4 2>/dev/null | head -n 1 || echo "")',
+        'printf "EGGY_SSH_OK=1\\nKERNEL=%s\\nARCH=%s\\nDISTRO_ID=%s\\nDISTRO_VER=%s\\nHAS_SUDO=%s\\nRAM_MB=%s\\nDISK_GB=%s\\nCOOLIFY_INSTALLED=%s\\nTAILSCALE_IP=%s\\n" "$KERNEL" "$ARCH" "$DISTRO_ID" "$DISTRO_VER" "$HAS_SUDO" "$RAM_MB" "$DISK_GB" "$COOLIFY_INSTALLED" "$TS_IP"'
+      ].join('; ')
+
+      let rawPreflightOut = ''
+      for (let attempt = 1; attempt <= maxBootRetries; attempt += 1) {
+        try {
+          rawPreflightOut = exec(
+            'ssh',
+            [...sshBaseArgs, '--', `${user}@${host}`, preflightProbe],
+            { cwd, env: safeLocalSubprocessEnv }
+          )
+          break
+        } catch (err) {
+          if (attempt < maxBootRetries && isTransientBootSshError(err)) {
+            log(`Waiting for VM SSH readiness on ${user}@${host}:${port} (attempt ${attempt}/${maxBootRetries})...`)
+            await new Promise((r) => setTimeout(r, bootRetryDelayMs))
+            continue
+          }
+          const pubHint = keyInfo.publicKey
+            ? `\nAuthorize this SSH public key on your server first (e.g. via your VPS cloud console):\n  ${keyInfo.publicKey}`
+            : ''
+          throw new CliError(
+            `Unable to authenticate to '${user}@${host}:${port}' using SSH key '${keyInfo.keyPath}'. ${err instanceof Error ? err.message : String(err)}${pubHint}`
+          )
+        }
+      }
+
+      preflight = parsePreflightOutput(rawPreflightOut)
+      if (!preflight.reachable) {
+        throw new CliError(`SSH preflight probe to '${user}@${host}:${port}' returned an invalid response.`)
+      }
+      if (preflight.osKernel.toLowerCase() !== 'linux') {
+        throw new CliError(
+          `Coolify requires a Linux server (detected '${preflight.osKernel}' on '${host}').`
+        )
+      }
+      if (!preflight.hasRootOrSudo) {
+        throw new CliError(
+          `SSH user '${user}' on '${host}' does not have root or passwordless sudo privileges required to install Docker, UFW, Tailscale, and Coolify.`
+        )
+      }
+      if (!SUPPORTED_DISTROS.has(preflight.distroId)) {
+        warnings.push(
+          `Linux distribution '${preflight.distroId}' is non-standard for Coolify v4 (Ubuntu 22.04/24.04 LTS or Debian 12 recommended).`
+        )
+      }
+      if (preflight.totalRamMb > 0 && preflight.totalRamMb < 1800) {
+        warnings.push(
+          `Server RAM is ${preflight.totalRamMb} MB (< 2048 MB recommended for Coolify v4); 2 GB swapfile will be enabled automatically.`
+        )
+      }
+      if (preflight.freeDiskGb > 0 && preflight.freeDiskGb < 15) {
+        warnings.push(
+          `Server free disk space is ${preflight.freeDiskGb} GB (< 20 GB recommended for Docker images & rollbacks).`
+        )
+      }
+
+      // 3. Stream hardened bootstrap script over SSH stdin (`sudo bash -s`)
+      log(
+        `Bootstrapping hardened Coolify v4, ${networkSecurity === 'tailscale' ? 'Tailscale Zero-Trust VPN + ' : ''}UFW, Fail2ban, swap, & Docker log rotation on ${host}...`
+      )
+      const bootstrapScript = buildCoolifyServerBootstrapScript({
+        networkSecurity,
+        ingress,
+        sshPort: port,
+        tailscaleAuthKey,
+        cloudflareTunnelToken,
+        sshPublicKey: keyInfo.publicKey
+      })
+      bootstrapOut = exec(
+        'ssh',
+        [...sshBaseArgs, '--', `${user}@${host}`, remoteCmd],
+        { cwd, env: safeLocalSubprocessEnv, input: bootstrapScript, timeoutMs: 600_000 }
+      )
+    } catch (sshBootstrapErr) {
+      if (vmProvisioned && provisionedResourceId) {
+        await destroyProvisionedCloudVmBestEffort({
+          provider: cloudProvider,
+          resourceId: provisionedResourceId,
+          env,
+          fetchImpl: fetchFn,
+          log
+        })
+      }
+      throw sshBootstrapErr
+    }
     const sshBaseArgs = buildHardenedSshArgs({
       sshKeyPath: keyInfo.keyPath,
       port,
       knownHostsPath
     })
-
-    log(`Connecting to ${user}@${host}:${port} over SSH key authentication (preflight probe)...`)
-    const preflightProbe = [
-      'set -e',
-      'KERNEL=$(uname -s 2>/dev/null || echo Linux)',
-      'ARCH=$(uname -m 2>/dev/null || echo unknown)',
-      'DISTRO_ID="linux"',
-      'DISTRO_VER=""',
-      'if [ -f /etc/os-release ]; then . /etc/os-release; DISTRO_ID="${ID:-linux}"; DISTRO_VER="${VERSION_ID:-}"; fi',
-      'HAS_SUDO=0',
-      'if [ "$(id -u)" -eq 0 ] || sudo -n true 2>/dev/null; then HAS_SUDO=1; fi',
-      'RAM_MB=$(awk \'/MemTotal/ {printf "%d", $2/1024}\' /proc/meminfo 2>/dev/null || echo 0)',
-      'DISK_GB=$(df -Pk / 2>/dev/null | awk \'NR==2 {printf "%d", $4/1048576}\' || echo 0)',
-      'COOLIFY_INSTALLED=0',
-      'if [ -d /data/coolify/source ]; then COOLIFY_INSTALLED=1; fi',
-      'TS_IP=$(tailscale ip -4 2>/dev/null | head -n 1 || echo "")',
-      'printf "EGGY_SSH_OK=1\\nKERNEL=%s\\nARCH=%s\\nDISTRO_ID=%s\\nDISTRO_VER=%s\\nHAS_SUDO=%s\\nRAM_MB=%s\\nDISK_GB=%s\\nCOOLIFY_INSTALLED=%s\\nTAILSCALE_IP=%s\\n" "$KERNEL" "$ARCH" "$DISTRO_ID" "$DISTRO_VER" "$HAS_SUDO" "$RAM_MB" "$DISK_GB" "$COOLIFY_INSTALLED" "$TS_IP"'
-    ].join('; ')
-
-    let rawPreflightOut = ''
-    for (let attempt = 1; attempt <= maxBootRetries; attempt += 1) {
-      try {
-        rawPreflightOut = exec(
-          'ssh',
-          [...sshBaseArgs, '--', `${user}@${host}`, preflightProbe],
-          { cwd, env: safeLocalSubprocessEnv }
-        )
-        break
-      } catch (err) {
-        if (attempt < maxBootRetries && isTransientBootSshError(err)) {
-          log(`Waiting for VM SSH readiness on ${user}@${host}:${port} (attempt ${attempt}/${maxBootRetries})...`)
-          await new Promise((r) => setTimeout(r, bootRetryDelayMs))
-          continue
-        }
-        const pubHint = keyInfo.publicKey
-          ? `\nAuthorize this SSH public key on your server first (e.g. via your VPS cloud console):\n  ${keyInfo.publicKey}`
-          : ''
-        throw new CliError(
-          `Unable to authenticate to '${user}@${host}:${port}' using SSH key '${keyInfo.keyPath}'. ${err instanceof Error ? err.message : String(err)}${pubHint}`
-        )
-      }
-    }
-
-    preflight = parsePreflightOutput(rawPreflightOut)
-    if (!preflight.reachable) {
-      throw new CliError(`SSH preflight probe to '${user}@${host}:${port}' returned an invalid response.`)
-    }
-    if (preflight.osKernel.toLowerCase() !== 'linux') {
-      throw new CliError(
-        `Coolify requires a Linux server (detected '${preflight.osKernel}' on '${host}').`
-      )
-    }
-    if (!preflight.hasRootOrSudo) {
-      throw new CliError(
-        `SSH user '${user}' on '${host}' does not have root or passwordless sudo privileges required to install Docker, UFW, Tailscale, and Coolify.`
-      )
-    }
-    if (!SUPPORTED_DISTROS.has(preflight.distroId)) {
-      warnings.push(
-        `Linux distribution '${preflight.distroId}' is non-standard for Coolify v4 (Ubuntu 22.04/24.04 LTS or Debian 12 recommended).`
-      )
-    }
-    if (preflight.totalRamMb > 0 && preflight.totalRamMb < 1800) {
-      warnings.push(
-        `Server RAM is ${preflight.totalRamMb} MB (< 2048 MB recommended for Coolify v4); 2 GB swapfile will be enabled automatically.`
-      )
-    }
-    if (preflight.freeDiskGb > 0 && preflight.freeDiskGb < 15) {
-      warnings.push(
-        `Server free disk space is ${preflight.freeDiskGb} GB (< 20 GB recommended for Docker images & rollbacks).`
-      )
-    }
-
-    // 3. Stream hardened bootstrap script over SSH stdin (`sudo bash -s`)
-    log(
-      `Bootstrapping hardened Coolify v4, ${networkSecurity === 'tailscale' ? 'Tailscale Zero-Trust VPN + ' : ''}UFW, Fail2ban, swap, & Docker log rotation on ${host}...`
-    )
-    const bootstrapScript = buildCoolifyServerBootstrapScript({
-      networkSecurity,
-      ingress,
-      sshPort: port,
-      tailscaleAuthKey,
-      cloudflareTunnelToken,
-      sshPublicKey: keyInfo.publicKey
-    })
-    const remoteCmd = user === 'root' ? 'bash -s' : 'sudo -n bash -s'
-    const bootstrapOut = exec(
-      'ssh',
-      [...sshBaseArgs, '--', `${user}@${host}`, remoteCmd],
-      { cwd, env: safeLocalSubprocessEnv, input: bootstrapScript, timeoutMs: 600_000 }
-    )
 
     const tsMatch = bootstrapOut.match(/TAILSCALE_IP=([0-9.]+)/)
     if (tsMatch?.[1] && preflight) {

@@ -92,6 +92,7 @@ import {
 import { isParkedDraftTrustedBotPr } from './commit.js'
 import {
   calculateReleaseVersionPlan,
+  compareReleaseSemver,
   findLatestReleaseTag,
   isSameRepoPullRequestHead,
   parseReleaseSemver,
@@ -2198,12 +2199,41 @@ export interface RollbackWorkflowOptions {
   cwd?: string
   repo?: string
   targetTag?: string
+  revertCommit?: boolean
   dryRun?: boolean
   timeoutMs?: string | number
   env?: NodeJS.ProcessEnv
   exec?: ExecRunner
   readGhCliToken?: (hostname: string) => string | null
   log?: (line: string) => void
+}
+
+function resolveDefaultRollbackTargetTag(params: {
+  stableTags: string[]
+  latestTag: string
+  referenceHeadSha: string
+  revertCommit: boolean
+  repoRoot: string
+  exec: ExecRunner
+  localGitEnv: NodeJS.ProcessEnv
+}): string {
+  if (params.revertCommit || params.stableTags.length < 2 || !params.referenceHeadSha) {
+    return params.latestTag
+  }
+  const latestSha = params
+    .exec('git', ['rev-list', '-n', '1', params.latestTag, '--'], {
+      cwd: params.repoRoot,
+      env: params.localGitEnv
+    })
+    .trim()
+  if (latestSha !== params.referenceHeadSha) {
+    return params.latestTag
+  }
+  const sortedDesc = [...params.stableTags]
+    .map((t) => ({ tag: t, semver: parseReleaseSemver(t)! }))
+    .filter((x) => Boolean(x.semver))
+    .sort((a, b) => compareReleaseSemver(b.semver, a.semver))
+  return sortedDesc[1]?.tag ?? params.latestTag
 }
 
 export interface RollbackWorkflowResult {
@@ -2317,11 +2347,25 @@ export async function runRollbackWorkflow(
       existingTagNames: allDrySemverTags,
       commits: [{ sha: '0000000', subject: 'fix: rollback release' }]
     })
+    let dryHeadSha = ''
+    try {
+      dryHeadSha = exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: localGitEnv }).trim()
+    } catch {
+      dryHeadSha = ''
+    }
     const dryTargetTag = options.targetTag?.trim()
       ? options.targetTag.trim().startsWith('v')
         ? options.targetTag.trim()
         : `v${options.targetTag.trim()}`
-      : `v${latestStableDry.version}`
+      : resolveDefaultRollbackTargetTag({
+          stableTags: localDryTags,
+          latestTag: `v${latestStableDry.version}`,
+          referenceHeadSha: dryHeadSha,
+          revertCommit: Boolean(options.revertCommit),
+          repoRoot,
+          exec,
+          localGitEnv
+        })
     if (!localDryTags.includes(dryTargetTag)) {
       throw new CliError(`Release tag '${dryTargetTag}' was not found in '${fullRepo}'.`)
     }
@@ -2330,6 +2374,12 @@ export async function runRollbackWorkflow(
       env: localGitEnv
     }).trim()
     const dryTagSlug = dryTargetTag.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    const dryBranch = options.revertCommit
+      ? `fix/revert-release-${dryTagSlug}`
+      : `fix/rollback-to-${dryTagSlug}`
+    const dryTitle = options.revertCommit
+      ? `fix: revert release ${dryTargetTag}`
+      : `fix: rollback to ${dryTargetTag}`
     return {
       dryRun: true,
       repository: fullRepo,
@@ -2337,11 +2387,11 @@ export async function runRollbackWorkflow(
       targetCommitSha: dryTargetSha,
       nextRollbackTag: dryPlan.nextTag,
       baseBranch: cfg.hotfixBranch ? `${cfg.hotfixBranch}/${dryPlan.nextTag}` : cfg.devBranch,
-      rollbackBranch: `fix/rollback-to-${dryTagSlug}`,
+      rollbackBranch: dryBranch,
       issue: {
         number: 0,
         nodeId: '',
-        title: `fix: rollback to ${dryTargetTag}`,
+        title: dryTitle,
         htmlUrl: ''
       },
       revertCommitSha: ''
@@ -2396,11 +2446,21 @@ export async function runRollbackWorkflow(
     commits: [{ sha: '0000000', subject: 'fix: rollback release' }]
   })
 
+  const mainSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, cfg.mainBranch)
+
   const targetTag = options.targetTag?.trim()
     ? options.targetTag.trim().startsWith('v')
       ? options.targetTag.trim()
       : `v${options.targetTag.trim()}`
-    : `v${latestStable.version}`
+    : resolveDefaultRollbackTargetTag({
+        stableTags: localTags,
+        latestTag: `v${latestStable.version}`,
+        referenceHeadSha: mainSha,
+        revertCommit: Boolean(options.revertCommit),
+        repoRoot,
+        exec,
+        localGitEnv
+      })
 
   if (!localTags.includes(targetTag)) {
     throw new CliError(`Release tag '${targetTag}' was not found in '${fullRepo}'.`)
@@ -2411,7 +2471,6 @@ export async function runRollbackWorkflow(
     env: localGitEnv
   }).trim()
 
-  const mainSha = await client.getBranchSha!(parsedRemote.owner, parsedRemote.repo, cfg.mainBranch)
   try {
     exec('git', ['merge-base', '--is-ancestor', targetCommitSha, `origin/${cfg.mainBranch}`], {
       cwd: repoRoot,
@@ -2495,8 +2554,12 @@ export async function runRollbackWorkflow(
   }
 
   const tagSlug = targetTag.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
-  const issueTitle = `fix: rollback to ${targetTag}`
-  const rollbackBranch = `fix/rollback-to-${tagSlug}`
+  const issueTitle = options.revertCommit
+    ? `fix: revert release ${targetTag}`
+    : `fix: rollback to ${targetTag}`
+  const rollbackBranch = options.revertCommit
+    ? `fix/revert-release-${tagSlug}`
+    : `fix/rollback-to-${tagSlug}`
   const rollbackIssueBody = embedEggyTaskBaseMarker(
     `Automated forward-fix rollback of release \`${targetTag}\` (\`${targetCommitSha.slice(0, 7)}\`) preparing patch release \`${plan.nextTag}\`.`,
     baseBranch,
@@ -2660,22 +2723,54 @@ export async function runRollbackWorkflow(
     // Non-fatal
   }
 
-  const parentsLine = exec('git', ['rev-list', '--parents', '-n', '1', targetCommitSha], {
-    cwd: repoRoot,
-    env: localGitEnv
-  }).trim()
-  const parentShas = parentsLine.split(/\s+/).slice(1)
-  const revertArgs =
-    parentShas.length >= 2
-      ? ['revert', '--no-commit', '-m', '1', targetCommitSha]
-      : ['revert', '--no-commit', targetCommitSha]
+  if (options.revertCommit) {
+    const parentsLine = exec('git', ['rev-list', '--parents', '-n', '1', targetCommitSha], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+    const parentShas = parentsLine.split(/\s+/).slice(1)
+    const revertArgs =
+      parentShas.length >= 2
+        ? ['revert', '--no-commit', '-m', '1', targetCommitSha]
+        : ['revert', '--no-commit', targetCommitSha]
 
-  try {
-    exec('git', revertArgs, { cwd: repoRoot, env: localGitEnv })
-  } catch (err) {
-    throw new CliError(
-      `Git revert of '${targetTag}' encountered conflicts. Resolve conflicts on '${rollbackBranch}', then run 'eggy push${cfg.hotfixBranch && baseBranch.startsWith(`${cfg.hotfixBranch}/`) ? ' --hotfix' : ''}'. (${err instanceof Error ? err.message : String(err)})`
-    )
+    try {
+      exec('git', revertArgs, { cwd: repoRoot, env: localGitEnv })
+    } catch (err) {
+      throw new CliError(
+        `Git revert of '${targetTag}' encountered conflicts. Resolve conflicts on '${rollbackBranch}', then run 'eggy push${cfg.hotfixBranch && baseBranch.startsWith(`${cfg.hotfixBranch}/`) ? ' --hotfix' : ''}'. (${err instanceof Error ? err.message : String(err)})`
+      )
+    }
+  } else {
+    const ignoredPaths = exec('git', ['ls-files', '--others', '-i', '--exclude-standard', '-z'], { cwd: repoRoot, env: localGitEnv })
+      .split('\0').filter((p) => p.length > 0)
+    if (ignoredPaths.length > 0) {
+      const targetTreePaths = exec('git', ['ls-tree', '-r', '--name-only', '-z', targetCommitSha], { cwd: repoRoot, env: localGitEnv })
+        .split('\0').filter((p) => p.length > 0)
+      const targetTreeSet = new Set(targetTreePaths)
+      const colliding = ignoredPaths.filter((rawIg) => {
+        const ig = rawIg.endsWith('/') ? rawIg.slice(0, -1) : rawIg
+        return Boolean(ig) && (targetTreeSet.has(ig) || targetTreePaths.some((tp) => tp.startsWith(`${ig}/`) || ig.startsWith(`${tp}/`)))
+      })
+      if (colliding.length > 0) {
+        throw new CliError(
+          `Refusing tree rollback to '${targetTag}': gitignored local file(s) would be overwritten (${colliding.slice(0, 5).join(', ')}). Back up or move them first, or pass '--revert-commit'.`
+        )
+      }
+    }
+    exec('git', ['read-tree', '--reset', '-u', targetCommitSha], {
+      cwd: repoRoot,
+      env: localGitEnv
+    })
+    const stagedDelta = exec('git', ['status', '--porcelain'], {
+      cwd: repoRoot,
+      env: localGitEnv
+    }).trim()
+    if (!stagedDelta) {
+      throw new CliError(
+        `Repository tree on '${baseBranch}' already matches release tag '${targetTag}'. Pass an earlier SemVer tag ('eggy rollback <vX.Y.Z>') or '--revert-commit' to revert '${targetTag}' itself.`
+      )
+    }
   }
 
   exec('git', ['commit', '-m', issueTitle], { cwd: repoRoot, env: localGitEnv })
