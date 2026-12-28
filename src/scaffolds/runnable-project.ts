@@ -6952,15 +6952,25 @@ export class DurableSessionStorageError extends Error {
   }
 }
 
+export class StaleSessionEpochError extends Error {
+  constructor(message = 'Session or authentication state has expired. Please sign in again.') {
+    super(message); this.name = 'StaleSessionEpochError'
+  }
+}
+
 type CanonicalAccountRecord = SessionStoreRecord & { sessionEpoch?: number }
 interface ThinSessionEnvelope {
   sessionId: string; accountId: string; sessionEpoch: number
   pendingPhoneChallenge: SessionStoreRecord['pendingPhoneChallenge']
+  profile?: SessionStoreRecord['profile']; passwordHash?: null
+  totpSecretHex?: string; pendingTotpSecretHex?: null
+  recoveryCodeHashes?: string[]; passkeyCredentials?: SessionStoreRecord['passkeyCredentials']
 }
 
 const thinSessionStore = new Map<string, ThinSessionEnvelope>()
 const accountByIdStore = new Map<string, CanonicalAccountRecord>()
 const claimedEmailToAccountId = new Map<string, string>()
+const erasedAccountIds = new Set<string>()
 let localStoreLoaded = false
 
 function hasUpstashSessionStore(): boolean {
@@ -7028,14 +7038,31 @@ function flushLocalDevEncryptedStore(): void {
   }
 }
 
+async function isAccountErased(accountId: string): Promise<boolean> {
+  if (!accountId) return false
+  if (erasedAccountIds.has(accountId)) return true
+  if (hasUpstashSessionStore()) {
+    const tomb = await upstashCommandStrict(['GET', \`eggy:acct_erased:\${accountId}\`]).catch(() => null)
+    if (tomb) { erasedAccountIds.add(accountId); return true }
+  }
+  return false
+}
+
 export async function loadAccountRecordById(accountId: string): Promise<CanonicalAccountRecord | null> {
   hydrateLocalDevEncryptedStore()
   if (!accountId) return null
   if (hasUpstashSessionStore()) {
     const raw = await upstashCommandStrict(['GET', \`eggy:acct:\${accountId}\`])
-    if (typeof raw !== 'string' || !raw) { accountByIdStore.delete(accountId); return null }
+    if (typeof raw !== 'string' || !raw) {
+      const stale = accountByIdStore.get(accountId)
+      accountByIdStore.delete(accountId)
+      const staleEm = stale?.profile.email.trim().toLowerCase()
+      if (staleEm && claimedEmailToAccountId.get(staleEm) === accountId) claimedEmailToAccountId.delete(staleEm)
+      return null
+    }
     const decrypted = decryptJsonEnvelope<CanonicalAccountRecord>(raw, resolveAuthSecret())
     if (!decrypted?.profile?.id) return null
+    erasedAccountIds.delete(decrypted.profile.id)
     accountByIdStore.set(decrypted.profile.id, decrypted)
     const em = decrypted.profile.email.trim().toLowerCase()
     if (em) claimedEmailToAccountId.set(em, decrypted.profile.id)
@@ -7050,9 +7077,13 @@ export async function claimAccountEmailAtomically(email: string, accountId: stri
   if (!emailKey) return false
   const useUpstash = assertDurableStorageReady()
   const localOwner = claimedEmailToAccountId.get(emailKey)
-  if (localOwner && localOwner !== accountId) return false
-  for (const acc of accountByIdStore.values()) {
-    if (acc.profile.email.trim().toLowerCase() === emailKey && acc.profile.id !== accountId) return false
+  if (localOwner && localOwner !== accountId) {
+    if (!useUpstash || (await loadAccountRecordById(localOwner))) return false
+  }
+  for (const acc of [...accountByIdStore.values()]) {
+    if (acc.profile.email.trim().toLowerCase() === emailKey && acc.profile.id !== accountId) {
+      if (!useUpstash || (await loadAccountRecordById(acc.profile.id))) return false
+    }
   }
   claimedEmailToAccountId.set(emailKey, accountId)
   if (useUpstash) {
@@ -7079,18 +7110,45 @@ export async function releaseClaimedAccountEmail(email: string, accountId: strin
   }
 }
 
+export async function rollbackFailedNewAccountCreation(record: SessionStoreRecord, email: string): Promise<void> {
+  const acctId = record.profile.id
+  thinSessionStore.delete(record.sessionId)
+  accountByIdStore.delete(acctId)
+  if (hasUpstashSessionStore()) {
+    const cleanups: Array<Promise<unknown>> = [
+      upstashCommandStrict(['DEL', \`eggy:sess:\${record.sessionId}\`, \`eggy:acct:\${acctId}\`]).catch(() => null)
+    ]
+    for (const pk of record.passkeyCredentials) {
+      cleanups.push(
+        upstashCommandStrict(['GET', \`eggy:cred:\${pk.credentialId}\`])
+          .then((owner) => (owner === acctId ? upstashCommandStrict(['DEL', \`eggy:cred:\${pk.credentialId}\`]) : null))
+          .catch(() => null)
+      )
+    }
+    await Promise.allSettled(cleanups)
+  }
+  await releaseClaimedAccountEmail(email, acctId)
+  flushLocalDevEncryptedStore()
+}
+
 export async function persistCanonicalAccountOnly(account: CanonicalAccountRecord, options?: { rotateSessions?: boolean }): Promise<void> {
   const useUpstash = assertDurableStorageReady()
-  const nextAcct: CanonicalAccountRecord = { ...structuredClone(account), sessionEpoch: (account.sessionEpoch ?? 0) + (options?.rotateSessions ? 1 : 0) }
+  const baseEpoch = account.sessionEpoch ?? 0
+  const nextEpoch = baseEpoch + (options?.rotateSessions ? 1 : 0)
+  const nextAcct: CanonicalAccountRecord = { ...structuredClone(account), sessionEpoch: nextEpoch }
   const emailKey = nextAcct.profile.email.trim().toLowerCase()
   if (useUpstash) {
+    if (options?.rotateSessions) {
+      const fence = await upstashCommandStrict(['SET', \`eggy:acct_rot:\${nextAcct.profile.id}:\${nextEpoch}\`, '1', 'EX', 604800, 'NX'])
+      if (fence !== 'OK') throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
+    }
     const encAcct = encryptJsonEnvelope(nextAcct, resolveAuthSecret())
-    const results = await Promise.all([
+    const settled = await Promise.allSettled([
       upstashCommandStrict(['SET', \`eggy:acct:\${nextAcct.profile.id}\`, encAcct]),
       ...(emailKey ? [upstashCommandStrict(['SET', \`eggy:acct_email:\${emailKey}\`, nextAcct.profile.id])] : []),
       ...nextAcct.passkeyCredentials.map((pk) => upstashCommandStrict(['SET', \`eggy:cred:\${pk.credentialId}\`, nextAcct.profile.id]))
     ])
-    if (results.some((r) => r !== 'OK')) throw new DurableSessionStorageError('Failed to persist account record.')
+    if (settled.some((s) => s.status !== 'fulfilled' || s.value !== 'OK')) throw new DurableSessionStorageError('Failed to persist account record.')
   }
   accountByIdStore.set(nextAcct.profile.id, nextAcct)
   if (emailKey) claimedEmailToAccountId.set(emailKey, nextAcct.profile.id)
@@ -7102,11 +7160,28 @@ export async function persistCanonicalAccountOnly(account: CanonicalAccountRecor
 
 export async function persistSessionRecord(
   record: SessionStoreRecord,
-  options?: { updateSecurity?: boolean; rotateOtherSessions?: boolean; sessionOnly?: boolean }
+  options?: { updateSecurity?: boolean; rotateOtherSessions?: boolean; sessionOnly?: boolean; createAccount?: boolean }
 ): Promise<void> {
   const useUpstash = assertDurableStorageReady()
+  const callerEpoch = typeof (record as CanonicalAccountRecord).sessionEpoch === 'number' ? ((record as CanonicalAccountRecord).sessionEpoch ?? 0) : 0
   const existingAcct = await loadAccountRecordById(record.profile.id)
-  const nextEpoch = (existingAcct?.sessionEpoch ?? 0) + (options?.rotateOtherSessions ? 1 : 0)
+  if (!existingAcct) {
+    if (options?.sessionOnly || !options?.updateSecurity || (await isAccountErased(record.profile.id))) {
+      throw new StaleSessionEpochError('Account record no longer exists.')
+    }
+  } else {
+    if (options?.createAccount) throw new StaleSessionEpochError('Account already exists.')
+    if ((existingAcct.sessionEpoch ?? 0) !== callerEpoch) throw new StaleSessionEpochError('Session epoch was superseded.')
+  }
+  const nextEpoch = existingAcct ? callerEpoch + (options?.rotateOtherSessions ? 1 : 0) : 0
+  if (useUpstash && existingAcct) {
+    if (options?.rotateOtherSessions) {
+      const fence = await upstashCommandStrict(['SET', \`eggy:acct_rot:\${existingAcct.profile.id}:\${nextEpoch}\`, '1', 'EX', 604800, 'NX'])
+      if (fence !== 'OK') throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
+    } else if (await upstashCommandStrict(['GET', \`eggy:acct_rot:\${existingAcct.profile.id}:\${callerEpoch + 1}\`])) {
+      throw new StaleSessionEpochError('Session epoch is rotating.')
+    }
+  }
   const canonical: CanonicalAccountRecord =
     options?.sessionOnly && existingAcct
       ? existingAcct
@@ -7122,7 +7197,9 @@ export async function persistSessionRecord(
         : { ...structuredClone(record), sessionEpoch: nextEpoch }
   const envelope: ThinSessionEnvelope = {
     sessionId: record.sessionId, accountId: canonical.profile.id,
-    sessionEpoch: canonical.sessionEpoch ?? 0, pendingPhoneChallenge: record.pendingPhoneChallenge
+    sessionEpoch: nextEpoch, pendingPhoneChallenge: record.pendingPhoneChallenge,
+    profile: structuredClone(canonical.profile), passwordHash: null, totpSecretHex: '',
+    pendingTotpSecretHex: null, recoveryCodeHashes: [], passkeyCredentials: []
   }
   if (useUpstash) {
     const secret = resolveAuthSecret()
@@ -7133,7 +7210,13 @@ export async function persistSessionRecord(
       if (emailKey) writes.push(upstashCommandStrict(['SET', \`eggy:acct_email:\${emailKey}\`, canonical.profile.id]))
       for (const pk of canonical.passkeyCredentials) writes.push(upstashCommandStrict(['SET', \`eggy:cred:\${pk.credentialId}\`, canonical.profile.id]))
     }
-    if ((await Promise.all(writes)).some((r) => r !== 'OK')) throw new DurableSessionStorageError('Durable session or credential persistence failed.')
+    const settled = await Promise.allSettled(writes)
+    if (settled.some((s) => s.status !== 'fulfilled' || s.value !== 'OK')) throw new DurableSessionStorageError('Durable session or credential persistence failed.')
+    if (existingAcct && !options?.rotateOtherSessions && (await upstashCommandStrict(['GET', \`eggy:acct_rot:\${canonical.profile.id}:\${callerEpoch + 1}\`]))) {
+      await upstashCommandStrict(['DEL', \`eggy:sess:\${record.sessionId}\`]).catch(() => null)
+      thinSessionStore.delete(record.sessionId)
+      throw new StaleSessionEpochError('Session invalidated by concurrent credential rotation.')
+    }
   }
   if (thinSessionStore.size >= MAX_ACTIVE_SESSIONS && !thinSessionStore.has(record.sessionId)) {
     const oldest = thinSessionStore.keys().next().value
@@ -7146,7 +7229,9 @@ export async function persistSessionRecord(
   accountByIdStore.set(canonical.profile.id, canonical)
   const emailKey = canonical.profile.email.trim().toLowerCase()
   if (emailKey) claimedEmailToAccountId.set(emailKey, canonical.profile.id)
-  Object.assign(record, structuredClone(canonical), { sessionId: envelope.sessionId, pendingPhoneChallenge: envelope.pendingPhoneChallenge })
+  Object.assign(record, structuredClone(canonical), {
+    sessionId: envelope.sessionId, pendingPhoneChallenge: envelope.pendingPhoneChallenge, sessionEpoch: nextEpoch
+  })
   mirrorUserToSharedBackofficeTelemetry(record); flushLocalDevEncryptedStore()
 }
 
@@ -7164,10 +7249,17 @@ export async function findAccountByIdentifier(identifier: string): Promise<Sessi
     const fromIdx = await lookupUpstashAccountByIndex(\`eggy:acct_email:\${clean}\`)
     if (fromIdx) return fromIdx
   }
-  for (const acc of accountByIdStore.values()) {
-    if (acc.profile.email.trim().toLowerCase() === clean || acc.profile.username.trim().toLowerCase() === clean) return acc
+  for (const acc of [...accountByIdStore.values()]) {
+    if (acc.profile.email.trim().toLowerCase() === clean || acc.profile.username.trim().toLowerCase() === clean) {
+      if (hasUpstashSessionStore()) {
+        const live = await loadAccountRecordById(acc.profile.id)
+        if (live && (live.profile.email.trim().toLowerCase() === clean || live.profile.username.trim().toLowerCase() === clean)) return live
+        continue
+      }
+      return acc
+    }
   }
-  return lookupUpstashAccountByIndex(\`eggy:acct_email:\${clean}\`)
+  return null
 }
 
 export async function findAccountByPasskeyCredentialId(credentialId: string): Promise<SessionStoreRecord | null> {
@@ -7176,12 +7268,19 @@ export async function findAccountByPasskeyCredentialId(credentialId: string): Pr
   if (!clean) return null
   if (hasUpstashSessionStore()) {
     const fromIdx = await lookupUpstashAccountByIndex(\`eggy:cred:\${clean}\`)
-    if (fromIdx) return fromIdx
+    if (fromIdx && (fromIdx.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) return fromIdx
   }
-  for (const acc of accountByIdStore.values()) {
-    if ((acc.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) return acc
+  for (const acc of [...accountByIdStore.values()]) {
+    if ((acc.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) {
+      if (hasUpstashSessionStore()) {
+        const live = await loadAccountRecordById(acc.profile.id)
+        if (live && (live.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) return live
+        continue
+      }
+      return acc
+    }
   }
-  return lookupUpstashAccountByIndex(\`eggy:cred:\${clean}\`)
+  return null
 }
 
 export const authRateLimiter = createSlidingWindowRateLimiter({
@@ -7256,11 +7355,13 @@ export function createIsolatedSessionRecord(seed?: Partial<SessionStoreRecord>):
 export async function getSessionRecordById(sessionId: string): Promise<SessionStoreRecord | null> {
   hydrateLocalDevEncryptedStore()
   let envelope: ThinSessionEnvelope | null = thinSessionStore.get(sessionId) ?? null
+  let legacySeed: (ThinSessionEnvelope & Partial<SessionStoreRecord>) | null = null
   if (hasUpstashSessionStore()) {
     const raw = await upstashCommandStrict(['GET', \`eggy:sess:\${sessionId}\`]).catch(() => null)
     if (typeof raw !== 'string' || !raw) { thinSessionStore.delete(sessionId); return null }
     const dec = decryptJsonEnvelope<ThinSessionEnvelope & Partial<SessionStoreRecord>>(raw, resolveAuthSecret())
     if (!dec || dec.sessionId !== sessionId) return null
+    if (typeof dec.accountId !== 'string' && dec.profile?.id) legacySeed = dec
     envelope = {
       sessionId, accountId: typeof dec.accountId === 'string' ? dec.accountId : (dec.profile?.id ?? ''),
       sessionEpoch: typeof dec.sessionEpoch === 'number' ? dec.sessionEpoch : 0, pendingPhoneChallenge: dec.pendingPhoneChallenge ?? null
@@ -7268,13 +7369,32 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
     thinSessionStore.set(sessionId, envelope)
   }
   if (!envelope || !envelope.accountId) return null
-  const account = await loadAccountRecordById(envelope.accountId)
+  let account = await loadAccountRecordById(envelope.accountId)
+  if (!account && legacySeed?.profile?.id && hasUpstashSessionStore() && !(await isAccountErased(legacySeed.profile.id))) {
+    const migrated: CanonicalAccountRecord = {
+      sessionId, profile: structuredClone(legacySeed.profile), passwordHash: legacySeed.passwordHash ?? null,
+      totpSecretHex: legacySeed.totpSecretHex || generateTotpSecretBase32(), pendingTotpSecretHex: legacySeed.pendingTotpSecretHex ?? null,
+      recoveryCodeHashes: Array.isArray(legacySeed.recoveryCodeHashes) ? [...legacySeed.recoveryCodeHashes] : [],
+      passkeyCredentials: Array.isArray(legacySeed.passkeyCredentials) ? [...legacySeed.passkeyCredentials] : [],
+      pendingPhoneChallenge: legacySeed.pendingPhoneChallenge ?? null, sessionEpoch: 0
+    }
+    const secret = resolveAuthSecret()
+    const emailKey = migrated.profile.email.trim().toLowerCase()
+    await Promise.allSettled([
+      upstashCommandStrict(['SET', \`eggy:acct:\${migrated.profile.id}\`, encryptJsonEnvelope(migrated, secret), 'NX']),
+      ...(emailKey ? [upstashCommandStrict(['SET', \`eggy:acct_email:\${emailKey}\`, migrated.profile.id, 'NX'])] : []),
+      ...migrated.passkeyCredentials.map((pk) => upstashCommandStrict(['SET', \`eggy:cred:\${pk.credentialId}\`, migrated.profile.id, 'NX']))
+    ])
+    account = await loadAccountRecordById(envelope.accountId)
+  }
   if (!account || (account.sessionEpoch ?? 0) !== (envelope.sessionEpoch ?? 0)) {
     thinSessionStore.delete(sessionId)
-    if (hasUpstashSessionStore()) void upstashCommandStrict(['DEL', \`eggy:sess:\${sessionId}\`]).catch(() => null)
+    if (hasUpstashSessionStore() && !legacySeed) void upstashCommandStrict(['DEL', \`eggy:sess:\${sessionId}\`]).catch(() => null)
     return null
   }
-  return { ...structuredClone(account), sessionId: envelope.sessionId, pendingPhoneChallenge: envelope.pendingPhoneChallenge }
+  return Object.assign(structuredClone(account), {
+    sessionId: envelope.sessionId, pendingPhoneChallenge: envelope.pendingPhoneChallenge, sessionEpoch: account.sessionEpoch ?? 0
+  })
 }
 
 export async function deleteSessionRecord(sessionId: string, options?: { eraseAccount?: boolean }): Promise<void> {
@@ -7287,8 +7407,12 @@ export async function deleteSessionRecord(sessionId: string, options?: { eraseAc
     const acctId = targetAcct.profile.id
     const emailKey = targetAcct.profile.email.trim().toLowerCase()
     const siblingSids = [sessionId, ...[...thinSessionStore.entries()].filter(([, env]) => env.accountId === acctId).map(([sid]) => sid)]
+    erasedAccountIds.add(acctId)
     if (useUpstash) {
-      await upstashCommandStrict(['DEL', \`eggy:acct:\${acctId}\`, ...(emailKey ? [\`eggy:acct_email:\${emailKey}\`] : []), ...targetAcct.passkeyCredentials.map((pk) => \`eggy:cred:\${pk.credentialId}\`), ...[...new Set(siblingSids)].map((sid) => \`eggy:sess:\${sid}\`)])
+      await Promise.all([
+        upstashCommandStrict(['SET', \`eggy:acct_erased:\${acctId}\`, '1', 'EX', 604800]),
+        upstashCommandStrict(['DEL', \`eggy:acct:\${acctId}\`, ...(emailKey ? [\`eggy:acct_email:\${emailKey}\`] : []), ...targetAcct.passkeyCredentials.map((pk) => \`eggy:cred:\${pk.credentialId}\`), ...[...new Set(siblingSids)].map((sid) => \`eggy:sess:\${sid}\`)])
+      ])
     }
     accountByIdStore.delete(acctId)
     if (emailKey && claimedEmailToAccountId.get(emailKey) === acctId) claimedEmailToAccountId.delete(emailKey)
@@ -8339,7 +8463,8 @@ import {
   loadAccountRecordById,
   persistCanonicalAccountOnly,
   persistSessionRecord,
-  releaseClaimedAccountEmail,
+  StaleSessionEpochError,
+  rollbackFailedNewAccountCreation,
   resolveAuthSecret,
   resolveAuthenticatedSessionRecord,
   resolveClientRateKey,
@@ -8488,9 +8613,9 @@ export async function POST(
       return NextResponse.json({ ok: false, message: 'An account with that email address already exists.' }, { status: 409 })
     }
     try {
-      await persistSessionRecord(record, { updateSecurity: true })
+      await persistSessionRecord(record, { updateSecurity: true, createAccount: true })
     } catch (err) {
-      await releaseClaimedAccountEmail(email, record.profile.id)
+      await rollbackFailedNewAccountCreation(record, email)
       throw err
     }
     return issueSessionOr2fa(record)
@@ -8550,6 +8675,12 @@ export async function POST(
 
   return NextResponse.json({ ok: false, message: 'Unknown auth action.' }, { status: 404 })
   } catch (err) {
+    if (err instanceof StaleSessionEpochError) {
+      const res = NextResponse.json({ ok: false, message: 'Invalid or superseded credentials. Please sign in again.' }, { status: 401 })
+      res.cookies.delete(SESSION_COOKIE_NAME)
+      res.cookies.delete(PENDING_2FA_COOKIE_NAME)
+      return res
+    }
     if (err instanceof DurableSessionStorageError) {
       return NextResponse.json({ ok: false, message: err.message }, { status: 503 })
     }
@@ -8575,7 +8706,8 @@ import {
   issuePendingTwoFactorCookie,
   issueSignedSessionCookie,
   persistSessionRecord,
-  releaseClaimedAccountEmail,
+  StaleSessionEpochError,
+  rollbackFailedNewAccountCreation,
   resolveAuthSecret
 } from '@/lib/session-server'
 
@@ -8773,9 +8905,9 @@ async function handleOAuthCallbackRequest(
       record.profile.connectedProviders.push(typedProvider)
     }
     try {
-      await persistSessionRecord(record, { updateSecurity: !existing })
+      await persistSessionRecord(record, { updateSecurity: claimedNewEmail, createAccount: claimedNewEmail })
     } catch (err) {
-      if (claimedNewEmail) await releaseClaimedAccountEmail(identity.email, record.profile.id)
+      if (claimedNewEmail) await rollbackFailedNewAccountCreation(record, identity.email)
       throw err
     }
 
@@ -8792,6 +8924,11 @@ async function handleOAuthCallbackRequest(
     issueSignedSessionCookie(res, record.sessionId)
     return res
   } catch (err) {
+    if (err instanceof StaleSessionEpochError) {
+      const res = NextResponse.redirect(new URL('/login?error=session_expired', url.origin), redirectStatus)
+      res.cookies.delete(SESSION_COOKIE_NAME)
+      return res
+    }
     if (err instanceof DurableSessionStorageError) {
       return NextResponse.redirect(new URL('/login?error=storage_unavailable', url.origin), redirectStatus)
     }
@@ -8838,6 +8975,7 @@ import {
   DurableSessionStorageError,
   PENDING_2FA_COOKIE_NAME,
   SESSION_COOKIE_NAME,
+  StaleSessionEpochError,
   deleteSessionRecord,
   persistSessionRecord,
   requireAuthenticatedSession,
@@ -9157,6 +9295,11 @@ export async function POST(
 
   return NextResponse.json({ ok: false, message: 'Unknown profile action.' }, { status: 404 })
   } catch (err) {
+    if (err instanceof StaleSessionEpochError) {
+      const res = NextResponse.json({ ok: false, message: err.message }, { status: 401 })
+      res.cookies.delete(SESSION_COOKIE_NAME)
+      return res
+    }
     if (err instanceof DurableSessionStorageError) {
       return NextResponse.json({ ok: false, message: err.message }, { status: 503 })
     }
@@ -9199,7 +9342,7 @@ export async function DELETE(request: Request) {
     [
       'apps/web/app/api/notifications/route.ts',
       `import { NextResponse } from 'next/server'
-import { DurableSessionStorageError, persistSessionRecord, requireAuthenticatedSession } from '@/lib/session-server'
+import { DurableSessionStorageError, SESSION_COOKIE_NAME, StaleSessionEpochError, persistSessionRecord, requireAuthenticatedSession } from '@/lib/session-server'
 
 export const runtime = 'nodejs'
 
@@ -9217,6 +9360,11 @@ export async function PATCH(request: Request) {
     await persistSessionRecord(auth.record)
     return NextResponse.json({ ok: true })
   } catch (err) {
+    if (err instanceof StaleSessionEpochError) {
+      const res = NextResponse.json({ ok: false, message: err.message }, { status: 401 })
+      res.cookies.delete(SESSION_COOKIE_NAME)
+      return res
+    }
     if (err instanceof DurableSessionStorageError) return NextResponse.json({ ok: false, message: err.message }, { status: 503 })
     throw err
   }

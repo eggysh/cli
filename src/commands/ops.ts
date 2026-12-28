@@ -2743,14 +2743,15 @@ export async function runRollbackWorkflow(
     }
   } else {
     const ignoredPaths = exec('git', ['ls-files', '--others', '-i', '--exclude-standard', '-z'], { cwd: repoRoot, env: localGitEnv })
-      .split('\0').map((p) => p.trim()).filter(Boolean)
+      .split('\0').filter((p) => p.length > 0)
     if (ignoredPaths.length > 0) {
       const targetTreePaths = exec('git', ['ls-tree', '-r', '--name-only', '-z', targetCommitSha], { cwd: repoRoot, env: localGitEnv })
-        .split('\0').map((p) => p.trim()).filter(Boolean)
+        .split('\0').filter((p) => p.length > 0)
       const targetTreeSet = new Set(targetTreePaths)
-      const colliding = ignoredPaths.filter(
-        (ig) => targetTreeSet.has(ig) || targetTreePaths.some((tp) => tp.startsWith(`${ig}/`) || ig.startsWith(`${tp}/`))
-      )
+      const colliding = ignoredPaths.filter((rawIg) => {
+        const ig = rawIg.endsWith('/') ? rawIg.slice(0, -1) : rawIg
+        return Boolean(ig) && (targetTreeSet.has(ig) || targetTreePaths.some((tp) => tp.startsWith(`${ig}/`) || ig.startsWith(`${tp}/`)))
+      })
       if (colliding.length > 0) {
         throw new CliError(
           `Refusing tree rollback to '${targetTag}': gitignored local file(s) would be overwritten (${colliding.slice(0, 5).join(', ')}). Back up or move them first, or pass '--revert-commit'.`

@@ -516,6 +516,7 @@ declare module 'lucide-react' {
       writeFileSync(join(probeDir, 'shim-headers.mjs'), 'export const cookies = async () => ({ get: () => undefined });\n', 'utf8')
       writeFileSync(join(probeDir, 'shim-server.mjs'), 'export class NextResponse extends Response {}\n', 'utf8')
       writeFileSync(join(probeDir, 'session-server.ts'), sessSrc, 'utf8')
+      writeFileSync(join(probeDir, 'session-server-worker2.ts'), sessSrc, 'utf8')
 
       // Patch http://127.0.0.1:<upPort> to work with https:// check via fetch override in isolated child script
       writeFileSync(
@@ -585,6 +586,91 @@ await sess.deleteSessionRecord(sessionB.sessionId, { eraseAccount: true })
 assert.equal(await sess.getSessionRecordById(sessionA.sessionId), null, 'Sibling session A must be revoked after account erasure')
 assert.equal(await sess.findAccountByIdentifier('concurrent@acme.example'), null)
 assert.equal(await sess.findAccountByPasskeyCredentialId('cred_erase_check'), null)
+
+// (d) Stale sessionEpoch rejection: neither delayed Session A mutation nor overlapping password sign-in can adopt new epoch after password reset
+const epochSeed = sess.createIsolatedSessionRecord({ passwordHash: 'pwd_epoch_0' })
+epochSeed.profile.id = 'usr_epoch_target'
+epochSeed.profile.email = 'epoch@acme.example'
+epochSeed.profile.hasPassword = true
+await sess.persistSessionRecord(epochSeed, { updateSecurity: true, createAccount: true })
+
+const preResetSession = sess.cloneAccountIntoNewSession(epochSeed)
+await sess.persistSessionRecord(preResetSession, { sessionOnly: true })
+const inFlightMutationRecord = await sess.getSessionRecordById(preResetSession.sessionId)
+assert.ok(inFlightMutationRecord)
+const overlappingOldPwdLogin = sess.cloneAccountIntoNewSession(epochSeed)
+
+// Password reset rotates account to epoch 1
+const liveForReset = await sess.loadAccountRecordById('usr_epoch_target')
+assert.ok(liveForReset)
+liveForReset.passwordHash = 'pwd_epoch_1'
+await sess.persistCanonicalAccountOnly(liveForReset, { rotateSessions: true })
+
+await assert.rejects(
+  () => sess.persistSessionRecord(inFlightMutationRecord),
+  (e: any) => e?.name === 'StaleSessionEpochError'
+)
+await assert.rejects(
+  () => sess.persistSessionRecord(overlappingOldPwdLogin, { sessionOnly: true }),
+  (e: any) => e?.name === 'StaleSessionEpochError'
+)
+assert.equal(await sess.getSessionRecordById(preResetSession.sessionId), null)
+assert.equal(await sess.getSessionRecordById(overlappingOldPwdLogin.sessionId), null)
+
+// (e) Two-worker cache erasure revalidation: Worker 1 cache MUST NOT resurrect an account erased by Worker 2
+const worker2 = await import('./session-server-worker2.ts')
+const multiSeed = sess.createIsolatedSessionRecord({ passwordHash: 'pwd_multi' })
+multiSeed.profile.id = 'usr_multi_worker'
+multiSeed.profile.email = 'multi@acme.example'
+multiSeed.profile.hasPassword = true
+await sess.persistSessionRecord(multiSeed, { updateSecurity: true, createAccount: true })
+const w1Session = sess.cloneAccountIntoNewSession(multiSeed)
+await sess.persistSessionRecord(w1Session, { sessionOnly: true })
+// Worker 2 erases the account while Worker 1 still holds multiSeed in its in-memory Map
+await worker2.deleteSessionRecord(w1Session.sessionId, { eraseAccount: true })
+assert.equal(await sess.findAccountByIdentifier('multi@acme.example'), null, 'Worker 1 must revalidate cached candidate against Upstash')
+await assert.rejects(
+  () => sess.persistSessionRecord(sess.cloneAccountIntoNewSession(multiSeed), { sessionOnly: true }),
+  (e: any) => e?.name === 'StaleSessionEpochError'
+)
+
+// (f) Failed account creation cleanup deletes partial account/session before releasing email claim
+const partialRec = sess.createIsolatedSessionRecord({ passwordHash: 'pwd_partial' })
+partialRec.profile.id = 'usr_partial_fail'
+partialRec.profile.email = 'partial@acme.example'
+assert.equal(await sess.claimAccountEmailAtomically('partial@acme.example', 'usr_partial_fail'), true)
+await sess.persistSessionRecord(partialRec, { updateSecurity: true, createAccount: true })
+await sess.rollbackFailedNewAccountCreation(partialRec, 'partial@acme.example')
+assert.equal(await sess.loadAccountRecordById('usr_partial_fail'), null)
+assert.equal(await sess.getSessionRecordById(partialRec.sessionId), null)
+assert.equal(await sess.claimAccountEmailAtomically('partial@acme.example', 'usr_retry_winner'), true)
+
+// (g) Legacy base -> head migration & head -> base rollback envelope compatibility
+const coreHelpers = await import('../packages/core/src/index.ts')
+const legacyBaseRecord = sess.createIsolatedSessionRecord({ passwordHash: 'pwd_legacy_v062' })
+legacyBaseRecord.sessionId = 'sess_legacy_v062'
+legacyBaseRecord.profile.id = 'usr_legacy_v062'
+legacyBaseRecord.profile.email = 'legacy062@acme.example'
+// Write legacy base session directly to Upstash without accountId and without eggy:acct:<id>
+await origFetch('http://127.0.0.1:${upPort}', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(['SET', 'eggy:sess:sess_legacy_v062', coreHelpers.encryptJsonEnvelope(legacyBaseRecord, process.env.AUTH_SECRET!)])
+})
+const upgradedLegacy = await sess.getSessionRecordById('sess_legacy_v062')
+assert.ok(upgradedLegacy, 'Legacy base Upstash session must remain valid after upgrade to HEAD')
+assert.equal(upgradedLegacy.profile.email, 'legacy062@acme.example')
+// Also verify HEAD-written thin session envelope retains non-secret profile.notifications for safe rollback to base
+const headCheckSession = sess.cloneAccountIntoNewSession(upgradedLegacy)
+await sess.persistSessionRecord(headCheckSession, { sessionOnly: true })
+const rawHeadEnvResp = await (await origFetch('http://127.0.0.1:${upPort}', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(['GET', 'eggy:sess:' + headCheckSession.sessionId])
+})).json() as { result: string }
+const decHeadEnv = coreHelpers.decryptJsonEnvelope<any>(rawHeadEnvResp.result, process.env.AUTH_SECRET!)
+assert.ok(Array.isArray(decHeadEnv?.profile?.notifications), 'HEAD session envelope must include profile.notifications for base rollback safety')
+assert.equal(decHeadEnv?.passwordHash, null, 'HEAD session envelope must not duplicate passwordHash across session keys')
 `,
         'utf8'
       )
