@@ -5709,6 +5709,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           strict: true,
           options: {
             repo: { type: 'string' },
+            'revert-commit': { type: 'boolean' },
             'dry-run': { type: 'boolean' },
             'timeout-ms': { type: 'string' },
             json: { type: 'boolean' },
@@ -5725,6 +5726,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         cwd: io?.cwd,
         repo: parsed.values.repo as string | undefined,
         targetTag: parsed.positionals[0],
+        revertCommit: Boolean(parsed.values['revert-commit']),
         dryRun: Boolean(parsed.values['dry-run']),
         timeoutMs: parsed.values['timeout-ms'] as string | undefined,
         env,
