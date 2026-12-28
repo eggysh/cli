@@ -132,6 +132,21 @@ interface RawDepsPull {
   labels?: Array<{ name?: unknown }>
 }
 
+const ISOLATED_WORKTREE_ALLOWED_ENV_KEYS = [
+  'PATH', 'HOME', 'USERPROFILE', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM',
+  'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA',
+  'PROGRAMFILES', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'PNPM_HOME', 'NPM_CONFIG_CACHE',
+  'COREPACK_HOME', 'COREPACK_ENABLE_STRICT', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR'
+] as const
+
+export function buildIsolatedWorktreeVerifyEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { CI: 'true', NODE_ENV: 'test', GIT_TERMINAL_PROMPT: '0' }
+  for (const key of ISOLATED_WORKTREE_ALLOWED_ENV_KEYS) {
+    if (typeof baseEnv[key] === 'string') clean[key] = baseEnv[key]
+  }
+  return clean
+}
+
 const FAIL_CHECK_CONCLUSIONS = new Set([
   'failure',
   'timed_out',
@@ -1882,9 +1897,10 @@ export async function runDepsWorkflow(
             env,
             timeoutMs: verifyBudgetMs
           })
+          const isolatedVerifyEnv = buildIsolatedWorktreeVerifyEnv(env)
           const checkedOutSha = exec('git', ['rev-parse', 'HEAD'], {
             cwd: tempWorktree,
-            env
+            env: isolatedVerifyEnv
           }).trim()
           if (checkedOutSha !== poolSha) {
             throw new CliError(
@@ -1896,16 +1912,28 @@ export async function runDepsWorkflow(
             log(`Running 'pnpm install --frozen-lockfile && pnpm verify' on '${targetPool}'...`)
             exec('pnpm', ['install', '--frozen-lockfile'], {
               cwd: tempWorktree,
-              env,
+              env: isolatedVerifyEnv,
               timeoutMs: verifyBudgetMs
             })
-            exec('pnpm', ['verify'], { cwd: tempWorktree, env, timeoutMs: verifyBudgetMs })
+            exec('pnpm', ['verify'], {
+              cwd: tempWorktree,
+              env: isolatedVerifyEnv,
+              timeoutMs: verifyBudgetMs
+            })
           } else {
             const hasNpmLock = existsSync(join(tempWorktree, 'package-lock.json'))
             const installArgs = hasNpmLock ? ['ci'] : ['install']
             log(`Running 'npm ${installArgs.join(' ')} && npm test' on '${targetPool}'...`)
-            exec('npm', installArgs, { cwd: tempWorktree, env, timeoutMs: verifyBudgetMs })
-            exec('npm', ['test'], { cwd: tempWorktree, env, timeoutMs: verifyBudgetMs })
+            exec('npm', installArgs, {
+              cwd: tempWorktree,
+              env: isolatedVerifyEnv,
+              timeoutMs: verifyBudgetMs
+            })
+            exec('npm', ['test'], {
+              cwd: tempWorktree,
+              env: isolatedVerifyEnv,
+              timeoutMs: verifyBudgetMs
+            })
           }
         } finally {
           try {

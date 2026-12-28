@@ -3,8 +3,9 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { promisify } from 'node:util'
 import {
   chmodSync,
   existsSync,
@@ -269,6 +270,48 @@ export function unregisterWorkspacePath(
   return true
 }
 
+const execFileAsync = promisify(execFile)
+
+export async function inspectWorkspaceTelemetryAsync(
+  repoRoot: string,
+  exec: ExecRunner = defaultExecRunner,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<RegisteredWorkspaceStatus | null> {
+  if (exec !== defaultExecRunner) return inspectWorkspaceTelemetry(repoRoot, exec, env)
+  if (!existsSync(repoRoot)) return null
+  const localGitEnv = buildLocalGitSubprocessEnv(env)
+  const runGit = async (args: string[]): Promise<string> =>
+    (await execFileAsync('git', args, { cwd: repoRoot, env: localGitEnv, timeout: 5_000, maxBuffer: 4_194_304 })).stdout
+  try {
+    const cfg = loadRepoEggyPushConfig(repoRoot)
+    const [branchOut, dirtyOut, originOut, countsOut, stashRaw] = await Promise.all([
+      runGit(['symbolic-ref', '--quiet', '--short', 'HEAD']).catch(() => 'HEAD'),
+      runGit(['status', '--porcelain']),
+      runGit(['remote', 'get-url', 'origin']).catch(() => ''),
+      runGit(['rev-list', '--left-right', '--count', `origin/${cfg.devBranch}...HEAD`]).catch(() => '0\t0'),
+      runGit(['stash', 'list']).catch(() => '')
+    ])
+    const parsedOrigin = originOut.trim() ? parseGitHubRepoFromRemoteUrl(originOut.trim()) : null
+    const counts = countsOut.trim().split(/\s+/)
+    const stashSummary = stashRaw.trim()
+      ? summarizeRepositoryStashes(inspectRepositoryStashes({ repoRoot, mainBranch: cfg.mainBranch, devBranch: cfg.devBranch, exec, env: localGitEnv }))
+      : { stashCount: 0, eggyAutoStashCount: 0, conflictAutoStashCount: 0, redundantStashCount: 0 }
+    return {
+      path: repoRoot,
+      repository: parsedOrigin ? `${parsedOrigin.owner}/${parsedOrigin.repo}` : null,
+      currentBranch: branchOut.trim() || 'HEAD',
+      devBranch: cfg.devBranch,
+      workingTreeClean: dirtyOut.trim().length === 0,
+      aheadOfDev: Number.parseInt(counts[1] || '0', 10) || 0,
+      behindDev: Number.parseInt(counts[0] || '0', 10) || 0,
+      ...stashSummary,
+      lastCheckedAt: new Date().toISOString()
+    }
+  } catch {
+    return null
+  }
+}
+
 export function inspectWorkspaceTelemetry(
   repoRoot: string,
   exec: ExecRunner = defaultExecRunner,
@@ -387,24 +430,24 @@ export async function startInProcessDaemonServer(options: {
   let cachedWorkspaces: RegisteredWorkspaceStatus[] = []
   let syncing = false
 
-  const refreshWorkspaces = () => {
+  const refreshWorkspaces = async (): Promise<void> => {
     syncing = true
     try {
       const paths = readRegisteredWorkspacePaths(env, options.homeDirectory)
-      const next: RegisteredWorkspaceStatus[] = []
-      for (const p of paths) {
-        const snap = inspectWorkspaceTelemetry(p, exec, env)
-        if (snap) next.push(snap)
-      }
-      cachedWorkspaces = next
+      const snaps = await Promise.all(
+        paths.map((p) => inspectWorkspaceTelemetryAsync(p, exec, env))
+      )
+      cachedWorkspaces = snaps.filter((s): s is RegisteredWorkspaceStatus => s !== null)
     } finally {
       syncing = false
     }
   }
 
-  refreshWorkspaces()
+  await refreshWorkspaces()
   const intervalMs = Math.max(5_000, options.refreshIntervalMs ?? 30_000)
-  const timer = setInterval(refreshWorkspaces, intervalMs)
+  const timer = setInterval(() => {
+    void refreshWorkspaces()
+  }, intervalMs)
   timer.unref?.()
 
   let boundPort = 0
@@ -537,7 +580,7 @@ export async function startInProcessDaemonServer(options: {
     }
 
     if (method === 'GET' && (url === '/spaces' || url === '/v1/workspaces')) {
-      refreshWorkspaces()
+      await refreshWorkspaces()
       sendJson(res, 200, { workspaces: cachedWorkspaces }, originHdr)
       return
     }
@@ -555,7 +598,7 @@ export async function startInProcessDaemonServer(options: {
           homeDirectory: options.homeDirectory,
           exec
         })
-        refreshWorkspaces()
+        await refreshWorkspaces()
         sendJson(res, 200, { ok: true, path: registered, workspaces: cachedWorkspaces }, originHdr)
       } catch (err) {
         replyHttpError(res, err, originHdr)
@@ -571,7 +614,7 @@ export async function startInProcessDaemonServer(options: {
           env,
           homeDirectory: options.homeDirectory
         })
-        refreshWorkspaces()
+        await refreshWorkspaces()
         sendJson(res, 200, { ok: removed, workspaces: cachedWorkspaces }, originHdr)
       } catch (err) {
         replyHttpError(res, err, originHdr)
@@ -809,7 +852,7 @@ export async function startInProcessDaemonServer(options: {
           return
         }
 
-        refreshWorkspaces()
+        await refreshWorkspaces()
         sendJson(
           res,
           200,
@@ -948,17 +991,39 @@ export async function queryLocalDaemonStatus(options: {
 export function isLikelyEggyDaemonProcess(
   pid: number,
   exec: ExecRunner = defaultExecRunner,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  platformOverride: NodeJS.Platform = process.platform
 ): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {
     return false
   }
-  if (process.platform === 'darwin' || process.platform === 'linux') {
+  const safeEnv = buildLocalGitSubprocessEnv(env)
+  if (platformOverride === 'darwin' || platformOverride === 'linux') {
     try {
       const cmdline = exec('ps', ['-p', String(pid), '-o', 'args='], {
-        env: buildLocalGitSubprocessEnv(env),
+        env: safeEnv,
         timeoutMs: 2_000
       })
+        .trim()
+        .toLowerCase()
+      if (!cmdline) return false
+      return (cmdline.includes('node') || cmdline.includes('eggy')) && cmdline.includes('daemon')
+    } catch {
+      return false
+    }
+  }
+  if (platformOverride === 'win32') {
+    try {
+      const cmdline = exec(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').CommandLine`
+        ],
+        { env: safeEnv, timeoutMs: 3_000 }
+      )
         .trim()
         .toLowerCase()
       if (!cmdline) return false
