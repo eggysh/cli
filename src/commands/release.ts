@@ -62,6 +62,7 @@ import {
   buildStandardEggyPrDescription,
   detectInProgressGitOperation,
   detectLocalConflicts,
+  isNonBlockingCodeRabbitThread,
   isVerifiedCodeRabbitBotUser,
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl,
@@ -4449,6 +4450,7 @@ export async function runReleaseWorkflow(
         if (thread.isResolved || thread.isOutdated) continue
         const firstComment = thread.comments?.nodes?.[0]
         if (!firstComment) continue
+        if (isNonBlockingCodeRabbitThread(firstComment.author?.login, firstComment.body)) continue
         const firstLine = stripReviewHtmlComments(firstComment.body)
           .split(/\r?\n/)
           .map((l) => l.trim())

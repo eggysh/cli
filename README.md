@@ -31,7 +31,7 @@ pnpm build
 ./dist/cli.js man
 ```
 
-## Complete 37-Command Catalog
+## Complete 39-Command Catalog
 
 Full flag-by-flag documentation for every command lives on [`docs.eggy.sh/guides/cli`](https://docs.eggy.sh/guides/cli).
 

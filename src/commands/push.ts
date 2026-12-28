@@ -195,6 +195,38 @@ function encodeRefPath(ref: string): string {
  * Verify that a GitHub user object belongs to the authentic CodeRabbit bot (`coderabbitai[bot]`),
  * blocking human accounts with usernames starting with `coderabbit...` from spoofing review approval.
  */
+export type CodeRabbitThreadSeverity = 'critical' | 'major' | 'minor' | 'trivial' | 'unknown'
+
+export function classifyCodeRabbitThreadSeverity(rawBody: unknown): CodeRabbitThreadSeverity {
+  const head = String(rawBody ?? '').slice(0, 600)
+  if (!head.trim()) return 'unknown'
+  if (/_🔴\s*Critical_|<img[^>]*alt=["']Critical["']|\[Critical\]/i.test(head)) return 'critical'
+  if (/_🟠\s*Major_|<img[^>]*alt=["']Major["']|\[Major\]/i.test(head)) return 'major'
+  if (/_🟡\s*Minor_|<img[^>]*alt=["']Minor["']|\[Minor\]/i.test(head)) return 'minor'
+  if (
+    /_(?:🔵\s*Trivial|🧹\s*Nitpick)_|<img[^>]*alt=["'](?:Trivial|Nitpick)["']|\[(?:Trivial|Nitpick)\]/i.test(
+      head
+    )
+  ) {
+    return 'trivial'
+  }
+  return 'unknown'
+}
+
+export function isNonBlockingCodeRabbitThread(authorLogin: unknown, rawBody: unknown): boolean {
+  const login = typeof authorLogin === 'string' ? authorLogin.trim().toLowerCase() : ''
+  if (
+    login !== CODERABBIT_BOT_LOGIN &&
+    login !== 'coderabbitai' &&
+    login !== 'coderabbit[bot]' &&
+    login !== 'coderabbit'
+  ) {
+    return false
+  }
+  const sev = classifyCodeRabbitThreadSeverity(rawBody)
+  return sev === 'minor' || sev === 'trivial'
+}
+
 export function isVerifiedCodeRabbitBotUser(
   user: { login?: unknown; type?: unknown } | null | undefined
 ): boolean {
@@ -1609,6 +1641,7 @@ export async function runPushWorkflow(
 
   let wasPromotedFromDraft = false
   let readyTransitionAtMs = 0
+  let readyTimestampFromServer = false
   const preReadyCompletedCrCheckIds = new Set<number>()
 
   // Helper to inspect Check Runs + legacy Commit Statuses on `headSha`
@@ -1717,12 +1750,15 @@ export async function runPushWorkflow(
         if (check.status === 'completed' && check.id !== undefined) {
           completedCodeRabbitCheckIds.push(check.id)
         }
+        const readyCutoffMs = readyTimestampFromServer
+          ? readyTransitionAtMs
+          : readyTransitionAtMs - 2_000
         const isStaleDraftCr =
           includeCodeRabbit &&
           wasPromotedFromDraft &&
           check.status === 'completed' &&
           ((check.id !== undefined && preReadyCompletedCrCheckIds.has(check.id)) ||
-            (check.completedAtMs !== null && check.completedAtMs < readyTransitionAtMs - 2_000) ||
+            (check.completedAtMs !== null && check.completedAtMs < readyCutoffMs) ||
             isDraftSkippedCodeRabbitText(check.summary) ||
             (check.conclusion?.toLowerCase() === 'skipped' &&
               (!check.summary || /\bdraft\b/i.test(check.summary))))
@@ -1777,11 +1813,14 @@ export async function runPushWorkflow(
       const isCrStatus = ctx.toLowerCase().includes('coderabbit')
       if (isCrStatus) {
         codeRabbitAppSeenAny = true
+        const statusReadyCutoffMs = readyTimestampFromServer
+          ? readyTransitionAtMs
+          : readyTransitionAtMs - 2_000
         const isStaleDraftStatus =
           includeCodeRabbit &&
           wasPromotedFromDraft &&
           st.state !== 'pending' &&
-          ((st.updatedAtMs !== null && st.updatedAtMs < readyTransitionAtMs - 2_000) ||
+          ((st.updatedAtMs !== null && st.updatedAtMs < statusReadyCutoffMs) ||
             isDraftSkippedCodeRabbitText(st.description))
         if (isStaleDraftStatus) {
           continue
@@ -2017,11 +2056,11 @@ export async function runPushWorkflow(
     }
     if (prNodeId && client.graphql) {
       const readyRes = await client.graphql<{
-        markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } }
+        markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean; updatedAt?: unknown } }
       }>(
         `mutation($input: MarkPullRequestReadyForReviewInput!) {
           markPullRequestReadyForReview(input: $input) {
-            pullRequest { isDraft }
+            pullRequest { isDraft updatedAt }
           }
         }`,
         { input: { pullRequestId: prNodeId } }
@@ -2031,11 +2070,26 @@ export async function runPushWorkflow(
           `Failed to mark Pull Request #${prNumber} Ready for Review (${readyRes.errorMessage}).`
         )
       }
+      const serverReadyMs = parseIsoTimestampMs(
+        readyRes.data?.markPullRequestReadyForReview?.pullRequest?.updatedAt
+      )
+      if (serverReadyMs !== null) {
+        readyTransitionAtMs = serverReadyMs
+        readyTimestampFromServer = true
+      }
     } else {
-      await client.request(`${repoPath}/pulls/${prNumber}`, {
-        method: 'PATCH',
-        body: { draft: false }
-      })
+      const readyPatchRes = await client.request<{ updated_at?: unknown }>(
+        `${repoPath}/pulls/${prNumber}`,
+        {
+          method: 'PATCH',
+          body: { draft: false }
+        }
+      )
+      const serverReadyMs = parseIsoTimestampMs(readyPatchRes.data?.updated_at)
+      if (serverReadyMs !== null) {
+        readyTransitionAtMs = serverReadyMs
+        readyTimestampFromServer = true
+      }
     }
     prIsDraft = false
   }
@@ -2164,8 +2218,13 @@ export async function runPushWorkflow(
     const hasMoreThreads = Boolean(
       threadsGql.data?.repository?.pullRequest?.reviewThreads?.pageInfo?.hasNextPage
     )
-    const hasUnresolvedThreads =
-      hasMoreThreads || threadNodes.some((t) => !t.isResolved && !t.isOutdated)
+    const blockingThreadNodes = threadNodes.filter((t) => {
+      if (t.isResolved || t.isOutdated) return false
+      const firstComment = t.comments?.nodes?.[0]
+      if (!firstComment) return false
+      return !isNonBlockingCodeRabbitThread(firstComment.author?.login, firstComment.body)
+    })
+    const hasUnresolvedThreads = hasMoreThreads || blockingThreadNodes.length > 0
 
     const latestReviewStateByAuthor = new Map<
       string,
@@ -2268,8 +2327,7 @@ export async function runPushWorkflow(
       }
     }
 
-    for (const thread of threadNodes) {
-      if (thread.isResolved || thread.isOutdated) continue
+    for (const thread of blockingThreadNodes) {
       const firstComment = thread.comments?.nodes?.[0]
       if (!firstComment) continue
       findings.push({
@@ -2489,6 +2547,11 @@ export async function runPushWorkflow(
         checkSnap.pending.length === 0 &&
         reviewPolls >= maxReviewGracePolls
       ) {
+        if (lastCodeRabbitAppSeenAny) {
+          throw new CliError(
+            `CodeRabbit ('${CODERABBIT_GITHUB_APP_SLUG}') is installed on '${fullRepo}', but its post-Ready review did not register within ${maxReviewGracePolls} polls (${prHtmlUrl}). Refusing to merge unreviewed — check ${prHtmlUrl} and re-run 'eggy push'.`
+          )
+        }
         warnings.push(
           `CodeRabbit ('${CODERABBIT_GITHUB_APP_SLUG}') did not report a review check on '${fullRepo}' (ensure https://github.com/apps/${CODERABBIT_GITHUB_APP_SLUG} is installed). Proceeding with merge.`
         )
