@@ -499,6 +499,11 @@ export async function syncBranchOntoBaseZeroCommit(options: {
           failedRestoreIds.push(snap.id)
         }
       }
+      if (failedRestoreIds.length > 0) {
+        console.error(
+          `CRITICAL: Failed to restore GitHub Ruleset(s) ${failedRestoreIds.map((id) => `#${id}`).join(', ')} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via 'eggy init' or GitHub Repository Rulesets settings.`
+        )
+      }
       if (typeof process !== 'undefined' && typeof process.off === 'function') {
         process.off('SIGINT', onSigint)
         process.off('SIGTERM', onSigterm)
@@ -508,9 +513,9 @@ export async function syncBranchOntoBaseZeroCommit(options: {
       }
     }
     if (failedRestoreIds.length > 0) {
-      const alertMsg = `CRITICAL: Failed to restore GitHub Ruleset(s) ${failedRestoreIds.map((id) => `#${id}`).join(', ')} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via 'eggy init' or GitHub Repository Rulesets settings.`
-      console.error(alertMsg)
-      throw new CliError(alertMsg)
+      throw new CliError(
+        `CRITICAL: Failed to restore GitHub Ruleset(s) ${failedRestoreIds.map((id) => `#${id}`).join(', ')} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via 'eggy init' or GitHub Repository Rulesets settings.`
+      )
     }
     if (innerError !== null) {
       throw innerError

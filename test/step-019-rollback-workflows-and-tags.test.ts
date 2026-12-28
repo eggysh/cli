@@ -232,17 +232,23 @@ test('STEP-019 (C-17): eggy rollback restores target <tag> tree by default, pick
       'utf8'
     )
 
-    // v1.0.0 tracks local.db
+    // v1.0.0 tracks local.db, 'cache /old.txt' (trailing-space dir), and 'nested/local.db'
     writeFileSync(join(work, 'app.ts'), 'export const version = "1.0.0"\n', 'utf8')
     writeFileSync(join(work, 'local.db'), 'historical-v1-db\n', 'utf8')
+    mkdirSync(join(work, 'cache '), { recursive: true })
+    writeFileSync(join(work, 'cache /old.txt'), 'historical-cache-file\n', 'utf8')
+    mkdirSync(join(work, 'nested'), { recursive: true })
+    writeFileSync(join(work, 'nested/local.db'), 'historical-nested-db\n', 'utf8')
     execFileSync('git', ['add', '.'], { cwd: work, env: gitEnv })
     execFileSync('git', ['commit', '-m', 'feat!: launch v1.0.0'], { cwd: work, env: gitEnv })
     execFileSync('git', ['tag', 'v1.0.0'], { cwd: work, env: gitEnv })
 
-    // v1.1.0 untrack + gitignore local.db, add extra.ts, and modify app.ts
-    execFileSync('git', ['rm', '--cached', 'local.db'], { cwd: work, env: gitEnv })
+    // v1.1.0 untrack + gitignore local.db, 'cache ', and 'nested/', add extra.ts, and modify app.ts
+    execFileSync('git', ['rm', '-r', '--cached', 'local.db', 'cache ', 'nested'], { cwd: work, env: gitEnv })
     rmSync(join(work, 'local.db'), { force: true })
-    writeFileSync(join(work, '.gitignore'), 'local.db\n', 'utf8')
+    rmSync(join(work, 'cache '), { recursive: true, force: true })
+    rmSync(join(work, 'nested'), { recursive: true, force: true })
+    writeFileSync(join(work, '.gitignore'), 'local.db\ncache\\ \nnested/\n', 'utf8')
     writeFileSync(join(work, 'app.ts'), 'export const version = "1.1.0"\n', 'utf8')
     writeFileSync(join(work, 'extra.ts'), 'export const broken = true\n', 'utf8')
     execFileSync('git', ['add', '.'], { cwd: work, env: gitEnv })
@@ -290,6 +296,46 @@ test('STEP-019 (C-17): eggy rollback restores target <tag> tree by default, pick
     assert.match(collideErr.join('\n'), /gitignored local file\(s\) would be overwritten.*local\.db/)
     assert.equal(readFileSync(join(work, 'local.db'), 'utf8'), 'precious-untracked-local-sqlite-data\n')
     rmSync(join(work, 'local.db'), { force: true })
+    execFileSync('git', ['checkout', 'dev'], { cwd: work, env: gitEnv, stdio: 'ignore' })
+
+    // 1c. Trailing-whitespace NUL-delimited gitignored file ('cache ') collides with target 'cache /old.txt'
+    writeFileSync(join(work, 'cache '), 'precious-trailing-space-file\n', 'utf8')
+    const spaceCollideErr: string[] = []
+    assert.equal(
+      await runCli(['rollback', 'v1.0.0', '--repo', 'mnrendra/rb-demo', '--json'], {
+        cwd: work,
+        env: testEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: (l) => spaceCollideErr.push(l)
+      }),
+      1
+    )
+    assert.match(spaceCollideErr.join('\n'), /gitignored local file\(s\) would be overwritten/)
+    assert.equal(readFileSync(join(work, 'cache '), 'utf8'), 'precious-trailing-space-file\n')
+    rmSync(join(work, 'cache '), { force: true })
+    execFileSync('git', ['checkout', 'dev'], { cwd: work, env: gitEnv, stdio: 'ignore' })
+
+    // 1d. Gitignored nested Git repository ('nested/') emits directory record in `git ls-files -z` and collides with target 'nested/local.db'
+    mkdirSync(join(work, 'nested'), { recursive: true })
+    execFileSync('git', ['init', join(work, 'nested')], { env: gitEnv, stdio: 'ignore' })
+    writeFileSync(join(work, 'nested/local.db'), 'precious-nested-repo-db\n', 'utf8')
+    const nestedCollideErr: string[] = []
+    assert.equal(
+      await runCli(['rollback', 'v1.0.0', '--repo', 'mnrendra/rb-demo', '--json'], {
+        cwd: work,
+        env: testEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: (l) => nestedCollideErr.push(l)
+      }),
+      1
+    )
+    assert.match(nestedCollideErr.join('\n'), /gitignored local file\(s\) would be overwritten.*nested/)
+    assert.equal(readFileSync(join(work, 'nested/local.db'), 'utf8'), 'precious-nested-repo-db\n')
+    rmSync(join(work, 'nested'), { recursive: true, force: true })
     execFileSync('git', ['checkout', 'dev'], { cwd: work, env: gitEnv, stdio: 'ignore' })
 
     // 2. Explicit `eggy rollback v1.0.0` restores the exact v1.0.0 tree (NOT `git revert v1.0.0`!)
@@ -345,6 +391,7 @@ test('STEP-019 (C-17): eggy rollback restores target <tag> tree by default, pick
 test('STEP-019 (C-10 & P1-10): lightweight tag never inherits mergeCommitVerified and failed Ruleset restore throws fail-closed CliError', async () => {
   // 1. Fail-closed Ruleset restore in syncBranchOntoBaseZeroCommit
   let putCount = 0
+  let emitSigtermOnRestore = false
   const rulesetServer = createServer((req, res) => {
     const url = req.url ?? '/'
     const method = req.method ?? 'GET'
@@ -377,6 +424,9 @@ test('STEP-019 (C-10 & P1-10): lightweight tag never inherits mergeCommitVerifie
         putCount += 1
         // First PUT disables ruleset; all 3 restore PUTs fail with 500
         if (putCount === 1) return sendJson(res, 200, { id: 99, enforcement: 'disabled' })
+        if (emitSigtermOnRestore && putCount === 2) {
+          process.emit('SIGTERM', 'SIGTERM')
+        }
         return sendJson(res, 500, { message: 'Internal Server Error' })
       }
       if (url === '/repos/acme/demo/git/ref/tags/v1.0.0' && method === 'GET') {
@@ -438,6 +488,43 @@ test('STEP-019 (C-10 & P1-10): lightweight tag never inherits mergeCommitVerifie
     assert.ok(
       loggedConsoleErrors.some((m) => /CRITICAL: Failed to restore GitHub Ruleset\(s\) #99/.test(m)),
       'Must emit direct console.error diagnostic so best-effort callers never silence Ruleset restoration failures'
+    )
+
+    // 1b. Deferred SIGTERM during failed ruleset restoration MUST emit CRITICAL console.error BEFORE process.kill!
+    putCount = 0
+    emitSigtermOnRestore = true
+    const sigErrors: string[] = []
+    let errorsSnapshotAtKill: string[] = []
+    let killCalled = false
+    const origKill = process.kill
+    console.error = (...args: unknown[]) => {
+      sigErrors.push(args.map((a) => String(a)).join(' '))
+    }
+    process.kill = ((_pid: number, _sig?: string | number) => {
+      killCalled = true
+      errorsSnapshotAtKill = [...sigErrors]
+      return true
+    }) as typeof process.kill
+    try {
+      await assert.rejects(() =>
+        syncBranchOntoBaseZeroCommit({
+          client,
+          repoPath: '/repos/acme/demo',
+          baseBranch: 'main',
+          baseSha: '2'.repeat(40),
+          targetBranch: 'dev',
+          allowScopedRulesetWindow: true
+        })
+      )
+    } finally {
+      emitSigtermOnRestore = false
+      process.kill = origKill
+      console.error = origConsoleError
+    }
+    assert.equal(killCalled, true, 'Deferred SIGTERM must trigger process.kill in finally')
+    assert.ok(
+      errorsSnapshotAtKill.some((m) => /CRITICAL: Failed to restore GitHub Ruleset\(s\) #99/.test(m)),
+      'CRITICAL restoration alert must be emitted before re-sending deferred SIGTERM via process.kill'
     )
 
     // 2. C-10: Lightweight tag (`object.type === 'commit'`) reports `tagVerified === false`
