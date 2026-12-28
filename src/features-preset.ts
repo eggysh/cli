@@ -3,7 +3,6 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
-import { CliError } from './auth.js'
 import {
   AI_PROVIDERS,
   ANALYTICS_PROVIDERS,
@@ -60,8 +59,9 @@ import {
   type TesterPlan,
   type TesterProvider,
   type UptimeProvider,
-  type WhatsAppGatewayStackProvider
+  type WhatsAppGatewayStackProvider,
 } from './enums/index.js'
+import { GitOpsError } from './gitops.js'
 
 export {
   AI_PROVIDERS,
@@ -118,7 +118,7 @@ export {
   type TesterPlan,
   type TesterProvider,
   type UptimeProvider,
-  type WhatsAppGatewayStackProvider
+  type WhatsAppGatewayStackProvider,
 }
 
 export interface ScaffoldingRegionContext {
@@ -459,14 +459,14 @@ export function validateReviewerFeatureConfiguration(
   const normalizedProvider =
     rawProvider === 'coderabbitai' ? 'coderabbit' : rawProvider
   if (!(REVIEWER_PROVIDERS as readonly string[]).includes(normalizedProvider)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Unsupported reviewer provider '${String(raw.provider)}'. Supported values: ${REVIEWER_PROVIDERS.join(', ')}.`
     )
   }
 
   const plan = (raw.plan ?? defaults.plan) as ReviewerPlan
   if (!REVIEWER_PLANS.includes(plan)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Unsupported reviewer plan '${String(plan)}'. Supported values: ${REVIEWER_PLANS.join(', ')}.`
     )
   }
@@ -489,14 +489,14 @@ export function validateTesterFeatureConfiguration(
 
   const provider = (raw.provider ?? defaults.provider) as TesterProvider
   if (!TESTER_PROVIDERS.includes(provider)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Unsupported tester provider '${String(provider)}'. Supported values: ${TESTER_PROVIDERS.join(', ')}.`
     )
   }
 
   const plan = (raw.plan ?? defaults.plan) as TesterPlan
   if (!TESTER_PLANS.includes(plan)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Unsupported tester plan '${String(plan)}'. Supported values: ${TESTER_PLANS.join(', ')}.`
     )
   }
@@ -507,7 +507,7 @@ export function validateTesterFeatureConfiguration(
       ? Number(raw.patchTargetPercent)
       : defaults.patchTargetPercent
   if (!Number.isFinite(rawTarget) || rawTarget < 0 || rawTarget > 100) {
-    throw new CliError('Codecov patchTargetPercent must be between 0 and 100.')
+    throw new GitOpsError('Codecov patchTargetPercent must be between 0 and 100.')
   }
 
   return {
@@ -526,14 +526,14 @@ export function validateMergerFeatureConfiguration(
 
   const provider = (raw.provider ?? defaults.provider) as MergerProvider
   if (!MERGER_PROVIDERS.includes(provider)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Unsupported merger provider '${String(provider)}'. Supported values: ${MERGER_PROVIDERS.join(', ')}.`
     )
   }
 
   const plan = (raw.plan ?? defaults.plan) as MergerPlan
   if (!MERGER_PLANS.includes(plan)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Unsupported merger plan '${String(plan)}'. Supported values: ${MERGER_PLANS.join(', ')}.`
     )
   }
@@ -590,7 +590,7 @@ reviews:
   auto_approvals:
     enabled: ${isProCapable ? 'true' : 'false'}${
       isProCapable
-        ? '\n    min_blocking_severity: "major"\n    approve_on_skipped_review: true'
+        ? '\n    min_blocking_severity: "major"\n    approve_on_skipped_review: false'
         : ''
     }
   high_level_summary: true
@@ -764,7 +764,7 @@ export function validateAuthFeatureConfiguration(
     !passkeys &&
     !hasAnyAuthOAuthEnabled(normalized)
   ) {
-    throw new CliError(
+    throw new GitOpsError(
       'When authentication is enabled, at least one sign-in method (credentials, Passkeys, or a Social/Identity OAuth provider) must be enabled.'
     )
   }
@@ -781,14 +781,14 @@ export function validateEmailFeatureConfiguration(
 
   const provider = raw.provider ?? defaults.provider
   if (!EMAIL_PROVIDERS.includes(provider)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Unsupported email provider '${String(provider)}'. Supported values: ${EMAIL_PROVIDERS.join(', ')}.`
     )
   }
 
   const plan = raw.plan ?? defaults.plan
   if (!EMAIL_PLANS.includes(plan)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Unsupported email plan '${String(plan)}'. Supported values: ${EMAIL_PLANS.join(', ')}.`
     )
   }
@@ -804,7 +804,7 @@ export function validateEmailFeatureConfiguration(
       : defaults.sandboxSenderUntilDomainReady
 
   if (provider === 'resend' && !outbound && !inboundWebhook) {
-    throw new CliError(
+    throw new GitOpsError(
       "When email provider is 'resend', enable at least outbound sending or inbound webhook receiving."
     )
   }
@@ -827,14 +827,14 @@ export function validateMonitoringFeatureConfiguration(
 
   const provider = raw.provider ?? defaults.provider
   if (!MONITORING_PROVIDERS.includes(provider)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Unsupported monitoring provider '${String(provider)}'. Supported values: ${MONITORING_PROVIDERS.join(', ')}.`
     )
   }
 
   const plan = raw.plan ?? defaults.plan
   if (!MONITORING_PLANS.includes(plan)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Unsupported monitoring plan '${String(plan)}'. Supported values: ${MONITORING_PLANS.join(', ')}.`
     )
   }
@@ -851,7 +851,7 @@ export function validateMonitoringFeatureConfiguration(
       : defaults.uptimeHealthCheck
 
   if (provider !== 'none' && !errorTracking && !performanceTracing) {
-    throw new CliError(
+    throw new GitOpsError(
       `When monitoring provider is '${provider}', enable at least errorTracking or performanceTracing.`
     )
   }
@@ -880,7 +880,7 @@ export function validateStackFeatureConfiguration(
   ): T => {
     const resolved = val ?? fallback
     if (!allowed.includes(resolved)) {
-      throw new CliError(
+      throw new GitOpsError(
         `Unsupported ${label} '${String(resolved)}'. Supported values: ${allowed.join(', ')}.`
       )
     }
@@ -1231,10 +1231,16 @@ export function buildFeaturesEnvLines(
     }
     if (stack.messaging === 'slack') {
       if (lines.length > 0) lines.push('')
-      lines.push('# Slack Bot & Incoming Webhooks + Signing Secret')
+      lines.push('# Turnkey Slack Operations Hub (run: SLACK_BOT_TOKEN=xoxb-... npx @eggysh/cli@latest slack)')
       lines.push('SLACK_BOT_TOKEN=')
+      lines.push('SLACK_OWNER_USER_ID=')
+      lines.push('SLACK_CHANNEL_MAP_JSON=')
       lines.push('SLACK_SIGNING_SECRET=')
       lines.push('SLACK_WEBHOOK_URL=')
+      lines.push('VERCEL_WEBHOOK_SECRET=')
+      lines.push('SENTRY_WEBHOOK_SECRET=')
+      lines.push('BETTERSTACK_WEBHOOK_SECRET=')
+      lines.push('EGGY_SLACK_BRIDGE_SECRET=')
     } else if (stack.messaging === 'discord') {
       if (lines.length > 0) lines.push('')
       lines.push('# Discord Bot API v10 & Webhooks')
@@ -1306,6 +1312,7 @@ export function buildFeaturesEnvLines(
       lines.push('WHATSAPP_WEBHOOK_VERIFY_TOKEN=')
       lines.push('WHATSAPP_APP_SECRET=')
       lines.push('WHATSAPP_OTP_TEMPLATE_NAME=')
+      lines.push('WHATSAPP_OTP_DELIVERY_MODE=auto')
     } else if (activeWa === 'twilio-whatsapp') {
       lines.push('# Twilio WhatsApp Sender (Token: https://console.twilio.com)')
       lines.push('TWILIO_WHATSAPP_FROM=whatsapp:+14155238886')
@@ -1405,7 +1412,7 @@ export function buildFeaturesGuideMarkdown(params: {
     projectType,
     workflowMode,
     hasDedicatedPackageWorkflow,
-    domains
+    domains,
   } = params
   const hasConfiguredStack = Boolean(
     stack && Object.values(stack).some((v) => typeof v === 'string' && v !== 'none')
@@ -1435,19 +1442,19 @@ export function buildFeaturesGuideMarkdown(params: {
     return [
       `# Zero-Cost Repository QA & Release Setup — \`${repoName}\``,
       '',
-      '1. **GitHub CLI Authentication (`$0`):**',
+      `1. **GitHub CLI Authentication (\`$0\`):**`,
       '   - Run `gh auth login` (or export `GH_TOKEN` / `GITHUB_TOKEN` in CI — never pass tokens via CLI arguments).',
       '2. **Eggy GitHub App (`https://github.com/apps/eggysh`), CodeRabbit (`Free`), & Codecov (`Free`):**',
       `   - Keep \`.github/eggy.json\`, \`.coderabbit.yaml\`, \`codecov.yml\`, and \`${activeWorkflowsGlob}\` active.`,
-      `3. **Release Distribution (\`${projectType}\`):**`,
+      `3. **Release Distribution (\`${projectType}\` — Zero Local GPG & No Web Domain Required):**`,
       projectType === 'github-action'
         ? isStandaloneWorkflow
-          ? `   - Releases publish annotated SemVer tags (\`vX.Y.Z\` + floating \`vX.Y\` / \`vX\`) and GitHub Releases via \`${releaseWorkflowPath}\` (no web domain required).`
-          : '   - Releases publish annotated SemVer tags (`vX.Y.Z` + floating `vX.Y` / `vX`) and GitHub Releases via the Eggy GitHub App (`.github/eggy.json`, no web domain required).'
-        : `   - Releases publish attested packages via \`${releaseWorkflowPath}\` (\`actions/attest\` + \`npm publish\`, no web domain required).`,
+          ? `   - Releases publish cloud SSH-signed annotated SemVer tags (\`vX.Y.Z\` + floating \`vX.Y\` / \`vX\`, green \`Verified\` on \`/releases\` and \`/tags\` via \`api.eggy.sh\`, zero local user GPG), SLSA-attested archives, and GitHub Releases via \`${releaseWorkflowPath}\`. Keep \`action.yml\` free of punctuation stripped by GitHub Marketplace (such as \`&\`).`
+          : '   - Releases publish cloud SSH-signed annotated SemVer tags (`vX.Y.Z` + floating `vX.Y` / `vX`, green `Verified` on `/releases` and `/tags` via `api.eggy.sh`, zero local user GPG) and GitHub Releases via the Eggy GitHub App (`.github/eggy.json`). Keep `action.yml` free of punctuation stripped by GitHub Marketplace (such as `&`).'
+        : `   - **Cloud-Signed Annotated Tags (Zero Local GPG):** Releases mint cloud SSH-signed annotated SemVer & floating tags via \`api.eggy.sh\` so \`/releases\` and \`/tags\` display green \`Verified\` automatically.\n   - **Tokenless \`npmjs.com\` OIDC Direct Publishing (1-Time CLI Setup, Forever Automated):** Releases publish attested packages via \`${releaseWorkflowPath}\` (\`actions/attest\` + \`npm publish\`, no web domain required). Run \`eggy npm trust\` once on Day 0 (automatically handles \`npm login\`, initial \`0.0.1\` bootstrap if \`404\`, and \`npm trust github ... --allow-publish --allow-stage-publish -y\` — zero manual \`npmjs.com/.../access\` browser clicks and zero static \`NPM_TOKEN\`). Direct \`--allow-publish\` is safeguarded by Eggy's 0-bypass signed \`main\` Ruleset and 40-char SHA-pinned workflows; teams preferring manual per-release 2FA can opt into \`eggy npm trust --staged-only\` + \`eggy npm approve\`.`,
       '4. **Mandatory 3rd-Party Secret Storage Policy (`eggy/SECRET_ENV_POLICY.md`):**',
       '   - Always store tokens, API keys, and webhook secrets in encrypted GitHub Actions Secrets (`gh secret set` via `stdin`), Vercel `type: "sensitive"` (isolated `["production"]`), and `0600` local `.env*` — never plaintext variables or CLI flags.',
-      ''
+      '',
     ].join('\n')
   }
   const sections: string[] = [
@@ -1459,9 +1466,9 @@ export function buildFeaturesGuideMarkdown(params: {
     ...(domains?.production
       ? [
           '',
-          `- **Configured Stage Domains:** Production \`https://${domains.production}\`${domains.staging ? ` · Staging \`https://${domains.staging}\`` : ''}${domains.hotfix ? ` · Hotfix \`https://${domains.hotfix}\`` : ''}${domains.development ? ` · Development \`https://${domains.development}\`` : ''}.`
+          `- **Configured Stage Domains:** Production \`https://${domains.production}\`${domains.staging ? ` · Staging \`https://${domains.staging}\`` : ''}${domains.hotfix ? ` · Hotfix \`https://${domains.hotfix}\`` : ''}${domains.development ? ` · Development \`https://${domains.development}\`` : ''}.`,
         ]
-      : [])
+      : []),
   ]
 
   if (auth.enabled) {
@@ -1666,6 +1673,11 @@ export function buildFeaturesGuideMarkdown(params: {
     } else if (resolvedTelegram === 'telegram-gateway') {
       extraBullets.push(
         '- **Telegram Gateway API (Official Direct Phone-Number OTP — Free Self-Test, No Monthly Fixed Cost):** Open [Telegram Gateway API Settings](https://gateway.telegram.org/account/api), paste **only** `TELEGRAM_GATEWAY_TOKEN`, and run `node scripts/provision-messaging.mjs` to deliver 6-digit verification codes directly to any E.164 phone number inside Telegram (combine with [@BotFather](https://t.me/BotFather) `TELEGRAM_BOT_TOKEN` so users can also connect your branded bot for instant alerts!).'
+      )
+    }
+    if (s.messaging === 'slack') {
+      extraBullets.push(
+        '- **Slack Operations Hub (`eggy slack` — Zero-PII, Zero-OTP 24-Channel Provisioner):** Pick a clean brand workspace URL without `-org` (`https://<brand>.slack.com`), create your workspace-internal Slack App from `slack/<repo>-ops-app-manifest.json` at `https://api.slack.com/apps?new_app=1` (with `incoming-webhook` enabled and zero `(local)` suffix), and run `SLACK_BOT_TOKEN=xoxb-... npx @eggysh/cli@latest slack --test-ping`. Eggy automatically creates all 24 clean unprefixed channels (`#executive`, `#github`, `#ci`, `#releases`, `#vercel`, ...) or 8 with `--preset compact` protected by the 3-Tier Smart Collision Guard (`--on-conflict prefix-conflict|reuse|prefix-all`, `--rename-legacy-prefix`), auto-mounts `/api/webhooks/slack-bridge/[provider]`, `/api/slack/status`, and `/api/cron/integrations-watchdog`, registers GitHub/Resend/Vercel webhooks, and syncs secrets privately as `type: "sensitive"` per `eggy/SECRET_ENV_POLICY.md`.'
       )
     }
     if (extraBullets.length > 0) {

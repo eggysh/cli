@@ -74,11 +74,11 @@ test('isTrustedBotPrItem & isParkedDraftTrustedBotPr fail closed on forks, null 
     false
   )
 
-  // Vercel preview suppression covers bot branches
+  // Vercel preview suppression covers bot branches (including nested slashes)
   const vercelCfg = buildStandardVercelGitDeploymentEnabled()
-  assert.equal(vercelCfg['dependabot/*'], false)
-  assert.equal(vercelCfg['renovate/*'], false)
-  assert.equal(vercelCfg['stepsecurity/*'], false)
+  assert.equal(vercelCfg['dependabot/**'], false)
+  assert.equal(vercelCfg['renovate/**'], false)
+  assert.equal(vercelCfg['stepsecurity/**'], false)
 
   // Default CLI scaffolding & Rulesets: `app` mode auto-enables `branch-pool` (`chore/dependabot`) + 6th ruleset,
   // while `actions` mode defaults to `draft-pool` (`dev`) + 5 rulesets.

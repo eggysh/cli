@@ -4,6 +4,9 @@
  * @license MIT
  */
 import { execFileSync } from 'node:child_process'
+import { CliError } from './errors.js'
+
+export { CliError }
 
 const TOKEN_FORMAT_RE = /^[\x21-\x7e]{10,4096}$/
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
@@ -15,16 +18,6 @@ export interface ResolvedAuth {
   token: string
   source: TokenSource
   hostname: string
-}
-
-export class CliError extends Error {
-  constructor(
-    message: string,
-    public readonly exitCode = 1
-  ) {
-    super(message)
-    this.name = 'CliError'
-  }
 }
 
 export function resolveGhHostname(rawApiUrl?: string, rawGhHost?: string): string {
