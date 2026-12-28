@@ -310,23 +310,23 @@ test('create --preset forwards custom env.EGGY_PLATFORM_URL and io.fetchImpl whe
   }
 })
 
-test('GitHub App provision script uses permitted APP_* secret names, handles launcher errors, and preserves progress on sync failure', () => {
+test('GitHub App provision script uses permitted GH_* secret names, handles launcher errors, and preserves progress on sync failure', () => {
   const script = buildGitHubAppProvisionScriptMjs({
     defaultOrg: 'eggysh',
     defaultRepoName: 'demo-app'
   })
-  // Never calls gh secret set with a reserved GITHUB_* name
-  assert.match(script, /\['GITHUB_APP_ID', 'APP_ID'\]/)
-  assert.match(script, /\['GITHUB_APP_PRIVATE_KEY_BASE64', 'APP_PRIVATE_KEY_BASE64'\]/)
-  assert.match(script, /\['GITHUB_WEBHOOK_SECRET', 'APP_WEBHOOK_SECRET'\]/)
+  // Never calls gh secret set with a reserved GITHUB_* name (maps GITHUB_* -> GH_* per SECRET_ENV_POLICY.md)
+  assert.match(script, /GITHUB_APP_ID:\s*'GH_APP_ID'/)
+  assert.match(script, /GITHUB_APP_PRIVATE_KEY_BASE64:\s*'GH_APP_PRIVATE_KEY_BASE64'/)
+  assert.match(script, /GITHUB_WEBHOOK_SECRET:\s*'GH_WEBHOOK_SECRET'/)
   assert.match(script, /execFileSync\('gh', \['secret', 'set', secretName, '--env', githubEnv\]/)
   // Handles asynchronous spawn error events on every platform
   assert.match(script, /child\.on\('error',/)
-  // Records provisioned app before attempting secret sync and offers retry via POST /sync/<stage>
-  const setIdx = script.indexOf('provisioned.set(stageId, entry)')
-  const syncIdx = script.indexOf('runSecretSync(stageEntry, entry, updates)')
-  assert.ok(setIdx > 0 && syncIdx > setIdx, 'provisioned.set must precede runSecretSync')
-  assert.ok(script.includes('const syncMatch = /^\\/sync\\/([a-z]+)$/.exec(parsed.pathname)'))
+  // Records provisioned app before attempting secret sync and offers token-protected retry via POST /retry-secret-sync/<stage>
+  const setIdx = script.indexOf('provisioned.set(stageId, {')
+  const syncIdx = script.indexOf('attemptSecretSync(stageId, stageEntry, updates)')
+  assert.ok(setIdx > 0 && syncIdx > setIdx, 'provisioned.set must precede attemptSecretSync')
+  assert.ok(script.includes('const retryMatch = /^\\/retry-secret-sync\\/([a-z]+)$/.exec(parsed.pathname)'))
   assert.match(script, /Retry secret sync/)
   assert.match(script, /form-action 'self' https:\/\/github\.com/)
 })

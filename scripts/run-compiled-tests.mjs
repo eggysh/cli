@@ -5,8 +5,8 @@
  * @license MIT
  */
 import { execFileSync } from "node:child_process";
-import { lstatSync, realpathSync, rmSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT_DIR = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
@@ -27,7 +27,17 @@ const NODE_TEST_VALUE_FLAGS = new Set([
   "-r",
 ]);
 
-export function resolveSafeCompiledTestTargets(rawArgs, defaultPatterns) {
+function resolveVerifiedPackageDir(cwd = process.cwd()) {
+  const pkgDir = realpathSync(resolve(cwd));
+  const rel = relative(ROOT_DIR, pkgDir);
+  if (rel.startsWith("..") || rel.includes(`..${sep}`)) {
+    throw new Error(`Working directory '${cwd}' is outside repository root '${ROOT_DIR}'.`);
+  }
+  return pkgDir;
+}
+
+export function resolveSafeCompiledTestTargets(rawArgs, defaultPatterns, baseDir = ROOT_DIR) {
+  const verifiedBase = resolveVerifiedPackageDir(baseDir);
   const userFilters = [];
   const forwardedNodeTestFlags = [];
   let afterDoubleDash = false;
@@ -62,7 +72,7 @@ export function resolveSafeCompiledTestTargets(rawArgs, defaultPatterns) {
       }
       continue;
     }
-    const cleanRel = isAbsolute(arg) ? relative(ROOT_DIR, arg) : arg.replace(/^\.\//, "");
+    const cleanRel = isAbsolute(arg) ? relative(verifiedBase, arg) : arg.replace(/^\.\//, "");
     const normalizedRel = cleanRel.split("\\").join("/");
     if (
       !normalizedRel ||
@@ -85,7 +95,7 @@ export function resolveSafeCompiledTestTargets(rawArgs, defaultPatterns) {
   return { targets, forwardedNodeTestFlags };
 }
 
-function cleanOwnedTestBuildDir(outDirFull) {
+export function cleanOwnedTestBuildDir(outDirFull) {
   try {
     const st = lstatSync(outDirFull);
     if (st.isSymbolicLink()) {
@@ -100,7 +110,7 @@ function cleanOwnedTestBuildDir(outDirFull) {
   rmSync(outDirFull, { recursive: true, force: true });
 }
 
-function parseRunnerOptions(argv) {
+export function parseRunnerOptions(argv) {
   let project = "tsconfig.json";
   let emitOverride = false;
   const defaults = [];
@@ -123,29 +133,30 @@ function parseRunnerOptions(argv) {
   return { project, emitOverride, defaults };
 }
 
-function main() {
-  const argv = process.argv.slice(2);
-  const { project, emitOverride, defaults } = parseRunnerOptions(argv);
-  const outDirFull = join(ROOT_DIR, FIXED_OUT_DIR);
+export function resolveTscEntrypoint(pkgDir) {
+  const localTscJs = join(pkgDir, "node_modules", "typescript", "bin", "tsc");
+  if (existsSync(localTscJs)) return localTscJs;
+  return join(ROOT_DIR, "node_modules", "typescript", "bin", "tsc");
+}
 
-  const { targets, forwardedNodeTestFlags } = resolveSafeCompiledTestTargets(argv, defaults);
-  const tscBin = join(
-    ROOT_DIR,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "tsc.cmd" : "tsc"
-  );
-  const tscArgs = [
-    "-p",
-    project,
-    ...(emitOverride ? ["--noEmit", "false", "--outDir", FIXED_OUT_DIR] : []),
-  ];
+export function runCompiledTests({
+  cwd = process.cwd(),
+  argv = process.argv.slice(2),
+  runExec = execFileSync,
+} = {}) {
+  const pkgDir = resolveVerifiedPackageDir(cwd);
+  const { project, defaults } = parseRunnerOptions(argv);
+  const outDirFull = join(pkgDir, FIXED_OUT_DIR);
+
+  const { targets, forwardedNodeTestFlags } = resolveSafeCompiledTestTargets(argv, defaults, pkgDir);
+  const tscJs = resolveTscEntrypoint(pkgDir);
+  const tscArgs = [tscJs, "-p", project, "--noEmit", "false", "--outDir", FIXED_OUT_DIR];
 
   cleanOwnedTestBuildDir(outDirFull);
   try {
-    execFileSync(tscBin, tscArgs, { cwd: ROOT_DIR, stdio: "inherit" });
-    execFileSync(process.execPath, ["--test", ...forwardedNodeTestFlags, ...targets], {
-      cwd: ROOT_DIR,
+    runExec(process.execPath, tscArgs, { cwd: pkgDir, stdio: "inherit" });
+    runExec(process.execPath, ["--test", ...forwardedNodeTestFlags, ...targets], {
+      cwd: pkgDir,
       stdio: "inherit",
       env: { ...process.env, NODE_ENV: process.env.NODE_ENV || "test" },
     });
@@ -155,5 +166,5 @@ function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main();
+  runCompiledTests();
 }

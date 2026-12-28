@@ -3,7 +3,6 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
-import { CliError } from './auth.js'
 import {
   EGGY_PRIMARY_PROJECT_TYPES,
   EGGY_PROJECT_TYPES,
@@ -32,8 +31,9 @@ import {
   type ShadcnRadius,
   type ShadcnStyle,
   type ShadcnTemplate,
-  type ShadcnTheme
+  type ShadcnTheme,
 } from './enums/index.js'
+import { GitOpsError } from './gitops.js'
 
 /**
  * Official `shadcn` preset enumerables, strict Base62 bitpack encoder/decoder
@@ -69,7 +69,7 @@ export {
   type ShadcnRadius,
   type ShadcnStyle,
   type ShadcnTemplate,
-  type ShadcnTheme
+  type ShadcnTheme,
 }
 
 export function projectHasWebFrontend(projectType: EggyProjectType): boolean {
@@ -335,14 +335,14 @@ function assertEnumValue<T extends string>(
   const clean = String(raw ?? '').trim().toLowerCase()
   const found = allowed.find((v) => v === clean)
   if (!found) {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid shadcn ${label} '${String(raw)}'. Allowed values: ${allowed.join(', ')}.`
     )
   }
   return found
 }
 
-export function validateProjectTypeInput(raw: unknown): EggyProjectType {
+export function validateProjectType(raw: unknown): EggyProjectType {
   const clean = String(raw ?? '').trim().toLowerCase()
   if (clean === 'general' || clean === 'default') {
     return 'general'
@@ -385,9 +385,19 @@ export function validateProjectTypeInput(raw: unknown): EggyProjectType {
   ) {
     return 'github-action'
   }
-  throw new CliError(
-    `Invalid --project-type '${String(raw)}'. Allowed values: ${EGGY_PROJECT_TYPES.join(', ')}.`
+  throw new GitOpsError(
+    `Invalid project type '${String(raw)}'. Allowed values: ${EGGY_PROJECT_TYPES.join(', ')}.`
   )
+}
+
+export function validateProjectTypeInput(raw: unknown): EggyProjectType {
+  try {
+    return validateProjectType(raw)
+  } catch {
+    throw new GitOpsError(
+      `Invalid --project-type '${String(raw)}'. Allowed values: ${EGGY_PROJECT_TYPES.join(', ')}.`
+    )
+  }
 }
 
 export function encodeShadcnPresetToken(input: {
@@ -423,7 +433,7 @@ export function encodeShadcnPresetToken(input: {
   for (const field of V2_PRESET_FIELDS) {
     const idx = field.values.indexOf(record[field.key])
     if (idx < 0) {
-      throw new CliError(`Invalid value for shadcn field '${field.key}'.`)
+      throw new GitOpsError(`Invalid value for shadcn field '${field.key}'.`)
     }
     packed += BigInt(idx) << shift
     shift += BigInt(field.bits)
@@ -443,10 +453,15 @@ export function isShadcnPresetTokenFormat(raw: string): boolean {
   return true
 }
 
+/**
+ * Decode and strictly validate an official `shadcn` preset token (`b...` v2, `a...` v1,
+ * or official named preset `nova`/`vega`/`maia`/`lyra`/`mira`/`luma`/`sera`/`rhea`).
+ * Rejects any token with out-of-range enum indices or trailing non-zero high bits.
+ */
 export function decodeShadcnPresetToken(rawCode: string): DecodedShadcnPreset {
   const code = String(rawCode ?? '').trim()
   if (!code) {
-    throw new CliError('Shadcn preset token must not be empty.')
+    throw new GitOpsError('Shadcn preset token must not be empty.')
   }
 
   const lowerNamed = code.toLowerCase() as ShadcnStyle
@@ -465,7 +480,7 @@ export function decodeShadcnPresetToken(rawCode: string): DecodedShadcnPreset {
   }
 
   if (!isShadcnPresetTokenFormat(code)) {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid official shadcn preset token '${rawCode}'. Expected a valid Base62 preset code (e.g. '${DEFAULT_SHADCN_PRESET_CODE}') or named style (${SHADCN_STYLES.join(', ')}).`
     )
   }
@@ -474,7 +489,7 @@ export function decodeShadcnPresetToken(rawCode: string): DecodedShadcnPreset {
   const fields = version === 'a' ? V1_PRESET_FIELDS : V2_PRESET_FIELDS
   const decodedNum = fromBase62BigInt(code.slice(1))
   if (decodedNum === null || decodedNum < 0n) {
-    throw new CliError(`Invalid Base62 encoding in shadcn preset token '${rawCode}'.`)
+    throw new GitOpsError(`Invalid Base62 encoding in shadcn preset token '${rawCode}'.`)
   }
 
   const extracted: Record<string, string> = {}
@@ -483,7 +498,7 @@ export function decodeShadcnPresetToken(rawCode: string): DecodedShadcnPreset {
     const mask = (1n << BigInt(field.bits)) - 1n
     const idx = Number(remaining & mask)
     if (idx < 0 || idx >= field.values.length) {
-      throw new CliError(
+      throw new GitOpsError(
         `Invalid shadcn preset token '${rawCode}': decoded '${field.key}' index ${idx} is outside official shadcn range.`
       )
     }
@@ -492,7 +507,7 @@ export function decodeShadcnPresetToken(rawCode: string): DecodedShadcnPreset {
   }
 
   if (remaining !== 0n) {
-    throw new CliError(
+    throw new GitOpsError(
       `Invalid shadcn preset token '${rawCode}': contains unrecognized high-order bits.`
     )
   }
@@ -809,35 +824,55 @@ ${rtlForbiddenRule}
 
 Every scaffolded application (Landing Page, Auth Pages, Dashboard Shell, Profile, and Legal Pages — see \`eggy/FULLSTACK_APP_BLUEPRINT.md\` and \`eggy/scaffolding/fullstack-ui-blocks.tsx\`) **MUST** uphold these production UX standards:
 
-1. **Sticky Header Navbar on Every Page (\`sticky top-0\`):**
-   - Every public page (Landing Page, \`/login\`, \`/signup\`, \`/forgot\`, \`/reset\`, \`/terms\`, \`/privacy\`) and every authenticated Dashboard view (\`DashboardPageHeader\` with \`SidebarTrigger\`, \`Breadcrumb\`, contextual actions, and Theme Toggle) **MUST** render a sticky top header (\`sticky top-0 z-20/z-30 border-b bg-background/85 backdrop-blur-md\`).
-2. **Universal Legal Footer (\`SiteLegalFooter\`) & Smart \`HistoryBackButton\`:**
-   - Every page **MUST** include a bottom legal footer displaying \`© {new Date().getFullYear()} {Brand}. All rights reserved.\` alongside clickable \`Terms of Service\` (\`/terms\`) and \`Privacy Policy\` (\`/privacy\`) links (keep the public Landing footer clean — do not clutter it with version numbers or technical taglines).
+1. **Sticky Header Hygiene — Zero Env Badges, Zero Double Naming & Theme Toggle Placement (\`sticky top-0\`):**
+   - Every public/standalone page (Landing Page, \`/login\`, \`/signup\`, \`/forgot\`, \`/reset\`, \`/terms\`, \`/privacy\`, \`not-found.tsx\`, \`error.tsx\`) and every authenticated Dashboard/Backoffice view (\`DashboardPageHeader\` with \`SidebarTrigger\`, \`Breadcrumb\`, contextual actions, and \`MobileRightActivityTrigger\`) **MUST** render a sticky top header (\`sticky top-0 z-20/z-30 border-b bg-background/95 backdrop-blur-sm\`).
+   - **Zero Environment / Stage Indicators in Any Header:** NEVER render runtime stage or environment badges (\`local\`, \`dev\`, \`stg\`, \`hot\`, \`prod\`, \`LOCAL\`, \`DEV\`, \`STG\`, \`HOT\`, \`PROD\`) or environment switcher dropdowns anywhere inside a top \`<header>\` (left or right) or beside auth/public brand headers. Runtime stage metadata belongs **exclusively** in the bottom row of the Left \`<SidebarFooter>\` (\`v<version>\` left + lowercase stage right, hidden when collapsed and omitted completely on \`production\`).
+   - **Zero Double Naming in Dashboard Header Left (\`Breadcrumb\`):** Whenever a Left \`<Sidebar>\` is present, its top-left \`<SidebarHeader>\` already displays the Brand Mark and Application/Surface Name. Therefore, \`DashboardPageHeader\` \`<Breadcrumb>\` **MUST NEVER** repeat the application/surface name (e.g. never render \`AppName / Overview\` or \`Backoffice / Overview\`) — render only the active view/section title (\`<BreadcrumbPage className="truncate">{title}</BreadcrumbPage>\`, plus optional contextual subtitle on \`@2xl/main:block portrait:hidden\`).
+   - **Theme Toggle Placement:** On standalone/public/auth/legal/docs headers without a sidebar account dropdown, keep the target-action Dark/Light Theme Toggle (\`MoonIcon\` / \`SunIcon\`) at the **far right** of the sticky header. Inside authenticated workspace/dashboard/backoffice shells that already have a bottom-left \`<SidebarFooter>\` account dropdown menu, place the Theme Toggle inside that bottom-left account dropdown menu (never duplicating it in \`DashboardPageHeader\`).
+2. **Universal Standardized \`SiteLegalFooter\` & Smart \`HistoryBackButton\`:**
+   - Every page and boundary (\`Landing\`, \`DashboardShell\`, \`/login\`, \`/signup\`, \`/forgot\`, \`/reset\`, \`/terms\`, \`/privacy\`, \`not-found.tsx\`, \`error.tsx\`, and \`global-error.tsx\`) **MUST** render the standardized \`<SiteLegalFooter />\` supporting \`variant="dashboard" | "standalone"\` (\`bg-background/60 px-4 py-3 md:rounded-b-xl\` inside \`<SidebarInset>\`; \`py-4\` with centered container on standalone pages, plus \`mb-(--eggy-cookie-clearance,0px)\`):
+     - Left copyright text: \`© {new Date().getFullYear()} {BrandName}. All rights reserved.\` (with plain em-dash \`— {APP_VERSION}\` when version display is enabled — **never** wrap version in \`<Badge />\` or parentheses, **never** invent custom taglines like \`"Internal staff console."\` or \`"Internal use only."\`, and **never** apply \`select-none\` / \`cursor-default\`).
+     - Right \`<nav>\`: clean text-only links (no stray icons or dot separators) including conditional \`Backoffice ({role})\` (for authorized staff on web), sibling surface links (\`Docs\`, \`Support\`, \`Status\`, excluding the current surface and **never** \`Studio\`), \`Terms of Service\` (\`/terms\`), \`Privacy Policy\` (\`/privacy\`), interactive \`Feedback\` modal (\`<FeedbackActionLink />\` posting to \`/api/feedback\`), and \`Cookie\` (\`<CookiePreferencesActionLink />\` reopening \`<CookieConsentDialog fallbackOnly />\`).
    - \`/terms\` and \`/privacy\` **MUST** use \`HistoryBackButton\` (\`router.back()\` when same-origin history exists, falling back to \`/\`) so clicking Back always returns the user to their exact previous page.
-3. **Dual-Surface Root UX (Brand -> Landing Page) & Clean Sidebar Footer:**
-   - Clicking the top-left Brand Mark in the authenticated Dashboard Sidebar switches \`root_surface=landing\` and navigates to the Landing Page (\`/\`), while clicking \`"Open Dashboard"\` switches \`root_surface=dashboard\` and opens the primary workspace view directly.
+3. **Mandatory Collapsible Right Activity Sidebar — Collapsed by Default (\`defaultOpen={false}\`) for Notifications & Chatbox:**
+   - Every authenticated workspace, dashboard, or backoffice shell (\`<SidebarProvider>\`) **MUST** wrap \`<SidebarInset>\` with a collapsible Right Activity Sidebar (\`<Sidebar side="right" variant="inset" collapsible="icon">\` inside \`<SidebarProvider defaultOpen={false} cookieName="right_sidebar_state" keyboardShortcut={false}>\`) that starts **collapsed to an icon rail by default (\`defaultOpen={false}\`)**:
+     - **Top (\`<SidebarHeader>\`):** **Notifications** trigger (\`BellIcon\` + unread indicator dot/count \`<Badge>\` + \`PanelRightCloseIcon\` collapse button when expanded) opening the Notifications feed/preferences panel.
+     - **Middle (\`<SidebarContent>\`):** Empty spacer while collapsed (keeping \`BellIcon\` pinned top and \`BotIcon\` pinned bottom); renders the active Notifications feed or Chatbox panel when expanded.
+     - **Bottom (\`<SidebarFooter>\`):** **Chatbox / AI Assistant** trigger (\`BotIcon\` with \`text-primary\` + label + \`<Badge variant="outline">Soon</Badge>\` when chatbox is not yet ready), **mandatory even before the chatbox backend is ready** (clicking opens an interactive AI Chatbox preview / coming-soon card with \`Back to Notifications\`).
+     - **Mobile / Portrait Trigger (\`<MobileRightActivityTrigger />\`):** Rendered at the far right of \`DashboardPageHeader\` (\`md:hidden\`) with \`BotIcon\` (\`text-primary\`) and unread count badge (\`99+\` cap) to open the Right Activity Sidebar drawer on narrow screens.
+4. **Top-Left Brand Click -> Landing Page (\`100% Mandatory\`), Zero Redundant Sidebar \`Surfaces\` Menus, Clean Left Sidebar Footer, & Strict \`shadcn\` \`variant="inset"\` Backdrop/Radius Integrity:**
+   - **Top-Left Brand Always Navigates to Landing Page:** Clicking the top-left full-circle \`BrandMark\` + App/Surface Name in **ANY** left \`<SidebarHeader>\` OR **ANY** standalone/auth/legal/error \`<header>\` **MUST** navigate directly to the Landing Page (\`/surface?to=landing\` or \`resolveStudioLandingNavigationUrl\`, \`tooltip="Back to Landing Page"\`) — NEVER switch an internal tab or trap an authenticated user on the dashboard.
+   - **Zero Redundant Sibling-Surface / External Ecosystem Menus in Left \`<Sidebar>\`:** Left \`<SidebarContent>\` is strictly reserved for in-app navigation of the current surface. NEVER add a \`Surfaces\` or \`Ecosystem\` sibling-app link group (\`Docs\`, \`Support\`, \`Status\`) at the bottom of Left \`<SidebarContent>\` because \`<SiteLegalFooter />\` already renders sibling surface links on every page.
    - Sidebar bottom metadata displays \`v<version>\` aligned left and lowercase runtime stage (\`local\`, \`dev\`, \`stg\`, \`hot\`) aligned right without cards, badges, or dot separators — and hides the stage label completely in \`production\`.
-4. **${cfg.font === 'outfit' ? '100% Pure `shadcn/ui` Primitives + `Outfit` 1px Button Baseline (`data-font-sans="outfit"`)' : `100% Pure Untouched \`shadcn/ui\` Default Controls (\`${cfg.font}\`)`}:**
-   - ${cfg.font === 'outfit' ? 'Keep `Button`, `Badge`, `TabsTrigger`, `SidebarMenuButton`, `SelectTrigger`, and `DropdownMenuItem` **100% faithful to upstream `shadcn/ui`** (never add custom `pt-0 pb-1`, `pt-1.5 pb-2.5`, or `leading-none` padding overrides inside component files). Because Google Font `Outfit` sits ~1px below geometric center inside text buttons, set `data-font-sans="outfit"` on `<html>` and apply a low-specificity `@layer base` `1px` rule in `globals.css` (`html[data-font-sans="outfit"] [data-slot="button"]:not([data-size^="icon"]):not([data-variant="link"]):not(.font-mono) { padding-top: 0; padding-bottom: 2px; }` + `:is(svg, [data-slot="avatar"]) { transform: translateY(1px); }`).' : `Because \`${cfg.font}\` is a non-\`Outfit\` font, keep **100% pure untouched \`shadcn/ui\` default settings** across \`Button\`, \`Badge\`, \`TabsTrigger\`, \`SidebarMenuButton\`, \`SelectTrigger\`, \`DropdownMenuItem\`, and \`globals.css\` — never add \`data-font-sans="outfit"\` or any custom optical vertical baseline/padding overrides.`}
-5. **Strict Cursor & Selectable Text Hygiene, Full-Circle Brand/Avatars & Far-Right Theme Toggle:**
+   - **Strict \`Sidebar variant="inset"\` Overscroll Backdrop & Corner Radius:** Whenever an app renders \`<Sidebar variant="inset">\`, its root \`app/layout.tsx\` **MUST** declare \`has-data-[variant=inset]:bg-sidebar\` on **both** \`<html>\` and \`<body>\` so macOS/iOS elastic overscroll never exposes a contrasting black/white \`bg-background\` strip behind the inset shell. Never override \`<SidebarInset>\` with \`min-h-svh\`, \`min-h-screen\`, \`rounded-none\`, or \`m-0\` (preserve official \`shadcn\` \`md:peer-data-[variant=inset]:m-2 md:peer-data-[variant=inset]:rounded-xl\`); keep \`md:rounded-t-xl\` on the sticky \`<header>\` inside \`<SidebarInset>\` and \`md:rounded-b-xl\` on \`<SiteLegalFooter variant="dashboard">\`.
+5. **${cfg.font === 'outfit' ? '100% Pure `shadcn/ui` Primitives + `Outfit` 1px Optical Baseline (`data-font-sans="outfit"`)' : `100% Pure Untouched \`shadcn/ui\` Default Controls (\`${cfg.font}\`)`}:**
+   - ${cfg.font === 'outfit' ? 'Keep `Button`, `Badge`, `TabsTrigger`, `SidebarMenuButton`, `SelectTrigger`, `SelectItem`, and `DropdownMenuItem` **100% faithful to upstream `shadcn/ui`** (never add custom `pt-0 pb-1`, `pt-1.5 pb-2.5`, or `leading-none` padding overrides inside component `.tsx` files). Because Google Font `Outfit` sits ~1px below geometric center inside pills, badges, tabs, and buttons, set `data-font-sans="outfit"` on `<html>` and apply an `@layer utilities` `1px` rule in `globals.css` covering `:is([data-slot="button"], .group\\/button):not([data-size^="icon"]):not([data-variant="link"]):not(.font-mono):not(.h-auto)`, `:is([data-slot="badge"], .group\\/badge):not([data-variant="link"]):not(.font-mono)`, `[data-slot="sidebar-menu-badge"]`, `[data-slot="tabs-trigger"]`, `[data-slot="select-trigger"]`, `[data-slot="sidebar-menu-button"]`, `[data-slot="dropdown-menu-item"]`, and `[data-slot="select-item"]` (plus `--tw-translate-y: 1px; translate: var(--tw-translate-x, 0) var(--tw-translate-y, 1px);` on inline `:is(svg, [data-slot="avatar"]):not(.absolute *)`).' : `Because \`${cfg.font}\` is a non-\`Outfit\` font, keep **100% pure untouched \`shadcn/ui\` default settings** across \`Button\`, \`Badge\`, \`TabsTrigger\`, \`SidebarMenuButton\`, \`SelectTrigger\`, \`DropdownMenuItem\`, and \`globals.css\` — never add \`data-font-sans="outfit"\` or any custom optical vertical baseline/padding overrides.`}
+6. **Strict Cursor & Selectable Text Hygiene, Full-Circle Brand/Avatars & Far-Right Standalone Theme Toggle:**
    - Non-clickable / non-action text (headings, paragraphs, descriptions, non-interactive badges, cards, \`BreadcrumbPage\`, sidebar version metadata, and non-toggle form \`<Label>\` / \`<FieldLabel>\` captions) **MUST** remain drag-selectable and copyable with a vertical text I-beam cursor (\`user-select: text\` and \`label { cursor: text; user-select: text; }\` — never apply \`select-none\` or \`cursor-default\` to non-action text or \`Label\`). Only clickable interactive actions (buttons, links, tabs, switches, checkboxes, comboboxes, menu items, and checkbox/switch toggle labels) use \`cursor: pointer\`.
    - Brand logo marks (\`rounded-full bg-primary text-primary-foreground\`), sidebar avatars, enlarged \`size-12\` sidebar profile popover avatars, and \`/profile\` clickable crop/pan/zoom avatars **MUST** be full circles (\`rounded-full\`, using \`p-1.5\` + \`[clip-path:circle(50%)]\` on hoverable circular avatar triggers so hover overlays never clip flat tangent edges).
-   - Keep the Dark/Light Theme Toggle at the **far right** of every header navbar, displaying the **target action icon** (\`MoonIcon\` in light mode = switch to dark; \`SunIcon\` in dark mode = switch to light).
-6. **System-Wide Synchronous Double-Submit Lock & Default-Enabled 6-Digit MFA Auto-Verify:**
-   - Every \`<Button>\`, \`<form>\`, and \`/auth/*\` OAuth link **MUST** block duplicate clicks/submissions synchronously in \`0ms\` (via capture-phase \`DoubleSubmitGuard\`, \`Button\` Promise \`inFlightRef\`, and handler \`useRef\` locks) even during the pre-paint window before React renders the loading state.
+   - Keep the Dark/Light Theme Toggle at the **far right** of every standalone/public/auth/legal/docs header navbar (and inside the bottom-left sidebar profile dropdown menu on authenticated workspace shells), displaying the **target action icon** (\`MoonIcon\` in light mode = switch to dark; \`SunIcon\` in dark mode = switch to light).
+7. **System-Wide Synchronous Double-Submit Lock, Granular Per-Action Disabled Scoping, Optimistic Toggle Rollback & Default-Enabled 6-Digit MFA Auto-Verify:**
+   - Every \`<Button>\`, \`<form>\`, and \`/auth/*\` OAuth link **MUST** block duplicate clicks/submissions synchronously in \`0ms\` on the **same** control (via capture-phase \`DoubleSubmitGuard\`, \`Button\` Promise \`inFlightRef\`, and per-action \`useRef\`/\`Set\` locks) even during the pre-paint window before React renders the loading state.
+   - **Granular Per-Action Disabled Scoping:** When an action enters a loading state, **ONLY** disable controls directly belonging to that specific action (e.g., while verifying a phone OTP code, disable only the 6-digit code input, \`Verify\`, \`Cancel\`, and \`Resend\` — never disable or hide unrelated controls on the same card/page such as \`Routing Preference\`, other delivery channels, notification switches, sibling list items, or other independent operations).
+   - **Optimistic Async \`<Switch>\` Toggles with Rollback-Before-Enable:** Every async \`<Switch>\` toggle **MUST** immediately disable ONLY itself AND switch visually to the target state (\`checked = nextChecked\`) as soon as clicked. If the async request fails, it **MUST** revert visually back to \`previousChecked\` **first** while still \`disabled = true\`, wait for the thumb rollback transition (\`~160ms\`) to settle, and **only then** re-enable (\`disabled = false\`).
    - Keep the 2FA \`Verify\` button **enabled by default** (\`disabled={verifying}\`), auto-verify and immediately disable with a loading spinner upon reaching 6 digits, and in Disable 2FA confirmations center both the 6-digit input field (\`mx-auto max-w-xs\`) and the \`Cancel\` + \`Confirm\` buttons (\`justify-center\`).
-7. **Horizontal-Scrollable \`<TabsList>\`, Portrait Sidebar Auto-Close & Instant Client-Side View Switching:**
+8. **Horizontal-Scrollable \`<TabsList>\`, Portrait Sidebar Auto-Close & Instant Client-Side View Switching:**
    - Every horizontal \`<TabsList>\` **MUST** remain single-row and horizontally scrollable in portrait/mobile (\`max-w-full justify-start flex-nowrap overflow-x-auto overflow-y-hidden\` with \`shrink-0\` \`<TabsTrigger>\` items) so overflowing tabs never wrap or spill below the tab bar.
    - Clicking any sidebar menu item in portrait mode **MUST** automatically close (\`setOpenMobile(false)\`) or collapse (\`setOpen(false)\`) the sidebar once the target view finishes loading, and dashboard route transitions should switch views instantaneously on the client with a shared SWR snapshot cache (wiped on logout/401) while keeping \`page.tsx\` and \`layout.tsx\` as fast \`React.cache\` Server Component auth guards.
-8. **Multi-Column Form Row Control Alignment (\`min-h-5\` + \`min-w-0 content-start\`), Flex \`<Label>\` \`<span>\` Hygiene & \`@container\` Queries:**
+9. **Universal Width & Height Scrollability, Strict \`<CardHeader>\` + \`<CardAction>\`, Multi-Column Form Row Alignment (\`min-h-5\` + \`min-w-0 content-start\`), Flex \`<Label>\` \`<span>\` Hygiene & \`@container\` Queries:**
+   - **Universal Width & Height Scrollability (Zero Clipped Content):** Every flex/grid ancestor (\`<SidebarProvider>\`, \`<SidebarInset>\`, \`main\`/content wrapper, \`<CardContent>\`, \`<Tabs>\`, \`<TabsContent>\`, and every single-column \`grid\` using \`grid min-w-0 grid-cols-1\`) **MUST** declare \`min-w-0\` (\`minmax(0, 1fr)\`) so \`<Card>\` (\`overflow-hidden\`) NEVER clips wide children without scrolling. Wrap every \`<Table>\` in \`w-full min-w-0 max-w-full overflow-hidden rounded-xl border\` (so \`[data-slot="table-container"]\` scrolls horizontally cleanly) and every \`<pre>\`/\`<code>\` block in \`w-full min-w-0 max-w-full overflow-x-auto\`. Never apply \`flex-wrap\` to horizontal \`<TabsList>\`. Enforce vertical scrollability on every bounded overlay and split panel: \`max-h-[min(90svh,calc(100vh-2rem))] overflow-y-auto overflow-x-hidden\` on \`<DialogContent>\`, pinned \`<SheetHeader className="shrink-0 border-b">\` + \`min-h-0 flex-1 overflow-y-auto overflow-x-hidden\` body on \`<SheetContent>\` (using \`data-[side=right]:sm:max-w-*\` when widening right sheets), bounded \`max-height\` + \`overflow-y: auto\` on \`[data-slot="popover-content"]\` / \`[data-slot="dropdown-menu-content"]\` / \`[data-slot="select-content"]\`, and \`min-h-0 flex-1 overflow-y-auto\` on sidebar panels.
+   - **Strict \`shadcn\` \`<CardHeader>\` + \`<CardAction>\` Composition:** Whenever a card header displays a badge, counter, or action button on the right, render \`<CardTitle>\`, \`<CardDescription>\`, and \`<CardAction>\` as **direct children** of \`<CardHeader>\` (never override \`<CardHeader>\` with \`flex\` or wrap a flex \`<div>\` inside \`<CardHeader>\`).
    - In every multi-column form grid (\`grid-cols-*\` / \`@*:grid-cols-*\`), all sibling \`<Input>\`, \`<SelectTrigger>\`, and \`<InputGroup>\` controls on the same row **MUST** align horizontally at the exact same top Y-coordinate (\`|topA - topB| <= 1px\`). Because \`<Badge>\` has \`h-5\` (\`20px\`) while \`<Label>\` has \`text-sm leading-none\` (\`14px\`), whenever any column in a row renders a \`<Badge>\` (such as \`optional\` or \`Recommended\`) in its label header, **every sibling \`<Label>\` / \`<FieldLabel>\` and label-header wrapper in that row MUST declare \`min-h-5\`**, and every column wrapper MUST declare \`min-w-0 content-start\`.
    - Because \`<Label>\` and \`<FieldLabel>\` use \`flex items-center gap-2\`, never place mixed text/parentheses and inline tags (\`<code>\`, \`<InlineCode>\`, \`<strong>\`, \`<a>\`) directly as multiple flex children of \`<Label>\` — always wrap inline rich prose inside a single \`<span>...</span>\` child and place parenthetical option notes in the helper text beneath the label.
    - Always apply \`w-full min-w-0 *:data-[slot=select-value]:truncate\` on \`<SelectTrigger>\` with \`w-auto min-w-(--anchor-width)\` on \`<SelectContent>\`, bound \`<DialogContent>\` with \`max-h-[min(90svh,calc(100vh-2rem))] overflow-y-auto overflow-x-hidden\`, and prefer Tailwind v4 \`@container\` responsive breakpoints (\`@xl/main:grid-cols-*\`, \`@2xl/main:grid-cols-*\`) inside dashboard shells.
-9. **3-Pane Documentation Surface Architecture (Left Main Sidebar + Center Article + Right Scroll Sub-Navigation):**
+10. **3-Pane Documentation Surface Architecture (Left Main Sidebar + Center Article + Right Scroll Sub-Navigation):**
    - Documentation applications (such as \`docs.eggy.sh\` across \`prod\`, \`stg\`, \`hot\`, \`dev\`, and \`local\`) **MUST** use a strict 3-pane \`shadcn\` shell locked to preset \`${cfg.presetCode}\`:
      - **Left Nav (Main Documentation Navigation):** Official \`shadcn\` \`<Sidebar variant="inset" collapsible="icon">\` with grouped navigation sections, \`⌘K\` Search trigger, portrait/mobile auto-close, and clean footer (\`v<version>\` left + lowercase stage right, hidden on \`prod\`).
-     - **Center Pane (\`<SidebarInset className="@container/main ...">\`):** Sticky header with \`<SidebarTrigger />\`, \`<Breadcrumb />\`, non-production stage \`<Badge />\`, Search \`<Dialog />\`, environment switcher \`<DropdownMenu />\`, and far-right Dark/Light Theme Toggle, plus semantic prose/tables/code cards and \`<SiteLegalFooter />\`.
+     - **Center Pane (\`<SidebarInset className="@container/main ...">\`):** Sticky header with \`<SidebarTrigger />\`, \`<Breadcrumb />\`, Search \`<Dialog />\`, and far-right Dark/Light Theme Toggle (never an environment/stage badge or switcher), plus semantic prose/tables/code cards and \`<SiteLegalFooter />\`.
      - **Right Nav (Sub-Navigation & Smooth Scroll Up / Down):** Sticky \`On this page\` rail (\`<ScrollArea />\`) with reading scroll \`<Progress />\`, live scroll-spy active heading highlight via \`React.useSyncExternalStore\` (never synchronous \`setState\` in \`useEffect\`), URL \`#hash\` synchronization, and dedicated Previous/Next Section + Scroll-to-Top / Scroll-to-Bottom controls.
+11. **Backoffice Default Login Hierarchy (Passkey Primary, Google & Email+Password Non-Primary):**
+   - Every Backoffice (\`apps/backoffice\`) **MUST ALWAYS** provide **Passkey**, **Google**, and **Email + Password** as its 3 default login methods.
+   - **Passkey** MUST be the **#1 top default CTA** styled with **primary button color (\`variant="default"\`)**, while **Google (\`variant="outline"\`)** and the **submit button below Password (\`variant="secondary"\`)** MUST **NEVER** use primary color (\`variant="default"\`).
 `
 }
 
@@ -860,7 +895,11 @@ export function buildVerifyDesignSystemScript(rawCfg: ShadcnUiConfiguration): st
   ]
 
   const componentsPaths = cfg.monorepo
-    ? ['packages/ui/components.json', 'apps/web/components.json']
+    ? [
+        'packages/ui/components.json',
+        'apps/web/components.json',
+        'apps/backoffice/components.json',
+      ]
     : ['components.json']
 
   return `import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -976,7 +1015,12 @@ for (const cssRel of cssCandidates) {
   }
 }
 
-const pkgCandidates = ["package.json", "apps/web/package.json", "packages/ui/package.json"];
+const pkgCandidates = [
+  "package.json",
+  "apps/web/package.json",
+  "apps/backoffice/package.json",
+  "packages/ui/package.json",
+];
 for (const pkgRel of pkgCandidates) {
   const pkgFull = join(ROOT_DIR, pkgRel);
   if (!existsSync(pkgFull)) continue;
@@ -990,20 +1034,44 @@ for (const pkgRel of pkgCandidates) {
 }
 
 const appDirs = LOCKED_PRESET.monorepo
-  ? ["apps/web/app", "apps/web/components"]
+  ? ["apps/web/app", "apps/web/components", "apps/backoffice/app", "apps/backoffice/components"]
   : ["src/app", "src/components", "app", "components"];
-const rawControlRe = /<(button|input|select|textarea|label)(?=[\\s/>])/g;
+const rawControlRe = /<(button|input|select|textarea|label|table)(?=[\\s/>])/g;
 const hardcodedPaletteRe =
   /\\b(?:bg|text|border|ring|fill|stroke)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:\\d{2,3}|950)\\b/g;
 const rtlBloatRe =
   /\\b(?:rtl:|ltr:|DirectionProvider|useDirection)|(?:^|[\\s"':])(?:-?(?:ps|pe|ms|me)-\\d|text-(?:start|end)|slide-(?:in-from|out-to)-(?:start|end)-)/m;
 const physicalLtrRe = /\\b(?:pl|pr|ml|mr)-\\d|\\btext-(?:left|right)\\b/g;
 
+const insetSidebarAppRoots = new Set();
 for (const dirRel of appDirs) {
   for (const fullPath of collectFiles(join(ROOT_DIR, dirRel), ".tsx")) {
     const relPath = relative(ROOT_DIR, fullPath);
     if (relPath.includes("components/ui/")) continue;
     const content = readFileSync(fullPath, "utf8");
+    if (content.includes('variant="inset"')) {
+      if (relPath.startsWith("apps/backoffice/")) insetSidebarAppRoots.add("apps/backoffice");
+      else if (relPath.startsWith("apps/web/")) insetSidebarAppRoots.add("apps/web");
+      else insetSidebarAppRoots.add(".");
+    }
+    const insetTagMatch = content.match(/<SidebarInset\\b[^>]*>/);
+    if (insetTagMatch && /\\b(?:min-h-svh|min-h-screen|rounded-none|m-0)\\b/.test(insetTagMatch[0])) {
+      fail(\`\${relPath}: <SidebarInset> must not set min-h-svh, min-h-screen, rounded-none, or m-0; preserve official shadcn inset margins and rounded-xl corners. See DESIGN_SYSTEM.md.\`);
+    }
+    if (insetTagMatch && !/\\bmin-w-0\\b/.test(insetTagMatch[0])) {
+      fail(\`\${relPath}: <SidebarInset> must include 'min-w-0' so wide tables and grids scroll instead of clipping. See DESIGN_SYSTEM.md.\`);
+    }
+    if (/<SidebarGroupLabel\\b[^>]*>\\s*(?:Surfaces|Ecosystem)\\s*<\\/SidebarGroupLabel>/.test(content)) {
+      fail(\`\${relPath}: redundant 'Surfaces' / 'Ecosystem' menu group in left <Sidebar> is forbidden because <SiteLegalFooter /> already renders sibling surface links. See DESIGN_SYSTEM.md.\`);
+    }
+    const tabsListTagRe = /<TabsList\\b[^>]*>/g;
+    let tlm;
+    while ((tlm = tabsListTagRe.exec(content)) !== null) {
+      if (/\\bflex-wrap\\b/.test(tlm[0]) && !/group-data-horizontal\\/tabs:h-auto/.test(tlm[0])) {
+        const line = content.slice(0, tlm.index).split("\\n").length;
+        fail(\`\${relPath}:\${line}: horizontal <TabsList> must stay single-row scrollable (never plain 'flex-wrap' which clips inside h-9 overflow-y-hidden). See DESIGN_SYSTEM.md.\`);
+      }
+    }
     const rawMatch = content.match(rawControlRe);
     if (rawMatch) {
       fail(\`\${relPath}: raw HTML control '\${rawMatch[0]}>' is forbidden; use official shadcn components.\`);
@@ -1021,6 +1089,14 @@ for (const dirRel of appDirs) {
         fail(\`\${relPath}:\${line}: wrap mixed text + inline tags inside '<Label><span>...</span></Label>' to prevent flex-column splitting.\`);
       }
     }
+    const headerBlockRe = /<header\\b[\\s\\S]*?<\\/header>/g;
+    let hm;
+    while ((hm = headerBlockRe.exec(content)) !== null) {
+      if (/<Badge\\b[^>]*>\\s*\\{(?:stage|stageLabel|activeStage)\\}\\s*<\\/Badge>/.test(hm[0])) {
+        const line = content.slice(0, hm.index).split("\\n").length;
+        fail(\`\${relPath}:\${line}: environment/stage <Badge> is forbidden inside <header>; show lowercase stage only in the left <SidebarFooter>. See DESIGN_SYSTEM.md.\`);
+      }
+    }
     if (!LOCKED_PRESET.rtl) {
       const rtlMatch = content.match(rtlBloatRe);
       if (rtlMatch) {
@@ -1031,6 +1107,22 @@ for (const dirRel of appDirs) {
       if (ltrMatch) {
         fail(\`\${relPath}: physical LTR class '\${ltrMatch[0]}' is forbidden when 'enable rtl support = true'.\`);
       }
+    }
+  }
+}
+
+for (const appRoot of insetSidebarAppRoots) {
+  const layoutCandidates =
+    appRoot === "."
+      ? ["src/app/layout.tsx", "app/layout.tsx"]
+      : [\`\${appRoot}/app/layout.tsx\`];
+  for (const layoutRel of layoutCandidates) {
+    const layoutFull = join(ROOT_DIR, layoutRel);
+    if (!existsSync(layoutFull)) continue;
+    const layoutSrc = readFileSync(layoutFull, "utf8");
+    const insetBgMatches = layoutSrc.match(/has-data-\\[variant=inset\\]:bg-sidebar/g) ?? [];
+    if (insetBgMatches.length < 2) {
+      fail(\`\${layoutRel}: root <html> and <body> must BOTH include 'has-data-[variant=inset]:bg-sidebar' whenever <Sidebar variant="inset"> is used so overscroll never exposes bg-background.\`);
     }
   }
 }
@@ -1071,11 +1163,14 @@ This document defines the **immutable Next.js App Router architecture, React 19 
 
 ---
 
-## 2. App Router & Server-Components-First Architecture
+## 2. App Router Thin RSC Shell + Client-Side First Interactive UI Architecture
 
 1. **App Router Exclusively (Zero Pages Router):** Place all routes inside \`${appDir}\`. Legacy \`pages/\` directories and imports from \`next/router\`, \`next/head\`, or \`next/document\` are **strictly forbidden** (use \`next/navigation\`, \`next/headers\`, and the typed Metadata API).
-2. **Server Components by Default:** Every \`layout.tsx\` and \`page.tsx\` inside \`${appDir}/**\` **MUST** remain a React Server Component (never place \`"use client"\` at the top of \`page.tsx\` or \`layout.tsx\`).
-3. **Leaf-Level Client Islands & Code Splitting:** Push \`"use client"\` down to the smallest interactive leaf components in \`components/*\`, pass serializable props across the server-to-client boundary, and lazy-load heavy below-the-fold client visualizations/editors with \`next/dynamic\`.
+2. **Thin Server Component Shells (\`layout.tsx\` & \`page.tsx\`):** Every \`layout.tsx\` and \`page.tsx\` inside \`${appDir}/**\` **MUST** remain a thin React Server Component (never place \`"use client"\` at the top of \`page.tsx\` or \`layout.tsx\`) focused strictly on typed Metadata/SEO, \`0ms\` \`React.cache\` cookie/session/VPN auth gates (\`?next=\` redirect), and serializable URL \`params\`/\`searchParams\` seed props.
+3. **Always Client-Side First for Non-SEO Interactive UI & Highest Performance:** All interactive UI that does not require server-side SEO rendering — dashboards, backoffice consoles, data tables, filters, tabs, forms, modals, sheets, and charts — **MUST** be Client-Side First (\`"use client"\`):
+   - Never block SSR TTFB by fetching multi-endpoint backend aggregations on the server for \`noindex\` dashboards or inactive tabs; stream the interactive shell immediately and fetch only the active tab/view on the client with SWR caching, hover/idle prefetching, \`AbortController\`, and targeted single-resource invalidation.
+   - Code-split heavy below-the-fold client visualizations, editors, and non-active panels with \`next/dynamic\` + official \`shadcn\` \`<Skeleton>\` fallbacks.
+   - Keep search/filter typing and tab switching at \`60fps\` using \`React.useDeferredValue\` and \`React.startTransition\`.
 
 ---
 
@@ -1117,7 +1212,7 @@ This document defines the **immutable Next.js App Router architecture, React 19 
 
 1. Enable \`reactStrictMode: true\` and \`poweredByHeader: false\`.
 2. Configure \`images: { formats: ["image/avif", "image/webp"], remotePatterns: [...] }\` for vetted OAuth avatar hosts and \`experimental: { optimizePackageImports: [...] }\` for icon/chart packages.
-3. Emit defense-in-depth HTTP headers (\`Strict-Transport-Security\`, \`Content-Security-Policy\` without \`'unsafe-eval'\` in production, \`Cross-Origin-Opener-Policy: same-origin\`, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, \`X-DNS-Prefetch-Control: off\`, \`Referrer-Policy\`, \`Permissions-Policy\`) and \`no-store\` caching on \`/api/:path*\`.
+3. Emit defense-in-depth HTTP Security Headers (\`Strict-Transport-Security\`, \`Content-Security-Policy\` without \`'unsafe-eval'\` in production, \`Cross-Origin-Opener-Policy: same-origin\`, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, \`X-DNS-Prefetch-Control: off\`, \`Referrer-Policy\`, \`Permissions-Policy\`) and \`no-store\` caching on \`/api/:path*\`.
 
 ---
 
@@ -1126,11 +1221,11 @@ This document defines the **immutable Next.js App Router architecture, React 19 
 1. **Complement Static Checks with Full-Repo Agentic Auditing:** Next.js App Router apps (\`app/\`, Server Actions, Route Handlers, Middleware) can be audited on-demand before releases using **Vercel Labs Deepsec** (\`vercel-labs/deepsec\`, Apache-2.0) to trace multi-file auth, CSRF, and data-flow risks that static regex SAST cannot see.
 2. **Use \`pnpm dlx\` with Mandatory Budget & Duration Guardrails (Zero Per-Commit AI Scans):** On \`pnpm\` repositories, always invoke \`pnpm security:deepsec\` (which executes \`pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m\`) or \`eggy vercel deepsec\` instead of bare \`npx deepsec init\` (avoids \`EBADDEVENGINES\` and unbounded LLM spend). Never trigger paid AI scans inside \`.githooks/pre-commit\` or unbudgeted CI jobs.
 3. **Recommended Phased Pipeline:**
-   - **Free Pattern Scan (\`$0\`):** \`pnpm deepsec scan\` (fast local regex/matcher discovery).
-   - **Budgeted Investigation & Auto-Resume:** \`pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m\` (or \`pnpm deepsec process\`; re-running resumes cleanly from saved checkpoints).
-   - **False-Positive Validation:** \`pnpm deepsec revalidate\`.
-   - **Diff-Scoped or Parallel Sandbox Runs:** Use \`--diff-staged\` / \`--diff-working\` / \`--diff\` for targeted branch audits, or \`pnpm deepsec sandbox process --sandboxes 10 --concurrency 4\` on Vercel Sandboxes for large monorepos.
-   - **Export Actionable Findings:** \`pnpm deepsec export --format md-dir --out .deepsec/findings\`.
+   - **Initialize / Budgeted Resume (from repo root):** \`pnpm security:deepsec\` (\`pnpm dlx deepsec init --max-cost-usd 10 --max-duration 30m\`; re-running resumes cleanly from saved checkpoints while preserving budget & duration caps).
+   - **Free Pattern Scan (\`$0\`) inside \`.deepsec/\`:** \`cd .deepsec && pnpm deepsec scan\` (fast local regex/matcher discovery).
+   - **False-Positive Validation inside \`.deepsec/\`:** \`cd .deepsec && pnpm deepsec revalidate\`.
+   - **Diff-Scoped or Parallel Sandbox Runs inside \`.deepsec/\`:** Use \`--diff-staged\` / \`--diff-working\` / \`--diff\` for targeted branch audits, or \`cd .deepsec && pnpm deepsec sandbox process --sandboxes 10 --concurrency 4\` on Vercel Sandboxes for large monorepos.
+   - **Export Actionable Findings inside \`.deepsec/\`:** \`cd .deepsec && pnpm deepsec export --format md-dir --out ./findings\` (writes to \`.deepsec/findings\`).
 4. **Strict \`.deepsec/\` Exclusion & Secret Policy:** \`.deepsec/\` stores local vulnerability findings, logs, and AI Gateway credential links — it **MUST** remain in \`.gitignore\` and \`.dockerignore\`, and is fail-closed blocked from Git tracking by \`scripts/verify-security.mjs\` and \`eggy commit\`. Keep all Vercel AI Gateway or LLM keys governed by \`eggy/SECRET_ENV_POLICY.md\`.
 `
 }
@@ -1138,12 +1233,23 @@ This document defines the **immutable Next.js App Router architecture, React 19 
 export function buildVerifyNextJsBestPracticesScript(rawCfg: ShadcnUiConfiguration): string {
   const cfg = validateShadcnConfiguration(rawCfg)
   const webRoot = cfg.monorepo ? 'apps/web' : '.'
-  const appDirCandidates = cfg.monorepo ? ['apps/web/app'] : ['src/app', 'app']
+  const appDirCandidates = cfg.monorepo ? ['apps/web/app', 'apps/backoffice/app'] : ['src/app', 'app']
   const nextConfigCandidates = cfg.monorepo
-    ? ['apps/web/next.config.ts', 'apps/web/next.config.mjs']
+    ? [
+        'apps/web/next.config.ts',
+        'apps/web/next.config.mjs',
+        'apps/backoffice/next.config.ts',
+        'apps/backoffice/next.config.mjs',
+      ]
     : ['next.config.ts', 'next.config.mjs']
   const legacyPagesDirs = cfg.monorepo
-    ? ['apps/web/pages', 'apps/web/src/pages', 'pages']
+    ? [
+        'apps/web/pages',
+        'apps/web/src/pages',
+        'apps/backoffice/pages',
+        'apps/backoffice/src/pages',
+        'pages',
+      ]
     : ['src/pages', 'pages']
 
   return `import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -1253,8 +1359,8 @@ for (const cfgRel of NEXT_CONFIG_CANDIDATES) {
   }
 }
 
-const activeAppDirRel = APP_DIR_CANDIDATES.find((rel) => existsSync(join(ROOT_DIR, rel)));
-if (activeAppDirRel) {
+const existingAppDirs = APP_DIR_CANDIDATES.filter((rel) => existsSync(join(ROOT_DIR, rel)));
+for (const activeAppDirRel of existingAppDirs) {
   const activeAppDirFull = join(ROOT_DIR, activeAppDirRel);
   const rootLayoutFull = join(activeAppDirFull, "layout.tsx");
 
@@ -1285,10 +1391,22 @@ if (activeAppDirRel) {
       }
     }
   }
+}
 
-  const webScanRoot = join(ROOT_DIR, WEB_ROOT === "." ? activeAppDirRel : WEB_ROOT);
+if (existingAppDirs.length > 0) {
+  const webScanRoots =
+    WEB_ROOT === "."
+      ? ["src", "app", "components", "hooks", "lib"]
+          .map((rel) => join(ROOT_DIR, rel))
+          .filter((dir) => existsSync(dir))
+      : ["apps/web", "apps/backoffice"]
+          .map((rel) => join(ROOT_DIR, rel))
+          .filter((dir) => existsSync(dir));
+  const scannedFiles = Array.from(
+    new Set(webScanRoots.flatMap((root) => collectSourceFiles(root)))
+  );
   const legacyNextImportRe = /from\\s+["']next\\/(?:router|head|document)["']/;
-  for (const srcFile of collectSourceFiles(webScanRoot)) {
+  for (const srcFile of scannedFiles) {
     const relPath = relative(ROOT_DIR, srcFile);
     if (relPath.includes("components/ui/") || relPath.startsWith("packages/ui/")) {
       continue;
@@ -1300,7 +1418,7 @@ if (activeAppDirRel) {
     }
     if (hasTopDirective(src, "use client")) {
       if (
-        /from\\s+["'](?:@workspace\\/core\\/server|server-only|[^"']*-server(?:\\.[jt]s)?)["']/.test(
+        /^\\s*import\\s+(?!type\\b)[^"']*?from\\s+["'](?:@workspace\\/core\\/server|server-only|[^"']*-server(?:\\.[jt]s)?)["']/m.test(
           src
         )
       ) {

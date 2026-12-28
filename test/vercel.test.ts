@@ -86,7 +86,7 @@ test('eggy vercel --dry-run and --scaffold-only emit Vercel + Official NestJS Ma
     assert.match(vercelWf, /converted_to_draft/)
     assert.match(vercelWf, /eggy-vercel-preview:pr-/)
     assert.match(vercelWf, /vercel@latest remove/)
-    assert.match(mauWf, /@nestjs\/mau@latest deploy/)
+    assert.match(mauWf, /@nestjs\/mau@0\.1\.5 deploy --non-interactive/)
     assert.match(mauWf, /persist-credentials: false/)
   } finally {
     rmSync(workDir, { recursive: true, force: true })

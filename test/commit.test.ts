@@ -1224,9 +1224,13 @@ test('commit security hardening: opt-in trust, +++ hunk diff, dangling symlink e
     assert.match(diag, /error TS2322/)
     assert.doesNotMatch(diag, /secret123/)
 
-    // 3. _authToken=${NPM_TOKEN} allowed while +++ spoof + ++ secret caught
+    // 3. _authToken=${NPM_TOKEN} and bracketed [PASSWORD] DB placeholders allowed while +++ spoof + ++ secret caught
     const dummySecret = ['sk', 'live', '0123456789abcdefghij'].join('_')
-    writeFileSync(join(repoDir, '.npmrc'), '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n', 'utf8')
+    writeFileSync(
+      join(repoDir, '.npmrc'),
+      '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n# mongodb+srv://app_user:[PASSWORD]@cluster0.abcde.mongodb.net/app\n',
+      'utf8'
+    )
     execFileSync('git', ['add', '.npmrc'], { cwd: repoDir, env: gitEnv })
     assertSafeStagedFilesBeforeCommit({ repoRoot: repoDir, exec: (f, a, o) => execFileSync(f, a, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' }), env: gitEnv })
 

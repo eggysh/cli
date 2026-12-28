@@ -21,7 +21,7 @@ import {
   COOLIFY_INTERACTIVE_PROVIDERS,
   type CoolifyAutoProvisionProvider,
   type CoolifyCloudProvider,
-  type CoolifyInteractiveProvider
+  type CoolifyInteractiveProvider,
 } from './enums/index.js'
 
 export {
@@ -30,7 +30,7 @@ export {
   COOLIFY_INTERACTIVE_PROVIDERS,
   type CoolifyAutoProvisionProvider,
   type CoolifyCloudProvider,
-  type CoolifyInteractiveProvider
+  type CoolifyInteractiveProvider,
 }
 
 export function supportsDirectCoolifyVmAutoProvision(
@@ -140,7 +140,7 @@ export const COOLIFY_CLOUD_PROVIDER_CATALOG: readonly CoolifyCloudProviderPreset
     supportsDirectRestApi: false,
     freeAllowanceSummary:
       'Default recommended cloud: $300 Free Trial credits (90 days) + 1 Always Free Forever e2-micro VM (us-central1/us-west1/us-east1, 30 GB disk) with Tier-1 Google reliability and instant Google sign-in.',
-    signupUrl: 'https://cloud.google.com/free'
+    signupUrl: 'https://cloud.google.com/free',
   },
   {
     id: 'aws',
@@ -156,7 +156,7 @@ export const COOLIFY_CLOUD_PROVIDER_CATALOG: readonly CoolifyCloudProviderPreset
     supportsDirectRestApi: false,
     freeAllowanceSummary:
       'Up to $200 AWS Free Tier credits / 750 hours per month of Linux EC2 + 30 GB EBS gp3 storage + 100 GB egress/mo.',
-    signupUrl: 'https://aws.amazon.com/free/'
+    signupUrl: 'https://aws.amazon.com/free/',
   },
   {
     id: 'digitalocean',
@@ -172,7 +172,7 @@ export const COOLIFY_CLOUD_PROVIDER_CATALOG: readonly CoolifyCloudProviderPreset
     supportsDirectRestApi: true,
     freeAllowanceSummary:
       '$200 free trial / GitHub Student Developer Pack credits + Cloud Firewall + direct 1-token REST API v2 Droplet auto-provisioning.',
-    signupUrl: 'https://www.digitalocean.com/'
+    signupUrl: 'https://www.digitalocean.com/',
   },
   {
     id: 'azure',
@@ -188,7 +188,7 @@ export const COOLIFY_CLOUD_PROVIDER_CATALOG: readonly CoolifyCloudProviderPreset
     supportsDirectRestApi: false,
     freeAllowanceSummary:
       '$200 Azure credit (30 days) + 12 months of 750 hrs/mo Linux B-series VM + 2x64 GB P6 SSDs + 100 GB/mo egress.',
-    signupUrl: 'https://azure.microsoft.com/free/'
+    signupUrl: 'https://azure.microsoft.com/free/',
   },
   {
     id: 'hetzner',
@@ -204,7 +204,7 @@ export const COOLIFY_CLOUD_PROVIDER_CATALOG: readonly CoolifyCloudProviderPreset
     supportsDirectRestApi: true,
     freeAllowanceSummary:
       '#1 Coolify community paid favorite once free credits end + Cloud Firewall + direct 1-token REST API v1 provisioning.',
-    signupUrl: 'https://www.hetzner.com/cloud/'
+    signupUrl: 'https://www.hetzner.com/cloud/',
   },
   {
     id: 'custom-server',
@@ -220,8 +220,8 @@ export const COOLIFY_CLOUD_PROVIDER_CATALOG: readonly CoolifyCloudProviderPreset
     supportsDirectRestApi: false,
     freeAllowanceSummary:
       'Deploy to any existing VPS, bare-metal Linux machine, or home server behind CGNAT using Tailscale + Cloudflare Tunnel.',
-    signupUrl: 'https://coolify.io/docs/'
-  }
+    signupUrl: 'https://coolify.io/docs/',
+  },
 ] as const
 
 export function normalizeCoolifyCloudProvider(
@@ -283,6 +283,12 @@ export function resolveDefaultCloudVmSshUser(provider: CoolifyCloudProvider): st
   return 'root'
 }
 
+/**
+ * Builds a deterministic Zero-Trust `#cloud-config` (`cloud-init.yaml`) user-data file
+ * compatible with Google Cloud, AWS EC2, DigitalOcean, Azure, and Hetzner.
+ * Disables SSH password auth from boot second 0, configures 2 GB swap, Fail2ban,
+ * Docker log rotation, Tailscale, UFW blocking :8000, and official Coolify v4.
+ */
 export function buildCoolifyCloudInitYaml(params: {
   sshPublicKey?: string | null
   sshUser?: string
@@ -321,7 +327,7 @@ export function buildCoolifyCloudInitYaml(params: {
     sshPort !== 22
       ? [
           '  - systemctl daemon-reload || true',
-          '  - systemctl restart ssh.socket || systemctl restart ssh || systemctl restart sshd || true'
+          '  - systemctl restart ssh.socket || systemctl restart ssh || systemctl restart sshd || true',
         ]
       : ['  - systemctl reload ssh || systemctl reload sshd || true']
 
@@ -333,9 +339,12 @@ export function buildCoolifyCloudInitYaml(params: {
   const tailscaleCmds =
     netMode === 'tailscale'
       ? [
-          "  - curl --proto '=https' --tlsv1.2 -fsSL https://tailscale.com/install.sh | sh",
+          '  - mkdir -p --mode=0755 /usr/share/keyrings',
+          "  - curl --proto '=https' --tlsv1.2 -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg",
+          "  - curl --proto '=https' --tlsv1.2 -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list",
+          '  - apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y tailscale',
           '  - systemctl enable --now tailscaled || true',
-          '  - ufw allow in on tailscale0 || true'
+          '  - ufw allow in on tailscale0 || true',
         ]
       : ['  # ufw-only mode selected']
 
@@ -439,6 +448,10 @@ ${ufwIngressCmds.join('\n')}
 `
 }
 
+/**
+ * Generates an audited, copy-pasteable & executable POSIX provisioning script
+ * for the chosen cloud provider (Google Cloud, AWS, DigitalOcean, Azure, Hetzner).
+ */
 export function buildCloudProvisioningScript(params: {
   provider: CoolifyCloudProvider
   instanceName?: string
@@ -473,7 +486,7 @@ export function buildCloudProvisioningScript(params: {
   if (params.provider === 'google-cloud') {
     const gcpAllowedPorts = [
       ...(sshPort !== 22 ? [`tcp:${sshPort}`] : []),
-      ...(ingress === 'traefik' ? ['tcp:80', 'tcp:443', 'udp:443'] : [])
+      ...(ingress === 'traefik' ? ['tcp:80', 'tcp:443', 'udp:443'] : []),
     ]
     const gcpFirewallBlock =
       gcpAllowedPorts.length > 0
