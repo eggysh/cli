@@ -238,11 +238,7 @@ import {
   type InteractiveExecRunner
 } from './commands/npm.js'
 import { parseConventionalCommitHeader, runCommitWorkflow } from './commands/commit.js'
-import {
-  loadRepoEggyPushConfig,
-  runPushWorkflow,
-  runWatchPrReviewWorkflow
-} from './commands/push.js'
+import { loadRepoEggyPushConfig, runPushWorkflow, runWatchPrReviewWorkflow } from './commands/push.js'
 import {
   runProductionWorkflow,
   runReleaseWorkflow,
@@ -4734,26 +4730,11 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           throw new CliError("Usage: eggy vercel env set <KEY> [--from-env] [--project <name>] [--team <slug>] [--target production,preview] [--plain] [--dry-run] [--json]")
         }
         const fromEnvFlag = Boolean(subParsed.values['from-env'])
-        const isInteractive =
-          io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
+        const isInteractive = io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
         let pipedStdinText = io?.stdinText
         let hasPipedFd0 = false
-        if (
-          pipedStdinText === undefined &&
-          !fromEnvFlag &&
-          !subParsed.values['dry-run'] &&
-          env[keyArg] === undefined &&
-          !isInteractive &&
-          io?.isInteractiveTty === undefined &&
-          io?.prompter === undefined &&
-          !process.stdin.isTTY
-        ) {
-          try {
-            const st = fstatSync(0)
-            hasPipedFd0 = st.isFIFO() || (st.isFile() && st.size > 0)
-          } catch {
-            hasPipedFd0 = false
-          }
+        if (pipedStdinText === undefined && !fromEnvFlag && !subParsed.values['dry-run'] && env[keyArg] === undefined && !isInteractive && io?.isInteractiveTty === undefined && io?.prompter === undefined && !process.stdin.isTTY) {
+          try { const st = fstatSync(0); hasPipedFd0 = st.isFIFO() || (st.isFile() && st.size > 0) } catch { hasPipedFd0 = false }
         }
         if (hasPipedFd0) {
           pipedStdinText = await new Promise<string | undefined>((res, rej) => {
@@ -4769,24 +4750,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         const ownedPrompter = !io?.prompter && isInteractive ? createReadlinePrompter() : null
         try {
           const result = await runVercelEnvSetWorkflow({
-            key: keyArg,
-            fromEnv: fromEnvFlag,
-            stdinText: pipedStdinText,
-            projectName: subParsed.values.project as string | undefined,
-            team: subParsed.values.team as string | undefined,
-            targets: subParsed.values.target
-              ? String(subParsed.values.target)
-                  .split(',')
-                  .map((s) => s.trim())
-                  .filter(Boolean)
-              : undefined,
-            gitBranch: subParsed.values['git-branch'] as string | undefined,
-            plain: Boolean(subParsed.values.plain),
+            key: keyArg, fromEnv: fromEnvFlag, stdinText: pipedStdinText,
+            projectName: subParsed.values.project as string | undefined, team: subParsed.values.team as string | undefined,
+            targets: subParsed.values.target ? String(subParsed.values.target).split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+            gitBranch: subParsed.values['git-branch'] as string | undefined, plain: Boolean(subParsed.values.plain),
             dryRun: Boolean(subParsed.values['dry-run']),
-            timeoutMs:
-              subParsed.values['timeout-ms'] !== undefined
-                ? Number(subParsed.values['timeout-ms'])
-                : undefined,
+            timeoutMs: subParsed.values['timeout-ms'] !== undefined ? Number(subParsed.values['timeout-ms']) : undefined,
             env,
             prompter: io?.prompter ?? ownedPrompter ?? undefined,
             fetchFn: io?.fetchImpl
