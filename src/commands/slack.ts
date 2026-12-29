@@ -2206,7 +2206,18 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
 
   const bridgeSecrets: Record<string, string> = {}
   for (const secretKey of SLACK_BRIDGE_SECRET_KEYS) {
-    const existingVal = (env[secretKey] || existingEnvMap.get(secretKey) || '').trim()
+    const fallbackLegacyGithubSecret =
+      secretKey === 'SLACK_GITHUB_WEBHOOK_SECRET'
+        ? (
+            env.GITHUB_WEBHOOK_SECRET ||
+            existingEnvMap.get('GITHUB_WEBHOOK_SECRET') ||
+            bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET ||
+            env.EGGY_SLACK_BRIDGE_SECRET ||
+            existingEnvMap.get('EGGY_SLACK_BRIDGE_SECRET') ||
+            ''
+          ).trim()
+        : ''
+    const existingVal = (env[secretKey] || existingEnvMap.get(secretKey) || fallbackLegacyGithubSecret).trim()
     const finalVal = existingVal || randomBytes(32).toString('hex')
     bridgeSecrets[secretKey] = finalVal
     envUpdates[secretKey] = finalVal
@@ -2237,7 +2248,25 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             'code_scanning_alert',
             'dependabot_alert'
           ]
+          const ghHookSecret =
+            bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET || bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET
           if (existingHook?.id) {
+            await ghClient.request(
+              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${existingHook.id}`,
+              {
+                method: 'PATCH',
+                body: {
+                  active: true,
+                  events: hookEvents,
+                  config: {
+                    url: targetUrl,
+                    content_type: 'json',
+                    secret: ghHookSecret,
+                    insecure_ssl: '0'
+                  }
+                }
+              }
+            )
             registeredWebhooks.push('github')
           } else {
             const createHook = await ghClient.request(
@@ -2251,7 +2280,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                   config: {
                     url: targetUrl,
                     content_type: 'json',
-                    secret: bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET,
+                    secret: ghHookSecret,
                     insecure_ssl: '0'
                   }
                 }

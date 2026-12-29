@@ -4295,6 +4295,7 @@ export async function runReleaseWorkflow(
               repository?: {
                 pullRequest?: {
                   reviewThreads?: {
+                    pageInfo?: { hasNextPage?: boolean }
                     nodes?: Array<{
                       isResolved?: boolean
                       isOutdated?: boolean
@@ -4315,6 +4316,7 @@ export async function runReleaseWorkflow(
                 repository(owner: $owner, name: $name) {
                   pullRequest(number: $pr) {
                     reviewThreads(first: 100) {
+                      pageInfo { hasNextPage }
                       nodes {
                         isResolved
                         isOutdated
@@ -4380,7 +4382,14 @@ export async function runReleaseWorkflow(
       const findings: PushReviewFinding[] = []
       const latestByAuthor = new Map<
         string,
-        { state: string; body: string; isBot: boolean; authorAssociation: string; commitId: string }
+        {
+          state: string
+          body: string
+          isBot: boolean
+          isCodeRabbitBot: boolean
+          authorAssociation: string
+          commitId: string
+        }
       >()
       let codeRabbitResponded = false
       hasPeerHumanApproval = false
@@ -4401,7 +4410,14 @@ export async function runReleaseWorkflow(
           (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
         if (!login || !state || state === 'PENDING') continue
         if (state !== 'COMMENTED' || !latestByAuthor.has(login)) {
-          latestByAuthor.set(login, { state, body, isBot: isAnyBot, authorAssociation, commitId })
+          latestByAuthor.set(login, {
+            state,
+            body,
+            isBot: isAnyBot,
+            isCodeRabbitBot: isCrBot,
+            authorAssociation,
+            commitId
+          })
         }
         if (isCrBot && (!commitId || commitId === releaseHeadSha)) {
           codeRabbitResponded = true
@@ -4454,6 +4470,7 @@ export async function runReleaseWorkflow(
 
       const staleBotSupersededByCleanHead =
         Boolean(threadsGql?.ok && threadsGql?.data?.repository?.pullRequest) &&
+        threadsGql?.data?.repository?.pullRequest?.reviewThreads?.pageInfo?.hasNextPage === false &&
         blockingThreadFindings.length === 0 &&
         checkSnap.codeRabbitCheckSeen &&
         checkSnap.codeRabbitCheckDone &&
@@ -4461,7 +4478,7 @@ export async function runReleaseWorkflow(
 
       for (const [author, rev] of latestByAuthor.entries()) {
         if (rev.state === 'CHANGES_REQUESTED') {
-          if (rev.isBot && rev.commitId !== releaseHeadSha && staleBotSupersededByCleanHead) {
+          if (rev.isCodeRabbitBot && rev.commitId !== releaseHeadSha && staleBotSupersededByCleanHead) {
             continue
           }
           findings.push({

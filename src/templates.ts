@@ -1440,6 +1440,7 @@ ${validateStepBlock}
 on:
   push:
     branches: [${JSON.stringify(mainBranch)}]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -2124,7 +2125,7 @@ updates:
         {
           workflow: 'release.yml',
           branch: mainBranch,
-          events: ['push'],
+          events: ['push', 'workflow_dispatch'],
           permissions: {
             contents: 'write',
             issues: 'write',
@@ -2571,6 +2572,7 @@ ${validateStepBlock}
 on:
   push:
     branches: [${JSON.stringify(mainBranch)}]
+  workflow_dispatch:
 
 permissions:
   contents: read
