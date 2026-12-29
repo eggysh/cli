@@ -1981,6 +1981,23 @@ async function main() {
   const vpnHeaderSecret =
     existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
   const willSyncVercel = !dryRun && syncVercel && Boolean(vercelToken)
+  const prodUpstashUrl = pick('UPSTASH_REDIS_REST_URL')
+  const prodUpstashToken = pick('UPSTASH_REDIS_REST_TOKEN')
+  const previewUpstashUrl = pick(
+    'BACKOFFICE_PREVIEW_UPSTASH_REDIS_REST_URL',
+    'PREVIEW_UPSTASH_REDIS_REST_URL'
+  )
+  if (prodUpstashUrl && previewUpstashUrl) {
+    const normUpstash = (u) => {
+      const parsed = new URL(u.trim())
+      return \`\${parsed.origin.toLowerCase()}\${parsed.pathname.replace(/\\/+$/, '')}\`
+    }
+    if (normUpstash(prodUpstashUrl) === normUpstash(previewUpstashUrl)) {
+      throw new Error(
+        'Refusing shared Upstash Redis endpoint across Production and Preview: configure an isolated Preview Redis database before provisioning.'
+      )
+    }
+  }
 
   let tailscaleStatus = null
   if (!dryRun && (oauthSecret || apiKey)) {
@@ -1999,9 +2016,15 @@ async function main() {
     const bootArgs = [BOOTSTRAP_SCRIPT, '--email', ownerEmail, '--backoffice-url', backofficeUrl]
     if (willSyncVercel) bootArgs.push('--production')
     if (resetOwner) bootArgs.push('--reset')
+    const bootEnv = {
+      ...process.env,
+      BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret,
+      UPSTASH_REDIS_REST_URL: willSyncVercel ? prodUpstashUrl : '',
+      UPSTASH_REDIS_REST_TOKEN: willSyncVercel ? prodUpstashToken : '',
+    }
     const out = execFileSync(process.execPath, bootArgs, {
       cwd: ROOT,
-      env: { ...process.env, BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret },
+      env: bootEnv,
       encoding: 'utf8',
     })
     ownerBootstrapped = true
@@ -4075,6 +4098,7 @@ export interface BackofficeViewer {
     totpEnabled: boolean
     recoveryCodesRemaining: number
     phoneE164: string
+    telegramChatId?: string | null
     verifiedPhoneChannels: PhoneOtpChannel[]
   } | null
 }
@@ -4522,6 +4546,7 @@ interface StaffAccountRecord {
   totpSecretHex: string
   recoveryCodeHashes: string[]
   phoneE164: string
+  telegramChatId?: string | null
   verifiedPhoneChannels: PhoneOtpChannel[]
   createdAt: string
 }
@@ -4600,6 +4625,10 @@ function normalizeStaffRecord(
       ? parsed.recoveryCodeHashes
       : [],
     phoneE164: parsed.phoneE164 || '',
+    telegramChatId:
+      typeof parsed.telegramChatId === 'string' && /^-?\\d{5,20}$/.test(parsed.telegramChatId.trim())
+        ? parsed.telegramChatId.trim()
+        : null,
     verifiedPhoneChannels: Array.isArray(parsed.verifiedPhoneChannels)
       ? parsed.verifiedPhoneChannels
       : [],
@@ -5392,6 +5421,7 @@ elseif op == 'enroll_phone_channel' then
   local consumedTtl = tonumber(ARGV[9]) or 360
   local authSid = ARGV[10] or ''
   local authIssued = tonumber(ARGV[11]) or 0
+  local targetTelegramChatId = ARGV[12] or ''
   local consumedKey = KEYS[5]
   local acctFailKey = KEYS[6]
   local chalFailKey = KEYS[7]
@@ -5438,6 +5468,12 @@ elseif op == 'enroll_phone_channel' then
   else
     liveRec['phoneE164'] = targetPhone
     liveRec['verifiedPhoneChannels'] = targetChannel ~= '' and { targetChannel } or {}
+    if targetChannel ~= 'telegram' then
+      liveRec['telegramChatId'] = cjson.null
+    end
+  end
+  if targetChannel == 'telegram' then
+    liveRec['telegramChatId'] = targetTelegramChatId ~= '' and targetTelegramChatId or cjson.null
   end
   local finalPayload = encodeCleanStaffRecord(liveRec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
   redis.call('HSET', accountsKey, staffId, finalPayload)
@@ -5484,6 +5520,9 @@ elseif op == 'remove_phone_channel' then
       end
     end
     liveRec['verifiedPhoneChannels'] = nextChannels
+    if targetChannel == 'telegram' then
+      liveRec['telegramChatId'] = cjson.null
+    end
   end
   local finalPayload = encodeCleanStaffRecord(liveRec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
   redis.call('HSET', accountsKey, staffId, finalPayload)
@@ -6819,17 +6858,61 @@ function extractBareEmail(raw: string): string | null {
   return m?.[1] ? m[1].trim().toLowerCase() : null
 }
 
+const GMAIL_MX_LRU_MAX = 256
+const GMAIL_MX_POS_TTL_MS = 60 * 60 * 1_000
+const GMAIL_MX_NEG_TTL_MS = 5 * 60 * 1_000
+const gmailMxLruCache = new Map<string, { isGmail: boolean; expiresAtMs: number }>()
+
+export async function domainUsesGmailWithTimeout(
+  rawDomain: string,
+  resolveMxImpl: (hostname: string) => Promise<Array<{ exchange: string; priority: number }>> = dnsResolveMx,
+  timeoutMs = 2_500
+): Promise<boolean> {
+  const domain = rawDomain.trim().toLowerCase()
+  if (!domain) return false
+  if (domain === 'gmail.com' || domain === 'googlemail.com') return true
+
+  const nowMs = Date.now()
+  const cached = gmailMxLruCache.get(domain)
+  if (cached && cached.expiresAtMs > nowMs) {
+    gmailMxLruCache.delete(domain)
+    gmailMxLruCache.set(domain, cached)
+    return cached.isGmail
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let isGmail = false
+  try {
+    const mx = await Promise.race([
+      resolveMxImpl(domain).catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs)
+      }),
+    ])
+    isGmail = Array.isArray(mx) && mx.some((r) => /google\\.com$|googlemail\\.com$/i.test(r.exchange))
+  } catch {
+    isGmail = false
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+
+  if (!gmailMxLruCache.has(domain) && gmailMxLruCache.size >= GMAIL_MX_LRU_MAX) {
+    const oldest = gmailMxLruCache.keys().next().value
+    if (oldest !== undefined) gmailMxLruCache.delete(oldest)
+  } else {
+    gmailMxLruCache.delete(domain)
+  }
+  gmailMxLruCache.set(domain, {
+    isGmail,
+    expiresAtMs: nowMs + (isGmail ? GMAIL_MX_POS_TTL_MS : GMAIL_MX_NEG_TTL_MS),
+  })
+  return isGmail
+}
+
 async function addressUsesGmail(email: string | null): Promise<boolean> {
   if (!email) return false
   const domain = email.split('@')[1]?.toLowerCase() || ''
-  if (!domain) return false
-  if (domain === 'gmail.com' || domain === 'googlemail.com') return true
-  try {
-    const mx = await dnsResolveMx(domain)
-    return mx.some((r) => /google\\.com$|googlemail\\.com$/i.test(r.exchange))
-  } catch {
-    return false
-  }
+  return domainUsesGmailWithTimeout(domain)
 }
 
 async function fetchLiveResendMailboxAndAlerts(): Promise<{
@@ -8684,7 +8767,8 @@ async function dispatchBackofficePhoneOtpMessage(
   accountId: string,
   phone: string,
   channel: PhoneOtpChannel,
-  code: string
+  code: string,
+  telegramChatId?: string | null
 ): Promise<{ ok: boolean; status: number; devPreview?: boolean; error?: string }> {
   const sendSlot = await reservePhoneOtpSendSlot(accountId, channel).catch(() => null)
   if (sendSlot === null) {
@@ -8773,6 +8857,33 @@ async function dispatchBackofficePhoneOtpMessage(
   }
 
   if (channel === 'telegram') {
+    const tgBotToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || ''
+    const cleanChatId = (telegramChatId ?? '').trim()
+    if (tgBotToken && /^-?\\d{5,20}$/.test(cleanChatId)) {
+      try {
+        const res = await fetch(\`https://api.telegram.org/bot\${tgBotToken}/sendMessage\`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            chat_id: cleanChatId,
+            text: msgBody,
+            disable_web_page_preview: true,
+          }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(8_000),
+        })
+        const parsed = (await res.json().catch(() => null)) as { ok?: boolean } | null
+        if (!res.ok || !parsed?.ok) {
+          return { ok: false, status: 503, error: 'Failed to deliver Telegram Bot OTP.' }
+        }
+        return { ok: true, status: 200 }
+      } catch {
+        return { ok: false, status: 503, error: 'Unable to reach Telegram Bot API.' }
+      }
+    }
     const tgGatewayToken = process.env.TELEGRAM_GATEWAY_TOKEN?.trim() || ''
     if (tgGatewayToken) {
       try {
@@ -8822,7 +8933,13 @@ export async function deliverBackofficePhoneOtp(
         'Selected phone MFA channel is not enrolled and verified for this staff account. Use your Authenticator App, Passkey, or a recovery code.',
     }
   }
-  return dispatchBackofficePhoneOtpMessage(account.id, phone, channel, code)
+  return dispatchBackofficePhoneOtpMessage(
+    account.id,
+    phone,
+    channel,
+    code,
+    account.telegramChatId
+  )
 }
 
 export function setBackofficePhoneEnrollCookie(
@@ -8830,12 +8947,20 @@ export function setBackofficePhoneEnrollCookie(
   account: StaffAccountRecord,
   phoneE164: string,
   channel: PhoneOtpChannel,
-  otpCode: string
+  otpCode: string,
+  telegramChatId?: string | null
 ): void {
   const credTag = computeStaffCredTag(account)
   const challengeId = randomUUID().replace(/-/g, '').slice(0, 12)
-  const otpTag = computePhoneOtpChallengeTag(account.id, \`\${channel}:\${phoneE164}:\${otpCode.trim()}\`)
-  const payload = \`enroll|\${encodeURIComponent(account.id)}|\${credTag}|\${channel}|\${encodeURIComponent(phoneE164)}|\${otpTag}|\${challengeId}\`
+  const cleanChatId =
+    channel === 'telegram' && typeof telegramChatId === 'string' && /^-?\\d{5,20}$/.test(telegramChatId.trim())
+      ? telegramChatId.trim()
+      : ''
+  const otpTag = computePhoneOtpChallengeTag(
+    account.id,
+    \`\${channel}:\${phoneE164}:\${cleanChatId}:\${otpCode.trim()}\`
+  )
+  const payload = \`enroll|\${encodeURIComponent(account.id)}|\${credTag}|\${channel}|\${encodeURIComponent(phoneE164)}|\${otpTag}|\${challengeId}|\${cleanChatId}\`
   const token = signHmacSessionToken(payload, resolveBackofficeSecret(), Date.now() + 5 * 60_000)
   res.cookies.set(BACKOFFICE_PHONE_ENROLL_COOKIE, token, {
     httpOnly: true,
@@ -8863,19 +8988,30 @@ function parsePendingPhoneEnrollPayload(rawCookie: string | undefined): {
   phoneE164: string
   otpTag: string
   challengeId: string
+  telegramChatId: string | null
 } | null {
   if (!rawCookie) return null
   const payload = verifyHmacSessionToken(rawCookie, resolveBackofficeSecret())
   if (!payload || !payload.startsWith('enroll|')) return null
   const parts = payload.split('|')
-  if (parts.length !== 7) return null
-  const [, encStaffId = '', credTag = '', rawChannel = '', encPhone = '', otpTag = '', challengeId = ''] = parts
+  if (parts.length !== 7 && parts.length !== 8) return null
+  const [
+    ,
+    encStaffId = '',
+    credTag = '',
+    rawChannel = '',
+    encPhone = '',
+    otpTag = '',
+    challengeId = '',
+    rawChatId = '',
+  ] = parts
   if (
     !encStaffId ||
     !/^[a-f0-9]{16}$/i.test(credTag) ||
     (rawChannel !== 'sms' && rawChannel !== 'whatsapp' && rawChannel !== 'telegram') ||
     !/^[a-f0-9]{32}$/i.test(otpTag) ||
-    !/^[a-z0-9_-]{6,32}$/i.test(challengeId)
+    !/^[a-z0-9_-]{6,32}$/i.test(challengeId) ||
+    (rawChatId !== '' && !/^-?\\d{5,20}$/.test(rawChatId))
   ) {
     return null
   }
@@ -8896,15 +9032,23 @@ function parsePendingPhoneEnrollPayload(rawCookie: string | undefined): {
     phoneE164: normalizedPhone,
     otpTag,
     challengeId,
+    telegramChatId: rawChannel === 'telegram' && rawChatId ? rawChatId : null,
   }
 }
 
 export async function sendBackofficePhoneEnrollmentOtp(
   account: StaffAccountRecord,
   rawPhone: string,
-  channel: PhoneOtpChannel
+  channel: PhoneOtpChannel,
+  rawTelegramChatId?: string | null
 ): Promise<
-  | { ok: true; phoneE164: string; code: string; devPreview?: boolean }
+  | {
+      ok: true
+      phoneE164: string
+      telegramChatId: string | null
+      code: string
+      devPreview?: boolean
+    }
   | { ok: false; status: number; error: string }
 > {
   const normalizedPhone = normalizeBackofficePhoneE164(rawPhone)
@@ -8915,6 +9059,15 @@ export async function sendBackofficePhoneEnrollmentOtp(
       error: 'Enter a valid E.164 phone number (for example +6281234567890) before verifying.',
     }
   }
+  const trimmedChatId = typeof rawTelegramChatId === 'string' ? rawTelegramChatId.trim() : ''
+  if (channel === 'telegram' && trimmedChatId && !/^-?\\d{5,20}$/.test(trimmedChatId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Enter a valid numeric Telegram Chat ID before verifying.',
+    }
+  }
+  const resolvedChatId = channel === 'telegram' && trimmedChatId ? trimmedChatId : null
   if (await isStaffMfaAccountLocked(account.id)) {
     return {
       ok: false,
@@ -8923,7 +9076,13 @@ export async function sendBackofficePhoneEnrollmentOtp(
     }
   }
   const code = generateNumericOtpCode()
-  const delivery = await dispatchBackofficePhoneOtpMessage(account.id, normalizedPhone, channel, code)
+  const delivery = await dispatchBackofficePhoneOtpMessage(
+    account.id,
+    normalizedPhone,
+    channel,
+    code,
+    resolvedChatId
+  )
   if (!delivery.ok) {
     return {
       ok: false,
@@ -8934,6 +9093,7 @@ export async function sendBackofficePhoneEnrollmentOtp(
   return {
     ok: true,
     phoneE164: normalizedPhone,
+    telegramChatId: resolvedChatId,
     code,
     ...(delivery.devPreview ? { devPreview: true } : {}),
   }
@@ -8976,7 +9136,10 @@ export async function confirmBackofficePhoneEnrollment(
     }
     const expectedBuf = Buffer.from(parsed.otpTag, 'hex')
     const actualBuf = Buffer.from(
-      computePhoneOtpChallengeTag(liveAccount.id, \`\${parsed.channel}:\${parsed.phoneE164}:\${cleanCode}\`),
+      computePhoneOtpChallengeTag(
+        liveAccount.id,
+        \`\${parsed.channel}:\${parsed.phoneE164}:\${parsed.telegramChatId ?? ''}:\${cleanCode}\`
+      ),
       'hex'
     )
     if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
@@ -8987,10 +9150,17 @@ export async function confirmBackofficePhoneEnrollment(
     }
 
     let prevPhone = liveAccount.phoneE164
+    let prevTelegramChatId = liveAccount.telegramChatId ?? null
     let prevChannels = liveAccount.verifiedPhoneChannels
     let prevConsumedExp = consumedMfaChallenges.get(parsed.challengeId)
     let didMutateLocal = false
     let finalPhone = parsed.phoneE164
+    let finalTelegramChatId =
+      parsed.channel === 'telegram'
+        ? parsed.telegramChatId
+        : liveAccount.phoneE164.trim() === parsed.phoneE164
+          ? liveAccount.telegramChatId ?? null
+          : null
     let finalChannels: PhoneOtpChannel[] =
       liveAccount.phoneE164.trim() === parsed.phoneE164
         ? Array.from(new Set([...liveAccount.verifiedPhoneChannels, parsed.channel]))
@@ -9009,6 +9179,7 @@ export async function confirmBackofficePhoneEnrollment(
           String(MFA_CHALLENGE_CONSUMED_TTL_SEC),
           authGuard?.authorizingSid ?? '',
           String(authGuard?.authorizingIssuedAtMs ?? 0),
+          parsed.telegramChatId ?? '',
         ],
         () => {
           const liveIdx = staffAccounts.findIndex((s) => s.id === liveAccount.id)
@@ -9039,9 +9210,16 @@ export async function confirmBackofficePhoneEnrollment(
               throw new Error('ERR_CHALLENGE_REPLAY')
             }
             prevPhone = current.phoneE164
+            prevTelegramChatId = current.telegramChatId ?? null
             prevChannels = [...current.verifiedPhoneChannels]
             prevConsumedExp = consumedMfaChallenges.get(parsed.challengeId)
             finalPhone = parsed.phoneE164
+            finalTelegramChatId =
+              parsed.channel === 'telegram'
+                ? parsed.telegramChatId
+                : current.phoneE164.trim() === parsed.phoneE164
+                  ? current.telegramChatId ?? null
+                  : null
             finalChannels =
               current.phoneE164.trim() === parsed.phoneE164
                 ? Array.from(new Set([...current.verifiedPhoneChannels, parsed.channel]))
@@ -9055,6 +9233,7 @@ export async function confirmBackofficePhoneEnrollment(
           staffAccounts[liveIdx] = {
             ...current,
             phoneE164: finalPhone,
+            telegramChatId: finalTelegramChatId,
             verifiedPhoneChannels: finalChannels,
           }
         },
@@ -9070,6 +9249,7 @@ export async function confirmBackofficePhoneEnrollment(
             try {
               const updated = normalizeStaffRecord(JSON.parse(raw) as Partial<StaffAccountRecord>)
               finalPhone = updated.phoneE164
+              finalTelegramChatId = updated.telegramChatId ?? null
               finalChannels = updated.verifiedPhoneChannels
             } catch {
               // Keep computed fallback
@@ -9087,6 +9267,7 @@ export async function confirmBackofficePhoneEnrollment(
         const live = staffAccounts.find((s) => s.id === liveAccount.id)
         if (live) {
           live.phoneE164 = prevPhone
+          live.telegramChatId = prevTelegramChatId
           live.verifiedPhoneChannels = prevChannels
         }
         if (prevConsumedExp === undefined) consumedMfaChallenges.delete(parsed.challengeId)
@@ -9119,8 +9300,10 @@ export async function removeBackofficePhoneChannel(
     assertLocalAuthGuardValid(liveAccount, authGuard)
     const expectedPhone = liveAccount.phoneE164.trim()
     let prevChannels = liveAccount.verifiedPhoneChannels
+    let prevTelegramChatId = liveAccount.telegramChatId ?? null
     let didMutateChannel = false
     let finalPhone = liveAccount.phoneE164
+    let finalTelegramChatId = channel === 'telegram' ? null : liveAccount.telegramChatId ?? null
     let finalChannels = liveAccount.verifiedPhoneChannels.filter((c) => c !== channel)
     try {
       await commitDurableStaffMutation(
@@ -9145,16 +9328,20 @@ export async function removeBackofficePhoneChannel(
           if (!hasUpstashStaffStore()) {
             assertLocalAuthGuardValid(current, authGuard)
             prevChannels = [...current.verifiedPhoneChannels]
+            prevTelegramChatId = current.telegramChatId ?? null
             finalPhone = current.phoneE164
-            finalChannels =
-              !expectedPhone || current.phoneE164.trim() === expectedPhone
-                ? current.verifiedPhoneChannels.filter((c) => c !== channel)
-                : [...current.verifiedPhoneChannels]
+            const phoneMatches = !expectedPhone || current.phoneE164.trim() === expectedPhone
+            finalChannels = phoneMatches
+              ? current.verifiedPhoneChannels.filter((c) => c !== channel)
+              : [...current.verifiedPhoneChannels]
+            finalTelegramChatId =
+              phoneMatches && channel === 'telegram' ? null : current.telegramChatId ?? null
             didMutateChannel = true
           }
           staffAccounts[liveIdx] = {
             ...current,
             phoneE164: finalPhone,
+            telegramChatId: finalTelegramChatId,
             verifiedPhoneChannels: finalChannels,
           }
         },
@@ -9165,6 +9352,7 @@ export async function removeBackofficePhoneChannel(
             try {
               const updated = normalizeStaffRecord(JSON.parse(raw) as Partial<StaffAccountRecord>)
               finalPhone = updated.phoneE164
+              finalTelegramChatId = updated.telegramChatId ?? null
               finalChannels = updated.verifiedPhoneChannels
             } catch {
               // Keep computed fallback
@@ -9175,7 +9363,10 @@ export async function removeBackofficePhoneChannel(
     } catch (err) {
       if (!hasUpstashStaffStore() && didMutateChannel) {
         const live = staffAccounts.find((s) => s.id === liveAccount.id)
-        if (live) live.verifiedPhoneChannels = prevChannels
+        if (live) {
+          live.verifiedPhoneChannels = prevChannels
+          live.telegramChatId = prevTelegramChatId
+        }
       }
       throw err
     }
@@ -10650,6 +10841,7 @@ export const getServerBackofficeViewer = cache(async (): Promise<BackofficeViewe
       totpEnabled: staffAccount.totpEnabled,
       recoveryCodesRemaining: staffAccount.recoveryCodeHashes.length,
       phoneE164: staffAccount.phoneE164,
+      telegramChatId: staffAccount.telegramChatId ?? null,
       verifiedPhoneChannels: staffAccount.verifiedPhoneChannels,
     },
   }
@@ -16273,18 +16465,33 @@ export async function POST(
       return NextResponse.json({ ok: false, error: 'Unsupported phone OTP channel.' }, { status: 400 })
     }
     const rawPhone = String(body.phoneE164 ?? '').trim()
+    const rawTelegramChatId =
+      typeof body.telegramChatId === 'string' ? body.telegramChatId.trim() : null
     try {
-      const sent = await sendBackofficePhoneEnrollmentOtp(targetStaff, rawPhone, channel)
+      const sent = await sendBackofficePhoneEnrollmentOtp(
+        targetStaff,
+        rawPhone,
+        channel,
+        rawTelegramChatId
+      )
       if (!sent.ok) {
         return NextResponse.json({ ok: false, error: sent.error }, { status: sent.status })
       }
       const res = NextResponse.json({
         ok: true,
         phoneE164: sent.phoneE164,
+        telegramChatId: sent.telegramChatId,
         channel,
         ...(sent.devPreview && process.env.NODE_ENV !== 'production' ? { devCode: sent.code } : {}),
       })
-      setBackofficePhoneEnrollCookie(res, targetStaff, sent.phoneE164, channel, sent.code)
+      setBackofficePhoneEnrollCookie(
+        res,
+        targetStaff,
+        sent.phoneE164,
+        channel,
+        sent.code,
+        sent.telegramChatId
+      )
       return res
     } catch (err) {
       return NextResponse.json(
@@ -17072,7 +17279,6 @@ test('Backoffice 2-Tier $0 Serverless Tailscale gate handles first-connect CGNAT
       url: 'https://backoffice.example.com/login',
       headers: {
         'x-vercel-forwarded-for': '112.215.45.173',
-        'x-vercel-ip-country': 'ID',
         'sec-ch-ua-platform': '"macOS"',
       },
     },
@@ -17087,7 +17293,6 @@ test('Backoffice 2-Tier $0 Serverless Tailscale gate handles first-connect CGNAT
       url: 'https://backoffice.example.com/login',
       headers: {
         'x-vercel-forwarded-for': '112.215.45.173',
-        'x-vercel-ip-country': 'ID',
         'sec-ch-ua-platform': '"macOS"',
       },
     },
@@ -17105,7 +17310,6 @@ test('Backoffice 2-Tier $0 Serverless Tailscale gate handles first-connect CGNAT
       url: 'https://backoffice.example.com/login',
       headers: {
         'x-vercel-forwarded-for': '112.215.45.173',
-        'x-vercel-ip-country': 'ID',
         'sec-ch-ua-platform': '"macOS"',
       },
     },

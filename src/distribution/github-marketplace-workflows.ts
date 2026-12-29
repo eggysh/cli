@@ -2177,8 +2177,9 @@ jobs:
     needs: [marketplace-readiness-gate]
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref_name == ${yamlSingleQuotedMain}) || (github.event_name == 'push' && (startsWith(github.ref_name, 'release/') || startsWith(github.ref_name, 'hotfix/')))
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
+      actions: write
       contents: write
       packages: write
       id-token: write
@@ -2234,68 +2235,111 @@ jobs:
               });
               const text = await res.text();
               const json = text ? JSON.parse(text) : {};
-              return { status: res.status, ok: res.ok, json };
+              const retryAfterSec = Number(res.headers.get("retry-after") || "0");
+              const rateLimitRemaining = res.headers.get("x-ratelimit-remaining");
+              const rateLimitResetEpoch = Number(res.headers.get("x-ratelimit-reset") || "0");
+              const rateLimited =
+                res.status === 429 ||
+                (res.status === 403 &&
+                  (rateLimitRemaining === "0" || /rate limit/i.test(String(json?.message || ""))));
+              return { status: res.status, ok: res.ok, json, rateLimited, retryAfterSec, rateLimitResetEpoch };
             }
 
-            async function tryCloudSignReleaseTagsViaOidc(tagName, commitSha, message, floatingTags) {
-              const reqUrl = (process.env.ACTIONS_ID_TOKEN_REQUEST_URL || "").trim();
-              const reqTok = (process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || "").trim();
+            async function delegateCloudSignViaReleaseWorkflow(repoFull, tagName, commitSha, floatingTags) {
               const requireCloud = process.env.REQUIRE_CLOUD_SIGN === "true";
-              if (!reqUrl || !reqTok) {
-                if (requireCloud) throw new Error("Cloud tag signing requires GitHub Actions OIDC id-token: write.");
-                return false;
-              }
-              const brokerUrl = new URL(process.env.BROKER_URL || "https://api.eggy.sh");
-              if (brokerUrl.protocol !== "https:") {
-                throw new Error("Cloud tag signing broker URL must use HTTPS.");
-              }
-              const brokerOrigin = brokerUrl.origin;
-              const oidcUrl = new URL(reqUrl);
-              oidcUrl.searchParams.set("audience", brokerOrigin);
-              const oidcRes = await fetch(oidcUrl, {
-                headers: { Authorization: "Bearer " + reqTok, Accept: "application/json" },
-                redirect: "error",
-                signal: AbortSignal.timeout(15000),
-              });
-              if (!oidcRes.ok) {
-                if (requireCloud) throw new Error("Failed to request OIDC token for cloud tag signing (HTTP " + oidcRes.status + ")");
-                return false;
-              }
-              const oidcJson = await oidcRes.json();
-              const jwt = typeof oidcJson?.value === "string" ? oidcJson.value.trim() : "";
-              if (!jwt) {
-                if (requireCloud) {
-                  throw new Error("OIDC response did not include a usable token for required cloud tag signing.");
+              const mainBranch = process.env.MAIN_BRANCH || "main";
+              const isNonTerminalRunStatus = (st) => Boolean(st) && String(st).toLowerCase() !== "completed";
+              const canTriggerDispatch =
+                process.env.EVENT_NAME === "workflow_dispatch" && process.env.REF_NAME === mainBranch;
+              let delegated = false;
+              if (canTriggerDispatch) {
+                const runsRes = await ghApi(
+                  "repos/" + repoFull + "/actions/workflows/release.yml/runs?branch=" + encodeURIComponent(mainBranch) + "&per_page=10"
+                );
+                const activeOnSha = Array.isArray(runsRes.json?.workflow_runs) &&
+                  runsRes.json.workflow_runs.some(
+                    (r) => r?.head_sha === commitSha && isNonTerminalRunStatus(r?.status)
+                  );
+                if (activeOnSha) {
+                  delegated = true;
+                } else {
+                  const disp = await ghApi(
+                    "repos/" + repoFull + "/actions/workflows/release.yml/dispatches",
+                    "POST",
+                    { ref: mainBranch }
+                  );
+                  if (!disp.ok) {
+                    if (requireCloud) {
+                      throw new Error("Failed to dispatch permitted .github/workflows/release.yml on " + mainBranch + " for cloud tag signing (HTTP " + disp.status + ").");
+                    }
+                    return false;
+                  }
+                  delegated = true;
                 }
+              } else if (!requireCloud) {
                 return false;
               }
-              console.log("::add-mask::" + jwt);
-              const signRes = await fetch(new URL("/api/tag-sign", brokerOrigin), {
-                method: "POST",
-                headers: {
-                  Authorization: "Bearer " + jwt,
-                  "Content-Type": "application/json",
-                  Accept: "application/json",
-                  "User-Agent": "eggy-verified-marketplace-releaser/1.0",
-                },
-                body: JSON.stringify({
-                  tag: tagName,
-                  commit_sha: commitSha,
-                  ...(message ? { message } : {}),
-                  ...(Array.isArray(floatingTags) && floatingTags.length > 0 ? { floating_tags: floatingTags } : {}),
-                }),
-                redirect: "error",
-                signal: AbortSignal.timeout(25000),
-              });
-              if ((signRes.status === 401 || signRes.status === 403 || signRes.status === 404) && !requireCloud) {
-                return false;
+              const satisfiesTag = (st) => (requireCloud ? st.brokerSignedAnnotated : st.verifiedAnnotated);
+              const deadlineMs = Date.now() + 26 * 60 * 1000;
+              for (let attempt = 0; attempt < 52 && Date.now() < deadlineMs; attempt += 1) {
+                const sleepMs = Math.min(30000, Math.max(1000, deadlineMs - Date.now()));
+                await new Promise((r) => setTimeout(r, sleepMs));
+                let postTarget;
+                let postFloating;
+                try {
+                  postTarget = await inspectTagRefState(repoFull, tagName, commitSha, requireCloud);
+                  postFloating = await Promise.all(
+                    floatingTags.map((ft) => inspectTagRefState(repoFull, ft, commitSha, requireCloud))
+                  );
+                } catch (pollErr) {
+                  if (/HTTP (?:403|429)\\b/.test(String(pollErr?.message || pollErr)) && Date.now() + 15000 < deadlineMs) {
+                    continue;
+                  }
+                  throw pollErr;
+                }
+                if (satisfiesTag(postTarget) && postFloating.every(satisfiesTag)) {
+                  return true;
+                }
+                if (delegated) {
+                  const pollRuns = await ghApi(
+                    "repos/" + repoFull + "/actions/workflows/release.yml/runs?branch=" + encodeURIComponent(mainBranch) + "&per_page=10"
+                  );
+                  if (pollRuns.rateLimited) {
+                    const resetWaitMs = pollRuns.retryAfterSec > 0
+                      ? pollRuns.retryAfterSec * 1000
+                      : pollRuns.rateLimitResetEpoch > 0
+                        ? Math.max(0, pollRuns.rateLimitResetEpoch * 1000 - Date.now())
+                        : 30000;
+                    if (resetWaitMs > 0 && Date.now() + resetWaitMs < deadlineMs) {
+                      await new Promise((r) => setTimeout(r, Math.min(resetWaitMs, 60000)));
+                    }
+                    continue;
+                  }
+                  if (!pollRuns.ok) {
+                    continue;
+                  }
+                  const shaRuns = Array.isArray(pollRuns.json?.workflow_runs)
+                    ? pollRuns.json.workflow_runs.filter((r) => r?.head_sha === commitSha)
+                    : [];
+                  const allCompleted =
+                    shaRuns.length > 0 &&
+                    shaRuns.every((r) => String(r?.status || "").toLowerCase() === "completed");
+                  if (allCompleted) {
+                    const recheckTarget = await inspectTagRefState(repoFull, tagName, commitSha, requireCloud);
+                    const recheckFloating = await Promise.all(
+                      floatingTags.map((ft) => inspectTagRefState(repoFull, ft, commitSha, requireCloud))
+                    );
+                    if (satisfiesTag(recheckTarget) && recheckFloating.every(satisfiesTag)) {
+                      return true;
+                    }
+                    throw new Error("Delegated .github/workflows/release.yml finished (" + (shaRuns[0]?.conclusion || "unknown") + ") without producing cloud-signed tags for " + tagName + " at " + commitSha + ".");
+                  }
+                }
               }
-              const signBody = await signRes.text();
-              const signData = signBody ? JSON.parse(signBody) : {};
-              if (!signRes.ok || !signData?.verified || !/^[0-9a-f]{40}$/i.test(String(signData?.tag_sha || ""))) {
-                throw new Error("Cloud tag signing via /api/tag-sign failed (HTTP " + signRes.status + "): " + (signData?.error || "unverified tag response"));
+              if (delegated) {
+                throw new Error("Timed out waiting for delegated .github/workflows/release.yml on " + commitSha + " to finish cloud tag signing.");
               }
-              return true;
+              return false;
             }
 
             function resolveBrokerSignerEmails(strictConfig) {
@@ -2416,7 +2460,7 @@ jobs:
               const eligibleDispatchOnMain =
                 process.env.EVENT_NAME === "workflow_dispatch" && process.env.REF_NAME === process.env.MAIN_BRANCH;
               if (eligibleDispatchOnMain || requireCloud) {
-                const cloudSigned = await tryCloudSignReleaseTagsViaOidc(tagName, commitSha, message, floatingTags);
+                const cloudSigned = await delegateCloudSignViaReleaseWorkflow(repoFull, tagName, commitSha, floatingTags);
                 if (cloudSigned) {
                   const postTarget = await inspectTagRefState(repoFull, tagName, commitSha, requireCloud);
                   const postFloating = await Promise.all(
@@ -2703,11 +2747,11 @@ jobs:
             TAG_STATUS_LABEL="Verified Annotated Tag (\${SIGNING_MODE})"
           fi
           {
-            echo "## GitHub Marketplace Release (\`\${TAG_NAME}\` • \`\${STAGE_NAME}\`)"
-            echo "- **Tag Verification Status**: \`\${TAG_NAME}\` — \${TAG_STATUS_LABEL}"
-            echo "- **Primary Marketplace Category**: **${primaryLabel}** (\`${cfg.primaryCategory}\`)"
-            echo "- **Secondary Marketplace Category**: **${secondaryLabel}** (\`${cfg.secondaryCategory}\`)"
-            echo "- **Marketplace Icon Asset**: \`assets/marketplace-icon.*\` (verified)"
+            echo "## GitHub Marketplace Release (\\\`\${TAG_NAME}\\\` • \\\`\${STAGE_NAME}\\\`)"
+            echo "- **Tag Verification Status**: \\\`\${TAG_NAME}\\\` — \${TAG_STATUS_LABEL}"
+            echo "- **Primary Marketplace Category**: **${primaryLabel}** (\\\`${cfg.primaryCategory}\\\`)"
+            echo "- **Secondary Marketplace Category**: **${secondaryLabel}** (\\\`${cfg.secondaryCategory}\\\`)"
+            echo "- **Marketplace Icon Asset**: \\\`assets/marketplace-icon.*\\\` (verified)"
             echo "- **1-Click Marketplace Release Editor**: https://github.com/\${REPO_FULL}/releases/edit/\${TAG_NAME}"
           } >> "$GITHUB_STEP_SUMMARY"
 `

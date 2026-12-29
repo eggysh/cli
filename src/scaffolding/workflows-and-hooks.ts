@@ -739,6 +739,7 @@ jobs:
 on:
   push:
     branches: [${JSON.stringify(mainBranch)}]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -1047,6 +1048,7 @@ ${validateStep}
 on:
   push:
     branches: [${JSON.stringify(mainBranch)}]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -1421,16 +1423,16 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       exit 1
       ;;
   esac
-  case "$local_sha" in
-    *[!0]*) ;;
-    *) continue ;;
-  esac
   for protected in ${uniqueProtected}; do
     if [ "$remote_ref" = "refs/heads/$protected" ]; then
       echo "eggy: direct push to protected branch '$protected' is blocked. Push a work branch (<type>/<slug>) via 'eggy push' or cut releases via 'eggy release'." >&2
       exit 1
     fi
   done
+  case "$local_sha" in
+    *[!0]*) ;;
+    *) continue ;;
+  esac
   case "$remote_ref" in
     refs/heads/release/*)
       echo "eggy: direct push to ephemeral release branch '\${remote_ref#refs/heads/}' is blocked. Run 'eggy task fix \\"<title>\\" --release' or 'eggy release' instead." >&2

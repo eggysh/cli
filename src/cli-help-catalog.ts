@@ -833,6 +833,7 @@ export interface VersionDiagnosticsSnapshot {
   tools?: {
     git: string | null
     gh: string | null
+    coderabbit?: string | null
   }
   workspace?: {
     governed: boolean
@@ -954,7 +955,8 @@ export function collectVersionDiagnostics(options: {
 
   snapshot.tools = {
     git: probeTool('git'),
-    gh: probeTool('gh')
+    gh: probeTool('gh'),
+    coderabbit: probeTool('coderabbit')
   }
   snapshot.workspace = workspaceInfo
   return snapshot
@@ -976,7 +978,7 @@ export function validateAccountTypeFlag(raw: string): GovernanceAccountMode {
 
 export const VERCEL_HELP = `Usage:
   eggy vercel [options]
-  eggy vercel env set <KEY> [--project <name>] [--team <slug>] [--target <csv>] [--plain] [--dry-run] [--json]
+  eggy vercel env set <KEY> [--from-env] [--project <name>] [--team <slug>] [--target <csv>] [--plain] [--dry-run] [--json]
   eggy vercel harden-secrets [--project <name> | --all] [--team <slug>] [--dry-run] [--json]
   eggy vercel deepsec [--max-cost-usd <n>] [--max-duration <dur>] [--agent <claude|codex>] [--model-auth <gateway|direct|local>] [--diff <working|staged|branch>] [--package-manager <pnpm|npm>] [--headless] [--dry-run] [--json]
 

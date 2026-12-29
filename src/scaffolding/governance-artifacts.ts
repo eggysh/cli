@@ -27,6 +27,7 @@ import {
 } from '../backend-preset.js'
 import {
   buildEggyAiAutopilotMarkdown,
+  buildEggyCodeReviewZeroPingPongMarkdown,
   buildEggyDirectoryReadme,
   buildEggyGitflowStrictMarkdown,
   buildEggySecretEnvPolicyMarkdown,
@@ -1019,6 +1020,17 @@ changelog:
     content: buildEggyAiAutopilotMarkdown(blueprintParams)
   })
   out.push({
+    path: 'eggy/CODE_REVIEW_ZERO_PING_PONG.md',
+    category: 'governance',
+    description:
+      'Zero-Ping-Pong automated code review protocol (Micro-PR sizing, Critical/Major-only fixes, & Hard 2-Round Circuit Breaker).',
+    content: buildEggyCodeReviewZeroPingPongMarkdown({
+      repoName: safeRepoName,
+      mainBranch,
+      devBranch
+    })
+  })
+  out.push({
     path: 'scripts/verify-security.mjs',
     category: 'governance',
     description:
@@ -1399,6 +1411,7 @@ changelog:
     const importHeaders = [
       '@eggy/GITFLOW_STRICT.md',
       '@eggy/AI_AUTOPILOT.md',
+      '@eggy/CODE_REVIEW_ZERO_PING_PONG.md',
       ...(validShadcn ? ['@eggy/DESIGN_SYSTEM.md'] : []),
       ...(hasNextJs ? ['@eggy/NEXTJS_BEST_PRACTICES.md'] : []),
       ...(validBackend ? ['@eggy/BACKEND_ARCHITECTURE.md'] : []),
@@ -1478,6 +1491,7 @@ ${ruleItems.join('\n')}
       '@AGENTS.md',
       '@eggy/GITFLOW_STRICT.md',
       '@eggy/AI_AUTOPILOT.md',
+      '@eggy/CODE_REVIEW_ZERO_PING_PONG.md',
       ...(validShadcn ? ['@eggy/DESIGN_SYSTEM.md'] : []),
       ...(hasNextJs ? ['@eggy/NEXTJS_BEST_PRACTICES.md'] : []),
       ...(validBackend ? ['@eggy/BACKEND_ARCHITECTURE.md'] : []),
@@ -1560,6 +1574,7 @@ All modules, controllers, services, database schemas, and serverless entrypoints
       '[AGENTS.md](../AGENTS.md)',
       '[eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md)',
       '[eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md)',
+      '[eggy/CODE_REVIEW_ZERO_PING_PONG.md](../eggy/CODE_REVIEW_ZERO_PING_PONG.md)',
       ...(validShadcn ? ['[eggy/DESIGN_SYSTEM.md](../eggy/DESIGN_SYSTEM.md)'] : []),
       ...(hasNextJs ? ['[eggy/NEXTJS_BEST_PRACTICES.md](../eggy/NEXTJS_BEST_PRACTICES.md)'] : []),
       ...(validBackend ? ['[eggy/BACKEND_ARCHITECTURE.md](../eggy/BACKEND_ARCHITECTURE.md)'] : []),

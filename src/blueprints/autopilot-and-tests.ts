@@ -639,6 +639,7 @@ export function buildEggyDirectoryReadme(params: EggyDirectoryBlueprintParams): 
   const specRows = [
     '| `eggy/GITFLOW_STRICT.md` | **Strict Eggy GitFlow & Deployment Discipline** — zero-exception ban on out-of-band CLI deployments before governed PR merge & SemVer release |',
     '| `eggy/AI_AUTOPILOT.md` | **Prompt-Only Feature Autopilot** — how AI agents turn 1-sentence feature prompts into governed PRs without user Git/setup friction |',
+    '| `eggy/CODE_REVIEW_ZERO_PING_PONG.md` | **Zero-Ping-Pong Code Review Protocol** — strict Micro-PR sizing, `Critical`/`Major`-only blocking fixes, & Hard 2-Round Circuit Breaker |',
     '| `eggy/PRODUCTION_READINESS.md` | Non-negotiable supply-chain security, 40-char SHA workflows, CodeQL, security headers, rate-limiting, & zero-PII telemetry rules |',
     '| `eggy/SECRET_ENV_POLICY.md` | **Universal Private Secret Env Policy** — mandatory private/Sensitive storage (`type: "sensitive"`, encrypted Secrets, `is_shown_once`) across Vercel & all 3rd parties |',
     '| `eggy/THIRD_PARTY_STACK.md` | Complete World-Class 3rd-Party Stack specification & integration invariants |',
@@ -932,6 +933,33 @@ ${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
        4. **Auto-Commit Locally via \`eggy commit\` (Never Auto-Push):** Commit locally on the task branch by running \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** with the final message, which re-runs the checks before committing (or \`npx --yes @eggysh/cli@latest commit --check ...\` when \`eggy\` is not globally in \`PATH\`; inheriting the task's \`(<scope>)\` when the edited code belongs to that scope, or omitting scope when unscoped or unrelated — all per-prompt commits squash cleanly when the PR merges into \`${params.devBranch}\`). Do **not** run \`eggy push\` unless the user explicitly asks to push.
 6. **Zero-Garbage-Branch & Worktree Hygiene & Zero-Orphan-Stash Hygiene (After Explicit Push/Merge or Sync):**
    - Whenever the user explicitly asks to push/merge (\`eggy push\`), release (\`eggy production\`), or sync (\`eggy sync --clean\`), ensure all merged/squash-merged local work branches, remote merged/orphan garbage branches (strictly requiring a zero-ahead check before deleting any orphan branch with 0 open PRs and 0 open linked Issues, preserving branches with unpublished commits), abandoned linked \`git worktree\` directories (verify no work remains to preserve, remove with \`git worktree remove\`, then \`git worktree prune\`), and 100% mathematically redundant stashes (\`eggy stash clean\`) are cleaned up so an idle local workspace stays on \`${params.devBranch}\` with **only \`${params.mainBranch}\` and \`${params.devBranch}\`** locally (except unrelated local branches with unmerged commits) and zero orphan auto-stashes.
+`
+}
+
+export function buildEggyCodeReviewZeroPingPongMarkdown(params: {
+  readonly repoName: string
+  readonly mainBranch: string
+  readonly devBranch: string
+}): string {
+  return `# Zero-Ping-Pong Automated Code Review Protocol (\`eggy/CODE_REVIEW_ZERO_PING_PONG.md\`)
+
+> **Core Mission for \`${params.repoName}\`:** Eliminate infinite AI reviewer request-changes loops, oversized unreadable diffs, and speculative architecture churn so every Pull Request into \`${params.devBranch}\` and \`${params.mainBranch}\` converges deterministically in \`0–2\` review rounds.
+
+---
+
+## 1. Five-Layer Zero-Ping-Pong Defense
+
+1. **Small Single-Concern Micro-PRs (\`<= 350\` Net Source LOC) & Compact Releases:**
+   - Keep each task branch focused on one bounded concern (\`<= 350\` net non-test/non-migration lines of code) and cut incremental releases (\`< 40\` changed files per \`release/v* -> ${params.mainBranch}\` PR) so GitHub and automated reviewers always see 100% of the diff without truncation.
+2. **Never Edit \`.coderabbit.yaml\` Inside a Code PR:**
+   - Land reviewer configuration changes in a dedicated single-file PR to \`${params.mainBranch}\` first (and sync \`${params.mainBranch} -> ${params.devBranch}\`) so \`auto_approvals\` (\`profile: "quiet"\`, \`min_blocking_severity: "major"\`) remain active on all code PRs.
+3. **Zero Over-Engineering (\`Authority(HEAD) <= Authority(merge-base)\`):**
+   - Implement only what the task or blocking review thread requires using the smallest direct fix. Prefer a \`5–15\` line fail-closed preflight guard or a single atomic SQL/Redis primitive over inventing multi-step rollback state machines, sidecar files, or background retry queues.
+4. **Resolve Only Active \`Critical\` & \`Major\` Findings in One Verified Batch:**
+   - Before editing, inspect prior resolved threads on the target file to avoid \`A -> B -> A\` flip-flops.
+   - Ignore non-blocking \`Minor\`, \`Trivial\`, and \`Nitpick\` notes (\`0\` lines churned). Fix all active \`Critical\`/\`Major\` findings in **1 single verified commit**, reply concisely with the fix commit SHA (or cite \`eggy/*.md\` invariants when defending intentional design), and trigger \`@coderabbitai resolve\` when threads are addressed.
+5. **Hard 2-Round Circuit Breaker:**
+   - Allow at most **2** review-fix push rounds per PR. If \`CHANGES_REQUESTED\` persists after Round 2, **STOP pushing immediately** and present the exact remaining thread plus two concrete options to the human maintainer.
 `
 }
 

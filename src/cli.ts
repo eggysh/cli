@@ -5,7 +5,7 @@
  * @license MIT
  */
 
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, fstatSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -238,7 +238,11 @@ import {
   type InteractiveExecRunner
 } from './commands/npm.js'
 import { parseConventionalCommitHeader, runCommitWorkflow } from './commands/commit.js'
-import { loadRepoEggyPushConfig, runPushWorkflow } from './commands/push.js'
+import {
+  loadRepoEggyPushConfig,
+  runPushWorkflow,
+  runWatchPrReviewWorkflow
+} from './commands/push.js'
 import {
   runProductionWorkflow,
   runReleaseWorkflow,
@@ -334,6 +338,7 @@ export interface CliIo {
   exec?: ExecRunner
   interactiveExec?: InteractiveExecRunner
   prompter?: Prompter
+  stdinText?: string
   isInteractiveTty?: boolean
   readGhCliToken?: (hostname: string) => string | null
   fetchImpl?: typeof fetch
@@ -628,6 +633,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       )
       stdout(`Git Toolchain : ${snapshot.tools?.git ?? 'not found on PATH'}`)
       stdout(`GitHub CLI    : ${snapshot.tools?.gh ?? 'not found on PATH'}`)
+      stdout(`CodeRabbit CLI: ${snapshot.tools?.coderabbit ?? 'not installed (optional)'}`)
       stdout(
         snapshot.workspace?.governed
           ? `Workspace     : governed (${snapshot.workspace.projectType ?? 'general'}, ${snapshot.workspace.devBranch ?? 'dev'} -> ${snapshot.workspace.mainBranch ?? 'main'}${snapshot.workspace.gitopsMode ? `, mode=${snapshot.workspace.gitopsMode}` : ''})`
@@ -947,6 +953,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'coolify-subdomain-prefix': { type: 'string' },
             subdomains: { type: 'string' },
             surfaces: { type: 'string' },
+            'coderabbit-cli': { type: 'boolean' },
+            'no-coderabbit-cli': { type: 'boolean' },
             'surface-landing': { type: 'boolean' },
             'no-surface-landing': { type: 'boolean' },
             'surface-auth': { type: 'boolean' },
@@ -3189,6 +3197,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             tracked: { type: 'boolean', short: 'u' },
             file: { type: 'string', short: 'f', multiple: true },
             'skip-verify': { type: 'boolean' },
+            'coderabbit-cli': { type: 'boolean' },
+            'no-coderabbit-cli': { type: 'boolean' },
             next: { type: 'string' },
             'draft-only': { type: 'boolean' },
             'ready-only': { type: 'boolean' },
@@ -3287,6 +3297,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         trackedOnly: Boolean(values.tracked),
         ...(pushFileFlags.length > 0 ? { targetPaths: pushFileFlags } : {}),
         skipVerify: Boolean(values['skip-verify']),
+        coderabbitCli: Boolean(values['coderabbit-cli']) && !values['no-coderabbit-cli'],
         runUncommittedChecks: Boolean(values.check),
         title: (values.title as string | undefined) ?? (values.message as string | undefined),
         description:
@@ -4710,6 +4721,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             team: { type: 'string' },
             target: { type: 'string' },
             'git-branch': { type: 'string' },
+            'from-env': { type: 'boolean' },
             plain: { type: 'boolean' },
             'dry-run': { type: 'boolean' },
             'timeout-ms': { type: 'string' },
@@ -4719,14 +4731,47 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         const action = (subParsed.positionals[0] || '').trim().toLowerCase()
         const keyArg = (subParsed.positionals[1] || '').trim()
         if (action !== 'set' || !keyArg) {
-          throw new CliError("Usage: eggy vercel env set <KEY> [--project <name>] [--team <slug>] [--target production,preview] [--plain] [--dry-run] [--json]")
+          throw new CliError("Usage: eggy vercel env set <KEY> [--from-env] [--project <name>] [--team <slug>] [--target production,preview] [--plain] [--dry-run] [--json]")
         }
+        const fromEnvFlag = Boolean(subParsed.values['from-env'])
         const isInteractive =
           io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
+        let pipedStdinText = io?.stdinText
+        let hasPipedFd0 = false
+        if (
+          pipedStdinText === undefined &&
+          !fromEnvFlag &&
+          !subParsed.values['dry-run'] &&
+          env[keyArg] === undefined &&
+          !isInteractive &&
+          io?.isInteractiveTty === undefined &&
+          io?.prompter === undefined &&
+          !process.stdin.isTTY
+        ) {
+          try {
+            const st = fstatSync(0)
+            hasPipedFd0 = st.isFIFO() || (st.isFile() && st.size > 0)
+          } catch {
+            hasPipedFd0 = false
+          }
+        }
+        if (hasPipedFd0) {
+          pipedStdinText = await new Promise<string | undefined>((res, rej) => {
+            const chunks: Buffer[] = []
+            const cleanup = () => { clearTimeout(timer); process.stdin.off('data', onData); process.stdin.off('end', onEnd); process.stdin.off('error', onErr) }
+            const timer = setTimeout(() => { cleanup(); rej(new CliError('Timed out after 30s waiting for piped stdin value.')) }, 30_000)
+            const onData = (c: Buffer | string) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c), 'utf8'))
+            const onEnd = () => { cleanup(); res(chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : undefined) }
+            const onErr = (e: Error) => { cleanup(); rej(e) }
+            process.stdin.on('data', onData); process.stdin.on('end', onEnd); process.stdin.on('error', onErr); process.stdin.resume()
+          })
+        }
         const ownedPrompter = !io?.prompter && isInteractive ? createReadlinePrompter() : null
         try {
           const result = await runVercelEnvSetWorkflow({
             key: keyArg,
+            fromEnv: fromEnvFlag,
+            stdinText: pipedStdinText,
             projectName: subParsed.values.project as string | undefined,
             team: subParsed.values.team as string | undefined,
             targets: subParsed.values.target
@@ -4993,6 +5038,26 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       }
     }
 
+    if (argv[0] === 'watch') {
+      const rest = argv.slice(1)
+      const usage = 'Usage: eggy watch <pr-number> [--repo <owner/repo>] [--interval-sec 5] [--timeout-sec 1800] [--auto-trigger] [--json]'
+      if (rest.includes('-h') || rest.includes('--help')) { stdout(usage); return 0 }
+      const parsed = parseArgs({
+        args: rest, allowPositionals: true, strict: true,
+        options: { repo: { type: 'string' }, 'interval-sec': { type: 'string' }, 'timeout-sec': { type: 'string' }, 'auto-trigger': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } }
+      })
+      const prNum = Number(parsed.positionals[0] ?? '')
+      if (!Number.isInteger(prNum) || prNum <= 0) throw new CliError(usage)
+      const result = await runWatchPrReviewWorkflow({
+        cwd: io?.cwd, repo: parsed.values.repo as string | undefined, prNumber: prNum,
+        intervalSec: parsed.values['interval-sec'] ? Number(parsed.values['interval-sec']) : undefined,
+        timeoutSec: parsed.values['timeout-sec'] ? Number(parsed.values['timeout-sec']) : undefined,
+        autoTrigger: Boolean(parsed.values['auto-trigger']), env, exec: io?.exec, fetchImpl: io?.fetchImpl, readGhCliToken: io?.readGhCliToken
+      })
+      stdout(parsed.values.json ? JSON.stringify(result, null, 2) : `PR #${result.pr} (${stripControlChars(result.repository)} @ ${result.headSha.slice(0, 7)}) -> ${result.status} (${result.elapsedSec}s)`)
+      return result.status === 'CHANGES_REQUESTED' || result.status === 'TIMEOUT' ? 1 : 0
+    }
+
     if (argv[0] === 'init') {
       const rest = argv.slice(1)
       if (rest.includes('-h') || rest.includes('--help')) {
@@ -5011,6 +5076,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'dev-branch': { type: 'string' },
             'account-type': { type: 'string' },
             eggy: { type: 'string' },
+            'coderabbit-cli': { type: 'boolean' },
+            'no-coderabbit-cli': { type: 'boolean' },
             overwrite: { type: 'boolean' },
             'dry-run': { type: 'boolean' },
             'timeout-ms': { type: 'string' },

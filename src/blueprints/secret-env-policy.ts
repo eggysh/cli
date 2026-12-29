@@ -145,8 +145,9 @@ export const PUBLIC_PLAIN_ENV_KEYS: ReadonlySet<string> = new Set([
 ])
 
 const PUBLIC_CLIENT_PREFIX_RE = /^(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_/
-const FORBIDDEN_CLIENT_SECRET_SUFFIX_RE =
-  /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)$|(?:^|_)(?:SERVICE_ROLE|SECRET_KEY|PRIVATE_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET|BOT_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|API_SECRET)(?:_|$)/i
+export const FORBIDDEN_CLIENT_SECRET_NAME_RE =
+  /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)(?:_?\d+|_V\d+)?$|(?:^|_)(?:SERVICE_ROLE|SECRET_KEY|PRIVATE_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET|BOT_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|API_SECRET|DATABASE_URL|DIRECT_URL|POSTGRES_URL|POSTGRES_PRISMA_URL|REDIS_URL|MONGO_URI|MONGODB_URI|CONNECTION_STRING|PASSWORD\d*|PASSWD\d*)(?:_|$)/i
+const FORBIDDEN_CLIENT_SECRET_SUFFIX_RE = FORBIDDEN_CLIENT_SECRET_NAME_RE
 
 const SECRET_KEY_NAME_RE =
   /(?:SECRET|SECRETS|TOKEN|TOKENS|API_KEY|PRIVATE_KEY|ACCESS_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|AUTH_KEY|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|SERVICE_ROLE|DATABASE_URL|DIRECT_URL|POSTGRES_URL|POSTGRES_PRISMA_URL|REDIS_URL|MONGO_URI|MONGODB_URI|CONNECTION_STRING|P8_BASE64|KEY_BASE64|VAPID_PRIVATE_KEY|POSTHOG_PROJECT_API_KEY|TURNSTILE_SECRET_KEY)/i
@@ -337,15 +338,60 @@ function stripTrailingSlashes(value: string): string {
   return value.slice(0, end)
 }
 
-function validateSafeVercelApiBase(rawBase?: string): string {
+export function validateSafeVercelApiBase(rawBase?: string): string {
   const base = stripTrailingSlashes((rawBase || 'https://api.vercel.com').trim())
   const parsed = new URL(base)
+  if (parsed.username || parsed.password) {
+    throw new Error('Refusing Vercel API base URL with embedded credentials.')
+  }
   const host = parsed.hostname.toLowerCase()
   const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1'
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
-    throw new Error(`Refusing insecure Vercel API base URL '${base}'.`)
+  if (isLoopback && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+    return base
+  }
+  if (parsed.origin !== 'https://api.vercel.com') {
+    throw new Error(`Refusing untrusted Vercel API base URL '${parsed.origin}'; expected 'https://api.vercel.com'.`)
   }
   return base
+}
+
+/**
+ * Fail-closed 15-line preflight guard rejecting shared Upstash Redis REST endpoints
+ * between `production` and `preview`/`development` before any environment mutation occurs.
+ */
+export function assertDistinctProdAndPreviewUpstashUrls(
+  prodUrl: string | null | undefined,
+  previewUrl: string | null | undefined
+): void {
+  const rawProd = stripTrailingSlashes(String(prodUrl ?? '').trim())
+  const rawPrev = stripTrailingSlashes(String(previewUrl ?? '').trim())
+  if (!rawProd || !rawPrev) return
+  const norm = (u: string): string => {
+    const p = new URL(u)
+    return `${p.origin.toLowerCase()}${stripTrailingSlashes(p.pathname)}`
+  }
+  if (norm(rawProd) === norm(rawPrev)) {
+    throw new Error(
+      'Refusing shared Upstash Redis endpoint across Production and Preview: configure an isolated Preview Redis database before provisioning.'
+    )
+  }
+}
+
+async function classifyVercelUpsertResponse(
+  resp: Response
+): Promise<{ readonly accepted: boolean; readonly status: number }> {
+  if (!resp.ok) {
+    return { accepted: false, status: resp.status }
+  }
+  const bodyJson = (await resp.clone().json().catch(() => null)) as { failed?: unknown } | null
+  if (Array.isArray(bodyJson?.failed) && bodyJson.failed.length > 0) {
+    const isTargetConflict = bodyJson.failed.every((item: unknown) => {
+      const errCode = String((item as { error?: { code?: unknown } } | null)?.error?.code ?? '')
+      return /CONFLICT|ALREADY_EXISTS/i.test(errCode)
+    })
+    return { accepted: false, status: isTargetConflict ? 409 : 422 }
+  }
+  return { accepted: true, status: resp.status }
 }
 
 /**
@@ -459,7 +505,8 @@ export async function upsertVercelEnvVarPrivate(
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     })
-    if (!res.ok && (res.status === 400 || res.status === 409) && !reconciled) {
+    let verdict = await classifyVercelUpsertResponse(res)
+    if (!verdict.accepted && (verdict.status === 400 || verdict.status === 409) && !reconciled) {
       await reconcileConflictingEntries()
       res = await fetchImpl(url, {
         method: 'POST',
@@ -468,12 +515,13 @@ export async function upsertVercelEnvVarPrivate(
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
       })
+      verdict = await classifyVercelUpsertResponse(res)
     }
-    lastStatus = res.status
-    if (!res.ok) {
+    lastStatus = verdict.status
+    if (!verdict.accepted) {
       return {
         ok: false,
-        status: res.status,
+        status: verdict.status,
         envType,
         targetGroups,
         reconciledDeletedIds,
@@ -710,7 +758,7 @@ ${Array.from(PUBLIC_PLAIN_ENV_KEYS)
 
 const PUBLIC_CLIENT_PREFIX_RE = /^(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_/
 const FORBIDDEN_CLIENT_SECRET_SUFFIX_RE =
-  /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)$|(?:^|_)(?:SERVICE_ROLE|SECRET_KEY|PRIVATE_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET|BOT_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|API_SECRET)(?:_|$)/i
+  /(?:_SECRET|_SECRETS|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASSPHRASE|_TOKEN|_TOKENS|_API_KEY|_SERVICE_ROLE|_CREDENTIAL|_CREDENTIALS)(?:_?\\d+|_V\\d+)?$|(?:^|_)(?:SERVICE_ROLE|SECRET_KEY|PRIVATE_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET|BOT_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|API_SECRET|DATABASE_URL|DIRECT_URL|POSTGRES_URL|POSTGRES_PRISMA_URL|REDIS_URL|MONGO_URI|MONGODB_URI|CONNECTION_STRING|PASSWORD\\d*|PASSWD\\d*)(?:_|$)/i
 const SECRET_KEY_NAME_RE =
   /(?:SECRET|SECRETS|TOKEN|TOKENS|API_KEY|PRIVATE_KEY|ACCESS_KEY|CLIENT_SECRET|SIGNING_KEY|MASTER_KEY|ENCRYPTION_KEY|AUTH_KEY|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|SERVICE_ROLE|DATABASE_URL|DIRECT_URL|POSTGRES_URL|POSTGRES_PRISMA_URL|REDIS_URL|MONGO_URI|MONGODB_URI|CONNECTION_STRING|P8_BASE64|KEY_BASE64|VAPID_PRIVATE_KEY|POSTHOG_PROJECT_API_KEY|TURNSTILE_SECRET_KEY)/i
 const SECRET_VALUE_SHAPE_RE = new RegExp(

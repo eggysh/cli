@@ -2745,12 +2745,35 @@ export async function runRollbackWorkflow(
     const ignoredPaths = exec('git', ['ls-files', '--others', '-i', '--exclude-standard', '-z'], { cwd: repoRoot, env: localGitEnv })
       .split('\0').filter((p) => p.length > 0)
     if (ignoredPaths.length > 0) {
-      const targetTreePaths = exec('git', ['ls-tree', '-r', '--name-only', '-z', targetCommitSha], { cwd: repoRoot, env: localGitEnv })
-        .split('\0').filter((p) => p.length > 0)
+      let ignoreCase = false
+      try {
+        ignoreCase =
+          exec('git', ['config', '--bool', 'core.ignorecase'], {
+            cwd: repoRoot,
+            env: localGitEnv
+          })
+            .trim()
+            .toLowerCase() === 'true'
+      } catch {
+        ignoreCase = false
+      }
+      const fold = (p: string): string => (ignoreCase ? p.toLowerCase() : p)
+      const targetTreePaths = exec('git', ['ls-tree', '-r', '--name-only', '-z', targetCommitSha], {
+        cwd: repoRoot,
+        env: localGitEnv
+      })
+        .split('\0')
+        .filter((p) => p.length > 0)
+        .map(fold)
       const targetTreeSet = new Set(targetTreePaths)
       const colliding = ignoredPaths.filter((rawIg) => {
-        const ig = rawIg.endsWith('/') ? rawIg.slice(0, -1) : rawIg
-        return Boolean(ig) && (targetTreeSet.has(ig) || targetTreePaths.some((tp) => tp.startsWith(`${ig}/`) || ig.startsWith(`${tp}/`)))
+        const stripped = rawIg.endsWith('/') ? rawIg.slice(0, -1) : rawIg
+        const ig = fold(stripped)
+        return (
+          Boolean(ig) &&
+          (targetTreeSet.has(ig) ||
+            targetTreePaths.some((tp) => tp.startsWith(`${ig}/`) || ig.startsWith(`${tp}/`)))
+        )
       })
       if (colliding.length > 0) {
         throw new CliError(
