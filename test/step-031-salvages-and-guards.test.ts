@@ -324,8 +324,12 @@ test('runReleaseWorkflow fails closed on older CHANGES_REQUESTED reviews until s
     encoding: 'utf8'
   }).trim()
 
-  let scenario: 'stale-changes-requested' | 'spoofed-user-minor-thread' | 'verified-bot-minor-thread' =
-    'stale-changes-requested'
+  let scenario:
+    | 'stale-changes-requested'
+    | 'spoofed-user-minor-thread'
+    | 'verified-bot-minor-thread'
+    | 'paginated-101st-thread'
+    | 'grace-period-human-finding' = 'stale-changes-requested'
 
   const server = createServer((req, res) => {
     const url = req.url || '/'
@@ -343,12 +347,83 @@ test('runReleaseWorkflow fails closed on older CHANGES_REQUESTED reviews until s
       const chunks: Buffer[] = []
       req.on('data', (c: Buffer) => chunks.push(c))
       req.on('end', () => {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { query?: string }
-        if (String(parsed.query || '').includes('viewer')) {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          query?: string
+          variables?: { after?: string | null }
+        }
+        const queryText = String(parsed.query || '')
+        if (queryText.includes('viewer')) {
           return json(200, { data: { viewer: { login: 'mnrendra' } } })
         }
+        const selectsTypename = queryText.includes('__typename')
+        if (scenario === 'paginated-101st-thread') {
+          const after = parsed.variables?.after ?? null
+          if (!after) {
+            const page1 = Array.from({ length: 100 }, (_, idx) => ({
+              isResolved: true,
+              isOutdated: false,
+              comments: {
+                nodes: [
+                  {
+                    body: `Resolved thread ${idx + 1}`,
+                    path: 'feature.ts',
+                    line: 1,
+                    author: {
+                      ...(selectsTypename ? { __typename: 'Bot' } : {}),
+                      login: 'coderabbitai'
+                    }
+                  }
+                ]
+              }
+            }))
+            return json(200, {
+              data: {
+                repository: {
+                  id: 'R_1',
+                  pullRequest: {
+                    reviewThreads: {
+                      pageInfo: { hasNextPage: true, endCursor: 'cursor-100' },
+                      nodes: page1
+                    }
+                  }
+                }
+              }
+            })
+          }
+          return json(200, {
+            data: {
+              repository: {
+                id: 'R_1',
+                pullRequest: {
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        isResolved: false,
+                        isOutdated: false,
+                        comments: {
+                          nodes: [
+                            {
+                              body: '_🟠 Major_ · Blocking bug on thread 101',
+                              path: 'late-file.ts',
+                              line: 101,
+                              author: {
+                                ...(selectsTypename ? { __typename: 'Bot' } : {}),
+                                login: 'coderabbitai'
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          })
+        }
         const threadNodes =
-          scenario === 'stale-changes-requested'
+          scenario === 'stale-changes-requested' || scenario === 'grace-period-human-finding'
             ? []
             : [
                 {
@@ -361,7 +436,12 @@ test('runReleaseWorkflow fails closed on older CHANGES_REQUESTED reviews until s
                         path: 'feature.ts',
                         line: 1,
                         author: {
-                          __typename: scenario === 'verified-bot-minor-thread' ? 'Bot' : 'User',
+                          ...(selectsTypename
+                            ? {
+                                __typename:
+                                  scenario === 'verified-bot-minor-thread' ? 'Bot' : 'User'
+                              }
+                            : {}),
                           login: 'coderabbitai'
                         }
                       }
@@ -375,6 +455,7 @@ test('runReleaseWorkflow fails closed on older CHANGES_REQUESTED reviews until s
               id: 'R_1',
               pullRequest: {
                 reviewThreads: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
                   nodes: threadNodes
                 }
               }
@@ -490,6 +571,17 @@ test('runReleaseWorkflow fails closed on older CHANGES_REQUESTED reviews until s
       })
     }
     if (url.includes('/pulls/10/reviews')) {
+      if (scenario === 'grace-period-human-finding') {
+        return json(200, [
+          {
+            id: 503,
+            state: 'CHANGES_REQUESTED',
+            body: 'Human reviewer requested changes.',
+            commit_id: currentRelSha,
+            user: { login: 'peer-maintainer', type: 'User' }
+          }
+        ])
+      }
       const reviews = [
         {
           id: 501,
@@ -522,13 +614,17 @@ test('runReleaseWorkflow fails closed on older CHANGES_REQUESTED reviews until s
             conclusion: 'success',
             app: { slug: 'github-actions' }
           },
-          {
-            id: 202,
-            name: 'CodeRabbit',
-            status: 'completed',
-            conclusion: 'success',
-            app: { slug: 'coderabbitai' }
-          }
+          ...(scenario === 'grace-period-human-finding'
+            ? []
+            : [
+                {
+                  id: 202,
+                  name: 'CodeRabbit',
+                  status: 'completed',
+                  conclusion: 'success',
+                  app: { slug: 'coderabbitai' }
+                }
+              ])
         ]
       })
     }
@@ -589,6 +685,33 @@ test('runReleaseWorkflow fails closed on older CHANGES_REQUESTED reviews until s
     })
     assert.equal(cleanRes.status, 'ready-for-production')
     assert.equal(cleanRes.reviewFindings.length, 0)
+
+    // 4. Paginated reviewThreads (> 100 threads): unresolved Major thread on page 2 (#101) blocks release
+    scenario = 'paginated-101st-thread'
+    const page2Res = await runReleaseWorkflow({
+      cwd: localRepo,
+      repo: 'acme/cli',
+      resume: true,
+      autoConfirmWhenYes: true,
+      pollIntervalMs: 10,
+      env: runEnv
+    })
+    assert.equal(page2Res.status, 'changes-requested')
+    assert.equal(page2Res.reviewFindings[0]?.path, 'late-file.ts')
+    assert.equal(page2Res.reviewFindings[0]?.line, 101)
+
+    // 5. Grace-period expiry when CodeRabbit reports no check MUST still preserve human CHANGES_REQUESTED findings
+    scenario = 'grace-period-human-finding'
+    const graceRes = await runReleaseWorkflow({
+      cwd: localRepo,
+      repo: 'acme/cli',
+      resume: true,
+      autoConfirmWhenYes: true,
+      pollIntervalMs: 10,
+      env: runEnv
+    })
+    assert.equal(graceRes.status, 'changes-requested')
+    assert.equal(graceRes.reviewFindings[0]?.author, 'peer-maintainer')
   } finally {
     await new Promise<void>((r) => server.close(() => r()))
     rmSync(root, { recursive: true, force: true })
