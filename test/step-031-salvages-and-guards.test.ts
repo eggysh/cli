@@ -255,7 +255,7 @@ test('Wave 5 STEP-031: vercel env set --from-env & piped stdin, writeAtomicSecre
   }
 })
 
-test('runReleaseWorkflow requires verified coderabbitai app identity before superseding an older CHANGES_REQUESTED review', async () => {
+test('runReleaseWorkflow fails closed on older CHANGES_REQUESTED reviews until superseded by a newer review and enforces Bot __typename on release threads', async () => {
   const root = mkdtempSync(join(tmpdir(), 'eggy-rel-verified-cr-'))
   const bareRemote = join(root, 'remote.git')
   const localRepo = join(root, 'local')
@@ -324,8 +324,8 @@ test('runReleaseWorkflow requires verified coderabbitai app identity before supe
     encoding: 'utf8'
   }).trim()
 
-  let checkMode: 'unrelated-name-match' | 'verified-neutral' | 'verified-success' =
-    'unrelated-name-match'
+  let scenario: 'stale-changes-requested' | 'spoofed-user-minor-thread' | 'verified-bot-minor-thread' =
+    'stale-changes-requested'
 
   const server = createServer((req, res) => {
     const url = req.url || '/'
@@ -347,14 +347,35 @@ test('runReleaseWorkflow requires verified coderabbitai app identity before supe
         if (String(parsed.query || '').includes('viewer')) {
           return json(200, { data: { viewer: { login: 'mnrendra' } } })
         }
+        const threadNodes =
+          scenario === 'stale-changes-requested'
+            ? []
+            : [
+                {
+                  isResolved: false,
+                  isOutdated: false,
+                  comments: {
+                    nodes: [
+                      {
+                        body: '_🟡 Minor_ · Style nitpick',
+                        path: 'feature.ts',
+                        line: 1,
+                        author: {
+                          __typename: scenario === 'verified-bot-minor-thread' ? 'Bot' : 'User',
+                          login: 'coderabbitai'
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
         return json(200, {
           data: {
             repository: {
               id: 'R_1',
               pullRequest: {
                 reviewThreads: {
-                  pageInfo: { hasNextPage: false },
-                  nodes: []
+                  nodes: threadNodes
                 }
               }
             }
@@ -469,33 +490,29 @@ test('runReleaseWorkflow requires verified coderabbitai app identity before supe
       })
     }
     if (url.includes('/pulls/10/reviews')) {
-      return json(200, [
+      const reviews = [
         {
           id: 501,
           state: 'CHANGES_REQUESTED',
           body: 'Blocking issue on earlier commit.',
           commit_id: olderRelSha,
           user: { login: 'coderabbitai[bot]', type: 'Bot' }
-        }
-      ])
+        },
+        ...(scenario === 'stale-changes-requested'
+          ? []
+          : [
+              {
+                id: 502,
+                state: 'APPROVED',
+                body: 'LGTM on current head.',
+                commit_id: currentRelSha,
+                user: { login: 'coderabbitai[bot]', type: 'Bot' }
+              }
+            ])
+      ]
+      return json(200, reviews)
     }
     if (url.includes('/check-runs')) {
-      const crCheck =
-        checkMode === 'unrelated-name-match'
-          ? {
-              id: 202,
-              name: 'CodeRabbit CLI setup',
-              status: 'completed',
-              conclusion: 'success',
-              app: { slug: 'github-actions' }
-            }
-          : {
-              id: 203,
-              name: 'CodeRabbit',
-              status: 'completed',
-              conclusion: checkMode === 'verified-success' ? 'success' : 'neutral',
-              app: { slug: 'coderabbitai' }
-            }
       return json(200, {
         check_runs: [
           {
@@ -505,17 +522,18 @@ test('runReleaseWorkflow requires verified coderabbitai app identity before supe
             conclusion: 'success',
             app: { slug: 'github-actions' }
           },
-          crCheck
+          {
+            id: 202,
+            name: 'CodeRabbit',
+            status: 'completed',
+            conclusion: 'success',
+            app: { slug: 'coderabbitai' }
+          }
         ]
       })
     }
     if (url.endsWith('/status')) {
-      return json(200, {
-        statuses:
-          checkMode === 'unrelated-name-match'
-            ? [{ context: 'coderabbit/status', state: 'success', description: 'Unverified status context' }]
-            : []
-      })
+      return json(200, { statuses: [] })
     }
     return json(404, { message: `Unhandled ${method} ${url}` })
   })
@@ -532,9 +550,9 @@ test('runReleaseWorkflow requires verified coderabbitai app identity before supe
   }
 
   try {
-    // 1. Unrelated check-run whose name contains 'coderabbit' (app.slug = 'github-actions') + status context MUST NOT clear older CHANGES_REQUESTED
-    checkMode = 'unrelated-name-match'
-    const spoofRes = await runReleaseWorkflow({
+    // 1. Fail closed: an older CHANGES_REQUESTED review is NEVER cleared by passing check-runs alone without a newer review
+    scenario = 'stale-changes-requested'
+    const staleRes = await runReleaseWorkflow({
       cwd: localRepo,
       repo: 'acme/cli',
       resume: true,
@@ -542,13 +560,13 @@ test('runReleaseWorkflow requires verified coderabbitai app identity before supe
       pollIntervalMs: 10,
       env: runEnv
     })
-    assert.equal(spoofRes.status, 'changes-requested')
-    assert.equal(spoofRes.reviewFindings.length, 1)
-    assert.equal(spoofRes.reviewFindings[0]?.author, 'coderabbitai[bot]')
+    assert.equal(staleRes.status, 'changes-requested')
+    assert.equal(staleRes.reviewFindings.length, 1)
+    assert.equal(staleRes.reviewFindings[0]?.author, 'coderabbitai[bot]')
 
-    // 2. Verified coderabbitai app check concluding 'neutral' MUST NOT clear older CHANGES_REQUESTED
-    checkMode = 'verified-neutral'
-    const neutralRes = await runReleaseWorkflow({
+    // 2. Human account spoofing login 'coderabbitai' (__typename === 'User') cannot bypass unresolved thread blocking on release PRs
+    scenario = 'spoofed-user-minor-thread'
+    const spoofThreadRes = await runReleaseWorkflow({
       cwd: localRepo,
       repo: 'acme/cli',
       resume: true,
@@ -556,10 +574,11 @@ test('runReleaseWorkflow requires verified coderabbitai app identity before supe
       pollIntervalMs: 10,
       env: runEnv
     })
-    assert.equal(neutralRes.status, 'changes-requested')
+    assert.equal(spoofThreadRes.status, 'changes-requested')
+    assert.equal(spoofThreadRes.reviewFindings.length, 1)
 
-    // 3. Genuine verified coderabbitai app check concluding 'success' supersedes the older request once all threads are resolved
-    checkMode = 'verified-success'
+    // 3. Authentic newer APPROVED review + non-blocking Minor thread from verified Bot (__typename === 'Bot') succeeds
+    scenario = 'verified-bot-minor-thread'
     const cleanRes = await runReleaseWorkflow({
       cwd: localRepo,
       repo: 'acme/cli',

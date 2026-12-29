@@ -2328,10 +2328,6 @@ function isCodeRabbitCheck(check: { name: string; appSlug: string }): boolean {
   return app.includes('coderabbit') || n.includes('coderabbit')
 }
 
-function isVerifiedCodeRabbitAppCheck(check: { appSlug: string }): boolean {
-  return check.appSlug.trim().toLowerCase() === CODERABBIT_GITHUB_APP_SLUG
-}
-
 function isFailingConclusion(conclusion: string | null): boolean {
   if (!conclusion) return false
   return ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(
@@ -2709,10 +2705,6 @@ export async function runReleaseWorkflow(
     seenLowerNames: Set<string>
     codeRabbitCheckSeen: boolean
     codeRabbitCheckDone: boolean
-    codeRabbitCheckSucceeded: boolean
-    verifiedCodeRabbitAppSeen: boolean
-    verifiedCodeRabbitAppDone: boolean
-    verifiedCodeRabbitAppSucceeded: boolean
     codeRabbitAppSeenAny: boolean
     completedCodeRabbitCheckIds: number[]
   }> {
@@ -2750,10 +2742,6 @@ export async function runReleaseWorkflow(
     const failures: PushCheckFailure[] = []
     let codeRabbitCheckSeen = false
     let codeRabbitCheckDone = true
-    let codeRabbitCheckSucceeded = true
-    let verifiedCodeRabbitAppSeen = false
-    let verifiedCodeRabbitAppDone = true
-    let allVerifiedCodeRabbitAppChecksSucceeded = true
     let codeRabbitAppSeenAny = false
     const completedCodeRabbitCheckIds: number[] = []
 
@@ -2778,21 +2766,7 @@ export async function runReleaseWorkflow(
               (!check.summary || /\bdraft\b/i.test(check.summary))))
         if (isStaleDraftCr) continue
         codeRabbitCheckSeen = true
-        if (check.status !== 'completed') {
-          codeRabbitCheckDone = false
-          codeRabbitCheckSucceeded = false
-        } else if ((check.conclusion ?? '').toLowerCase() !== 'success') {
-          codeRabbitCheckSucceeded = false
-        }
-        if (isVerifiedCodeRabbitAppCheck(check)) {
-          verifiedCodeRabbitAppSeen = true
-          if (check.status !== 'completed') {
-            verifiedCodeRabbitAppDone = false
-            allVerifiedCodeRabbitAppChecksSucceeded = false
-          } else if ((check.conclusion ?? '').toLowerCase() !== 'success') {
-            allVerifiedCodeRabbitAppChecksSucceeded = false
-          }
-        }
+        if (check.status !== 'completed') codeRabbitCheckDone = false
         if (!includeCodeRabbit) continue
       }
       if (check.status !== 'completed') {
@@ -2835,12 +2809,7 @@ export async function runReleaseWorkflow(
             isDraftSkippedCodeRabbitText(st.description))
         if (isStaleDraftStatus) continue
         codeRabbitCheckSeen = true
-        if (st.state === 'pending') {
-          codeRabbitCheckDone = false
-          codeRabbitCheckSucceeded = false
-        } else if (st.state !== 'success') {
-          codeRabbitCheckSucceeded = false
-        }
+        if (st.state === 'pending') codeRabbitCheckDone = false
         if (!includeCodeRabbit) continue
       }
       if (st.state === 'pending') {
@@ -2862,13 +2831,6 @@ export async function runReleaseWorkflow(
       seenLowerNames,
       codeRabbitCheckSeen,
       codeRabbitCheckDone,
-      codeRabbitCheckSucceeded,
-      verifiedCodeRabbitAppSeen,
-      verifiedCodeRabbitAppDone,
-      verifiedCodeRabbitAppSucceeded:
-        verifiedCodeRabbitAppSeen &&
-        verifiedCodeRabbitAppDone &&
-        allVerifiedCodeRabbitAppChecksSucceeded,
       codeRabbitAppSeenAny,
       completedCodeRabbitCheckIds
     }
@@ -4333,7 +4295,6 @@ export async function runReleaseWorkflow(
               repository?: {
                 pullRequest?: {
                   reviewThreads?: {
-                    pageInfo?: { hasNextPage?: boolean }
                     nodes?: Array<{
                       isResolved?: boolean
                       isOutdated?: boolean
@@ -4354,7 +4315,6 @@ export async function runReleaseWorkflow(
                 repository(owner: $owner, name: $name) {
                   pullRequest(number: $pr) {
                     reviewThreads(first: 100) {
-                      pageInfo { hasNextPage }
                       nodes {
                         isResolved
                         isOutdated
@@ -4420,14 +4380,7 @@ export async function runReleaseWorkflow(
       const findings: PushReviewFinding[] = []
       const latestByAuthor = new Map<
         string,
-        {
-          state: string
-          body: string
-          isBot: boolean
-          isCodeRabbitBot: boolean
-          authorAssociation: string
-          commitId: string
-        }
+        { state: string; body: string; isBot: boolean; authorAssociation: string; commitId: string }
       >()
       let codeRabbitResponded = false
       hasPeerHumanApproval = false
@@ -4448,14 +4401,7 @@ export async function runReleaseWorkflow(
           (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
         if (!login || !state || state === 'PENDING') continue
         if (state !== 'COMMENTED' || !latestByAuthor.has(login)) {
-          latestByAuthor.set(login, {
-            state,
-            body,
-            isBot: isAnyBot,
-            isCodeRabbitBot: isCrBot,
-            authorAssociation,
-            commitId
-          })
+          latestByAuthor.set(login, { state, body, isBot: isAnyBot, authorAssociation, commitId })
         }
         if (isCrBot && (!commitId || commitId === releaseHeadSha)) {
           codeRabbitResponded = true
@@ -4487,40 +4433,8 @@ export async function runReleaseWorkflow(
         }
       }
 
-      const threadNodes = threadsGql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []
-      const blockingThreadFindings: PushReviewFinding[] = []
-      for (const thread of threadNodes) {
-        if (thread.isResolved || thread.isOutdated) continue
-        const firstComment = thread.comments?.nodes?.[0]
-        if (!firstComment) continue
-        if (isNonBlockingCodeRabbitThread(firstComment.author, firstComment.body)) continue
-        const firstLine = stripReviewHtmlComments(firstComment.body)
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .find(Boolean)
-        blockingThreadFindings.push({
-          author: firstComment.author?.login ?? 'reviewer',
-          path: firstComment.path,
-          line: typeof firstComment.line === 'number' ? firstComment.line : undefined,
-          body: (firstLine || 'Unresolved review thread.').slice(0, 240)
-        })
-      }
-
-      const staleBotSupersededByCleanHead =
-        Boolean(threadsGql?.ok && threadsGql?.data?.repository?.pullRequest) &&
-        threadsGql?.data?.repository?.pullRequest?.reviewThreads?.pageInfo?.hasNextPage === false &&
-        blockingThreadFindings.length === 0 &&
-        checkSnap.codeRabbitCheckDone &&
-        checkSnap.verifiedCodeRabbitAppSeen &&
-        checkSnap.verifiedCodeRabbitAppDone &&
-        checkSnap.verifiedCodeRabbitAppSucceeded &&
-        checkSnap.failures.length === 0
-
       for (const [author, rev] of latestByAuthor.entries()) {
         if (rev.state === 'CHANGES_REQUESTED') {
-          if (rev.isCodeRabbitBot && rev.commitId !== releaseHeadSha && staleBotSupersededByCleanHead) {
-            continue
-          }
           findings.push({
             author,
             body: (rev.body.split(/\r?\n/)[0] || 'Requested changes on Release Pull Request.').slice(0, 240)
@@ -4535,7 +4449,24 @@ export async function runReleaseWorkflow(
           hasPeerHumanApproval = true
         }
       }
-      findings.push(...blockingThreadFindings)
+
+      const threadNodes = threadsGql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []
+      for (const thread of threadNodes) {
+        if (thread.isResolved || thread.isOutdated) continue
+        const firstComment = thread.comments?.nodes?.[0]
+        if (!firstComment) continue
+        if (isNonBlockingCodeRabbitThread(firstComment.author, firstComment.body)) continue
+        const firstLine = stripReviewHtmlComments(firstComment.body)
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean)
+        findings.push({
+          author: firstComment.author?.login ?? 'reviewer',
+          path: firstComment.path,
+          line: typeof firstComment.line === 'number' ? firstComment.line : undefined,
+          body: (firstLine || 'Unresolved review thread.').slice(0, 240)
+        })
+      }
 
       const reviewSettled =
         (checkSnap.codeRabbitCheckSeen && checkSnap.codeRabbitCheckDone) || codeRabbitResponded
