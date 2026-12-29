@@ -506,7 +506,7 @@ export async function upsertVercelEnvVarPrivate(
       signal: AbortSignal.timeout(timeoutMs),
     })
     let verdict = await classifyVercelUpsertResponse(res)
-    if (!verdict.accepted && (verdict.status === 400 || verdict.status === 409) && !reconciled) {
+    if (!verdict.accepted && !res.ok && (res.status === 400 || res.status === 409) && !reconciled) {
       await reconcileConflictingEntries()
       res = await fetchImpl(url, {
         method: 'POST',

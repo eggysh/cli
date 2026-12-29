@@ -1920,6 +1920,7 @@ async function main() {
   const dryRun = args.includes('--dry-run')
   const jsonMode = args.includes('--json')
   const explicitVercel = args.includes('--vercel')
+  const explicitProduction = args.includes('--production') || args.includes('--prod')
   const vercelToken = resolveVercelCliToken()
   const syncVercel = explicitVercel || (Boolean(vercelToken) && !args.includes('--no-vercel'))
   if (!dryRun && explicitVercel && !vercelToken) {
@@ -1934,13 +1935,31 @@ async function main() {
   const disallowCgnatAsnFlag = args.includes('--disallow-cgnat-asn') || args.includes('--allow-cgnat-asn=0')
   const strictExactIpFlag = args.includes('--strict-exact-ip') || args.includes('--strict-exact-ip=1')
   const noStrictExactIpFlag = args.includes('--no-strict-exact-ip') || args.includes('--strict-exact-ip=0')
+  const willSyncVercel = !dryRun && syncVercel && Boolean(vercelToken)
+  const useProductionMode =
+    willSyncVercel || explicitProduction || process.env.NODE_ENV === 'production'
+  const activeEnvMode = useProductionMode ? 'production' : 'development'
 
   const dotEnv = readEnvFile(ENV_PATH)
+  const modeEnv = readEnvFile(join(ROOT, \`.env.\${activeEnvMode}\`))
   const localEnv = readEnvFile(join(ROOT, '.env.local'))
+  const modeLocalEnv = readEnvFile(join(ROOT, \`.env.\${activeEnvMode}.local\`))
   const boEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env'))
+  const boModeEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', \`.env.\${activeEnvMode}\`))
   const boLocalEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.local'))
+  const boModeLocalEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', \`.env.\${activeEnvMode}.local\`))
   const pick = (...keys) => {
-    for (const source of [process.env, boLocalEnv, localEnv, boEnv, dotEnv]) {
+    for (const source of [
+      process.env,
+      boModeLocalEnv,
+      modeLocalEnv,
+      boLocalEnv,
+      localEnv,
+      boModeEnv,
+      modeEnv,
+      boEnv,
+      dotEnv,
+    ]) {
       for (const k of keys) {
         const raw = source instanceof Map ? source.get(k) : source[k]
         const val = String(raw || '').trim()
@@ -1980,7 +1999,6 @@ async function main() {
   const existingVpnSecret = pick('BACKOFFICE_VPN_HEADER_SECRET')
   const vpnHeaderSecret =
     existingVpnSecret.length >= 32 ? existingVpnSecret : randomBytes(32).toString('hex')
-  const willSyncVercel = !dryRun && syncVercel && Boolean(vercelToken)
   const prodUpstashUrl = pick('UPSTASH_REDIS_REST_URL')
   const prodUpstashToken = pick('UPSTASH_REDIS_REST_TOKEN')
   const previewUpstashUrl = pick(
@@ -1998,6 +2016,11 @@ async function main() {
       )
     }
   }
+  if (!dryRun && bootstrapOwner && !useProductionMode && prodUpstashUrl && prodUpstashToken) {
+    throw new Error(
+      'UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are configured; pass --production (or --vercel) to bootstrap Upstash Redis, pass --no-bootstrap-owner, or unset them for local file-backed bootstrap.'
+    )
+  }
 
   let tailscaleStatus = null
   if (!dryRun && (oauthSecret || apiKey)) {
@@ -2014,17 +2037,11 @@ async function main() {
   let expectedBootstrapHashDigest = ''
   if (!dryRun && bootstrapOwner && existsSync(BOOTSTRAP_SCRIPT)) {
     const bootArgs = [BOOTSTRAP_SCRIPT, '--email', ownerEmail, '--backoffice-url', backofficeUrl]
-    if (willSyncVercel) bootArgs.push('--production')
+    if (useProductionMode) bootArgs.push('--production')
     if (resetOwner) bootArgs.push('--reset')
-    const bootEnv = {
-      ...process.env,
-      BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret,
-      UPSTASH_REDIS_REST_URL: willSyncVercel ? prodUpstashUrl : '',
-      UPSTASH_REDIS_REST_TOKEN: willSyncVercel ? prodUpstashToken : '',
-    }
     const out = execFileSync(process.execPath, bootArgs, {
       cwd: ROOT,
-      env: bootEnv,
+      env: { ...process.env, BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret },
       encoding: 'utf8',
     })
     ownerBootstrapped = true
@@ -13200,6 +13217,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
   const [passkeys, setPasskeys] = React.useState(viewer.user?.passkeys ?? [])
   const [totpEnabled, setTotpEnabled] = React.useState(Boolean(viewer.user?.totpEnabled))
   const [phoneNumber, setPhoneNumber] = React.useState(viewer.user?.phoneE164 ?? '')
+  const [telegramChatId, setTelegramChatId] = React.useState(viewer.user?.telegramChatId ?? '')
   const [verifiedChannels, setVerifiedChannels] = React.useState<PhoneOtpChannel[]>(
     viewer.user?.verifiedPhoneChannels ?? []
   )
@@ -13407,17 +13425,31 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
               </Badge>
             </CardAction>
           </CardHeader>
-          <CardContent className="grid min-w-0 grid-cols-1 gap-3">
-            <div className="grid min-w-0 content-start gap-1.5">
-              <Label htmlFor="staff-phone-e164" className="min-h-5">
-                E.164 Phone Number
-              </Label>
-              <Input
-                id="staff-phone-e164"
-                placeholder="+6281234567890"
-                value={phoneNumber}
-                onChange={(e) => setPhoneNumber(e.target.value)}
-              />
+          <CardContent className="@container grid min-w-0 grid-cols-1 gap-3">
+            <div className="grid min-w-0 grid-cols-1 gap-3 @xl:grid-cols-2">
+              <div className="grid min-w-0 content-start gap-1.5">
+                <Label htmlFor="staff-phone-e164" className="min-h-5">
+                  E.164 Phone Number
+                </Label>
+                <Input
+                  id="staff-phone-e164"
+                  placeholder="+6281234567890"
+                  value={phoneNumber}
+                  onChange={(e) => setPhoneNumber(e.target.value)}
+                />
+              </div>
+              <div className="grid min-w-0 content-start gap-1.5">
+                <Label htmlFor="staff-telegram-chat-id" className="min-h-5">
+                  Telegram Chat ID (Optional Bot OTP)
+                </Label>
+                <Input
+                  id="staff-telegram-chat-id"
+                  inputMode="numeric"
+                  placeholder="123456789"
+                  value={telegramChatId}
+                  onChange={(e) => setTelegramChatId(e.target.value)}
+                />
+              </div>
             </div>
             <div className="flex flex-wrap gap-2">
               {(['sms', 'whatsapp', 'telegram'] as const).map((ch) => {
@@ -13447,6 +13479,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                           return
                         }
                         setVerifiedChannels(data.verifiedPhoneChannels)
+                        if (ch === 'telegram') setTelegramChatId('')
                         if (pendingPhoneChannel === ch) {
                           setPendingPhoneChannel(null)
                           setPhoneOtpCode('')
@@ -13457,11 +13490,18 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                       const res = await fetch('/api/auth/enroll-phone-send', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ phoneE164: phoneNumber.trim(), channel: ch }),
+                        body: JSON.stringify({
+                          phoneE164: phoneNumber.trim(),
+                          channel: ch,
+                          ...(ch === 'telegram' && telegramChatId.trim()
+                            ? { telegramChatId: telegramChatId.trim() }
+                            : {}),
+                        }),
                       })
                       const data = (await res.json().catch(() => ({}))) as {
                         ok?: boolean
                         phoneE164?: string
+                        telegramChatId?: string | null
                         devCode?: string
                         error?: string
                       }
@@ -13470,6 +13510,9 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                         return
                       }
                       if (data.phoneE164) setPhoneNumber(data.phoneE164)
+                      if (ch === 'telegram' && typeof data.telegramChatId === 'string') {
+                        setTelegramChatId(data.telegramChatId)
+                      }
                       setPendingPhoneChannel(ch)
                       setPhoneOtpCode('')
                       setNotice(
