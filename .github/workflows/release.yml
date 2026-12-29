@@ -42,7 +42,7 @@ jobs:
       tag: ${{ steps.gitops.outputs.tag }}
     steps:
       - id: gitops
-        uses: eggysh/gitops@2ba7447c5114cff9dc00f7e9686745cacfbbc713 # v0.5.2
+        uses: eggysh/gitops@669bf1d6650b380811ee54d4fb9ea7dcec4b6e05 # v0.5.3
         with:
           mode: release
           use-oidc: "true"
