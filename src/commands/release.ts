@@ -3931,6 +3931,7 @@ export async function runReleaseWorkflow(
       number?: unknown
       node_id?: unknown
       html_url?: unknown
+      title?: unknown
       draft?: unknown
       head?: { sha?: unknown } | null
     }>
@@ -3947,14 +3948,22 @@ export async function runReleaseWorkflow(
     prNodeId = typeof foundPr.node_id === 'string' ? foundPr.node_id : ''
     prHtmlUrl = typeof foundPr.html_url === 'string' ? foundPr.html_url : ''
     prIsDraft = Boolean(foundPr.draft)
+    const foundPrTitle = typeof foundPr.title === 'string' ? foundPr.title : ''
     if (!didSyncReleaseBranch && typeof foundPr.head?.sha === 'string' && foundPr.head.sha) {
       releaseHeadSha = foundPr.head.sha
     }
-    log(`Updating Release Pull Request #${prNumber} ('${releaseTitle}')...`)
-    await client.request(`${repoPath}/pulls/${prNumber}`, {
-      method: 'PATCH',
-      body: { title: releaseTitle, body: prBody }
-    })
+    if (
+      !options.calledFromProduction ||
+      prIsDraft ||
+      didSyncReleaseBranch ||
+      foundPrTitle !== releaseTitle
+    ) {
+      log(`Updating Release Pull Request #${prNumber} ('${releaseTitle}')...`)
+      await client.request(`${repoPath}/pulls/${prNumber}`, {
+        method: 'PATCH',
+        body: { title: releaseTitle, body: prBody }
+      })
+    }
   } else {
     log(`Creating Draft Release Pull Request '${releaseTitle}' (${releaseBranch} -> ${mainBranch})...`)
     let createPrRes = await client.request<{

@@ -2322,6 +2322,7 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
   >()
   let actionsRunsPollCount = 0
   let deployPollCount = 0
+  let prPatchCalls = 0
 
   const resolveBareSha = (branch: string): string | null => {
     try {
@@ -2735,6 +2736,7 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
       const found = prs.find((p) => p.number === Number(prSingle[1]))
       if (!found) return sendJson(res, 404, { message: 'Not Found' })
       if (method === 'PATCH') {
+        prPatchCalls += 1
         if (typeof body.title === 'string') found.title = body.title
         if (typeof body.body === 'string') found.body = body.body
         if (typeof body.draft === 'boolean') found.draft = body.draft
@@ -3093,6 +3095,7 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
     })
 
     let probedHealthUrl = ''
+    prPatchCalls = 0
     const prodTextOut: string[] = []
     const prodTextErr: string[] = []
     const prodShipCode = await runCli(
@@ -3121,6 +3124,11 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
       }
     )
     assert.equal(prodShipCode, 0, prodTextErr.join('\n'))
+    assert.equal(
+      prPatchCalls,
+      1,
+      'eggy production --sync-main updates the Release PR description when syncing main into release/*'
+    )
     const renderedProdOut = prodTextOut.join('\n')
     assert.match(renderedProdOut, /Shipped mnrendra\/prod-app v1\.0\.0 to Production/)
     assert.match(renderedProdOut, /Deploy Flow\s+: passed/)
@@ -3304,6 +3312,47 @@ test('End-to-end eggy production 14-point audit hardening: fork PR block, Draft 
       devDiffNames,
       ['analytics-widget.ts'],
       'dev -> main file diff MUST show ONLY the new code added on dev!'
+    )
+
+    //    (c) Frozen Ready Release PR promotion (`eggy release` -> `eggy production` without `--sync-main`/`--sync-dev`)
+    //        MUST skip redundant `PATCH /pulls/:number` so `pull_request.edited` never re-queues `validate` before merge!
+    rmSync(join(localRepo, 'wip-local.ts'), { force: true })
+    execFileSync('git', ['checkout', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+    try {
+      execFileSync('git', ['branch', '-D', 'hotfix'], { cwd: bareRemote, env: gitEnv, stdio: 'ignore' })
+    } catch {
+      // Ignore if already deleted
+    }
+    const stageV110Err: string[] = []
+    const stageV110Code = await runCli(
+      ['release', '--repo', 'mnrendra/prod-app', '-y', '--poll-interval-ms', '25', '--json'],
+      {
+        cwd: localRepo,
+        env: testEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: (l) => stageV110Err.push(l)
+      }
+    )
+    assert.equal(stageV110Code, 0, stageV110Err.join('\n'))
+    prPatchCalls = 0
+    const shipV110Code = await runCli(
+      ['production', '--repo', 'mnrendra/prod-app', '-y', '--poll-interval-ms', '25', '--json'],
+      {
+        cwd: localRepo,
+        env: testEnv,
+        exec: realGitExec,
+        readGhCliToken: () => TOKEN,
+        stdout: () => {},
+        stderr: () => {}
+      }
+    )
+    assert.equal(shipV110Code, 0)
+    assert.equal(
+      prPatchCalls,
+      0,
+      'Frozen Ready eggy production must skip redundant PATCH /pulls/:number before merge'
     )
   } finally {
     await new Promise<void>((r) => server.close(() => r()))

@@ -176,7 +176,7 @@ export const PUBLISHED_ACTION_REFS = {
     'github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7',
   tokenSetup: 'mnrendra/eggy-token-setup@6398dd3fea1f931eb2cfbdfa073aa44992135f49 # v0.1.0',
   gitops: 'mnrendra/eggy-gitops@2ab9954e11e7c3f341d5043d3dcd012f1b813652 # v0.1.1',
-  eggyshGitops: 'eggysh/gitops@669bf1d6650b380811ee54d4fb9ea7dcec4b6e05 # v0.5.3',
+  eggyshGitops: 'eggysh/gitops@4bb723235ceb4f6ff64a1258eea8268868c45d91 # v0.5.4',
   eggyAppPlaceholder: 'eggysh/gitops@0000000000000000000000000000000000000000 # v0.3.0'
 } as const
 
