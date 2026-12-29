@@ -709,7 +709,7 @@ export function createDefaultTokenPolicies(mainBranch = 'main'): DynamicPolicyRu
     {
       workflow: 'release.yml',
       branch: mainBranch,
-      events: ['push'],
+      events: ['push', 'workflow_dispatch'],
       permissions: {
         contents: 'write',
         issues: 'write',

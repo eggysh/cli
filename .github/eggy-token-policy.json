@@ -24,7 +24,7 @@
     {
       "workflow": "release.yml",
       "branch": "main",
-      "events": ["push"],
+      "events": ["push", "workflow_dispatch"],
       "permissions": {
         "contents": "write",
         "issues": "write",

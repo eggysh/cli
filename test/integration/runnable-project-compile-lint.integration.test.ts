@@ -496,6 +496,34 @@ declare module 'lucide-react' {
         res.end(JSON.stringify({ result: count }))
         return
       }
+      if (op === 'EVAL') {
+        const key1 = String(cmd[3] ?? '')
+        const key2 = String(cmd[4] ?? '')
+        const expectedEpoch = Number(cmd[5] ?? -1)
+        const nextEpoch = String(cmd[6] ?? '0')
+        const encAcct = String(cmd[7] ?? '')
+        const requireExisting = String(cmd[8] ?? '0') === '1'
+        const curRaw = upstashKv.get(key2)
+        let curEpoch = curRaw !== undefined ? Number(curRaw) : null
+        if (requireExisting && curEpoch === null) {
+          if (!upstashKv.has(key1)) {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ result: 'ERR_MISSING' }))
+            return
+          }
+          curEpoch = 0
+        }
+        if (expectedEpoch >= 0 && curEpoch !== null && curEpoch !== expectedEpoch) {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ result: 'ERR_STALE' }))
+          return
+        }
+        upstashKv.set(key1, encAcct)
+        upstashKv.set(key2, nextEpoch)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ result: 'OK' }))
+        return
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ result: 1 }))
     })
