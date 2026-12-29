@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: eggysh/gitops@2ba7447c5114cff9dc00f7e9686745cacfbbc713 # v0.5.2
+      - uses: eggysh/gitops@4bb723235ceb4f6ff64a1258eea8268868c45d91 # v0.5.4
         with:
           use-oidc: "false"
           github-token: ${{ github.token }}

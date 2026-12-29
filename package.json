@@ -59,10 +59,10 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/pack-backoffice-templates.mjs && chmod +x dist/cli.js",
     "check:production": "node scripts/verify-production-readiness.mjs",
     "check:security": "node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs",
-    "lint": "eslint --max-warnings=0 \"src/**/*.ts\" \"test/**/*.ts\" \"scripts/**/*.mjs\" eslint.config.mjs",
+    "lint": "eslint --max-warnings=0 \"src/**/*.ts\" \"templates/backoffice/**/*.{ts,tsx,mjs}\" \"test/**/*.ts\" \"scripts/**/*.mjs\" eslint.config.mjs",
     "typecheck": "tsc --noEmit",
     "test:unit": "node scripts/run-compiled-tests.mjs --project tsconfig.json --emit-override --default \".test-build/test/*.test.js\" --default \".test-build/test/unit/*.test.js\"",
     "test:integration": "node scripts/run-compiled-tests.mjs --project tsconfig.json --emit-override --default \".test-build/test/integration/*.test.js\"",
