@@ -2328,6 +2328,10 @@ function isCodeRabbitCheck(check: { name: string; appSlug: string }): boolean {
   return app.includes('coderabbit') || n.includes('coderabbit')
 }
 
+function isVerifiedCodeRabbitAppCheck(check: { appSlug: string }): boolean {
+  return check.appSlug.trim().toLowerCase() === CODERABBIT_GITHUB_APP_SLUG
+}
+
 function isFailingConclusion(conclusion: string | null): boolean {
   if (!conclusion) return false
   return ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(
@@ -2706,6 +2710,9 @@ export async function runReleaseWorkflow(
     codeRabbitCheckSeen: boolean
     codeRabbitCheckDone: boolean
     codeRabbitCheckSucceeded: boolean
+    verifiedCodeRabbitAppSeen: boolean
+    verifiedCodeRabbitAppDone: boolean
+    verifiedCodeRabbitAppSucceeded: boolean
     codeRabbitAppSeenAny: boolean
     completedCodeRabbitCheckIds: number[]
   }> {
@@ -2744,6 +2751,9 @@ export async function runReleaseWorkflow(
     let codeRabbitCheckSeen = false
     let codeRabbitCheckDone = true
     let codeRabbitCheckSucceeded = true
+    let verifiedCodeRabbitAppSeen = false
+    let verifiedCodeRabbitAppDone = true
+    let allVerifiedCodeRabbitAppChecksSucceeded = true
     let codeRabbitAppSeenAny = false
     const completedCodeRabbitCheckIds: number[] = []
 
@@ -2773,6 +2783,15 @@ export async function runReleaseWorkflow(
           codeRabbitCheckSucceeded = false
         } else if ((check.conclusion ?? '').toLowerCase() !== 'success') {
           codeRabbitCheckSucceeded = false
+        }
+        if (isVerifiedCodeRabbitAppCheck(check)) {
+          verifiedCodeRabbitAppSeen = true
+          if (check.status !== 'completed') {
+            verifiedCodeRabbitAppDone = false
+            allVerifiedCodeRabbitAppChecksSucceeded = false
+          } else if ((check.conclusion ?? '').toLowerCase() !== 'success') {
+            allVerifiedCodeRabbitAppChecksSucceeded = false
+          }
         }
         if (!includeCodeRabbit) continue
       }
@@ -2844,6 +2863,12 @@ export async function runReleaseWorkflow(
       codeRabbitCheckSeen,
       codeRabbitCheckDone,
       codeRabbitCheckSucceeded,
+      verifiedCodeRabbitAppSeen,
+      verifiedCodeRabbitAppDone,
+      verifiedCodeRabbitAppSucceeded:
+        verifiedCodeRabbitAppSeen &&
+        verifiedCodeRabbitAppDone &&
+        allVerifiedCodeRabbitAppChecksSucceeded,
       codeRabbitAppSeenAny,
       completedCodeRabbitCheckIds
     }
@@ -4485,9 +4510,10 @@ export async function runReleaseWorkflow(
         Boolean(threadsGql?.ok && threadsGql?.data?.repository?.pullRequest) &&
         threadsGql?.data?.repository?.pullRequest?.reviewThreads?.pageInfo?.hasNextPage === false &&
         blockingThreadFindings.length === 0 &&
-        checkSnap.codeRabbitCheckSeen &&
         checkSnap.codeRabbitCheckDone &&
-        checkSnap.codeRabbitCheckSucceeded &&
+        checkSnap.verifiedCodeRabbitAppSeen &&
+        checkSnap.verifiedCodeRabbitAppDone &&
+        checkSnap.verifiedCodeRabbitAppSucceeded &&
         checkSnap.failures.length === 0
 
       for (const [author, rev] of latestByAuthor.entries()) {
