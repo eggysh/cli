@@ -2251,22 +2251,34 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           const ghHookSecret =
             bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET || bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET
           if (existingHook?.id) {
-            await ghClient.request(
-              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${existingHook.id}`,
-              {
-                method: 'PATCH',
-                body: {
-                  active: true,
-                  events: hookEvents,
-                  config: {
-                    url: targetUrl,
-                    content_type: 'json',
-                    secret: ghHookSecret,
-                    insecure_ssl: '0'
+            let patchHook: { ok: boolean; status: number }
+            try {
+              patchHook = await ghClient.request(
+                `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${existingHook.id}`,
+                {
+                  method: 'PATCH',
+                  body: {
+                    active: true,
+                    events: hookEvents,
+                    config: {
+                      url: targetUrl,
+                      content_type: 'json',
+                      secret: ghHookSecret,
+                      insecure_ssl: '0'
+                    }
                   }
                 }
-              }
-            )
+              )
+            } catch (patchErr) {
+              throw new CliError(
+                `Failed to update existing GitHub repository webhook #${existingHook.id} before saving replacement secret: ${patchErr instanceof Error ? patchErr.message : String(patchErr)}`
+              )
+            }
+            if (!patchHook.ok) {
+              throw new CliError(
+                `Failed to update existing GitHub repository webhook #${existingHook.id} with aligned secret (HTTP ${patchHook.status}); refusing to persist mismatched webhook secret.`
+              )
+            }
             registeredWebhooks.push('github')
           } else {
             const createHook = await ghClient.request(
@@ -2296,6 +2308,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           }
         }
       } catch (err) {
+        if (err instanceof CliError) throw err
         warnings.push(
           `GitHub repository webhook registration skipped: ${err instanceof Error ? err.message : String(err)}`
         )

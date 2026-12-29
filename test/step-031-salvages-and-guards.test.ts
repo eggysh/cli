@@ -173,6 +173,62 @@ test('Wave 5 STEP-031: vercel env set --from-env & piped stdin, writeAtomicSecre
     assert.match(runtimeSrc, /env\.SLACK_GITHUB_WEBHOOK_SECRET/)
     assert.ok(createHmac('sha256', 'k').update('b').digest('hex').length === 64)
 
+    // When updating an existing GitHub webhook fails (HTTP 403), runSlackWorkflow fails closed before writing .env
+    const failHookRoot = join(tmpDir, 'fail-hook-root')
+    mkdirSync(failHookRoot, { recursive: true })
+    writeFileSync(join(failHookRoot, '.env'), 'EGGY_SLACK_BRIDGE_SECRET=prev_secret_123456\n', 'utf8')
+    await assert.rejects(
+      () =>
+        runSlackWorkflow({
+          cwd: failHookRoot,
+          repo: 'acme/demo',
+          appDomain: 'api.acme.example',
+          preset: 'compact',
+          yes: true,
+          env: {
+            SLACK_BOT_TOKEN: `${'xoxb'}-synthetic-1234567890-abcdef`,
+            GH_TOKEN: `${'ghp'}_${'a'.repeat(36)}`,
+            SLACK_GITHUB_WEBHOOK_SECRET: 'replacement_secret_987654'
+          },
+          exec: () => 'https://github.com/acme/demo.git\n',
+          fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const u = String(input)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (u.includes('auth.test')) {
+              return new Response(JSON.stringify({ ok: true, team: 'Acme', user_id: 'U1' }), { status: 200 })
+            }
+            if (u.includes('conversations.list')) {
+              return new Response(JSON.stringify({ ok: true, channels: [] }), { status: 200 })
+            }
+            if (u.includes('conversations.create')) {
+              return new Response(JSON.stringify({ ok: true, channel: { id: 'C1', name: 'ch' } }), { status: 200 })
+            }
+            if (u.includes('conversations.setTopic')) {
+              return new Response(JSON.stringify({ ok: true }), { status: 200 })
+            }
+            if (u.endsWith('/repos/acme/demo/hooks') && method === 'GET') {
+              return new Response(
+                JSON.stringify([{ id: 77, config: { url: 'https://api.acme.example/api/webhooks/slack-bridge/github' } }]),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+              )
+            }
+            if (u.endsWith('/repos/acme/demo/hooks/77') && method === 'PATCH') {
+              return new Response(JSON.stringify({ message: 'Resource not accessible' }), {
+                status: 403,
+                headers: { 'Content-Type': 'application/json' }
+              })
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 })
+          }) as typeof fetch
+        }),
+      /refusing to persist mismatched webhook secret/
+    )
+    assert.equal(
+      readFileSync(join(failHookRoot, '.env'), 'utf8').includes('replacement_secret_987654'),
+      false,
+      '.env must not persist replacement secret when GitHub webhook PATCH fails'
+    )
+
     // Runnable starter project replaces 2-key eggy:acct_rot marker with single-step ATOMIC_ACCOUNT_EPOCH_LUA
     const starterDir = join(tmpDir, 'starter-app')
     mkdirSync(starterDir, { recursive: true })

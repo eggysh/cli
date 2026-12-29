@@ -2705,6 +2705,7 @@ export async function runReleaseWorkflow(
     seenLowerNames: Set<string>
     codeRabbitCheckSeen: boolean
     codeRabbitCheckDone: boolean
+    codeRabbitCheckSucceeded: boolean
     codeRabbitAppSeenAny: boolean
     completedCodeRabbitCheckIds: number[]
   }> {
@@ -2742,6 +2743,7 @@ export async function runReleaseWorkflow(
     const failures: PushCheckFailure[] = []
     let codeRabbitCheckSeen = false
     let codeRabbitCheckDone = true
+    let codeRabbitCheckSucceeded = true
     let codeRabbitAppSeenAny = false
     const completedCodeRabbitCheckIds: number[] = []
 
@@ -2766,7 +2768,12 @@ export async function runReleaseWorkflow(
               (!check.summary || /\bdraft\b/i.test(check.summary))))
         if (isStaleDraftCr) continue
         codeRabbitCheckSeen = true
-        if (check.status !== 'completed') codeRabbitCheckDone = false
+        if (check.status !== 'completed') {
+          codeRabbitCheckDone = false
+          codeRabbitCheckSucceeded = false
+        } else if ((check.conclusion ?? '').toLowerCase() !== 'success') {
+          codeRabbitCheckSucceeded = false
+        }
         if (!includeCodeRabbit) continue
       }
       if (check.status !== 'completed') {
@@ -2809,7 +2816,12 @@ export async function runReleaseWorkflow(
             isDraftSkippedCodeRabbitText(st.description))
         if (isStaleDraftStatus) continue
         codeRabbitCheckSeen = true
-        if (st.state === 'pending') codeRabbitCheckDone = false
+        if (st.state === 'pending') {
+          codeRabbitCheckDone = false
+          codeRabbitCheckSucceeded = false
+        } else if (st.state !== 'success') {
+          codeRabbitCheckSucceeded = false
+        }
         if (!includeCodeRabbit) continue
       }
       if (st.state === 'pending') {
@@ -2831,6 +2843,7 @@ export async function runReleaseWorkflow(
       seenLowerNames,
       codeRabbitCheckSeen,
       codeRabbitCheckDone,
+      codeRabbitCheckSucceeded,
       codeRabbitAppSeenAny,
       completedCodeRabbitCheckIds
     }
@@ -4474,6 +4487,7 @@ export async function runReleaseWorkflow(
         blockingThreadFindings.length === 0 &&
         checkSnap.codeRabbitCheckSeen &&
         checkSnap.codeRabbitCheckDone &&
+        checkSnap.codeRabbitCheckSucceeded &&
         checkSnap.failures.length === 0
 
       for (const [author, rev] of latestByAuthor.entries()) {
