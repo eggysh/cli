@@ -4,8 +4,10 @@
  * @license MIT
  */
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHmac } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -16,6 +18,7 @@ import {
   isNonBlockingCodeRabbitThread,
   runWatchPrReviewWorkflow
 } from '../src/commands/push.js'
+import { runReleaseWorkflow } from '../src/commands/release.js'
 import { runSlackWorkflow } from '../src/commands/slack.js'
 import { writeAtomicSecretFile0600 } from '../src/commands/vercel.js'
 import { writeRunnableProjectFiles } from '../src/scaffolds/runnable-project.js'
@@ -249,5 +252,326 @@ test('Wave 5 STEP-031: vercel env set --from-env & piped stdin, writeAtomicSecre
     assert.equal(sessionSrv.includes('eggy:acct_rot:'), false)
   } finally {
     rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('runReleaseWorkflow requires verified coderabbitai app identity before superseding an older CHANGES_REQUESTED review', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'eggy-rel-verified-cr-'))
+  const bareRemote = join(root, 'remote.git')
+  const localRepo = join(root, 'local')
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Rendra',
+    GIT_AUTHOR_EMAIL: 'maintainer@example.com',
+    GIT_COMMITTER_NAME: 'Rendra',
+    GIT_COMMITTER_EMAIL: 'maintainer@example.com'
+  }
+
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', bareRemote], {
+    env: gitEnv,
+    stdio: 'ignore'
+  })
+  execFileSync('git', ['init', '-b', 'main', localRepo], { env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: localRepo, env: gitEnv })
+  mkdirSync(join(localRepo, '.github'), { recursive: true })
+  writeFileSync(
+    join(localRepo, '.github', 'eggy.json'),
+    JSON.stringify({
+      accountType: 'personal',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      hotfixBranch: 'hotfix',
+      projectType: 'cli',
+      publishPackage: true,
+      npmRegistry: 'npmjs',
+      requiredChecks: ['test'],
+      reviewer: { provider: 'coderabbit', plan: 'free', autoReviewDrafts: false },
+      tester: { provider: 'none' }
+    }),
+    'utf8'
+  )
+  writeFileSync(join(localRepo, 'package.json'), JSON.stringify({ name: '@acme/cli', version: '0.1.0' }), 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+
+  execFileSync('git', ['checkout', '-b', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  writeFileSync(join(localRepo, 'feature.ts'), 'export const v = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'feat: initial release commit'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  const olderRelSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+    cwd: localRepo,
+    env: gitEnv,
+    encoding: 'utf8'
+  }).trim()
+
+  execFileSync('git', ['checkout', '-b', 'release/v0.1.0'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  writeFileSync(join(localRepo, 'feature.ts'), 'export const v = 2\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'fix: address review finding on release'], { cwd: localRepo, env: gitEnv })
+  execFileSync('git', ['push', '-u', 'origin', 'release/v0.1.0'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+  const currentRelSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+    cwd: localRepo,
+    env: gitEnv,
+    encoding: 'utf8'
+  }).trim()
+  execFileSync('git', ['checkout', 'dev'], { cwd: localRepo, env: gitEnv, stdio: 'ignore' })
+
+  const mainSha = execFileSync('git', ['rev-parse', 'main'], {
+    cwd: bareRemote,
+    env: gitEnv,
+    encoding: 'utf8'
+  }).trim()
+
+  let checkMode: 'unrelated-name-match' | 'verified-neutral' | 'verified-success' =
+    'unrelated-name-match'
+
+  const server = createServer((req, res) => {
+    const url = req.url || '/'
+    const method = req.method || 'GET'
+    const json = (status: number, payload: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify(payload))
+    }
+
+    if (url === '/rate_limit') return json(200, { resources: {} })
+    if (url === '/user') {
+      return json(200, { login: 'mnrendra', id: 1, name: 'Rendra', type: 'User' })
+    }
+    if (url === '/graphql' && method === 'POST') {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { query?: string }
+        if (String(parsed.query || '').includes('viewer')) {
+          return json(200, { data: { viewer: { login: 'mnrendra' } } })
+        }
+        return json(200, {
+          data: {
+            repository: {
+              id: 'R_1',
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: false },
+                  nodes: []
+                }
+              }
+            }
+          }
+        })
+      })
+      return
+    }
+    if (url === '/repos/acme/cli') {
+      return json(200, { full_name: 'acme/cli', private: false, owner: { type: 'User' } })
+    }
+    if (url.startsWith('/repos/acme/cli/rulesets')) {
+      return json(200, [{ id: 1, name: 'Eggy main Protection', target: 'branch', enforcement: 'active' }])
+    }
+    if (url.startsWith('/repos/acme/cli/branches?')) {
+      return json(200, [{ name: 'main' }, { name: 'dev' }, { name: 'release/v0.1.0' }])
+    }
+    if (url.startsWith('/repos/acme/cli/branches/')) {
+      return json(200, { name: 'main', protected: true })
+    }
+    if (url.startsWith('/repos/acme/cli/tags')) {
+      return json(200, [])
+    }
+    if (url.startsWith('/repos/acme/cli/git/matching-refs/')) {
+      return json(200, [])
+    }
+    if (url === '/repos/acme/cli/git/ref/heads/main') {
+      return json(200, { ref: 'refs/heads/main', object: { sha: mainSha } })
+    }
+    if (url === '/repos/acme/cli/git/ref/heads/dev') {
+      return json(200, { ref: 'refs/heads/dev', object: { sha: olderRelSha } })
+    }
+    if (url === '/repos/acme/cli/git/ref/heads/release/v0.1.0') {
+      return json(200, { ref: 'refs/heads/release/v0.1.0', object: { sha: currentRelSha } })
+    }
+    if (url.startsWith('/repos/acme/cli/compare/')) {
+      if (url.includes('main...release%2Fv0.1.0') || url.includes('main...release/v0.1.0')) {
+        return json(200, {
+          ahead_by: 2,
+          behind_by: 0,
+          commits: [
+            { sha: olderRelSha, parents: [{ sha: mainSha }], commit: { message: 'feat: initial release commit' } },
+            { sha: currentRelSha, parents: [{ sha: olderRelSha }], commit: { message: 'fix: address review finding on release' } }
+          ]
+        })
+      }
+      return json(200, { ahead_by: 1, behind_by: 0, commits: [] })
+    }
+    if (url.startsWith('/repos/acme/cli/issues?')) {
+      return json(200, [
+        {
+          number: 1,
+          node_id: 'I_1',
+          title: 'release: v0.1.0',
+          body: 'commits:',
+          state: 'open',
+          html_url: 'https://github.com/acme/cli/issues/1'
+        }
+      ])
+    }
+    if (/^\/repos\/acme\/cli\/issues\/\d+\/assignees$/.test(url)) {
+      return json(201, { assignees: [{ login: 'mnrendra' }] })
+    }
+    if (/^\/repos\/acme\/cli\/issues\/\d+\/comments/.test(url)) {
+      if (method === 'POST') return json(201, { id: 91 })
+      return json(200, [
+        {
+          id: 90,
+          body: `@coderabbitai review\n<!-- eggy-release-review:${currentRelSha} -->`,
+          author_association: 'OWNER',
+          user: { login: 'mnrendra', type: 'User' }
+        }
+      ])
+    }
+    if (/^\/repos\/acme\/cli\/issues\/\d+$/.test(url) && method === 'PATCH') {
+      return json(200, { number: 1 })
+    }
+    if (url.startsWith('/repos/acme/cli/pulls?state=open')) {
+      if (url.includes('base=dev') || url.includes('base=release')) {
+        return json(200, [])
+      }
+      return json(200, [
+        {
+          number: 10,
+          node_id: 'PR_10',
+          title: 'release: v0.1.0',
+          body: 'release: v0.1.0',
+          draft: false,
+          html_url: 'https://github.com/acme/cli/pull/10',
+          head: {
+            ref: 'release/v0.1.0',
+            sha: currentRelSha,
+            label: 'acme:release/v0.1.0',
+            repo: { full_name: 'acme/cli', fork: false }
+          },
+          base: { ref: 'main' }
+        }
+      ])
+    }
+    if (url === '/repos/acme/cli/pulls/10' && (method === 'GET' || method === 'PATCH')) {
+      return json(200, {
+        number: 10,
+        node_id: 'PR_10',
+        state: 'open',
+        merged: false,
+        title: 'release: v0.1.0',
+        body: 'release: v0.1.0',
+        draft: false,
+        html_url: 'https://github.com/acme/cli/pull/10',
+        head: { ref: 'release/v0.1.0', sha: currentRelSha },
+        base: { ref: 'main' }
+      })
+    }
+    if (url.includes('/pulls/10/reviews')) {
+      return json(200, [
+        {
+          id: 501,
+          state: 'CHANGES_REQUESTED',
+          body: 'Blocking issue on earlier commit.',
+          commit_id: olderRelSha,
+          user: { login: 'coderabbitai[bot]', type: 'Bot' }
+        }
+      ])
+    }
+    if (url.includes('/check-runs')) {
+      const crCheck =
+        checkMode === 'unrelated-name-match'
+          ? {
+              id: 202,
+              name: 'CodeRabbit CLI setup',
+              status: 'completed',
+              conclusion: 'success',
+              app: { slug: 'github-actions' }
+            }
+          : {
+              id: 203,
+              name: 'CodeRabbit',
+              status: 'completed',
+              conclusion: checkMode === 'verified-success' ? 'success' : 'neutral',
+              app: { slug: 'coderabbitai' }
+            }
+      return json(200, {
+        check_runs: [
+          {
+            id: 201,
+            name: 'test',
+            status: 'completed',
+            conclusion: 'success',
+            app: { slug: 'github-actions' }
+          },
+          crCheck
+        ]
+      })
+    }
+    if (url.endsWith('/status')) {
+      return json(200, {
+        statuses:
+          checkMode === 'unrelated-name-match'
+            ? [{ context: 'coderabbit/status', state: 'success', description: 'Unverified status context' }]
+            : []
+      })
+    }
+    return json(404, { message: `Unhandled ${method} ${url}` })
+  })
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const port = (server.address() as { port: number }).port
+  const apiUrl = `http://127.0.0.1:${port}`
+  const runEnv: NodeJS.ProcessEnv = {
+    ...gitEnv,
+    GH_TOKEN: `${'gho'}_${'b'.repeat(36)}`,
+    GITHUB_API_URL: apiUrl,
+    GITHUB_GRAPHQL_URL: `${apiUrl}/graphql`,
+    GITHUB_STATUS_URL: `${apiUrl}/rate_limit`
+  }
+
+  try {
+    // 1. Unrelated check-run whose name contains 'coderabbit' (app.slug = 'github-actions') + status context MUST NOT clear older CHANGES_REQUESTED
+    checkMode = 'unrelated-name-match'
+    const spoofRes = await runReleaseWorkflow({
+      cwd: localRepo,
+      repo: 'acme/cli',
+      resume: true,
+      autoConfirmWhenYes: true,
+      pollIntervalMs: 10,
+      env: runEnv
+    })
+    assert.equal(spoofRes.status, 'changes-requested')
+    assert.equal(spoofRes.reviewFindings.length, 1)
+    assert.equal(spoofRes.reviewFindings[0]?.author, 'coderabbitai[bot]')
+
+    // 2. Verified coderabbitai app check concluding 'neutral' MUST NOT clear older CHANGES_REQUESTED
+    checkMode = 'verified-neutral'
+    const neutralRes = await runReleaseWorkflow({
+      cwd: localRepo,
+      repo: 'acme/cli',
+      resume: true,
+      autoConfirmWhenYes: true,
+      pollIntervalMs: 10,
+      env: runEnv
+    })
+    assert.equal(neutralRes.status, 'changes-requested')
+
+    // 3. Genuine verified coderabbitai app check concluding 'success' supersedes the older request once all threads are resolved
+    checkMode = 'verified-success'
+    const cleanRes = await runReleaseWorkflow({
+      cwd: localRepo,
+      repo: 'acme/cli',
+      resume: true,
+      autoConfirmWhenYes: true,
+      pollIntervalMs: 10,
+      env: runEnv
+    })
+    assert.equal(cleanRes.status, 'ready-for-production')
+    assert.equal(cleanRes.reviewFindings.length, 0)
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()))
+    rmSync(root, { recursive: true, force: true })
   }
 })
