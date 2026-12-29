@@ -503,6 +503,7 @@ declare module 'lucide-react' {
         const nextEpoch = String(cmd[6] ?? '0')
         const encAcct = String(cmd[7] ?? '')
         const requireExisting = String(cmd[8] ?? '0') === '1'
+        const fallbackEpoch = Number(cmd[9] ?? 0)
         const curRaw = upstashKv.get(key2)
         let curEpoch = curRaw !== undefined ? Number(curRaw) : null
         if (requireExisting && curEpoch === null) {
@@ -511,7 +512,7 @@ declare module 'lucide-react' {
             res.end(JSON.stringify({ result: 'ERR_MISSING' }))
             return
           }
-          curEpoch = 0
+          curEpoch = Number.isFinite(fallbackEpoch) ? fallbackEpoch : 0
         }
         if (expectedEpoch >= 0 && curEpoch !== null && curEpoch !== expectedEpoch) {
           res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -699,6 +700,25 @@ const rawHeadEnvResp = await (await origFetch('http://127.0.0.1:${upPort}', {
 const decHeadEnv = coreHelpers.decryptJsonEnvelope<any>(rawHeadEnvResp.result, process.env.AUTH_SECRET!)
 assert.ok(Array.isArray(decHeadEnv?.profile?.notifications), 'HEAD session envelope must include profile.notifications for base rollback safety')
 assert.equal(decHeadEnv?.passwordHash, null, 'HEAD session envelope must not duplicate passwordHash across session keys')
+
+// (h) Pre-upgrade account with sessionEpoch = 1 and missing eggy:acct_epoch key succeeds on profile save
+const preUpgradeAcct = { ...sess.createIsolatedSessionRecord({ passwordHash: 'pwd_epoch1' }), sessionEpoch: 1 }
+preUpgradeAcct.profile.id = 'usr_pre_upgrade_e1'
+preUpgradeAcct.profile.email = 'epoch1@acme.example'
+await origFetch('http://127.0.0.1:${upPort}', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(['SET', 'eggy:acct:usr_pre_upgrade_e1', coreHelpers.encryptJsonEnvelope(preUpgradeAcct, process.env.AUTH_SECRET!)])
+})
+const preUpgradeSess = sess.cloneAccountIntoNewSession(preUpgradeAcct)
+preUpgradeSess.profile.displayName = 'Epoch 1 Migrated'
+await sess.persistSessionRecord(preUpgradeSess, { updateSecurity: false })
+const postEpochKey = await (await origFetch('http://127.0.0.1:${upPort}', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(['GET', 'eggy:acct_epoch:usr_pre_upgrade_e1'])
+})).json() as { result: string }
+assert.equal(postEpochKey.result, '1')
 `,
         'utf8'
       )

@@ -7136,7 +7136,7 @@ local curRaw = redis.call('GET', KEYS[2])
 local curEpoch = curRaw and tonumber(curRaw) or nil
 if ARGV[4] == '1' and curEpoch == nil then
   if redis.call('EXISTS', KEYS[1]) == 0 then return 'ERR_MISSING' end
-  curEpoch = 0
+  curEpoch = tonumber(ARGV[5]) or 0
 end
 if tonumber(ARGV[1]) >= 0 and curEpoch ~= nil and curEpoch ~= tonumber(ARGV[1]) then return 'ERR_STALE' end
 redis.call('SET', KEYS[1], ARGV[3])
@@ -7161,7 +7161,8 @@ export async function persistCanonicalAccountOnly(account: CanonicalAccountRecor
       String(options?.rotateSessions ? baseEpoch : -1),
       String(nextEpoch),
       encAcct,
-      '0'
+      '0',
+      String(baseEpoch)
     ])
     if (luaRes === 'ERR_STALE') throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
     if (luaRes !== 'OK') throw new DurableSessionStorageError('Failed to persist account record.')
@@ -7226,14 +7227,24 @@ export async function persistSessionRecord(
         String(existingAcct ? callerEpoch : -1),
         String(nextEpoch),
         encryptJsonEnvelope(canonical, secret),
-        existingAcct ? '1' : '0'
+        existingAcct ? '1' : '0',
+        String(existingAcct?.sessionEpoch ?? 0)
       ])
       if (luaRes === 'ERR_STALE' || luaRes === 'ERR_MISSING') {
         throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
       }
       if (luaRes !== 'OK') throw new DurableSessionStorageError('Durable account persistence failed.')
     } else if (existingAcct) {
-      const liveEpochRaw = await upstashCommandStrict(['GET', \`eggy:acct_epoch:\${canonical.profile.id}\`])
+      let liveEpochRaw = await upstashCommandStrict(['GET', \`eggy:acct_epoch:\${canonical.profile.id}\`])
+      if (liveEpochRaw === null) {
+        await upstashCommandStrict([
+          'SET',
+          \`eggy:acct_epoch:\${canonical.profile.id}\`,
+          String(existingAcct.sessionEpoch ?? 0),
+          'NX'
+        ]).catch(() => null)
+        liveEpochRaw = await upstashCommandStrict(['GET', \`eggy:acct_epoch:\${canonical.profile.id}\`])
+      }
       if (liveEpochRaw !== null && Number(liveEpochRaw) !== callerEpoch) {
         throw new StaleSessionEpochError('Session epoch is rotating.')
       }

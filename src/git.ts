@@ -30,6 +30,8 @@ function resolveAllowedExecBinary(file: string): string {
       return 'git'
     case 'gh':
       return 'gh'
+    case 'coderabbit':
+      return 'coderabbit'
     case 'npm':
       return 'npm'
     case 'pnpm':
