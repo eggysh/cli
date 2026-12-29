@@ -150,6 +150,7 @@ const SLACK_BRIDGE_SECRET_KEYS = [
   'VERCEL_WEBHOOK_SECRET',
   'SENTRY_WEBHOOK_SECRET',
   'BETTERSTACK_WEBHOOK_SECRET',
+  'SLACK_GITHUB_WEBHOOK_SECRET',
   'EGGY_SLACK_BRIDGE_SECRET'
 ] as const
 
@@ -159,6 +160,7 @@ const SENSITIVE_SUBPROCESS_ENV_KEYS = [
   'VERCEL_WEBHOOK_SECRET',
   'SENTRY_WEBHOOK_SECRET',
   'BETTERSTACK_WEBHOOK_SECRET',
+  'SLACK_GITHUB_WEBHOOK_SECRET',
   'EGGY_SLACK_BRIDGE_SECRET',
   'NPM_TOKEN',
   'CLOUDFLARE_API_TOKEN',
@@ -819,8 +821,20 @@ export function verifySlackBridgeSignature(params: {
     return { ok: false, status: 401, reason: 'Invalid Better Stack webhook signature.' }
   }
   if (provider === 'github') {
-    const secret = (env.GITHUB_WEBHOOK_SECRET || env.EGGY_SLACK_BRIDGE_SECRET || '').trim()
-    if (!secret) return { ok: false, status: 503, reason: 'GITHUB_WEBHOOK_SECRET or EGGY_SLACK_BRIDGE_SECRET not configured.' }
+    const secret = (
+      env.SLACK_GITHUB_WEBHOOK_SECRET ||
+      env.GITHUB_WEBHOOK_SECRET ||
+      env.EGGY_SLACK_BRIDGE_SECRET ||
+      ''
+    ).trim()
+    if (!secret) {
+      return {
+        ok: false,
+        status: 503,
+        reason:
+          'SLACK_GITHUB_WEBHOOK_SECRET, GITHUB_WEBHOOK_SECRET, or EGGY_SLACK_BRIDGE_SECRET not configured.'
+      }
+    }
     const hubSig = (headers.get('x-hub-signature-256') || '').trim().replace(/^sha256=/i, '').toLowerCase()
     const expected = createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex').toLowerCase()
     return hubSig && safeEqual(hubSig, expected)
@@ -1594,10 +1608,24 @@ function renderAutoMountedNextRoutes(params: {
 }
 
 export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Promise<SlackWorkflowResult> {
-  const cwd = resolve(options.cwd ?? process.cwd())
+  const initialCwd = resolve(options.cwd ?? process.cwd())
   const homeDir = resolve(options.homeDirectory ?? homedir())
   const env = options.env ?? process.env
   const exec = options.exec ?? defaultExecRunner
+  let cwd = initialCwd
+  if (!existsSync(join(cwd, 'package.json')) && !existsSync(join(cwd, '.git'))) {
+    try {
+      const topLevel = exec('git', ['rev-parse', '--show-toplevel'], {
+        cwd: initialCwd,
+        env: buildSanitizedSubprocessEnv(env)
+      }).trim()
+      if (topLevel && existsSync(topLevel)) {
+        cwd = resolve(topLevel)
+      }
+    } catch {
+      // Keep initialCwd when outside a Git worktree
+    }
+  }
   const fetchImpl = options.fetchImpl ?? fetch
   const log = options.log ?? (() => {})
   const warnings: string[] = []
@@ -1740,6 +1768,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
       VERCEL_WEBHOOK_SECRET: '',
       SENTRY_WEBHOOK_SECRET: '',
       BETTERSTACK_WEBHOOK_SECRET: '',
+      SLACK_GITHUB_WEBHOOK_SECRET: '',
       EGGY_SLACK_BRIDGE_SECRET: ''
     }
     const existingExampleMap = parseEnvFile(existingExample)
@@ -2177,7 +2206,18 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
 
   const bridgeSecrets: Record<string, string> = {}
   for (const secretKey of SLACK_BRIDGE_SECRET_KEYS) {
-    const existingVal = (env[secretKey] || existingEnvMap.get(secretKey) || '').trim()
+    const fallbackLegacyGithubSecret =
+      secretKey === 'SLACK_GITHUB_WEBHOOK_SECRET'
+        ? (
+            env.GITHUB_WEBHOOK_SECRET ||
+            existingEnvMap.get('GITHUB_WEBHOOK_SECRET') ||
+            bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET ||
+            env.EGGY_SLACK_BRIDGE_SECRET ||
+            existingEnvMap.get('EGGY_SLACK_BRIDGE_SECRET') ||
+            ''
+          ).trim()
+        : ''
+    const existingVal = (env[secretKey] || existingEnvMap.get(secretKey) || fallbackLegacyGithubSecret).trim()
     const finalVal = existingVal || randomBytes(32).toString('hex')
     bridgeSecrets[secretKey] = finalVal
     envUpdates[secretKey] = finalVal
@@ -2208,7 +2248,37 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
             'code_scanning_alert',
             'dependabot_alert'
           ]
+          const ghHookSecret =
+            bridgeSecrets.SLACK_GITHUB_WEBHOOK_SECRET || bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET
           if (existingHook?.id) {
+            let patchHook: { ok: boolean; status: number }
+            try {
+              patchHook = await ghClient.request(
+                `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoSlugPart)}/hooks/${existingHook.id}`,
+                {
+                  method: 'PATCH',
+                  body: {
+                    active: true,
+                    events: hookEvents,
+                    config: {
+                      url: targetUrl,
+                      content_type: 'json',
+                      secret: ghHookSecret,
+                      insecure_ssl: '0'
+                    }
+                  }
+                }
+              )
+            } catch (patchErr) {
+              throw new CliError(
+                `Failed to update existing GitHub repository webhook #${existingHook.id} before saving replacement secret: ${patchErr instanceof Error ? patchErr.message : String(patchErr)}`
+              )
+            }
+            if (!patchHook.ok) {
+              throw new CliError(
+                `Failed to update existing GitHub repository webhook #${existingHook.id} with aligned secret (HTTP ${patchHook.status}); refusing to persist mismatched webhook secret.`
+              )
+            }
             registeredWebhooks.push('github')
           } else {
             const createHook = await ghClient.request(
@@ -2222,7 +2292,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
                   config: {
                     url: targetUrl,
                     content_type: 'json',
-                    secret: bridgeSecrets.EGGY_SLACK_BRIDGE_SECRET,
+                    secret: ghHookSecret,
                     insecure_ssl: '0'
                   }
                 }
@@ -2238,6 +2308,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           }
         }
       } catch (err) {
+        if (err instanceof CliError) throw err
         warnings.push(
           `GitHub repository webhook registration skipped: ${err instanceof Error ? err.message : String(err)}`
         )

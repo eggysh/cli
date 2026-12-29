@@ -7131,6 +7131,19 @@ export async function rollbackFailedNewAccountCreation(record: SessionStoreRecor
   flushLocalDevEncryptedStore()
 }
 
+const ATOMIC_ACCOUNT_EPOCH_LUA = \`
+local curRaw = redis.call('GET', KEYS[2])
+local curEpoch = curRaw and tonumber(curRaw) or nil
+if ARGV[4] == '1' and curEpoch == nil then
+  if redis.call('EXISTS', KEYS[1]) == 0 then return 'ERR_MISSING' end
+  curEpoch = tonumber(ARGV[5]) or 0
+end
+if tonumber(ARGV[1]) >= 0 and curEpoch ~= nil and curEpoch ~= tonumber(ARGV[1]) then return 'ERR_STALE' end
+redis.call('SET', KEYS[1], ARGV[3])
+redis.call('SET', KEYS[2], ARGV[2])
+return 'OK'
+\`
+
 export async function persistCanonicalAccountOnly(account: CanonicalAccountRecord, options?: { rotateSessions?: boolean }): Promise<void> {
   const useUpstash = assertDurableStorageReady()
   const baseEpoch = account.sessionEpoch ?? 0
@@ -7138,17 +7151,26 @@ export async function persistCanonicalAccountOnly(account: CanonicalAccountRecor
   const nextAcct: CanonicalAccountRecord = { ...structuredClone(account), sessionEpoch: nextEpoch }
   const emailKey = nextAcct.profile.email.trim().toLowerCase()
   if (useUpstash) {
-    if (options?.rotateSessions) {
-      const fence = await upstashCommandStrict(['SET', \`eggy:acct_rot:\${nextAcct.profile.id}:\${nextEpoch}\`, '1', 'EX', 604800, 'NX'])
-      if (fence !== 'OK') throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
-    }
     const encAcct = encryptJsonEnvelope(nextAcct, resolveAuthSecret())
+    const luaRes = await upstashCommandStrict([
+      'EVAL',
+      ATOMIC_ACCOUNT_EPOCH_LUA,
+      '2',
+      \`eggy:acct:\${nextAcct.profile.id}\`,
+      \`eggy:acct_epoch:\${nextAcct.profile.id}\`,
+      String(options?.rotateSessions ? baseEpoch : -1),
+      String(nextEpoch),
+      encAcct,
+      '0',
+      String(baseEpoch)
+    ])
+    if (luaRes === 'ERR_STALE') throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
+    if (luaRes !== 'OK') throw new DurableSessionStorageError('Failed to persist account record.')
     const settled = await Promise.allSettled([
-      upstashCommandStrict(['SET', \`eggy:acct:\${nextAcct.profile.id}\`, encAcct]),
       ...(emailKey ? [upstashCommandStrict(['SET', \`eggy:acct_email:\${emailKey}\`, nextAcct.profile.id])] : []),
       ...nextAcct.passkeyCredentials.map((pk) => upstashCommandStrict(['SET', \`eggy:cred:\${pk.credentialId}\`, nextAcct.profile.id]))
     ])
-    if (settled.some((s) => s.status !== 'fulfilled' || s.value !== 'OK')) throw new DurableSessionStorageError('Failed to persist account record.')
+    if (settled.some((s) => s.status !== 'fulfilled' || s.value !== 'OK')) throw new DurableSessionStorageError('Failed to persist account index records.')
   }
   accountByIdStore.set(nextAcct.profile.id, nextAcct)
   if (emailKey) claimedEmailToAccountId.set(emailKey, nextAcct.profile.id)
@@ -7174,14 +7196,6 @@ export async function persistSessionRecord(
     if ((existingAcct.sessionEpoch ?? 0) !== callerEpoch) throw new StaleSessionEpochError('Session epoch was superseded.')
   }
   const nextEpoch = existingAcct ? callerEpoch + (options?.rotateOtherSessions ? 1 : 0) : 0
-  if (useUpstash && existingAcct) {
-    if (options?.rotateOtherSessions) {
-      const fence = await upstashCommandStrict(['SET', \`eggy:acct_rot:\${existingAcct.profile.id}:\${nextEpoch}\`, '1', 'EX', 604800, 'NX'])
-      if (fence !== 'OK') throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
-    } else if (await upstashCommandStrict(['GET', \`eggy:acct_rot:\${existingAcct.profile.id}:\${callerEpoch + 1}\`])) {
-      throw new StaleSessionEpochError('Session epoch is rotating.')
-    }
-  }
   const canonical: CanonicalAccountRecord =
     options?.sessionOnly && existingAcct
       ? existingAcct
@@ -7203,19 +7217,53 @@ export async function persistSessionRecord(
   }
   if (useUpstash) {
     const secret = resolveAuthSecret()
+    if (!options?.sessionOnly || !existingAcct) {
+      const luaRes = await upstashCommandStrict([
+        'EVAL',
+        ATOMIC_ACCOUNT_EPOCH_LUA,
+        '2',
+        \`eggy:acct:\${canonical.profile.id}\`,
+        \`eggy:acct_epoch:\${canonical.profile.id}\`,
+        String(existingAcct ? callerEpoch : -1),
+        String(nextEpoch),
+        encryptJsonEnvelope(canonical, secret),
+        existingAcct ? '1' : '0',
+        String(existingAcct?.sessionEpoch ?? 0)
+      ])
+      if (luaRes === 'ERR_STALE' || luaRes === 'ERR_MISSING') {
+        throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
+      }
+      if (luaRes !== 'OK') throw new DurableSessionStorageError('Durable account persistence failed.')
+    } else if (existingAcct) {
+      let liveEpochRaw = await upstashCommandStrict(['GET', \`eggy:acct_epoch:\${canonical.profile.id}\`])
+      if (liveEpochRaw === null) {
+        await upstashCommandStrict([
+          'SET',
+          \`eggy:acct_epoch:\${canonical.profile.id}\`,
+          String(existingAcct.sessionEpoch ?? 0),
+          'NX'
+        ]).catch(() => null)
+        liveEpochRaw = await upstashCommandStrict(['GET', \`eggy:acct_epoch:\${canonical.profile.id}\`])
+      }
+      if (liveEpochRaw !== null && Number(liveEpochRaw) !== callerEpoch) {
+        throw new StaleSessionEpochError('Session epoch is rotating.')
+      }
+    }
     const writes: Array<Promise<unknown>> = [upstashCommandStrict(['SET', \`eggy:sess:\${record.sessionId}\`, encryptJsonEnvelope(envelope, secret), 'EX', 604800])]
     if (!options?.sessionOnly || !existingAcct) {
       const emailKey = canonical.profile.email.trim().toLowerCase()
-      writes.push(upstashCommandStrict(['SET', \`eggy:acct:\${canonical.profile.id}\`, encryptJsonEnvelope(canonical, secret)]))
       if (emailKey) writes.push(upstashCommandStrict(['SET', \`eggy:acct_email:\${emailKey}\`, canonical.profile.id]))
       for (const pk of canonical.passkeyCredentials) writes.push(upstashCommandStrict(['SET', \`eggy:cred:\${pk.credentialId}\`, canonical.profile.id]))
     }
     const settled = await Promise.allSettled(writes)
     if (settled.some((s) => s.status !== 'fulfilled' || s.value !== 'OK')) throw new DurableSessionStorageError('Durable session or credential persistence failed.')
-    if (existingAcct && !options?.rotateOtherSessions && (await upstashCommandStrict(['GET', \`eggy:acct_rot:\${canonical.profile.id}:\${callerEpoch + 1}\`]))) {
-      await upstashCommandStrict(['DEL', \`eggy:sess:\${record.sessionId}\`]).catch(() => null)
-      thinSessionStore.delete(record.sessionId)
-      throw new StaleSessionEpochError('Session invalidated by concurrent credential rotation.')
+    if (existingAcct && !options?.rotateOtherSessions) {
+      const postEpochRaw = await upstashCommandStrict(['GET', \`eggy:acct_epoch:\${canonical.profile.id}\`])
+      if (postEpochRaw !== null && Number(postEpochRaw) !== callerEpoch) {
+        await upstashCommandStrict(['DEL', \`eggy:sess:\${record.sessionId}\`]).catch(() => null)
+        thinSessionStore.delete(record.sessionId)
+        throw new StaleSessionEpochError('Session invalidated by concurrent credential rotation.')
+      }
     }
   }
   if (thinSessionStore.size >= MAX_ACTIVE_SESSIONS && !thinSessionStore.has(record.sessionId)) {
@@ -7371,21 +7419,27 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
   if (!envelope || !envelope.accountId) return null
   let account = await loadAccountRecordById(envelope.accountId)
   if (!account && legacySeed?.profile?.id && hasUpstashSessionStore() && !(await isAccountErased(legacySeed.profile.id))) {
-    const migrated: CanonicalAccountRecord = {
-      sessionId, profile: structuredClone(legacySeed.profile), passwordHash: legacySeed.passwordHash ?? null,
-      totpSecretHex: legacySeed.totpSecretHex || generateTotpSecretBase32(), pendingTotpSecretHex: legacySeed.pendingTotpSecretHex ?? null,
-      recoveryCodeHashes: Array.isArray(legacySeed.recoveryCodeHashes) ? [...legacySeed.recoveryCodeHashes] : [],
-      passkeyCredentials: Array.isArray(legacySeed.passkeyCredentials) ? [...legacySeed.passkeyCredentials] : [],
-      pendingPhoneChallenge: legacySeed.pendingPhoneChallenge ?? null, sessionEpoch: 0
+    const emailKey = (legacySeed.profile.email ?? '').trim().toLowerCase()
+    const existingEmailOwner = emailKey
+      ? await upstashCommandStrict(['GET', \`eggy:acct_email:\${emailKey}\`]).catch(() => null)
+      : null
+    if (!existingEmailOwner || existingEmailOwner === legacySeed.profile.id) {
+      const migrated: CanonicalAccountRecord = {
+        sessionId, profile: structuredClone(legacySeed.profile), passwordHash: legacySeed.passwordHash ?? null,
+        totpSecretHex: legacySeed.totpSecretHex || generateTotpSecretBase32(), pendingTotpSecretHex: legacySeed.pendingTotpSecretHex ?? null,
+        recoveryCodeHashes: Array.isArray(legacySeed.recoveryCodeHashes) ? [...legacySeed.recoveryCodeHashes] : [],
+        passkeyCredentials: Array.isArray(legacySeed.passkeyCredentials) ? [...legacySeed.passkeyCredentials] : [],
+        pendingPhoneChallenge: legacySeed.pendingPhoneChallenge ?? null, sessionEpoch: 0
+      }
+      const secret = resolveAuthSecret()
+      await Promise.allSettled([
+        upstashCommandStrict(['SET', \`eggy:acct:\${migrated.profile.id}\`, encryptJsonEnvelope(migrated, secret), 'NX']),
+        upstashCommandStrict(['SET', \`eggy:acct_epoch:\${migrated.profile.id}\`, '0', 'NX']),
+        ...(emailKey ? [upstashCommandStrict(['SET', \`eggy:acct_email:\${emailKey}\`, migrated.profile.id, 'NX'])] : []),
+        ...migrated.passkeyCredentials.map((pk) => upstashCommandStrict(['SET', \`eggy:cred:\${pk.credentialId}\`, migrated.profile.id, 'NX']))
+      ])
+      account = await loadAccountRecordById(envelope.accountId)
     }
-    const secret = resolveAuthSecret()
-    const emailKey = migrated.profile.email.trim().toLowerCase()
-    await Promise.allSettled([
-      upstashCommandStrict(['SET', \`eggy:acct:\${migrated.profile.id}\`, encryptJsonEnvelope(migrated, secret), 'NX']),
-      ...(emailKey ? [upstashCommandStrict(['SET', \`eggy:acct_email:\${emailKey}\`, migrated.profile.id, 'NX'])] : []),
-      ...migrated.passkeyCredentials.map((pk) => upstashCommandStrict(['SET', \`eggy:cred:\${pk.credentialId}\`, migrated.profile.id, 'NX']))
-    ])
-    account = await loadAccountRecordById(envelope.accountId)
   }
   if (!account || (account.sessionEpoch ?? 0) !== (envelope.sessionEpoch ?? 0)) {
     thinSessionStore.delete(sessionId)

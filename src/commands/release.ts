@@ -4247,6 +4247,130 @@ export async function runReleaseWorkflow(
 
   // Step #13: Trigger & wait for CodeRabbit review + all reviewers
   let hasPeerHumanApproval = false
+  type ReleaseReviewThreadNode = {
+    isResolved?: boolean
+    isOutdated?: boolean
+    comments?: {
+      nodes?: Array<{
+        body?: string
+        path?: string
+        line?: number | null
+        author?: { __typename?: string; login?: string } | null
+      }>
+    }
+  }
+
+  type ReleaseReviewThreadsGqlData = {
+    repository?: {
+      pullRequest?: {
+        reviewThreads?: {
+          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }
+          nodes?: ReleaseReviewThreadNode[]
+        }
+      }
+    }
+  }
+
+  async function fetchAllReleaseReviewThreads(): Promise<{
+    complete: boolean
+    nodes: ReleaseReviewThreadNode[]
+  }> {
+    if (!client.graphql) return { complete: true, nodes: [] }
+    const nodes: ReleaseReviewThreadNode[] = []
+    let after: string | null = null
+    const MAX_THREAD_PAGES = 20
+    for (let page = 1; page <= MAX_THREAD_PAGES; page += 1) {
+      const res: {
+        ok: boolean
+        errorMessage: string
+        data: ReleaseReviewThreadsGqlData | null
+      } = await client.graphql<ReleaseReviewThreadsGqlData>(
+        `query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $pr) {
+              reviewThreads(first: 100, after: $after) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  isResolved
+                  isOutdated
+                  comments(first: 10) {
+                    nodes {
+                      body
+                      path
+                      line
+                      author { __typename login }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }`,
+        { owner, name: repo, pr: prNumber, after }
+      )
+      const conn = res.data?.repository?.pullRequest?.reviewThreads
+      if (!res.ok || Boolean(res.errorMessage) || !Array.isArray(conn?.nodes)) {
+        return { complete: false, nodes }
+      }
+      nodes.push(...conn.nodes)
+      const hasNextPage =
+        typeof conn.pageInfo?.hasNextPage === 'boolean'
+          ? conn.pageInfo.hasNextPage
+          : conn.nodes.length >= 100
+      if (!hasNextPage) {
+        return { complete: true, nodes }
+      }
+      const nextCursor =
+        typeof conn.pageInfo?.endCursor === 'string' && conn.pageInfo.endCursor.trim()
+          ? conn.pageInfo.endCursor.trim()
+          : null
+      if (!nextCursor || page === MAX_THREAD_PAGES) {
+        return { complete: false, nodes }
+      }
+      after = nextCursor
+    }
+    return { complete: false, nodes }
+  }
+
+  function buildChangesRequestedReleaseResult(
+    reviewFindings: PushReviewFinding[]
+  ): ReleaseWorkflowResult {
+    return {
+      status: 'changes-requested',
+      repository: fullRepo,
+      sourceBranch,
+      releaseBranch,
+      mainBranch,
+      devBranch,
+      stagingUrl: envUrls.stagingUrl,
+      productionUrl: envUrls.productionUrl,
+      hasWebDeployment: envUrls.hasWebDeployment,
+      versionPlan,
+      confirmationMatched,
+      resumedExistingReleasePr: Boolean(existingStagedPr),
+      commits: releaseCommits.map((c) => ({ sha: c.sha, subject: c.subject })),
+      issue: releaseIssue,
+      issueReused,
+      pullRequest: {
+        number: prNumber,
+        nodeId: prNodeId,
+        title: releaseTitle,
+        body: prBody,
+        htmlUrl: prHtmlUrl,
+        draft: false,
+        merged: false,
+        mergedSha: null
+      },
+      verification: null,
+      devSyncStatus: 'skipped',
+      failedChecks: [],
+      reviewFindings,
+      deletedLocalBranches: [],
+      warnings,
+      actor: identity
+    }
+  }
+
   if (repoCfg.reviewer.provider === 'coderabbit') {
     const triggerMarker = `<!-- eggy-release-review:${releaseHeadSha} -->`
     const existingCommentsRes = await fetchPaginatedArray<{
@@ -4276,7 +4400,7 @@ export async function runReleaseWorkflow(
     let lastReleaseCrSeenAny = preReadyCompletedReleaseCrIds.size > 0
     let reviewPolls = 0
     while (true) {
-      const [checkSnap, reviewsRes, commentsRes, threadsGql] = await Promise.all([
+      const [checkSnap, reviewsRes, commentsRes, threadsRes] = await Promise.all([
         inspectHeadChecks(true),
         fetchPaginatedArray<{
           state?: unknown
@@ -4290,50 +4414,7 @@ export async function runReleaseWorkflow(
           author_association?: unknown
           user?: { login?: unknown; type?: unknown } | null
         }>(`${repoPath}/issues/${prNumber}/comments?per_page=100`),
-        client.graphql
-          ? client.graphql<{
-              repository?: {
-                pullRequest?: {
-                  reviewThreads?: {
-                    nodes?: Array<{
-                      isResolved?: boolean
-                      isOutdated?: boolean
-                      comments?: {
-                        nodes?: Array<{
-                          body?: string
-                          path?: string
-                          line?: number | null
-                          author?: { login?: string } | null
-                        }>
-                      }
-                    }>
-                  }
-                }
-              }
-            }>(
-              `query($owner: String!, $name: String!, $pr: Int!) {
-                repository(owner: $owner, name: $name) {
-                  pullRequest(number: $pr) {
-                    reviewThreads(first: 100) {
-                      nodes {
-                        isResolved
-                        isOutdated
-                        comments(first: 10) {
-                          nodes {
-                            body
-                            path
-                            line
-                            author { login }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }`,
-              { owner, name: repo, pr: prNumber }
-            )
-          : Promise.resolve({ status: 200, ok: true, data: null, errorMessage: '' })
+        fetchAllReleaseReviewThreads()
       ])
 
       if (checkSnap.codeRabbitAppSeenAny) {
@@ -4450,12 +4531,11 @@ export async function runReleaseWorkflow(
         }
       }
 
-      const threadNodes = threadsGql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []
-      for (const thread of threadNodes) {
+      for (const thread of threadsRes.nodes) {
         if (thread.isResolved || thread.isOutdated) continue
         const firstComment = thread.comments?.nodes?.[0]
         if (!firstComment) continue
-        if (isNonBlockingCodeRabbitThread(firstComment.author?.login, firstComment.body)) continue
+        if (isNonBlockingCodeRabbitThread(firstComment.author, firstComment.body)) continue
         const firstLine = stripReviewHtmlComments(firstComment.body)
           .split(/\r?\n/)
           .map((l) => l.trim())
@@ -4472,42 +4552,19 @@ export async function runReleaseWorkflow(
         (checkSnap.codeRabbitCheckSeen && checkSnap.codeRabbitCheckDone) || codeRabbitResponded
       if (reviewSettled && checkSnap.pending.length === 0) {
         if (findings.length > 0) {
-          return {
-            status: 'changes-requested',
-            repository: fullRepo,
-            sourceBranch,
-            releaseBranch,
-            mainBranch,
-            devBranch,
-            stagingUrl: envUrls.stagingUrl,
-            productionUrl: envUrls.productionUrl,
-            hasWebDeployment: envUrls.hasWebDeployment,
-            versionPlan,
-            confirmationMatched,
-            resumedExistingReleasePr: Boolean(existingStagedPr),
-            commits: releaseCommits.map((c) => ({ sha: c.sha, subject: c.subject })),
-            issue: releaseIssue,
-            issueReused,
-            pullRequest: {
-              number: prNumber,
-              nodeId: prNodeId,
-              title: releaseTitle,
-              body: prBody,
-              htmlUrl: prHtmlUrl,
-              draft: false,
-              merged: false,
-              mergedSha: null
-            },
-            verification: null,
-            devSyncStatus: 'skipped',
-            failedChecks: [],
-            reviewFindings: findings,
-            deletedLocalBranches: [],
-            warnings,
-            actor: identity
-          }
+          return buildChangesRequestedReleaseResult(findings)
         }
-        break
+        if (threadsRes.complete) {
+          break
+        }
+        if (reviewPolls >= 1) {
+          return buildChangesRequestedReleaseResult([
+            {
+              author: 'github',
+              body: 'Unable to verify complete Pull Request review threads (GraphQL pagination incomplete).'
+            }
+          ])
+        }
       }
 
       // Fast-path when `eggy production` promotes an already-staged Ready-for-Review release PR whose checks & review threads are clean
@@ -4519,6 +4576,7 @@ export async function runReleaseWorkflow(
         alreadyRequested &&
         checkSnap.pending.length === 0 &&
         (!checkSnap.codeRabbitCheckSeen || checkSnap.codeRabbitCheckDone) &&
+        threadsRes.complete &&
         findings.length === 0
       ) {
         break
@@ -4534,6 +4592,15 @@ export async function runReleaseWorkflow(
         checkSnap.pending.length === 0 &&
         reviewPolls >= maxReleaseCrGracePolls
       ) {
+        if (!threadsRes.complete) {
+          findings.push({
+            author: 'github',
+            body: 'Unable to verify complete Pull Request review threads (GraphQL pagination incomplete).'
+          })
+        }
+        if (findings.length > 0) {
+          return buildChangesRequestedReleaseResult(findings)
+        }
         warnings.push(
           `CodeRabbit ('${CODERABBIT_GITHUB_APP_SLUG}') did not report a review check on '${fullRepo}'. Proceeding with release merge.`
         )
@@ -4551,7 +4618,7 @@ export async function runReleaseWorkflow(
     // Even when automated CodeRabbit review is disabled (`reviewer.provider === 'none'`),
     // inspect human reviews & unresolved GraphQL review threads so human `CHANGES_REQUESTED`
     // and Organization peer approvals (`hasPeerHumanApproval`) are strictly enforced!
-    const [reviewsRes, threadsGql] = await Promise.all([
+    const [reviewsRes, threadsRes] = await Promise.all([
       fetchPaginatedArray<{
         state?: unknown
         body?: unknown
@@ -4559,50 +4626,7 @@ export async function runReleaseWorkflow(
         author_association?: unknown
         user?: { login?: unknown; type?: unknown } | null
       }>(`${repoPath}/pulls/${prNumber}/reviews?per_page=100`),
-      client.graphql
-        ? client.graphql<{
-            repository?: {
-              pullRequest?: {
-                reviewThreads?: {
-                  nodes?: Array<{
-                    isResolved?: boolean
-                    isOutdated?: boolean
-                    comments?: {
-                      nodes?: Array<{
-                        body?: string
-                        path?: string
-                        line?: number | null
-                        author?: { login?: string } | null
-                      }>
-                    }
-                  }>
-                }
-              }
-            }
-          }>(
-            `query($owner: String!, $name: String!, $pr: Int!) {
-              repository(owner: $owner, name: $name) {
-                pullRequest(number: $pr) {
-                  reviewThreads(first: 100) {
-                    nodes {
-                      isResolved
-                      isOutdated
-                      comments(first: 10) {
-                        nodes {
-                          body
-                          path
-                          line
-                          author { login }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }`,
-            { owner, name: repo, pr: prNumber }
-          )
-        : Promise.resolve({ status: 200, ok: true, data: null, errorMessage: '' })
+      fetchAllReleaseReviewThreads()
     ])
 
     const latestHumanByAuthor = new Map<
@@ -4648,8 +4672,7 @@ export async function runReleaseWorkflow(
       }
     }
 
-    const threadNodes = threadsGql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []
-    for (const thread of threadNodes) {
+    for (const thread of threadsRes.nodes) {
       if (thread.isResolved || thread.isOutdated) continue
       const firstComment = thread.comments?.nodes?.[0]
       if (!firstComment) continue
@@ -4664,42 +4687,15 @@ export async function runReleaseWorkflow(
         body: (firstLine || 'Unresolved review thread.').slice(0, 240)
       })
     }
+    if (!threadsRes.complete) {
+      humanFindings.push({
+        author: 'github',
+        body: 'Unable to verify complete Pull Request review threads (GraphQL pagination incomplete).'
+      })
+    }
 
     if (humanFindings.length > 0) {
-      return {
-        status: 'changes-requested',
-        repository: fullRepo,
-        sourceBranch,
-        releaseBranch,
-        mainBranch,
-        devBranch,
-        stagingUrl: envUrls.stagingUrl,
-        productionUrl: envUrls.productionUrl,
-        hasWebDeployment: envUrls.hasWebDeployment,
-        versionPlan,
-        confirmationMatched,
-        resumedExistingReleasePr: Boolean(existingStagedPr),
-        commits: releaseCommits.map((c) => ({ sha: c.sha, subject: c.subject })),
-        issue: releaseIssue,
-        issueReused,
-        pullRequest: {
-          number: prNumber,
-          nodeId: prNodeId,
-          title: releaseTitle,
-          body: prBody,
-          htmlUrl: prHtmlUrl,
-          draft: false,
-          merged: false,
-          mergedSha: null
-        },
-        verification: null,
-        devSyncStatus: 'skipped',
-        failedChecks: [],
-        reviewFindings: humanFindings,
-        deletedLocalBranches: [],
-        warnings,
-        actor: identity
-      }
+      return buildChangesRequestedReleaseResult(humanFindings)
     }
   }
 

@@ -118,6 +118,7 @@ export interface PushWorkflowOptions {
   trackedOnly?: boolean
   targetPaths?: string[]
   skipVerify?: boolean
+  coderabbitCli?: boolean
   runUncommittedChecks?: boolean
   title?: string
   description?: string
@@ -213,8 +214,25 @@ export function classifyCodeRabbitThreadSeverity(rawBody: unknown): CodeRabbitTh
   return 'unknown'
 }
 
-export function isNonBlockingCodeRabbitThread(authorLogin: unknown, rawBody: unknown): boolean {
-  const login = typeof authorLogin === 'string' ? authorLogin.trim().toLowerCase() : ''
+export function isNonBlockingCodeRabbitThread(
+  authorOrLogin:
+    | { login?: unknown; __typename?: unknown; type?: unknown }
+    | string
+    | null
+    | undefined,
+  rawBody: unknown
+): boolean {
+  const isObj = typeof authorOrLogin === 'object' && authorOrLogin !== null
+  const rawLogin = isObj ? authorOrLogin.login : authorOrLogin
+  const login = typeof rawLogin === 'string' ? rawLogin.trim().toLowerCase() : ''
+  if (isObj) {
+    const rawKind = String(authorOrLogin.__typename ?? authorOrLogin.type ?? '')
+      .trim()
+      .toLowerCase()
+    if (rawKind && rawKind !== 'bot') {
+      return false
+    }
+  }
   if (
     login !== CODERABBIT_BOT_LOGIN &&
     login !== 'coderabbitai' &&
@@ -386,7 +404,12 @@ function isFailingConclusion(conclusion: string | null): boolean {
   )
 }
 
-const NOISE_DETAILS_SUMMARY_MARKERS = ['prompt for ai agents', 'tools', 'fingerprint']
+const NOISE_DETAILS_SUMMARY_MARKERS = [
+  'prompt for ai agents',
+  'walkthrough',
+  'tools',
+  'fingerprint'
+]
 
 /**
  * Returns a cached forward-only `indexOf` finder. Queries with non-decreasing `from` values reuse the
@@ -945,6 +968,15 @@ export async function runPushWorkflow(
     }
     throw new CliError(
       `No new commits or local file changes found on '${currentBranch}' compared to 'origin/${targetBaseBranch}'.`
+    )
+  }
+
+  if (options.coderabbitCli && !options.skipVerify && !options.dryRun) {
+    log(`Running opt-in local CodeRabbit CLI gate ('--coderabbit-cli') against 'origin/${targetBaseBranch}'...`)
+    exec(
+      'coderabbit',
+      ['review', '--agent', '--committed', '--base', `origin/${targetBaseBranch}`],
+      { cwd: repoRoot, env: gitLocalEnv, timeoutMs: 300_000 }
     )
   }
 
@@ -2156,7 +2188,7 @@ export async function runPushWorkflow(
                         path?: string
                         line?: number | null
                         url?: string
-                        author?: { login?: string } | null
+                        author?: { __typename?: string; login?: string } | null
                       }>
                     }
                   }>
@@ -2179,7 +2211,7 @@ export async function runPushWorkflow(
                           path
                           line
                           url
-                          author { login }
+                          author { __typename login }
                         }
                       }
                     }
@@ -2222,7 +2254,7 @@ export async function runPushWorkflow(
       if (t.isResolved || t.isOutdated) return false
       const firstComment = t.comments?.nodes?.[0]
       if (!firstComment) return false
-      return !isNonBlockingCodeRabbitThread(firstComment.author?.login, firstComment.body)
+      return !isNonBlockingCodeRabbitThread(firstComment.author, firstComment.body)
     })
     const hasUnresolvedThreads = hasMoreThreads || blockingThreadNodes.length > 0
 
@@ -3971,5 +4003,72 @@ export async function runPushWorkflow(
     checkedOutBranch,
     warnings,
     actor: identity
+  }
+}
+
+export interface WatchPrReviewOptions {
+  cwd?: string; repo?: string; prNumber: number; intervalSec?: number; timeoutSec?: number; autoTrigger?: boolean
+  env?: NodeJS.ProcessEnv; exec?: ExecRunner; fetchImpl?: typeof fetch
+  readGhCliToken?: (hostname: string) => string | null; sleep?: (ms: number) => Promise<void>
+}
+export interface WatchPrReviewResult {
+  status: 'MERGED' | 'CLOSED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'TIMEOUT'
+  repository: string; pr: number; headSha: string; elapsedSec: number; failedCi?: string[]
+}
+
+export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): Promise<WatchPrReviewResult> {
+  const env = options.env ?? process.env
+  const exec = options.exec ?? defaultExecRunner
+  const sleep = options.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
+  const intervalMs = Math.max(3, options.intervalSec ?? 5) * 1_000
+  const timeoutMs = Math.max(10, options.timeoutSec ?? 1_800) * 1_000
+  const cwd = resolve(options.cwd ?? process.cwd())
+  let fullRepo = (options.repo ?? '').trim()
+  if (!fullRepo) {
+    const parsed = parseGitHubRepoFromRemoteUrl(exec('git', ['remote', 'get-url', 'origin'], { cwd, env }).trim())
+    if (!parsed) throw new CliError("Unable to infer GitHub repository; pass '--repo <owner/repo>'.")
+    fullRepo = `${parsed.owner}/${parsed.repo}`
+  }
+  const [owner = '', repo = ''] = fullRepo.split('/')
+  if (!owner || !repo || !Number.isInteger(options.prNumber) || options.prNumber <= 0) {
+    throw new CliError('Expected a valid repository (owner/repo) and positive Pull Request number.')
+  }
+  const auth = resolveGitHubToken({ env, readGhCliToken: options.readGhCliToken })
+  const client = createGitHubClient({ token: auth.token, apiUrl: env.GITHUB_API_URL, graphqlUrl: env.GITHUB_GRAPHQL_URL, fetch: options.fetchImpl })
+  const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+  const isCrRun = (r: { name?: string; app?: { slug?: string } | null }): boolean =>
+    /coderabbit/i.test(String(r.name ?? '')) || /coderabbit/i.test(String(r.app?.slug ?? ''))
+  const startedAt = Date.now()
+  let triggeredForSha = ''
+  for (;;) {
+    const prRes = await client.request<{ state?: string; merged?: boolean; head?: { sha?: string } }>(`${repoPath}/pulls/${options.prNumber}`)
+    if (!prRes.ok) throw new CliError(`Failed to inspect PR #${options.prNumber} on '${fullRepo}' (${prRes.errorMessage}).`)
+    const headSha = String(prRes.data?.head?.sha ?? '')
+    const elapsedSec = Math.round((Date.now() - startedAt) / 1_000)
+    if (prRes.data?.merged) return { status: 'MERGED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec }
+    if (prRes.data?.state === 'closed') return { status: 'CLOSED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec }
+    const [checksRes, reviewsRes] = await Promise.all([
+      client.request<{ check_runs?: Array<{ name?: string; status?: string; conclusion?: string | null; app?: { slug?: string } | null }> }>(`${repoPath}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=100`),
+      client.request<Array<{ state?: string; commit_id?: string; submitted_at?: string; body?: string; user?: { login?: string; type?: string } | null }>>(`${repoPath}/pulls/${options.prNumber}/reviews?per_page=100`)
+    ])
+    const runs = Array.isArray(checksRes.data?.check_runs) ? checksRes.data!.check_runs! : []
+    const crPending = runs.some((r) => isCrRun(r) && r.status !== 'completed')
+    const failedCi = runs.filter((r) => r.status === 'completed' && !isCrRun(r) && isFailingConclusion(r.conclusion ?? null)).map((r) => `${r.name ?? 'check'}:${r.conclusion ?? 'failed'}`)
+    const reviews = Array.isArray(reviewsRes.data) ? reviewsRes.data : []
+    const verdict = [...reviews.filter((rv) => isVerifiedCodeRabbitBotUser(rv.user) && rv.commit_id === headSha)].reverse().find((rv) => rv.state === 'APPROVED' || rv.state === 'CHANGES_REQUESTED')
+    if (verdict && !crPending && runs.every((r) => r.status === 'completed')) {
+      return { status: verdict.state as 'APPROVED' | 'CHANGES_REQUESTED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, failedCi }
+    }
+    if (options.autoTrigger && !crPending && !verdict && triggeredForSha !== headSha) {
+      const lastCr = [...reviews].reverse().find((rv) => isVerifiedCodeRabbitBotUser(rv.user) && rv.submitted_at)
+      const lastMs = lastCr?.submitted_at ? Date.parse(lastCr.submitted_at) : 0
+      const waitMs = Math.max(0, lastMs + (lastCr?.body && /\b0 remain after this review\b/i.test(lastCr.body) ? 61 * 60_000 : 90_000) - Date.now())
+      if (waitMs === 0) {
+        await client.request(`${repoPath}/issues/${options.prNumber}/comments`, { method: 'POST', body: { body: `@coderabbitai review\n<!-- eggy-watch-review:${headSha} -->` } })
+        triggeredForSha = headSha
+      }
+    }
+    if (Date.now() - startedAt >= timeoutMs) return { status: 'TIMEOUT', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec }
+    await sleep(intervalMs)
   }
 }

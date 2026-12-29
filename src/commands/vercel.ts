@@ -13,6 +13,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { isIP } from 'node:net'
@@ -37,6 +38,7 @@ import {
   PUBLIC_PLAIN_ENV_KEYS,
   resolveVercelEnvType,
   upsertVercelEnvVarPrivate,
+  validateSafeVercelApiBase,
   type DeepsecAgentBackend,
   type DeepsecDiffScope,
   type DeepsecModelAuthMode,
@@ -353,6 +355,23 @@ function writeSafeWorkspaceFile(rootDir: string, relPath: string, content: strin
   writeFileSync(tmpPath, stamped, 'utf8')
   renameSync(tmpPath, fullPath)
   return relPath
+}
+
+export function writeAtomicSecretFile0600(targetPath: string, content: string): void {
+  mkdirSync(dirname(targetPath), { recursive: true })
+  const tmpPath = `${targetPath}.eggy-tmp-${process.pid}-${randomUUID().slice(0, 8)}`
+  try {
+    writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 })
+    chmodSync(tmpPath, 0o600)
+    renameSync(tmpPath, targetPath)
+    chmodSync(targetPath, 0o600)
+  } finally {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath)
+    } catch {
+      // Best-effort cleanup of temp file
+    }
+  }
 }
 
 function readExistingEggyJsonStageDomainOverrides(
@@ -1909,7 +1928,7 @@ export async function runVercelWorkflow(
           revokedStaffBefore: existingRevokedBefore,
           revokedSessionIds: existingRevokedSids
         }
-        writeFileSync(staffStorePath, `${JSON.stringify(nextSnapshot, null, 2)}\n`, { mode: 0o600 })
+        writeAtomicSecretFile0600(staffStorePath, `${JSON.stringify(nextSnapshot, null, 2)}\n`)
         chmodSync(staffStorePath, 0o600)
 
         const ownerPayload = [
@@ -2328,6 +2347,7 @@ export interface VercelEnvSetOptions {
   key: string
   value?: string
   stdinText?: string
+  fromEnv?: boolean
   projectName?: string
   team?: string
   targets?: string[]
@@ -2371,18 +2391,24 @@ export async function runVercelEnvSetWorkflow(
   const env = options.env ?? process.env
   const timeoutMs = options.timeoutMs ?? 15_000
   const fetchFn = options.fetchFn ?? NATIVE_FETCH
-  const apiBase = stripTrailingSlashes(
-    (options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com').trim()
-  )
+  const apiBase = validateSafeVercelApiBase(options.apiBase || env.VERCEL_API_BASE)
+
+  if (options.fromEnv && (env[key] === undefined || env[key] === '')) {
+    throw new CliError(
+      `Flag '--from-env' requested for '${key}', but process environment variable '${key}' is not set or is empty.`
+    )
+  }
 
   let resolvedValue =
     options.value !== undefined
       ? String(options.value)
-      : options.stdinText !== undefined
-        ? options.stdinText.replace(/\r?\n$/, '')
-        : env[key] !== undefined
-          ? String(env[key])
-          : undefined
+      : options.fromEnv
+        ? String(env[key] ?? '')
+        : options.stdinText !== undefined
+          ? options.stdinText.replace(/\r?\n$/, '')
+          : env[key] !== undefined
+            ? String(env[key])
+            : undefined
 
   if (resolvedValue === undefined && options.prompter) {
     resolvedValue = await options.prompter.askText({
