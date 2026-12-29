@@ -2039,9 +2039,14 @@ async function main() {
     const bootArgs = [BOOTSTRAP_SCRIPT, '--email', ownerEmail, '--backoffice-url', backofficeUrl]
     if (useProductionMode) bootArgs.push('--production')
     if (resetOwner) bootArgs.push('--reset')
+    const bootEnv = { ...process.env, BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret }
+    if (useProductionMode) {
+      if (prodUpstashUrl) bootEnv.UPSTASH_REDIS_REST_URL = prodUpstashUrl
+      if (prodUpstashToken) bootEnv.UPSTASH_REDIS_REST_TOKEN = prodUpstashToken
+    }
     const out = execFileSync(process.execPath, bootArgs, {
       cwd: ROOT,
-      env: { ...process.env, BACKOFFICE_VPN_HEADER_SECRET: vpnHeaderSecret },
+      env: bootEnv,
       encoding: 'utf8',
     })
     ownerBootstrapped = true
