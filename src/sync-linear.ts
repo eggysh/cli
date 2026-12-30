@@ -26,10 +26,7 @@ export function isSystemMainToDevSyncBranch(branchName: string, mainBranch = 'ma
   const clean = String(branchName ?? '').trim()
   const main = String(mainBranch || 'main').trim() || 'main'
   const exactPrefix = `chore/sync-${main}-`
-  return (
-    (clean.startsWith(exactPrefix) && clean.length > exactPrefix.length) ||
-    (clean.startsWith('chore/sync-') && clean.length > 'chore/sync-'.length)
-  )
+  return clean.startsWith(exactPrefix) && clean.length > exactPrefix.length
 }
 
 export function encodeTier3SyncMetaComment(meta: Tier3SyncMeta): string {
@@ -470,7 +467,24 @@ export interface CliLinearSyncPromotionResult {
   reason?: string
 }
 
-async function patchTargetBranchWithScopedRulesetWindow(options: {
+async function branchHasProtectionRule(
+  client: ReturnType<typeof createGitHubClient>,
+  repoPath: string,
+  branchName: string,
+  ruleTypes: ReadonlySet<string>
+): Promise<boolean> {
+  if (!branchName) return false
+  const res = await client.request<Array<{ type?: unknown }>>(
+    `${repoPath}/rules/branches/${encodeRefPath(branchName)}`
+  )
+  return Boolean(
+    res.ok &&
+      Array.isArray(res.data) &&
+      res.data.some((rule) => typeof rule?.type === 'string' && ruleTypes.has(rule.type))
+  )
+}
+
+async function patchTargetBranchDirectCas(options: {
   client: ReturnType<typeof createGitHubClient>
   repoPath: string
   targetBranch: string
@@ -483,9 +497,16 @@ async function patchTargetBranchWithScopedRulesetWindow(options: {
   status: number
   err: string
   casConflict?: boolean
-  unrestoredRulesetIds: number[]
 }> {
   const { client, repoPath, targetBranch, nextSha, expectedOldSha, force, mainBranch } = options
+  if (targetBranch === mainBranch) {
+    return {
+      ok: false,
+      status: 403,
+      err: `Direct ref writes to '${mainBranch}' are forbidden.`,
+      casConflict: false
+    }
+  }
   const expectedClean = typeof expectedOldSha === 'string' ? expectedOldSha.trim() : ''
 
   let cachedRepoNodeId: string | null = null
@@ -503,6 +524,8 @@ async function patchTargetBranchWithScopedRulesetWindow(options: {
     }
   }
 
+  // Never disable repository Branch Rulesets (`enforcement: "disabled"`). Perform an atomic CAS ref write directly;
+  // when a protected branch ruleset blocks user tokens, callers delegate promotion to the Eggy GitHub App (`/sync-dev`).
   const performConditionalRefWrite = async (): Promise<{
     ok: boolean
     status: number
@@ -579,15 +602,14 @@ async function patchTargetBranchWithScopedRulesetWindow(options: {
 
   const direct = await performConditionalRefWrite()
   if (direct.ok) {
-    return { ok: true, status: direct.status, err: '', unrestoredRulesetIds: [] }
+    return { ok: true, status: direct.status, err: '' }
   }
   if (direct.casConflict) {
     return {
       ok: false,
       status: direct.status,
       err: direct.err,
-      casConflict: true,
-      unrestoredRulesetIds: []
+      casConflict: true
     }
   }
 
@@ -595,130 +617,14 @@ async function patchTargetBranchWithScopedRulesetWindow(options: {
     `${repoPath}/git/ref/heads/${encodeRefPath(targetBranch)}`
   )
   if (recheck.ok && String(recheck.data?.object?.sha ?? '').trim() === nextSha) {
-    return { ok: true, status: 200, err: '', unrestoredRulesetIds: [] }
+    return { ok: true, status: 200, err: '' }
   }
 
-  if (targetBranch === mainBranch) {
-    return { ok: false, status: direct.status, err: direct.err, unrestoredRulesetIds: [] }
-  }
-
-  const listRs = await client.request<Array<{ id?: unknown; name?: unknown; target?: unknown }>>(
-    `${repoPath}/rulesets?per_page=100`
-  )
-  if (!listRs.ok || !Array.isArray(listRs.data)) {
-    return {
-      ok: false,
-      status: listRs.status || direct.status,
-      err: listRs.errorMessage || direct.err,
-      unrestoredRulesetIds: []
-    }
-  }
-
-  const expectedNames = new Set([
-    `Eggy ${targetBranch} Protection`,
-    `eggy-${targetBranch}-governance`,
-    ...(targetBranch === 'chore/dependabot' || /^chore\/.*dependabot/i.test(targetBranch)
-      ? ['Eggy dependabot Pool Protection']
-      : [])
-  ])
-  const matchedRs = listRs.data.filter(
-    (r) =>
-      typeof r?.id === 'number' &&
-      r?.target !== 'tag' &&
-      typeof r?.name === 'string' &&
-      expectedNames.has(r.name) &&
-      r.name !== `Eggy ${mainBranch} Protection` &&
-      r.name !== `eggy-${mainBranch}-governance`
-  )
-  if (matchedRs.length === 0) {
-    return { ok: false, status: direct.status, err: direct.err, unrestoredRulesetIds: [] }
-  }
-
-  const snapshots: Array<{ id: number; payload: Record<string, unknown> }> = []
-  const unrestoredRulesetIds: number[] = []
-  let deferredSignal: NodeJS.Signals | null = null
-  const onSigint = (): void => {
-    deferredSignal = 'SIGINT'
-  }
-  const onSigterm = (): void => {
-    deferredSignal = 'SIGTERM'
-  }
-  if (typeof process !== 'undefined' && typeof process.on === 'function') {
-    process.on('SIGINT', onSigint)
-    process.on('SIGTERM', onSigterm)
-  }
-
-  let writeResult: { ok: boolean; status: number; err: string; casConflict: boolean } = {
+  return {
     ok: false,
     status: direct.status,
     err: direct.err,
     casConflict: false
-  }
-  try {
-    let disableFailed = false
-    for (const item of matchedRs) {
-      const rsId = item.id as number
-      const fullRs = await client.request<Record<string, unknown>>(`${repoPath}/rulesets/${rsId}`)
-      if (fullRs.ok && fullRs.data && fullRs.data.enforcement === 'active') {
-        const cleanPayload: Record<string, unknown> = {
-          name: fullRs.data.name,
-          target: fullRs.data.target ?? 'branch',
-          enforcement: 'active',
-          bypass_actors: Array.isArray(fullRs.data.bypass_actors)
-            ? fullRs.data.bypass_actors
-            : [],
-          conditions: fullRs.data.conditions,
-          rules: fullRs.data.rules
-        }
-        snapshots.push({ id: rsId, payload: cleanPayload })
-        const dis = await client.request(`${repoPath}/rulesets/${rsId}`, {
-          method: 'PUT',
-          body: { ...cleanPayload, enforcement: 'disabled' }
-        })
-        if (!dis.ok) {
-          writeResult = { ok: false, status: dis.status, err: dis.errorMessage, casConflict: false }
-          disableFailed = true
-          break
-        }
-      }
-    }
-    if (!disableFailed) {
-      writeResult = await performConditionalRefWrite()
-    }
-  } finally {
-    for (const snap of snapshots) {
-      let restoredOk = false
-      for (let t = 0; t < 3; t += 1) {
-        const restored = await client
-          .request(`${repoPath}/rulesets/${snap.id}`, {
-            method: 'PUT',
-            body: snap.payload
-          })
-          .catch(() => ({ ok: false }))
-        if (restored.ok) {
-          restoredOk = true
-          break
-        }
-      }
-      if (!restoredOk) {
-        unrestoredRulesetIds.push(snap.id)
-      }
-    }
-    if (typeof process !== 'undefined' && typeof process.off === 'function') {
-      process.off('SIGINT', onSigint)
-      process.off('SIGTERM', onSigterm)
-    }
-    if (deferredSignal && typeof process !== 'undefined' && typeof process.kill === 'function') {
-      process.kill(process.pid, deferredSignal)
-    }
-  }
-
-  return {
-    ok: writeResult.ok,
-    status: writeResult.status,
-    err: writeResult.ok ? '' : writeResult.err,
-    casConflict: writeResult.casConflict,
-    unrestoredRulesetIds
   }
 }
 
@@ -899,6 +805,87 @@ export async function promoteSyncBranchLinearlyOntoDevCli(options: {
     }
   }
 
+  const delegateSyncDevToApp = async (
+    reasonNote: string,
+    fallbackDevSha: string,
+    fallbackReplayedCount: number
+  ): Promise<CliLinearSyncPromotionResult | null> => {
+    log(
+      `${reasonNote}; delegating linear promotion to Eggy GitHub App via '/sync-dev' on PR #${prNumber} without weakening branch rulesets...`
+    )
+    const commentRes = await client.request(`${repoPath}/issues/${prNumber}/comments`, {
+      method: 'POST',
+      body: { body: '/sync-dev' }
+    })
+    if (!commentRes.ok) return null
+    const maxPolls = pollMs >= 200 ? 12 : 3
+    for (let p = 0; p < maxPolls; p += 1) {
+      if (pollMs > 0) await new Promise((r) => setTimeout(r, Math.min(pollMs * 4, 2_000)))
+      const prCheck = await client.request<{ state?: unknown; merged?: unknown }>(
+        `${repoPath}/pulls/${prNumber}`
+      )
+      if (!prCheck.ok) continue
+      if (prCheck.data?.merged === true) {
+        const nowDevSha = await readDevSha()
+        return {
+          status: 'delegated-sync-dev',
+          devSha: nowDevSha || fallbackDevSha,
+          replayedCount: fallbackReplayedCount
+        }
+      }
+      if (prCheck.data?.state === 'closed') {
+        const nowDevSha = await readDevSha()
+        let mainReachedDev = Boolean(nowDevSha && nowDevSha === mainSha)
+        if (!mainReachedDev && nowDevSha) {
+          const verifyCmp = await client.request<{ behind_by?: unknown }>(
+            `${repoPath}/compare/${encodeURIComponent(mainSha)}...${encodeURIComponent(nowDevSha)}`
+          )
+          mainReachedDev = verifyCmp.ok && Number(verifyCmp.data?.behind_by ?? -1) === 0
+        }
+        if (mainReachedDev && nowDevSha) {
+          return {
+            status: 'delegated-sync-dev',
+            devSha: nowDevSha,
+            replayedCount: fallbackReplayedCount
+          }
+        }
+        return {
+          status: 'failed',
+          reason: `Pull Request #${prNumber} was closed without promoting '${mainBranch}' into '${devBranch}'.`
+        }
+      }
+    }
+    return {
+      status: 'delegated-pending',
+      reason: `Posted '/sync-dev' on Pull Request #${prNumber}; Eggy GitHub App promotion onto '${devBranch}' has not completed yet.`
+    }
+  }
+
+  // Never mint unsigned user-token REST `/git/commits` or overwrite `headRef` when `dev` or `main`
+  // enforces `required_signatures` or `pull_request` rulesets — delegate directly to `@eggyshbot` via `/sync-dev`
+  // so `headSha`'s green CI/CodeRabbit checks stay intact and 100% of replayed commits are GitHub-PGP Verified.
+  const devHasRulesetGate = await branchHasProtectionRule(
+    client,
+    repoPath,
+    devBranch,
+    new Set(['required_signatures', 'pull_request'])
+  )
+  const mainRequiresSignatures = devHasRulesetGate
+    ? true
+    : await branchHasProtectionRule(client, repoPath, mainBranch, new Set(['required_signatures']))
+  if (devHasRulesetGate || mainRequiresSignatures) {
+    const delegated = await delegateSyncDevToApp(
+      `Branch '${devBranch}' is protected by active GitHub Rulesets`,
+      mainSha,
+      0
+    )
+    if (delegated) return delegated
+    return {
+      status: 'failed',
+      reason: `Branch '${devBranch}' is protected by active GitHub Rulesets and '/sync-dev' delegation failed. Install the free Eggy GitHub App ('https://github.com/apps/eggysh') so linear sync runs with 100% Verified signatures without disabling Rulesets.`
+    }
+  }
+
   let verifiedSyncTipSha = mainSha
   let replayedCount = 0
 
@@ -963,14 +950,16 @@ export async function promoteSyncBranchLinearlyOntoDevCli(options: {
     }
   }
 
-  // Head-first purple `Merged` reachability ref update (safe idempotent update before atomic dev CAS)
+  // Head-first purple `Merged` reachability ref update (safe idempotent update before atomic dev CAS on unprotected repos)
+  let headRefMutated = false
   if (replayedCount > 0 && headSha !== verifiedSyncTipSha) {
-    await client
+    const patchedHead = await client
       .request(`${repoPath}/git/refs/heads/${encodeRefPath(headRef)}`, {
         method: 'PATCH',
         body: { sha: verifiedSyncTipSha, force: true }
       })
-      .catch(() => undefined)
+      .catch(() => ({ ok: false }))
+    headRefMutated = Boolean(patchedHead.ok)
     for (let p = 0; p < 3; p += 1) {
       const prCheck = await client.request<{ head?: { sha?: unknown } }>(`${repoPath}/pulls/${prNumber}`)
       if (prCheck.ok && String(prCheck.data?.head?.sha ?? '').trim() === verifiedSyncTipSha) break
@@ -986,8 +975,7 @@ export async function promoteSyncBranchLinearlyOntoDevCli(options: {
     status: number
     err: string
     casConflict?: boolean
-    unrestoredRulesetIds: number[]
-  } = { ok: false, status: 500, err: 'Atomic dev ref update did not run.', unrestoredRulesetIds: [] }
+  } = { ok: false, status: 500, err: 'Atomic dev ref update did not run.' }
 
   for (let casAttempt = 0; casAttempt < 2; casAttempt += 1) {
     const liveDevSha = await readDevSha()
@@ -1115,7 +1103,7 @@ export async function promoteSyncBranchLinearlyOntoDevCli(options: {
       }
     }
 
-    patchRes = await patchTargetBranchWithScopedRulesetWindow({
+    patchRes = await patchTargetBranchDirectCas({
       client,
       repoPath,
       targetBranch: devBranch,
@@ -1124,14 +1112,6 @@ export async function promoteSyncBranchLinearlyOntoDevCli(options: {
       force: true,
       mainBranch
     })
-
-    if (patchRes.unrestoredRulesetIds.length > 0) {
-      return {
-        status: 'failed',
-        ...(patchRes.ok ? { devSha: finalDevSha } : {}),
-        reason: `CRITICAL: '${devBranch}' ref ${patchRes.ok ? `was updated to ${finalDevSha.slice(0, 7)}` : 'update failed'}, AND failed to restore Eggy ruleset ID(s) [${patchRes.unrestoredRulesetIds.join(', ')}] after 3 retries. Run 'eggy sync' immediately or re-enable the ruleset(s) in GitHub Settings -> Rules -> Rulesets.`
-      }
-    }
 
     if (patchRes.ok) break
     if (patchRes.casConflict && casAttempt === 0) {
@@ -1152,58 +1132,31 @@ export async function promoteSyncBranchLinearlyOntoDevCli(options: {
         reason: `Concurrent update detected on '${devBranch}' during atomic CAS update (${patchRes.err}). Re-run 'eggy push' to retry safely.`
       }
     }
-    // Non-Admin Organization Member fallback: delegate linear promotion to Eggy GitHub App / OIDC `/sync-dev`
+    // Protected branch fallback: restore `headRef` to its verified CI-passing `headSha` (if mutated) and delegate via `/sync-dev`
     if (patchRes.status === 403 || patchRes.status === 422) {
-      log(
-        `Direct ref update on '${devBranch}' requires elevated ruleset permission (HTTP ${patchRes.status}); delegating linear promotion to Eggy App via '/sync-dev' on PR #${prNumber}...`
-      )
-      const commentRes = await client.request(`${repoPath}/issues/${prNumber}/comments`, {
-        method: 'POST',
-        body: { body: '/sync-dev' }
-      })
-      if (commentRes.ok) {
-        const maxPolls = pollMs >= 200 ? 12 : 3
-        for (let p = 0; p < maxPolls; p += 1) {
-          if (pollMs > 0) await new Promise((r) => setTimeout(r, Math.min(pollMs * 4, 2_000)))
-          const prCheck = await client.request<{ state?: unknown; merged?: unknown }>(
-            `${repoPath}/pulls/${prNumber}`
-          )
-          if (!prCheck.ok) continue
-          if (prCheck.data?.merged === true) {
-            const nowDevSha = await readDevSha()
-            return {
-              status: 'delegated-sync-dev',
-              devSha: nowDevSha || finalDevSha,
-              replayedCount
-            }
+      if (headRefMutated && headSha !== verifiedSyncTipSha) {
+        const restoredHead = await patchTargetBranchDirectCas({
+          client,
+          repoPath,
+          targetBranch: headRef,
+          nextSha: headSha,
+          expectedOldSha: verifiedSyncTipSha,
+          force: true,
+          mainBranch
+        })
+        if (!restoredHead.ok) {
+          return {
+            status: 'failed',
+            reason: `Could not atomically restore '${headRef}' from ${verifiedSyncTipSha.slice(0, 7)} to ${headSha.slice(0, 7)} (${restoredHead.err || `HTTP ${restoredHead.status}`}); stopping before '/sync-dev' to preserve concurrent branch updates.`
           }
-          if (prCheck.data?.state === 'closed') {
-            const nowDevSha = await readDevSha()
-            let mainReachedDev = Boolean(nowDevSha && nowDevSha === mainSha)
-            if (!mainReachedDev && nowDevSha) {
-              const verifyCmp = await client.request<{ behind_by?: unknown }>(
-                `${repoPath}/compare/${encodeURIComponent(mainSha)}...${encodeURIComponent(nowDevSha)}`
-              )
-              mainReachedDev = verifyCmp.ok && Number(verifyCmp.data?.behind_by ?? -1) === 0
-            }
-            if (mainReachedDev && nowDevSha) {
-              return {
-                status: 'delegated-sync-dev',
-                devSha: nowDevSha,
-                replayedCount
-              }
-            }
-            return {
-              status: 'failed',
-              reason: `Pull Request #${prNumber} was closed without promoting '${mainBranch}' into '${devBranch}'.`
-            }
-          }
-        }
-        return {
-          status: 'delegated-pending',
-          reason: `Posted '/sync-dev' on Pull Request #${prNumber}; Eggy GitHub App promotion onto '${devBranch}' has not completed yet.`
         }
       }
+      const delegated = await delegateSyncDevToApp(
+        `Direct ref update on '${devBranch}' requires Eggy App bypass permission (HTTP ${patchRes.status})`,
+        finalDevSha,
+        replayedCount
+      )
+      if (delegated) return delegated
     }
     return { status: 'failed', reason: patchRes.err }
   }

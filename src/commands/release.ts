@@ -44,6 +44,7 @@ import { resolveEggyAppPoolClient, syncDependabotPoolWithDev } from './deps.js'
 import { selfHealDisabledEggyRulesets } from './ops.js'
 import {
   encodeTier3SyncMetaComment,
+  isSystemMainToDevSyncBranch,
   parseTier3SyncMetaComment,
   sanitizeReplayedCommitBody
 } from '../sync-linear.js'
@@ -385,10 +386,27 @@ export async function syncBranchOntoBaseZeroCommit(options: {
     }
   }
 
+  const branchRequiresSignatures = async (branchName: string): Promise<boolean> => {
+    if (!branchName) return false
+    const rulesRes = await client.request<Array<{ type?: unknown }>>(
+      `${repoPath}/rules/branches/${encodeRefPath(branchName)}`
+    )
+    return Boolean(
+      rulesRes.ok &&
+        Array.isArray(rulesRes.data) &&
+        rulesRes.data.some((r) => r?.type === 'required_signatures')
+    )
+  }
+
   const patchTargetRef = async (
     nextSha: string,
     force: boolean
   ): Promise<{ ok: boolean; err: string }> => {
+    if (targetBranch === protectedMain) {
+      return { ok: false, err: `Direct ref writes to '${protectedMain}' are forbidden.` }
+    }
+    // Never disable repository Branch Rulesets (`enforcement: "disabled"`). Only authorized bypass actors
+    // (Eggy GitHub App) or unprotected repository refs may update the branch ref directly.
     const direct = await client.request(
       `${repoPath}/git/refs/heads/${encodeRefPath(targetBranch)}`,
       {
@@ -401,126 +419,7 @@ export async function syncBranchOntoBaseZeroCommit(options: {
     const recheck = await readTargetSha()
     if (recheck.sha === nextSha) return { ok: true, err: '' }
 
-    if (!options.allowScopedRulesetWindow || targetBranch === protectedMain) {
-      return { ok: false, err: direct.errorMessage }
-    }
-
-    const listRs = await client.request<
-      Array<{ id?: unknown; name?: unknown; target?: unknown }>
-    >(`${repoPath}/rulesets?per_page=100`)
-    if (!listRs.ok || !Array.isArray(listRs.data)) {
-      return { ok: false, err: direct.errorMessage }
-    }
-    const expectedNames = new Set([
-      `Eggy ${targetBranch} Protection`,
-      `eggy-${targetBranch}-governance`,
-      ...(targetBranch.startsWith('release/') || targetBranch.startsWith('hotfix/')
-        ? ['Eggy release Protection']
-        : [])
-    ])
-    const matchedRs = listRs.data.filter(
-      (r) =>
-        typeof r?.id === 'number' &&
-        r?.target !== 'tag' &&
-        typeof r?.name === 'string' &&
-        expectedNames.has(r.name) &&
-        r.name !== `Eggy ${protectedMain} Protection` &&
-        r.name !== `eggy-${protectedMain}-governance`
-    )
-    if (matchedRs.length === 0) {
-      return { ok: false, err: direct.errorMessage }
-    }
-
-    const snapshots: Array<{ id: number; payload: Record<string, unknown> }> = []
-    let deferredSignal: NodeJS.Signals | null = null
-    const onSigint = () => {
-      deferredSignal = 'SIGINT'
-    }
-    const onSigterm = () => {
-      deferredSignal = 'SIGTERM'
-    }
-    if (typeof process !== 'undefined' && typeof process.on === 'function') {
-      process.on('SIGINT', onSigint)
-      process.on('SIGTERM', onSigterm)
-    }
-    const failedRestoreIds: number[] = []
-    let patchResult: { ok: boolean; err: string } = { ok: false, err: '' }
-    let innerError: unknown = null
-    try {
-      for (const item of matchedRs) {
-        const rsId = item.id as number
-        const fullRs = await client.request<Record<string, unknown>>(
-          `${repoPath}/rulesets/${rsId}`
-        )
-        if (fullRs.ok && fullRs.data && fullRs.data.enforcement === 'active') {
-          const cleanPayload: Record<string, unknown> = {
-            name: fullRs.data.name,
-            target: fullRs.data.target ?? 'branch',
-            enforcement: 'active',
-            bypass_actors: Array.isArray(fullRs.data.bypass_actors)
-              ? fullRs.data.bypass_actors
-              : [],
-            conditions: fullRs.data.conditions,
-            rules: fullRs.data.rules
-          }
-          snapshots.push({ id: rsId, payload: cleanPayload })
-          await client.request(`${repoPath}/rulesets/${rsId}`, {
-            method: 'PUT',
-            body: { ...cleanPayload, enforcement: 'disabled' }
-          })
-        }
-      }
-      const retried = await client.request(
-        `${repoPath}/git/refs/heads/${encodeRefPath(targetBranch)}`,
-        {
-          method: 'PATCH',
-          body: { sha: nextSha, force }
-        }
-      )
-      patchResult = { ok: retried.ok, err: retried.ok ? '' : retried.errorMessage }
-    } catch (err) {
-      innerError = err
-    } finally {
-      for (const snap of snapshots) {
-        let restoredOk = false
-        for (let restoreTry = 0; restoreTry < 3; restoreTry += 1) {
-          const restored = await client
-            .request(`${repoPath}/rulesets/${snap.id}`, {
-              method: 'PUT',
-              body: snap.payload
-            })
-            .catch(() => ({ ok: false }))
-          if (restored.ok) {
-            restoredOk = true
-            break
-          }
-        }
-        if (!restoredOk) {
-          failedRestoreIds.push(snap.id)
-        }
-      }
-      if (failedRestoreIds.length > 0) {
-        console.error(
-          `CRITICAL: Failed to restore GitHub Ruleset(s) ${failedRestoreIds.map((id) => `#${id}`).join(', ')} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via 'eggy init' or GitHub Repository Rulesets settings.`
-        )
-      }
-      if (typeof process !== 'undefined' && typeof process.off === 'function') {
-        process.off('SIGINT', onSigint)
-        process.off('SIGTERM', onSigterm)
-      }
-      if (deferredSignal && typeof process !== 'undefined' && typeof process.kill === 'function') {
-        process.kill(process.pid, deferredSignal)
-      }
-    }
-    if (failedRestoreIds.length > 0) {
-      throw new CliError(
-        `CRITICAL: Failed to restore GitHub Ruleset(s) ${failedRestoreIds.map((id) => `#${id}`).join(', ')} on '${repoPath}' after 3 attempts. Re-enable enforcement immediately via 'eggy init' or GitHub Repository Rulesets settings.`
-      )
-    }
-    if (innerError !== null) {
-      throw innerError
-    }
-    return patchResult
+    return { ok: false, err: direct.errorMessage }
   }
 
   for (let casAttempt = 0; casAttempt < 2; casAttempt += 1) {
@@ -745,7 +644,10 @@ export async function syncBranchOntoBaseZeroCommit(options: {
           entry.commit?.message,
           entry.commit?.author
         )
-        const linearCommitRes = await client.request<{ sha?: unknown }>(
+        const linearCommitRes = await client.request<{
+          sha?: unknown
+          verification?: { verified?: unknown } | null
+        }>(
           `${repoPath}/git/commits`,
           {
             method: 'POST',
@@ -758,6 +660,14 @@ export async function syncBranchOntoBaseZeroCommit(options: {
         )
         if (!linearCommitRes.ok || typeof linearCommitRes.data?.sha !== 'string') {
           replayErr = linearCommitRes.errorMessage
+          break
+        }
+        if (
+          linearCommitRes.data?.verification?.verified === false &&
+          ((await branchRequiresSignatures(targetBranch)) ||
+            (await branchRequiresSignatures(baseBranch)))
+        ) {
+          replayErr = `Minted commit on '${targetBranch}' is unsigned ('verified: false'), which violates active 'required_signatures' branch protection. Install the free Eggy GitHub App ('https://github.com/apps/eggysh') so branch sync runs with Verified GitHub App signatures.`
           break
         }
         currentTip = linearCommitRes.data.sha.trim()
@@ -843,7 +753,7 @@ export async function cascadeReplayOpenWorkBranchesOntoBase(options: {
       protectedHeads.has(headRef) ||
       headRef.startsWith('release/') ||
       headRef.startsWith('hotfix/') ||
-      headRef.startsWith('chore/sync-') ||
+      isSystemMainToDevSyncBranch(headRef, protectedMain) ||
       headRef === 'chore/dependabot' ||
       headRef.startsWith('__eggy-')
     ) {
@@ -5437,14 +5347,20 @@ export async function runReleaseWorkflow(
       if (currentDevSha === mergedSha) {
         devSyncStatus = 'already-synced'
       } else {
+        const appSyncClient = await resolveEggyAppPoolClient({
+          env,
+          owner,
+          repo,
+          timeoutMs: parseTimeoutMs(options.timeoutMs, 15_000)
+        })
         const zeroSync = await syncBranchOntoBaseZeroCommit({
-          client,
+          client: appSyncClient ?? client,
           repoPath,
           baseBranch: mainBranch,
           baseSha: mergedSha,
           targetBranch: devBranch,
           protectedMainBranch: mainBranch,
-          allowScopedRulesetWindow: true
+          allowScopedRulesetWindow: false
         })
         if (
           zeroSync.status === 'already-synced' ||

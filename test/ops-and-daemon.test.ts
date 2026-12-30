@@ -1209,6 +1209,7 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
     | 'non-admin-403-pending'
     | 'gql-cas-conflict'
     | 'ruleset-restore-fail'
+    | 'head-restore-cas-conflict'
 
   const makeMockClient = (mode: MockMode) => {
     const patchOrder: string[] = []
@@ -1379,21 +1380,37 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
             errorMessage: ''
           }
         }
-        if (m === 'PUT' && path.endsWith('/rulesets/901')) {
-          const b = init?.body as { enforcement?: string }
-          if (b?.enforcement === 'disabled') {
-            rulesetDisabled = true
-            return { ok: true, status: 200, data: {} as T, errorMessage: '' }
+        if (m === 'GET' && path.endsWith('/rules/branches/dev')) {
+          if (mode === 'ruleset-restore-fail') {
+            return {
+              ok: true,
+              status: 200,
+              data: [{ type: 'required_signatures' }, { type: 'pull_request' }] as T,
+              errorMessage: ''
+            }
           }
-          return { ok: false, status: 500, data: null, errorMessage: 'Transient GitHub 500 on restore' }
+          return { ok: true, status: 200, data: [] as T, errorMessage: '' }
+        }
+        if (m === 'PUT' && path.endsWith('/rulesets/901')) {
+          rulesetDisabled = true
+          return { ok: true, status: 200, data: {} as T, errorMessage: '' }
         }
         if (m === 'PATCH' && path.includes('/git/refs/heads/')) {
-          const b = init?.body as { sha: string }
+          const b = init?.body as { sha: string; expected_old_oid?: string }
           if (
-            (mode === 'non-admin-403' || mode === 'non-admin-403-pending') &&
+            (mode === 'non-admin-403' ||
+              mode === 'non-admin-403-pending' ||
+              mode === 'head-restore-cas-conflict') &&
             path.endsWith('/dev')
           ) {
             return { ok: false, status: 403, data: null, errorMessage: 'Protected branch ruleset violation' }
+          }
+          if (
+            mode === 'head-restore-cas-conflict' &&
+            path.endsWith('/chore/sync-main-v0-2-0') &&
+            b.expected_old_oid
+          ) {
+            return { ok: false, status: 409, data: null, errorMessage: 'expected_old_oid mismatch' }
           }
           if (mode === 'ruleset-restore-fail' && path.endsWith('/dev') && !rulesetDisabled) {
             return { ok: false, status: 422, data: null, errorMessage: 'Repository rule violations found' }
@@ -1408,7 +1425,7 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
         if (m === 'POST' && path.endsWith('/issues/50/comments')) {
           const b = init?.body as { body: string }
           commentsPosted.push(b.body)
-          if (mode === 'non-admin-403') {
+          if (mode === 'non-admin-403' || mode === 'ruleset-restore-fail') {
             delegatedDone = true
             devSha = MINTED_1
           }
@@ -1459,7 +1476,8 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
       anchorParents,
       commentsPosted,
       closedIssues,
-      gqlUpdates
+      gqlUpdates,
+      wasRulesetDisabled: () => rulesetDisabled
     }
   }
 
@@ -1583,7 +1601,8 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
   assert.equal(mCas.gqlUpdates.length, 2)
   assert.equal(mCas.gqlUpdates[0]?.beforeOid, BASE_DEV_SHA)
 
-  // 4c. CWE-459: Exhausted ruleset restoration retries fail closed & report unrestored ruleset IDs
+  // 4c. Strict Zero-Ruleset-Disable Policy: protected `dev` (`required_signatures` / `pull_request`) NEVER disables Ruleset #901,
+  // NEVER mints unsigned user-token commits, NEVER overwrites `headRef`, and delegates immediately via `/sync-dev`
   const mRs = makeMockClient('ruleset-restore-fail')
   const rRs = await promoteSyncBranchLinearlyOntoDevCli({
     client: mRs.client,
@@ -1596,8 +1615,28 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
     headSha: HEAD_SHA,
     pollIntervalMs: 0
   })
-  assert.equal(rRs.status, 'failed')
-  assert.match(rRs.reason ?? '', /901/)
+  assert.equal(rRs.status, 'delegated-sync-dev')
+  assert.equal(mRs.wasRulesetDisabled(), false, 'must NEVER call PUT /rulesets/* to disable protection')
+  assert.equal(mRs.mintedMsgs.length, 0, 'must NEVER mint unsigned user-token commits onto protected branch')
+  assert.equal(mRs.patchOrder.length, 0, 'must NEVER overwrite PR headRef before /sync-dev delegation')
+  assert.deepEqual(mRs.commentsPosted, ['/sync-dev'])
+
+  // 4d. Concurrent push on sync branch during 403 fallback rejects atomic head restore (`beforeOid === verifiedSyncTipSha`) and stops before `/sync-dev`
+  const mHeadCas = makeMockClient('head-restore-cas-conflict')
+  const rHeadCas = await promoteSyncBranchLinearlyOntoDevCli({
+    client: mHeadCas.client,
+    repoPath: '/repos/eggysh/demo',
+    mainBranch: 'main',
+    devBranch: 'dev',
+    prNumber: 50,
+    prBody: metaBody,
+    headRef: 'chore/sync-main-v0-2-0',
+    headSha: HEAD_SHA,
+    pollIntervalMs: 0
+  })
+  assert.equal(rHeadCas.status, 'failed')
+  assert.match(rHeadCas.reason ?? '', /stopping before '\/sync-dev'/)
+  assert.equal(mHeadCas.commentsPosted.length, 0)
 
   // 5. Real local Git test: semantic conflict resolution + durable replay ledger + empty cherry-pick + binary conflict guard
   const sandbox = mkdtempSync(join(tmpdir(), 'eggy-tier3-sync-'))

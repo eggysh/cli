@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { CliError } from '../auth.js'
 import { deriveExpectedBranchFromCommitTitle } from './commit.js'
+import { isSystemMainToDevSyncBranch } from '../sync-linear.js'
 import {
   CREATE_AI_MODELS,
   CREATE_AI_THINKING_LEVELS,
@@ -1309,7 +1310,7 @@ export async function runCloudParityCommand(
         head !== mainBr &&
         head !== poolBranch &&
         head !== 'chore/dependabot' &&
-        !head.startsWith('chore/sync-')
+        !isSystemMainToDevSyncBranch(head, mainBr)
       const expectedWorkBranch = isWorkBranchTarget
         ? deriveExpectedBranchFromCommitTitle(title)
         : null
