@@ -17,6 +17,7 @@ import {
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
+import { collectConfiguredStaffStoreRelPaths } from '../backend-preset.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import { buildCoolifyEnvVarPayload } from '../blueprints/secret-env-policy.js'
 import {
@@ -1075,7 +1076,14 @@ TAILSCALE_LOGIN_URL=""
 if [ "$EGGY_NET_MODE" = "tailscale" ]; then
   echo "[eggy-coolify] 5/7 Installing & verifying Tailscale Zero-Trust Mesh VPN..."
   if ! command -v tailscale >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -fsSL https://tailscale.com/install.sh | sh
+    . /etc/os-release
+    TS_DISTRO="\${ID:-ubuntu}"
+    TS_CODENAME="\${VERSION_CODENAME:-noble}"
+    mkdir -p --mode=0755 /usr/share/keyrings
+    curl --proto '=https' --tlsv1.2 -fsSL "https://pkgs.tailscale.com/stable/\${TS_DISTRO}/\${TS_CODENAME}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+    chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg
+    curl --proto '=https' --tlsv1.2 -fsSL "https://pkgs.tailscale.com/stable/\${TS_DISTRO}/\${TS_CODENAME}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tailscale
   fi
   systemctl enable --now tailscaled >/dev/null 2>&1 || true
   if [ -n "$EGGY_TS_KEY_B64" ]; then
@@ -1249,6 +1257,8 @@ export function buildCoolifyScaffoldingBundle(params: {
   projectType: 'general' | 'web-frontend' | 'backend' | 'fullstack'
   hasPrisma: boolean
   isMonorepo?: boolean
+  hasPackagesDir?: boolean
+  extraStaffStoreRelPaths?: readonly string[]
   packageManager?: 'pnpm' | 'npm' | 'yarn' | 'bun'
   integrations: CoolifyThirdPartyIntegrationPlan
   cloudProvider?: CoolifyCloudProvider
@@ -1310,10 +1320,10 @@ RUN npm install -g bun && (bun install --frozen-lockfile || bun install)`
           : '["node", "dist/main.js"]'
         : '["bun", "run", "start"]'
   } else {
+    const packagesCopyLine = params.hasPackagesDir === false ? '' : '\nCOPY packages ./packages'
     depsBlock = isMonorepo
       ? `COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* turbo.json* ./
-COPY apps ./apps
-COPY packages ./packages
+COPY apps ./apps${packagesCopyLine}
 RUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi`
       : `COPY package.json pnpm-lock.yaml* ./
 RUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi`
@@ -1365,6 +1375,9 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=3 \\
 CMD ${startCmd}
 `
 
+  const customStaffIgnoreLines = (params.extraStaffStoreRelPaths ?? [])
+    .flatMap((rel) => [rel, `${rel}.*`])
+    .filter(Boolean)
   const dockerignore = `# Never copy secrets, git internals, or local build caches into Docker images
 .git
 .github
@@ -1376,6 +1389,11 @@ CMD ${startCmd}
 *.key
 *.p12
 *.pfx
+.deepsec
+.eggy-local-session.enc
+.eggy-backoffice-staff.json
+.eggy-backoffice-staff.json.*
+.eggy-platform-telemetry.json${customStaffIgnoreLines.length > 0 ? `\n${customStaffIgnoreLines.join('\n')}` : ''}
 node_modules
 **/node_modules
 .next
@@ -1558,7 +1576,14 @@ jobs:
         if: \${{ env.TS_OAUTH_CLIENT_ID != '' && env.TS_OAUTH_SECRET != '' }}
         run: |
           set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -fsSL https://tailscale.com/install.sh | sh
+          if ! command -v tailscale >/dev/null 2>&1; then
+            . /etc/os-release
+            sudo mkdir -p --mode=0755 /usr/share/keyrings
+            curl --proto '=https' --tlsv1.2 -fsSL "https://pkgs.tailscale.com/stable/\${ID:-ubuntu}/\${VERSION_CODENAME:-noble}.noarmor.gpg" | sudo tee /usr/share/keyrings/tailscale-archive-keyring.gpg >/dev/null
+            sudo chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg
+            curl --proto '=https' --tlsv1.2 -fsSL "https://pkgs.tailscale.com/stable/\${ID:-ubuntu}/\${VERSION_CODENAME:-noble}.tailscale-keyring.list" | sudo tee /etc/apt/sources.list.d/tailscale.list >/dev/null
+            sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tailscale
+          fi
           sudo tailscaled --state=mem: &
           sleep 2
           TS_AUTH_FILE=$(mktemp)
@@ -3282,6 +3307,15 @@ export async function runCoolifyWorkflow(
     billing: billingProvider
   }
 
+  const hasPackagesDir = existsSync(join(cwd, 'packages'))
+  const configuredStaffStoreRelPaths = (() => {
+    try {
+      return collectConfiguredStaffStoreRelPaths(cwd, env)
+    } catch {
+      return []
+    }
+  })()
+
   let bundle = buildCoolifyScaffoldingBundle({
     repoName: defaultAppSlug,
     mainBranch,
@@ -3291,6 +3325,8 @@ export async function runCoolifyWorkflow(
     projectType: localMeta.projectType,
     hasPrisma: localMeta.hasPrisma,
     isMonorepo: localMeta.isMonorepo,
+    hasPackagesDir,
+    extraStaffStoreRelPaths: configuredStaffStoreRelPaths,
     packageManager: localMeta.packageManager,
     integrations,
     cloudProvider,
@@ -3418,6 +3454,8 @@ export async function runCoolifyWorkflow(
       projectType: localMeta.projectType,
       hasPrisma: localMeta.hasPrisma,
       isMonorepo: localMeta.isMonorepo,
+      hasPackagesDir,
+      extraStaffStoreRelPaths: configuredStaffStoreRelPaths,
       packageManager: localMeta.packageManager,
       integrations,
       cloudProvider,
@@ -3511,6 +3549,8 @@ export async function runCoolifyWorkflow(
             projectType: localMeta.projectType,
             hasPrisma: localMeta.hasPrisma,
             isMonorepo: localMeta.isMonorepo,
+            hasPackagesDir,
+            extraStaffStoreRelPaths: configuredStaffStoreRelPaths,
             packageManager: localMeta.packageManager,
             integrations,
             cloudProvider,
@@ -3525,13 +3565,6 @@ export async function runCoolifyWorkflow(
       } else if (!explicitValidatedCoolifyUrl && !coolifyDomain) {
         resolvedCoolifyUrl = `http://${host}:8000`
       }
-    }
-
-    mkdirSync(knownHostsDir, { recursive: true, mode: 0o700 })
-    try {
-      chmodSync(knownHostsDir, 0o700)
-    } catch {
-      // Ignore on non-POSIX
     }
 
     const maxBootRetries = vmProvisioned ? Math.max(1, options.sshBootMaxRetries ?? 20) : 1
@@ -3553,6 +3586,12 @@ export async function runCoolifyWorkflow(
     const remoteCmd = user === 'root' ? 'bash -s' : 'sudo -n bash -s'
     let bootstrapOut = ''
     try {
+      mkdirSync(knownHostsDir, { recursive: true, mode: 0o700 })
+      try {
+        chmodSync(knownHostsDir, 0o700)
+      } catch {
+        // Ignore on non-POSIX
+      }
       if (hostFingerprint) {
         log(`Verifying pinned server SSH host key fingerprint (${hostFingerprint})...`)
         let scannedKey = ''

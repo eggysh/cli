@@ -12,10 +12,19 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { runCli } from '../src/cli.js'
+import { runCommitWorkflow } from '../src/commands/commit.js'
+import {
+  buildCoolifyScaffoldingBundle,
+  buildCoolifyServerBootstrapScript
+} from '../src/commands/coolify.js'
 import { probeLocalCodeRabbitCli } from '../src/commands/create.js'
 import { runInitWorkflow } from '../src/commands/ops.js'
 import { EXCLUDED_TRIGGER_BOT_LOGINS, runPushWorkflow } from '../src/commands/push.js'
 import { runReleaseWorkflow } from '../src/commands/release.js'
+import { isMatchingVercelProjectRepoLink, runSlackWorkflow } from '../src/commands/slack.js'
+import { runVercelWorkflow } from '../src/commands/vercel.js'
+import { writeRunnableProjectFiles } from '../src/scaffolds/runnable-project.js'
+import { renderPreCommitHook } from '../src/templates.js'
 
 test('probeLocalCodeRabbitCli enforces CR_CLI_SKIP_LOGIN=1, PII redaction, --no-coderabbit-cli skip, and graceful missing-binary handling', () => {
   // 1. Explicit --no-coderabbit-cli makes 0 subprocess calls
@@ -736,5 +745,242 @@ test('runPushWorkflow handles Draft->Ready active-PR queue note, ready_for_revie
   } finally {
     server.close()
     rmSync(tmpBase, { recursive: true, force: true })
+  }
+})
+
+test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PATH guard, GPG Tailscale apt, Vercel --isolate-production-secrets, and Slack link/receiver checks', async () => {
+  const { readFileSync: readFs } = await import('node:fs')
+
+  // 1. templates.ts renderPreCommitHook delegates to hardened buildPreCommitHookContent (strip_edge_quotes + BACKOFFICE_STAFF_STORE_PATH)
+  const hookContent = renderPreCommitHook(['main', 'dev'])
+  assert.match(hookContent, /strip_edge_quotes/)
+  assert.match(hookContent, /BACKOFFICE_STAFF_STORE_PATH/)
+
+  // 2. coolify.ts replaces curl | sh with GPG-signed pkgs.tailscale.com apt repo, guards COPY packages, and excludes custom staff store
+  const bootstrapSh = buildCoolifyServerBootstrapScript({
+    networkSecurity: 'tailscale',
+    ingress: 'traefik',
+    sshPort: 22
+  })
+  assert.match(bootstrapSh, /pkgs\.tailscale\.com\/stable/)
+  assert.match(bootstrapSh, /tailscale-archive-keyring\.gpg/)
+  assert.doesNotMatch(bootstrapSh, /tailscale\.com\/install\.sh/)
+
+  const coolifyBundleNoPkgs = buildCoolifyScaffoldingBundle({
+    repoName: 'mono-no-pkgs',
+    mainBranch: 'main',
+    appDomain: 'app.acme.example',
+    coolifyUrl: 'https://coolify.acme.example',
+    appPort: 3000,
+    projectType: 'fullstack',
+    hasPrisma: false,
+    isMonorepo: true,
+    hasPackagesDir: false,
+    extraStaffStoreRelPaths: ['var/secrets/staff.json'],
+    integrations: {
+      networkSecurity: 'tailscale',
+      ingress: 'traefik',
+      backupProvider: 'none',
+      databaseMode: 'supabase',
+      redisMode: 'upstash-redis',
+      emailProvider: 'resend',
+      resendSmtpHost: 'smtp.resend.com',
+      resendSmtpPort: 465,
+      monitoring: 'sentry+otel',
+      uptime: 'betterstack',
+      botProtection: 'turnstile',
+      analytics: 'posthog',
+      billing: 'polar'
+    }
+  })
+  assert.doesNotMatch(coolifyBundleNoPkgs.dockerfile, /COPY packages \.\/packages/)
+  assert.match(coolifyBundleNoPkgs.dockerignore, /var\/secrets\/staff\.json/)
+  assert.match(coolifyBundleNoPkgs.dockerignore, /\.eggy-backoffice-staff\.json\.\*/)
+  assert.match(coolifyBundleNoPkgs.coolifyDeployWorkflowYaml, /pkgs\.tailscale\.com\/stable/)
+  assert.doesNotMatch(coolifyBundleNoPkgs.coolifyDeployWorkflowYaml, /tailscale\.com\/install\.sh/)
+
+  // 3. runnable-project.ts includes custom BACKOFFICE_STAFF_STORE_PATH in generated .dockerignore
+  const runnableDir = mkdtempSync(join(tmpdir(), 'eggy-w10-runnable-'))
+  try {
+    writeFileSync(join(runnableDir, '.env'), 'BACKOFFICE_STAFF_STORE_PATH=data/bo-staff.json\n', 'utf8')
+    writeRunnableProjectFiles({
+      localPath: runnableDir,
+      owner: 'acme',
+      repoName: 'docker-demo',
+      description: 'Docker demo',
+      mainBranch: 'main',
+      devBranch: 'dev',
+      projectType: 'backend',
+      includeDocker: true,
+      preserveExisting: true
+    })
+    const diText = readFs(join(runnableDir, '.dockerignore'), 'utf8')
+    assert.match(diText, /data\/bo-staff\.json/)
+    assert.match(diText, /data\/bo-staff\.json\.\*/)
+  } finally {
+    rmSync(runnableDir, { recursive: true, force: true })
+  }
+
+  // 4. commit.ts blocks committing custom BACKOFFICE_STAFF_STORE_PATH or sidecar files
+  const commitDir = mkdtempSync(join(tmpdir(), 'eggy-w10-commit-staff-'))
+  try {
+    execFileSync('git', ['init', '-b', 'feat/staff-guard', commitDir], { stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'dev@eggy.example'], { cwd: commitDir })
+    execFileSync('git', ['config', 'user.name', 'Dev Owner'], { cwd: commitDir })
+    execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: commitDir })
+    writeFileSync(join(commitDir, '.gitignore'), '.env\n', 'utf8')
+    writeFileSync(join(commitDir, '.env'), 'BACKOFFICE_STAFF_STORE_PATH=custom/staff-vault.json\n', 'utf8')
+    execFileSync('mkdir', ['-p', join(commitDir, 'custom')])
+    writeFileSync(join(commitDir, 'custom', 'staff-vault.json'), '{"staff":[]}\n', 'utf8')
+    execFileSync('git', ['add', '.gitignore', 'custom/staff-vault.json'], { cwd: commitDir })
+
+    await assert.rejects(
+      () =>
+        runCommitWorkflow({
+          cwd: commitDir,
+          title: 'feat: attempt staff store commit',
+          stagedOnly: true,
+          skipVerify: true
+        }),
+      /sensitive credential\/private-key file/i
+    )
+  } finally {
+    rmSync(commitDir, { recursive: true, force: true })
+  }
+
+  // 5. slack.ts verifies Vercel project link.repo/org & pre-probes receiver URL when verifyReceiver: true
+  assert.equal(
+    isMatchingVercelProjectRepoLink({ org: 'acme', repo: 'demo' }, 'acme/demo'),
+    true
+  )
+  assert.equal(
+    isMatchingVercelProjectRepoLink({ org: 'foreign-org', repo: 'demo' }, 'acme/demo'),
+    false
+  )
+  assert.equal(
+    isMatchingVercelProjectRepoLink({ repo: 'foreign-org/demo' }, 'acme/demo'),
+    false
+  )
+
+  const slackDir = mkdtempSync(join(tmpdir(), 'eggy-w10-slack-guard-'))
+  const slackHome = mkdtempSync(join(tmpdir(), 'eggy-w10-slack-home-'))
+  try {
+    writeFileSync(join(slackDir, 'package.json'), '{"name":"demo","license":"MIT"}\n', 'utf8')
+    const fakeSlackTok = ['xoxb', '123456', '789012', 'mocktokenvalue'].join('-')
+    let vercelEnvWrites = 0
+    const slackRes = await runSlackWorkflow({
+      cwd: slackDir,
+      homeDirectory: slackHome,
+      repo: 'acme/demo',
+      appDomain: 'live-app.acme-cloud.io',
+      verifyReceiver: true,
+      noSyncSecrets: true,
+      preset: 'compact',
+      yes: true,
+      env: {
+        ...process.env,
+        SLACK_BOT_TOKEN: fakeSlackTok,
+        VERCEL_TOKEN: 'vtok_test_123'
+      },
+      fetchImpl: (async (input: string | URL | Request) => {
+        const u = new URL(String(input))
+        if (u.hostname === 'live-app.acme-cloud.io') {
+          return new Response('Not Found', { status: 404 })
+        }
+        if (u.pathname.endsWith('/auth.test')) {
+          return new Response(JSON.stringify({ ok: true, team: 'Acme' }), { status: 200 })
+        }
+        if (u.pathname.endsWith('/conversations.list')) {
+          return new Response(JSON.stringify({ ok: true, channels: [] }), { status: 200 })
+        }
+        if (u.pathname.endsWith('/conversations.create')) {
+          return new Response(JSON.stringify({ ok: true, channel: { id: 'C123' } }), { status: 200 })
+        }
+        if (u.pathname.startsWith('/v9/projects/')) {
+          return new Response(
+            JSON.stringify({
+              id: 'prj_foreign',
+              name: 'demo',
+              link: { org: 'other-org', repo: 'demo' }
+            }),
+            { status: 200 }
+          )
+        }
+        if (u.pathname.includes('/env')) {
+          vercelEnvWrites += 1
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }) as typeof fetch
+    })
+    assert.equal(vercelEnvWrites, 0)
+    assert.equal(slackRes.registeredWebhooks.length, 0)
+    assert.ok(slackRes.warnings.some((w) => /not deployed or returned 404/i.test(w)))
+    assert.ok(slackRes.warnings.some((w) => /linked to a different GitHub repository/i.test(w)))
+  } finally {
+    rmSync(slackDir, { recursive: true, force: true })
+    rmSync(slackHome, { recursive: true, force: true })
+  }
+
+  // 6. vercel.ts enforces filter-first owner secret ordering & --isolate-production-secrets targets=['production']
+  const vercelDir = mkdtempSync(join(tmpdir(), 'eggy-w10-vercel-iso-'))
+  try {
+    writeFileSync(join(vercelDir, 'package.json'), '{"name":"iso-app","version":"0.1.0"}\n', 'utf8')
+    const postedEnvOrder: Array<{ key: string; target: unknown }> = []
+    const fakeOAuth = ['tskey', 'client', 'kIso123', 'secretIso999'].join('-')
+    const vRes = await runVercelWorkflow({
+      cwd: vercelDir,
+      projectName: 'iso-app',
+      dbProvider: 'none',
+      backoffice: true,
+      isolateProductionSecrets: true,
+      openBrowser: false,
+      yes: true,
+      env: {
+        ...process.env,
+        VERCEL_TOKEN: 'vtok_iso_123',
+        BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: fakeOAuth,
+        BACKOFFICE_OWNER_EMAIL: 'owner@eggy.example'
+      },
+      exec: () => '',
+      fetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
+        const u = new URL(String(input))
+        if (u.hostname === 'api.tailscale.com') {
+          if (u.pathname.endsWith('/oauth/token')) {
+            return new Response(JSON.stringify({ access_token: 'ts_acc_1' }), { status: 200 })
+          }
+          return new Response(JSON.stringify({ devices: [{ connectedToControl: true }] }), {
+            status: 200
+          })
+        }
+        if (u.pathname === '/v2/user') {
+          return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
+        }
+        if (u.pathname.startsWith('/v9/projects/')) {
+          return new Response(JSON.stringify({ id: 'prj_iso_1', name: 'iso-app' }), { status: 200 })
+        }
+        if (u.pathname.endsWith('/env') && (!init?.method || init.method === 'GET')) {
+          return new Response(JSON.stringify({ envs: [] }), { status: 200 })
+        }
+        if (u.pathname.endsWith('/env') && init?.method === 'POST') {
+          const parsedBody = JSON.parse(String(init.body || '{}')) as {
+            key?: string
+            target?: unknown
+          }
+          if (parsedBody.key) {
+            postedEnvOrder.push({ key: parsedBody.key, target: parsedBody.target })
+          }
+          return new Response(JSON.stringify({ created: true }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }) as typeof fetch
+    })
+    assert.equal(vRes.mode, 'provisioned')
+    const tailnetIdx = postedEnvOrder.findIndex((e) => e.key === 'BACKOFFICE_TAILSCALE_TAILNET')
+    const ownerHashIdx = postedEnvOrder.findIndex((e) => e.key === 'BACKOFFICE_OWNER_PASSWORD_HASH')
+    assert.ok(tailnetIdx >= 0 && ownerHashIdx > tailnetIdx, 'Plain/standard keys must sync before owner secrets')
+    const ownerEntry = postedEnvOrder[ownerHashIdx]!
+    assert.deepEqual(ownerEntry.target, ['production'])
+  } finally {
+    rmSync(vercelDir, { recursive: true, force: true })
   }
 })

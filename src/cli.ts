@@ -4874,6 +4874,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'no-dedupe-builds': { type: 'boolean' },
             backoffice: { type: 'boolean' },
             'no-backoffice': { type: 'boolean' },
+            'isolate-production-secrets': { type: 'boolean' },
+            'no-isolate-production-secrets': { type: 'boolean' },
             repo: { type: 'string' },
             'main-branch': { type: 'string' },
             'scaffold-only': { type: 'boolean' },
@@ -4889,7 +4891,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         throw new CliError(err instanceof Error ? err.message : String(err))
       }
       const { values } = parsed
-      for (const flagBase of ['nestjs-devtools', 'nestjs-observe', 'nestjs-mau', 'dedupe-builds', 'backoffice'] as const) {
+      for (const flagBase of ['nestjs-devtools', 'nestjs-observe', 'nestjs-mau', 'dedupe-builds', 'backoffice', 'isolate-production-secrets'] as const) {
         if (values[flagBase] && values[`no-${flagBase}`]) {
           throw new CliError(`Cannot specify both --${flagBase} and --no-${flagBase}.`)
         }
@@ -4941,6 +4943,11 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           backoffice: values.backoffice
             ? true
             : values['no-backoffice']
+              ? false
+              : undefined,
+          isolateProductionSecrets: values['isolate-production-secrets']
+            ? true
+            : values['no-isolate-production-secrets']
               ? false
               : undefined,
           scaffoldOnly: Boolean(values['scaffold-only']),
