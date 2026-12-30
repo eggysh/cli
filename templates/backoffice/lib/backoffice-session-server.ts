@@ -625,9 +625,22 @@ function hasDurableStaffStore(): boolean {
   return hasUpstashStaffStore() || staffStoreWritable || existsSync(STAFF_STORE_PATH)
 }
 
+export function computeStaffTotpFactorTag(
+  account: Pick<StaffAccountRecord, 'id' | 'totpEnabled' | 'totpSecretHex'>
+): string {
+  const cleanSecret = account.totpSecretHex.trim()
+  if (!account.totpEnabled || !cleanSecret) return '0'
+  return createHmac('sha256', resolveBackofficeSecret())
+    .update(`bo_totp_factor:${account.id}:${cleanSecret}`)
+    .digest('hex')
+    .slice(0, 16)
+}
+
 function computeStaffCredTag(account: StaffAccountRecord): string {
   return createHmac('sha256', resolveBackofficeSecret())
-    .update(`${account.id}:${account.passwordHash}:${account.role}:${account.sessionVersion ?? 1}`)
+    .update(
+      `${account.id}:${account.passwordHash}:${account.role}:${account.sessionVersion ?? 1}:${computeStaffTotpFactorTag(account)}`
+    )
     .digest('hex')
     .slice(0, 16)
 }

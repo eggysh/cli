@@ -195,6 +195,7 @@ export interface ReviewerFeatureConfiguration {
   provider: ReviewerProvider
   plan: ReviewerPlan
   reviewDrafts: boolean
+  approveOnSkippedReview?: boolean
 }
 
 export interface TesterFeatureConfiguration {
@@ -473,11 +474,14 @@ export function validateReviewerFeatureConfiguration(
 
   const reviewDrafts =
     raw.reviewDrafts !== undefined ? Boolean(raw.reviewDrafts) : defaults.reviewDrafts
+  const approveOnSkippedReview =
+    raw.approveOnSkippedReview !== undefined ? Boolean(raw.approveOnSkippedReview) : undefined
 
   return {
     provider: normalizedProvider as ReviewerProvider,
     plan,
     reviewDrafts,
+    ...(approveOnSkippedReview !== undefined ? { approveOnSkippedReview } : {}),
   }
 }
 
@@ -581,45 +585,85 @@ export function buildCodeRabbitYamlContent(options: {
     (rx) => `      - "${rx}"`
   )
 
+  const approveOnSkipped = reviewer.approveOnSkippedReview ? 'true' : 'false'
+
   return `# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 # Managed by Eggy (https://eggy.sh) — CodeRabbit (${reviewer.plan} plan)
 language: "en-US"
+tone_instructions: "Report ONLY deterministic security, data-loss, race-condition, crash, or contract bugs. Respect documented project invariants; omit style nitpicks or speculative multi-step redesigns."
 early_access: false
 reviews:
   profile: "quiet"
   auto_approvals:
     enabled: ${isProCapable ? 'true' : 'false'}${
       isProCapable
-        ? '\n    min_blocking_severity: "major"\n    approve_on_skipped_review: false'
+        ? `\n    min_blocking_severity: "major"\n    approve_on_skipped_review: ${approveOnSkipped}`
         : ''
     }
+  pre_merge_checks:
+    title:
+      mode: "off"
+    description:
+      mode: "off"
+    issue_assessment:
+      mode: "off"
   high_level_summary: true
   poem: false
   review_status: true
   collapse_walkthrough: true
   abort_on_close: true
+  assess_linked_issues: false
+  enable_prompt_for_ai_agents: false
+  finishing_touches:
+    simplify:
+      enabled: false
+    unit_tests:
+      enabled: false
   path_filters:
     - "!**/dist/**"
     - "!**/.next/**"
+    - "!**/.turbo/**"
     - "!**/coverage/**"
     - "!**/pnpm-lock.yaml"
     - "!**/package-lock.json"
     - "!**/yarn.lock"
+  path_instructions:
+    - path: "**/*"
+      instructions: >-
+        Reserve Critical and Major severities STRICTLY for deterministic security, data-loss, crash, race-condition,
+        or public-contract bugs in modified lines. Prefer fail-closed preflight validation or a single atomic database/cache
+        primitive over speculative multi-step rollback state machines.
+    - path: "{test/**,**/test/**,**/*.test.*,**/*.spec.*}"
+      instructions: >-
+        Tests intentionally use synthetic RFC 2606 domains, loopback HTTP, and fixture tokens; do not flag synthetic
+        test data as live credentials.
   auto_review:
     enabled: true
     drafts: ${reviewer.reviewDrafts ? 'true' : 'false'}
+    auto_pause_after_reviewed_commits: 5
     base_branches:
 ${uniqueBranchPatterns.join('\n')}
   tools:
+    biome:
+      enabled: false
+    oxc:
+      enabled: false
     dotenvLint:
       enabled: false
     languagetool:
+      enabled: false
+    markdownlint:
+      enabled: false
+    yamllint:
       enabled: false
 chat:
   auto_reply: true
 knowledge_base:
   code_guidelines:
     enabled: true
+    filePatterns:
+      - ".coderabbit/CODE_INVARIANTS.md"
+      - "eggy/*.md"
   learnings:
     scope: "global"
   automatic_linking_mode: "auto"

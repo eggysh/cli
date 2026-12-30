@@ -12,7 +12,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CHECK_ONLY = process.argv.includes('--check')
 
 const INTERNAL_REPO_HEADER_RE =
-  /^\/\*\*\r?\n \* Copyright \(c\) \d{4} Eggy\r?\n \* @author Muhammad Rendra <https:\/\/github\.com\/mnrendra>\r?\n \* @license (?:MIT|PROPRIETARY)\r?\n \*\/\r?\n/
+  /^(#!(?:[^\r\n]*)\r?\n)?\/\*\*\r?\n \* Copyright \(c\) \d{4} Eggy\r?\n \* @author Muhammad Rendra <https:\/\/github\.com\/mnrendra>\r?\n \* @license (?:MIT|PROPRIETARY)\r?\n \*\/\r?\n/
 
 const TEMPLATE_EXTS = new Set(['.ts', '.tsx', '.mjs'])
 const EXCLUDED_FILES = new Set(['ambient.d.ts', 'tsconfig.json'])
@@ -40,7 +40,7 @@ function collectTemplates(dir, prefix = '', out = {}) {
     if (EXCLUDED_FILES.has(ent.name) || ent.name.endsWith('.d.ts')) continue
     if (!TEMPLATE_EXTS.has(extname(ent.name).toLowerCase())) continue
     const raw = readFileSync(full, 'utf8')
-    out[`apps/backoffice/${rel}`] = raw.replace(INTERNAL_REPO_HEADER_RE, '')
+    out[`apps/backoffice/${rel}`] = raw.replace(INTERNAL_REPO_HEADER_RE, '$1')
   }
   return out
 }

@@ -32,10 +32,12 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run verify
+      - run: pnpm run test:coverage
       - run: pnpm pack --dry-run
       - name: Upload test coverage to Codecov (OIDC)
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
+          files: coverage/lcov.info
           use_oidc: true
           fail_ci_if_error: false
 

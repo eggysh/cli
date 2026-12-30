@@ -5,8 +5,8 @@
  * @license MIT
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT_DIR = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
@@ -36,6 +36,47 @@ function resolveVerifiedPackageDir(cwd = process.cwd()) {
   return pkgDir;
 }
 
+export function resolveChangedTestTargets(pkgDir, defaultPatterns, runGit = execFileSync) {
+  const out = new Set(defaultPatterns);
+  const changedPaths = new Set();
+  const collectLines = (args) => {
+    try {
+      const raw = runGit("git", args, {
+        cwd: pkgDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      for (const line of String(raw || "").split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) changedPaths.add(trimmed.replace(/\\/g, "/"));
+      }
+    } catch {
+      // Offline or detached ref fallback keeps defaultPatterns intact.
+    }
+  };
+  collectLines(["diff", "--name-only", "origin/dev...HEAD"]);
+  collectLines(["diff", "--name-only", "HEAD"]);
+  collectLines(["ls-files", "--others", "--exclude-standard"]);
+
+  for (const rel of changedPaths) {
+    if (/^test\/.+\.test\.ts$/i.test(rel) && existsSync(join(pkgDir, rel))) {
+      if (rel.startsWith("test/unit/") && out.has(`${FIXED_OUT_DIR}/test/unit/*.test.js`)) {
+        continue;
+      }
+      out.add(`${FIXED_OUT_DIR}/${rel.replace(/\.ts$/i, ".js")}`);
+      continue;
+    }
+    if (rel.startsWith("src/") && rel.endsWith(".ts")) {
+      const stem = basename(rel, ".ts");
+      const directTestRel = `test/${stem}.test.ts`;
+      if (existsSync(join(pkgDir, directTestRel))) {
+        out.add(`${FIXED_OUT_DIR}/${directTestRel.replace(/\.ts$/i, ".js")}`);
+      }
+    }
+  }
+  return [...out];
+}
+
 export function resolveSafeCompiledTestTargets(rawArgs, defaultPatterns, baseDir = ROOT_DIR) {
   const verifiedBase = resolveVerifiedPackageDir(baseDir);
   const userFilters = [];
@@ -52,7 +93,7 @@ export function resolveSafeCompiledTestTargets(rawArgs, defaultPatterns, baseDir
       i += 1;
       continue;
     }
-    if (!afterDoubleDash && arg === "--emit-override") {
+    if (!afterDoubleDash && (arg === "--emit-override" || arg === "--clean" || arg === "--changed")) {
       continue;
     }
     if (!afterDoubleDash && (arg === "--out-dir" || arg.startsWith("--out-dir="))) {
@@ -110,9 +151,44 @@ export function cleanOwnedTestBuildDir(outDirFull) {
   rmSync(outDirFull, { recursive: true, force: true });
 }
 
+export function pruneStaleCompiledTestArtifacts(outDirFull, pkgDir) {
+  try {
+    const st = lstatSync(outDirFull);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to use symlinked '${FIXED_OUT_DIR}'.`);
+    }
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+  const walk = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+        if (readdirSync(full).length === 0) rmSync(full, { recursive: true, force: true });
+        continue;
+      }
+      if (!ent.isFile() || ent.name === "tsconfig.tsbuildinfo") continue;
+      const rel = relative(outDirFull, full).replace(/\.js(?:\.map)?$/, "");
+      const hasSrc = [".ts", ".tsx", ".mts", ".cts", ".js", ".mjs"].some((ext) =>
+        existsSync(join(pkgDir, `${rel}${ext}`))
+      );
+      if (!hasSrc) {
+        rmSync(full, { force: true });
+      }
+    }
+  };
+  walk(outDirFull);
+}
+
 export function parseRunnerOptions(argv) {
-  let project = "tsconfig.json";
+  let project = "tsconfig.test.json";
   let emitOverride = false;
+  let clean = false;
+  let changed = false;
   const defaults = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -125,12 +201,16 @@ export function parseRunnerOptions(argv) {
       i += 1;
     } else if (arg === "--emit-override") {
       emitOverride = true;
+    } else if (arg === "--clean") {
+      clean = true;
+    } else if (arg === "--changed") {
+      changed = true;
     } else if (arg === "--default" && argv[i + 1]) {
       defaults.push(argv[i + 1]);
       i += 1;
     }
   }
-  return { project, emitOverride, defaults };
+  return { project, emitOverride, clean, changed, defaults };
 }
 
 export function resolveTscEntrypoint(pkgDir) {
@@ -145,24 +225,50 @@ export function runCompiledTests({
   runExec = execFileSync,
 } = {}) {
   const pkgDir = resolveVerifiedPackageDir(cwd);
-  const { project, defaults } = parseRunnerOptions(argv);
+  const { project, clean, changed, defaults } = parseRunnerOptions(argv);
   const outDirFull = join(pkgDir, FIXED_OUT_DIR);
+  const effectiveDefaults = changed ? resolveChangedTestTargets(pkgDir, defaults, runExec) : defaults;
 
-  const { targets, forwardedNodeTestFlags } = resolveSafeCompiledTestTargets(argv, defaults, pkgDir);
-  const tscJs = resolveTscEntrypoint(pkgDir);
-  const tscArgs = [tscJs, "-p", project, "--noEmit", "false", "--outDir", FIXED_OUT_DIR];
-
-  cleanOwnedTestBuildDir(outDirFull);
-  try {
-    runExec(process.execPath, tscArgs, { cwd: pkgDir, stdio: "inherit" });
-    runExec(process.execPath, ["--test", ...forwardedNodeTestFlags, ...targets], {
-      cwd: pkgDir,
-      stdio: "inherit",
-      env: { ...process.env, NODE_ENV: process.env.NODE_ENV || "test" },
-    });
-  } finally {
-    cleanOwnedTestBuildDir(outDirFull);
+  const { targets, forwardedNodeTestFlags } = resolveSafeCompiledTestTargets(argv, effectiveDefaults, pkgDir);
+  for (let i = 0; i < forwardedNodeTestFlags.length; i += 1) {
+    const flag = forwardedNodeTestFlags[i];
+    const dest =
+      flag === "--test-reporter-destination"
+        ? forwardedNodeTestFlags[i + 1]
+        : flag.startsWith("--test-reporter-destination=")
+          ? flag.slice("--test-reporter-destination=".length)
+          : "";
+    if (dest && dest !== "stdout" && dest !== "stderr") {
+      mkdirSync(dirname(resolve(pkgDir, dest)), { recursive: true });
+    }
   }
+
+  const tscJs = resolveTscEntrypoint(pkgDir);
+  const tscArgs = [
+    tscJs,
+    "-p",
+    project,
+    "--noEmit",
+    "false",
+    "--incremental",
+    "--tsBuildInfoFile",
+    join(FIXED_OUT_DIR, "tsconfig.tsbuildinfo"),
+    "--outDir",
+    FIXED_OUT_DIR,
+  ];
+
+  if (clean) {
+    cleanOwnedTestBuildDir(outDirFull);
+  } else {
+    pruneStaleCompiledTestArtifacts(outDirFull, pkgDir);
+  }
+  runExec(process.execPath, tscArgs, { cwd: pkgDir, stdio: "inherit" });
+  pruneStaleCompiledTestArtifacts(outDirFull, pkgDir);
+  runExec(process.execPath, ["--enable-source-maps", "--test", ...forwardedNodeTestFlags, ...targets], {
+    cwd: pkgDir,
+    stdio: "inherit",
+    env: { ...process.env, NODE_ENV: process.env.NODE_ENV || "test" },
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
