@@ -49,6 +49,7 @@ import {
   isSameRepoPullRequestHead,
   resolveRemoteHotfixBranchTarget
 } from './release.js'
+import { isSystemMainToDevSyncBranch } from '../sync-linear.js'
 
 export const DEFAULT_TASK_TYPES = [
   'feat',
@@ -797,6 +798,11 @@ export function validateTaskTitleAndScope(options: {
     ? `${branchTypePrefix}/${normalizedScope}/${slug}`
     : `${branchTypePrefix}/${slug}`
   const branchName = validateBranchNameInput(rawBranchName, 'task branch')
+  if (isSystemMainToDevSyncBranch(branchName, 'main')) {
+    throw new CliError(
+      `Branch '${branchName}' uses the reserved system post-release sync prefix 'chore/sync-main-*'. Choose a distinct task title (e.g. 'align ...') so task Pull Requests never collide with Tier-3 release sync branches.`
+    )
+  }
 
   return {
     taskType: rawType,

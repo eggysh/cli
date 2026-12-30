@@ -841,7 +841,8 @@ export async function runPushWorkflow(
       (item) =>
         (!ownPr || item.number !== ownPr.number) &&
         !item.draft &&
-        (item.headRef === repoCfg.mainBranch || item.headRef.startsWith('chore/sync-'))
+        (item.headRef === repoCfg.mainBranch ||
+          isSystemMainToDevSyncBranch(item.headRef, repoCfg.mainBranch))
     )
     if (isCurrentSystemSync && !prioritySyncPr) {
       return
@@ -859,7 +860,8 @@ export async function runPushWorkflow(
       (item) =>
         !(
           item.draft &&
-          (item.headRef === repoCfg.mainBranch || item.headRef.startsWith('chore/sync-'))
+          (item.headRef === repoCfg.mainBranch ||
+            isSystemMainToDevSyncBranch(item.headRef, repoCfg.mainBranch))
         ) &&
         (!item.isParkedBotDraft || (ownPr && item.number === ownPr.number))
     )

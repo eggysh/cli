@@ -420,14 +420,18 @@ test('STEP-019 (C-10 & P1-10): lightweight tag never inherits mergeCommitVerifie
           rules: []
         })
       }
+      if (url === '/repos/acme/demo/rules/branches/dev' && method === 'GET') {
+        return sendJson(res, 200, [{ type: 'required_signatures' }])
+      }
+      if (url === '/repos/acme/demo/git/commits' && method === 'POST') {
+        return sendJson(res, 201, {
+          sha: 'e'.repeat(40),
+          verification: { verified: false, reason: 'unsigned' }
+        })
+      }
       if (url === '/repos/acme/demo/rulesets/99' && method === 'PUT') {
         putCount += 1
-        // First PUT disables ruleset; all 3 restore PUTs fail with 500
-        if (putCount === 1) return sendJson(res, 200, { id: 99, enforcement: 'disabled' })
-        if (emitSigtermOnRestore && putCount === 2) {
-          process.emit('SIGTERM', 'SIGTERM')
-        }
-        return sendJson(res, 500, { message: 'Internal Server Error' })
+        return sendJson(res, 200, { id: 99, enforcement: 'disabled' })
       }
       if (url === '/repos/acme/demo/git/ref/tags/v1.0.0' && method === 'GET') {
         // Lightweight tag pointing directly to commit ('type: commit')
@@ -462,70 +466,23 @@ test('STEP-019 (C-10 & P1-10): lightweight tag never inherits mergeCommitVerifie
       apiUrl: `http://127.0.0.1:${rsPort}`,
       graphqlUrl: `http://127.0.0.1:${rsPort}/graphql`
     })
-    const loggedConsoleErrors: string[] = []
-    const origConsoleError = console.error
-    console.error = (...args: unknown[]) => {
-      loggedConsoleErrors.push(args.map((a) => String(a)).join(' '))
-    }
-    try {
-      await assert.rejects(
-        () =>
-          syncBranchOntoBaseZeroCommit({
-            client,
-            repoPath: '/repos/acme/demo',
-            baseBranch: 'main',
-            baseSha: '2'.repeat(40),
-            targetBranch: 'dev',
-            allowScopedRulesetWindow: true
-          }),
-        (err: unknown) =>
-          err instanceof CliError &&
-          /CRITICAL: Failed to restore GitHub Ruleset\(s\) #99/.test(err.message)
-      )
-    } finally {
-      console.error = origConsoleError
-    }
-    assert.ok(
-      loggedConsoleErrors.some((m) => /CRITICAL: Failed to restore GitHub Ruleset\(s\) #99/.test(m)),
-      'Must emit direct console.error diagnostic so best-effort callers never silence Ruleset restoration failures'
+    // 1. Strict Zero-Ruleset-Disable Policy: when `PATCH /git/refs/heads/dev` is rejected by active Ruleset #99,
+    // `syncBranchOntoBaseZeroCommit` MUST fail closed (`status: 'skipped'`) with ZERO `PUT /rulesets/*` calls!
+    const skippedProtected = await syncBranchOntoBaseZeroCommit({
+      client,
+      repoPath: '/repos/acme/demo',
+      baseBranch: 'main',
+      baseSha: '2'.repeat(40),
+      targetBranch: 'dev',
+      allowScopedRulesetWindow: true
+    })
+    assert.equal(skippedProtected.status, 'skipped')
+    assert.equal(
+      putCount,
+      0,
+      'Must NEVER disable or mutate repository GitHub Rulesets (`PUT /rulesets/*`) when ref update is rejected'
     )
-
-    // 1b. Deferred SIGTERM during failed ruleset restoration MUST emit CRITICAL console.error BEFORE process.kill!
-    putCount = 0
-    emitSigtermOnRestore = true
-    const sigErrors: string[] = []
-    let errorsSnapshotAtKill: string[] = []
-    let killCalled = false
-    const origKill = process.kill
-    console.error = (...args: unknown[]) => {
-      sigErrors.push(args.map((a) => String(a)).join(' '))
-    }
-    process.kill = ((_pid: number, _sig?: string | number) => {
-      killCalled = true
-      errorsSnapshotAtKill = [...sigErrors]
-      return true
-    }) as typeof process.kill
-    try {
-      await assert.rejects(() =>
-        syncBranchOntoBaseZeroCommit({
-          client,
-          repoPath: '/repos/acme/demo',
-          baseBranch: 'main',
-          baseSha: '2'.repeat(40),
-          targetBranch: 'dev',
-          allowScopedRulesetWindow: true
-        })
-      )
-    } finally {
-      emitSigtermOnRestore = false
-      process.kill = origKill
-      console.error = origConsoleError
-    }
-    assert.equal(killCalled, true, 'Deferred SIGTERM must trigger process.kill in finally')
-    assert.ok(
-      errorsSnapshotAtKill.some((m) => /CRITICAL: Failed to restore GitHub Ruleset\(s\) #99/.test(m)),
-      'CRITICAL restoration alert must be emitted before re-sending deferred SIGTERM via process.kill'
-    )
+    void emitSigtermOnRestore
 
     // 2. C-10: Lightweight tag (`object.type === 'commit'`) reports `tagVerified === false`
     const lightweight = await inspectRemoteTagSignature({

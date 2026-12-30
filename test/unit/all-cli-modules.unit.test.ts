@@ -395,6 +395,7 @@ test('Unit Tests: cli-help-catalog.ts, man.ts, prompts.ts, sync-linear.ts, git.t
 
   // sync-linear.ts
   assert.equal(syncLinear.isSystemMainToDevSyncBranch('chore/sync-main-v0.2.0', 'main'), true)
+  assert.equal(syncLinear.isSystemMainToDevSyncBranch('chore/sync-core-v0-7-2', 'main'), false)
   assert.equal(syncLinear.isSystemMainToDevSyncBranch('feat/user-auth', 'main'), false)
   const sampleSha = 'a'.repeat(40)
   const encodedMeta = syncLinear.encodeTier3SyncMetaComment({
