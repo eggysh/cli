@@ -2079,51 +2079,60 @@ export async function runVercelWorkflow(
       'Content-Type': 'application/json',
       Accept: 'application/json'
     }
-    const allEnvEntries: ExistingVercelEnvEntry[] = []
-    const seenUntilCursors = new Set<string>()
-    let untilCursor: string | null = null
-    for (let page = 0; page < 15; page += 1) {
-      const pageQs = untilCursor
-        ? `${teamOnlyQs ? `${teamOnlyQs}&` : '?'}until=${encodeURIComponent(untilCursor)}`
-        : teamOnlyQs
-      const listRes = await fetchJsonSafe(
-        fetchFn,
-        `https://api.vercel.com/v9/projects/${encProj}/env${pageQs}`,
-        { headers: authHeaders },
-        timeoutMs
-      )
-      if (!listRes.ok) {
+    const listCompleteProjectEnvEntries = async (): Promise<ExistingVercelEnvEntry[]> => {
+      const collected: ExistingVercelEnvEntry[] = []
+      const seenUntilCursors = new Set<string>()
+      let untilCursor: string | null = null
+      let listingComplete = false
+      for (let page = 0; page < 15; page += 1) {
+        const pageQs = untilCursor
+          ? `${teamOnlyQs ? `${teamOnlyQs}&` : '?'}until=${encodeURIComponent(untilCursor)}`
+          : teamOnlyQs
+        const listRes = await fetchJsonSafe(
+          fetchFn,
+          `https://api.vercel.com/v9/projects/${encProj}/env${pageQs}`,
+          { headers: authHeaders },
+          timeoutMs
+        )
+        if (!listRes.ok) {
+          throw new CliError(
+            `Failed to inspect existing non-production environment entries on Vercel project '${projectName}' (HTTP ${listRes.status}) for '--isolate-production-secrets' (${[...isolatedProdSecretKeys].sort().join(', ')}).`
+          )
+        }
+        const dataObj = listRes.data as
+          | ExistingVercelEnvEntry[]
+          | { envs?: ExistingVercelEnvEntry[]; pagination?: { next?: unknown } | null }
+          | null
+        if (!Array.isArray(dataObj) && !Array.isArray(dataObj?.envs)) {
+          throw new CliError(
+            `Unexpected response while listing environment entries on Vercel project '${projectName}' for '--isolate-production-secrets'.`
+          )
+        }
+        const pageEntries = Array.isArray(dataObj) ? dataObj : dataObj.envs!
+        collected.push(...pageEntries)
+        const rawNext = !Array.isArray(dataObj) ? dataObj?.pagination?.next : null
+        if (rawNext === null || rawNext === undefined || rawNext === '') {
+          listingComplete = true
+          break
+        }
+        const nextStr = String(rawNext).trim()
+        if (!nextStr || seenUntilCursors.has(nextStr)) {
+          throw new CliError(
+            `Incomplete environment listing on Vercel project '${projectName}' (repeated or empty pagination cursor) for '--isolate-production-secrets'.`
+          )
+        }
+        seenUntilCursors.add(nextStr)
+        untilCursor = nextStr
+      }
+      if (!listingComplete) {
         throw new CliError(
-          `Failed to inspect existing non-production environment entries on Vercel project '${projectName}' (HTTP ${listRes.status}) for '--isolate-production-secrets' (${[...isolatedProdSecretKeys].sort().join(', ')}).`
+          `Incomplete environment listing on Vercel project '${projectName}' after 15 pages for '--isolate-production-secrets'.`
         )
       }
-      const dataObj = listRes.data as
-        | ExistingVercelEnvEntry[]
-        | { envs?: ExistingVercelEnvEntry[]; pagination?: { next?: unknown } | null }
-        | null
-      const pageEntries = Array.isArray(dataObj)
-        ? dataObj
-        : Array.isArray(dataObj?.envs)
-          ? dataObj.envs
-          : []
-      allEnvEntries.push(...pageEntries)
-      const rawNext = !Array.isArray(dataObj) ? dataObj?.pagination?.next : null
-      if (rawNext === null || rawNext === undefined || rawNext === '') {
-        untilCursor = null
-        break
-      }
-      const nextStr = String(rawNext).trim()
-      if (!nextStr || seenUntilCursors.has(nextStr)) {
-        break
-      }
-      seenUntilCursors.add(nextStr)
-      untilCursor = nextStr
+      return collected
     }
 
-    const pureProdCountByKey = new Map<string, number>()
-    for (const row of allEnvEntries) {
-      const k = typeof row?.key === 'string' ? row.key : ''
-      if (!isolatedProdSecretKeys.has(k)) continue
+    const isPureProductionEntry = (row: ExistingVercelEnvEntry): boolean => {
       const targets = Array.isArray(row.target)
         ? row.target.filter((t): t is string => typeof t === 'string')
         : typeof row.target === 'string' && row.target
@@ -2132,7 +2141,15 @@ export async function runVercelWorkflow(
       const hasBranch = typeof row.gitBranch === 'string' && row.gitBranch.trim().length > 0
       const hasCustomEnv =
         Array.isArray(row.customEnvironmentIds) && row.customEnvironmentIds.length > 0
-      if (targets.length === 1 && targets[0] === 'production' && !hasBranch && !hasCustomEnv) {
+      return targets.length === 1 && targets[0] === 'production' && !hasBranch && !hasCustomEnv
+    }
+
+    const allEnvEntries = await listCompleteProjectEnvEntries()
+    const pureProdCountByKey = new Map<string, number>()
+    for (const row of allEnvEntries) {
+      const k = typeof row?.key === 'string' ? row.key : ''
+      if (!isolatedProdSecretKeys.has(k)) continue
+      if (isPureProductionEntry(row)) {
         pureProdCountByKey.set(k, (pureProdCountByKey.get(k) ?? 0) + 1)
       }
     }
@@ -2183,7 +2200,15 @@ export async function runVercelWorkflow(
         if (!patchRes.ok) {
           failedCleanupKeys.add(k)
         } else {
-          pureProdCountByKey.set(k, (pureProdCountByKey.get(k) ?? 0) + 1)
+          const refreshedEntries = await listCompleteProjectEnvEntries()
+          const refreshedRow = refreshedEntries.find(
+            (r) => typeof r?.id === 'string' && r.id.trim() === rowId
+          )
+          if (!refreshedRow || !isPureProductionEntry(refreshedRow)) {
+            failedCleanupKeys.add(k)
+          } else {
+            pureProdCountByKey.set(k, (pureProdCountByKey.get(k) ?? 0) + 1)
+          }
         }
       }
     }

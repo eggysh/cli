@@ -1079,7 +1079,8 @@ if [ "$EGGY_NET_MODE" = "tailscale" ]; then
     . /etc/os-release
     TS_DISTRO="\${ID:-ubuntu}"
     TS_CODENAME="\${VERSION_CODENAME:-noble}"
-    TS_MAJOR="\${VERSION_ID%%.*}"
+    TS_VER_RAW="\${VERSION_ID:-}"
+    TS_MAJOR="\${TS_VER_RAW%%.*}"
     if command -v apt-get >/dev/null 2>&1; then
       mkdir -p --mode=0755 /usr/share/keyrings
       curl --proto '=https' --tlsv1.2 -fsSL "https://pkgs.tailscale.com/stable/\${TS_DISTRO}/\${TS_CODENAME}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
@@ -1101,7 +1102,7 @@ if [ "$EGGY_NET_MODE" = "tailscale" ]; then
       if [ "$TS_DISTRO" = "opensuse-tumbleweed" ]; then
         TS_ZYP_URL="https://pkgs.tailscale.com/stable/opensuse/tumbleweed/tailscale.repo"
       else
-        TS_ZYP_URL="https://pkgs.tailscale.com/stable/opensuse/leap/\${VERSION_ID:-15.5}/tailscale.repo"
+        TS_ZYP_URL="https://pkgs.tailscale.com/stable/opensuse/leap/\${TS_VER_RAW:-15.5}/tailscale.repo"
       fi
       mkdir -p /etc/zypp/repos.d
       curl --proto '=https' --tlsv1.2 -fsSL "$TS_ZYP_URL" -o /etc/zypp/repos.d/tailscale.repo

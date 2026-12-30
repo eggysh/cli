@@ -768,6 +768,8 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
   assert.match(bootstrapSh, /command -v zypper/)
   assert.match(bootstrapSh, /command -v pacman/)
   assert.match(bootstrapSh, /command -v apk/)
+  assert.match(bootstrapSh, /TS_VER_RAW="\$\{VERSION_ID:-\}"/)
+  assert.doesNotMatch(bootstrapSh, /VERSION_ID%%/)
   assert.doesNotMatch(bootstrapSh, /tailscale\.com\/install\.sh/)
 
   const coolifyBundleNoPkgs = buildCoolifyScaffoldingBundle({
@@ -932,6 +934,7 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
     const postedEnvOrder: Array<{ key: string; target: unknown }> = []
     const deletedEnvIds: string[] = []
     const patchedEnvCalls: Array<{ id: string; body: string }> = []
+    let combinedOwnerTargets = ['production', 'preview']
     const fakeOAuth = ['tskey', 'client', 'kIso123', 'secretIso999'].join('-')
     const vRes = await runVercelWorkflow({
       cwd: vercelDir,
@@ -979,7 +982,7 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
                   id: 'env_combined_owner',
                   key: 'BACKOFFICE_OWNER_PASSWORD_HASH',
                   type: 'sensitive',
-                  target: ['production', 'preview']
+                  target: combinedOwnerTargets
                 }
               ]
             }),
@@ -991,10 +994,12 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
           return new Response('{}', { status: 200 })
         }
         if (u.pathname.includes('/env/') && method === 'PATCH') {
-          patchedEnvCalls.push({
-            id: u.pathname.split('/env/')[1] ?? '',
-            body: String(init?.body || '')
-          })
+          const patchedId = u.pathname.split('/env/')[1] ?? ''
+          const bodyText = String(init?.body || '')
+          patchedEnvCalls.push({ id: patchedId, body: bodyText })
+          if (patchedId === 'env_combined_owner') {
+            combinedOwnerTargets = ['production']
+          }
           return new Response('{}', { status: 200 })
         }
         if (u.pathname.endsWith('/env') && method === 'POST') {
@@ -1087,5 +1092,108 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
     )
   } finally {
     rmSync(failDir, { recursive: true, force: true })
+  }
+
+  // 8. vercel.ts --isolate-production-secrets fails closed on unexpected listing shape, repeated cursor, 15-page cap, and lingering customEnvironmentIds after PATCH (without deleting the sole production row)
+  const edgeDir = mkdtempSync(join(tmpdir(), 'eggy-w10-vercel-iso-edge-'))
+  try {
+    writeFileSync(join(edgeDir, 'package.json'), '{"name":"iso-edge","version":"0.1.0"}\n', 'utf8')
+    const runEdgeCase = (
+      envHandler: (u: URL, method: string, deletedIds: string[]) => Response,
+      deletedOut: string[] = []
+    ) =>
+      runVercelWorkflow({
+        cwd: edgeDir,
+        projectName: 'iso-edge',
+        dbProvider: 'none',
+        backoffice: false,
+        isolateProductionSecrets: true,
+        openBrowser: false,
+        yes: true,
+        env: {
+          ...process.env,
+          VERCEL_TOKEN: 'vtok_edge_123',
+          AUTH_SECRET: 's'.repeat(32)
+        },
+        exec: () => '',
+        fetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
+          const u = new URL(String(input))
+          const method = init?.method || 'GET'
+          if (u.pathname === '/v2/user') {
+            return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
+          }
+          if (u.pathname.startsWith('/v9/projects/') && !u.pathname.includes('/env')) {
+            return new Response(JSON.stringify({ id: 'prj_edge_1', name: 'iso-edge' }), { status: 200 })
+          }
+          if (u.pathname.includes('/env') && (method === 'GET' || method === 'PATCH' || method === 'DELETE')) {
+            return envHandler(u, method, deletedOut)
+          }
+          return new Response(JSON.stringify({ created: true }), { status: 200 })
+        }) as typeof fetch
+      })
+
+    // 8a. Unexpected listing shape (neither array nor { envs: [] })
+    await assert.rejects(
+      () => runEdgeCase(() => new Response(JSON.stringify({ unexpected: true }), { status: 200 })),
+      /Unexpected response while listing environment entries/
+    )
+
+    // 8b. Repeated pagination cursor
+    await assert.rejects(
+      () =>
+        runEdgeCase(() =>
+          new Response(JSON.stringify({ envs: [], pagination: { next: 'same-cursor' } }), {
+            status: 200
+          })
+        ),
+      /repeated or empty pagination cursor/
+    )
+
+    // 8c. 15-page truncation cap while pagination.next remains set
+    let pageCounter = 0
+    await assert.rejects(
+      () =>
+        runEdgeCase(() => {
+          pageCounter += 1
+          return new Response(
+            JSON.stringify({ envs: [], pagination: { next: `cursor-${pageCounter}` } }),
+            { status: 200 }
+          )
+        }),
+      /after 15 pages/
+    )
+
+    // 8d. Production row with customEnvironmentIds remaining after PATCH fails closed without deleting the sole production row
+    const deletedCustomIds: string[] = []
+    await assert.rejects(
+      () =>
+        runEdgeCase((u, method, delIds) => {
+          if (method === 'DELETE') {
+            delIds.push(u.pathname.split('/env/')[1] ?? '')
+            return new Response('{}', { status: 200 })
+          }
+          if (method === 'PATCH') {
+            return new Response('{}', { status: 200 })
+          }
+          return new Response(
+            JSON.stringify({
+              envs: [
+                {
+                  id: 'env_sole_prod_custom',
+                  key: 'AUTH_SECRET',
+                  target: ['production'],
+                  customEnvironmentIds: ['env_custom_qa']
+                }
+              ],
+              pagination: { next: null }
+            }),
+            { status: 200 }
+          )
+        }, deletedCustomIds),
+      /Failed to remove non-production.*AUTH_SECRET/
+    )
+    assert.deepEqual(deletedCustomIds, [], 'Sole production row must never be deleted')
+  } finally {
+    rmSync(edgeDir, { recursive: true, force: true })
   }
 })
