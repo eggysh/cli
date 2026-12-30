@@ -2042,7 +2042,10 @@ export async function runVercelWorkflow(
     const isIsolatedProdSecret =
       Boolean(options.isolateProductionSecrets) &&
       (OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(key) ||
-        resolveVercelEnvType(key, { explicitPlainKeys: mergedExplicitPlainKeys }) === 'sensitive')
+        resolveVercelEnvType(key, {
+          value,
+          explicitPlainKeys: mergedExplicitPlainKeys
+        }) === 'sensitive')
     if (isIsolatedProdSecret) {
       isolatedProdSecretKeys.add(key)
     }

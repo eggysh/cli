@@ -948,7 +948,8 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
         ...process.env,
         VERCEL_TOKEN: 'vtok_iso_123',
         BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET: fakeOAuth,
-        BACKOFFICE_OWNER_EMAIL: 'owner@eggy.example'
+        BACKOFFICE_OWNER_EMAIL: 'owner@eggy.example',
+        OTEL_EXPORTER_OTLP_ENDPOINT: `https://otel.acme.example/v1/traces?token=${['whsec', 'A'.repeat(20)].join('_')}`
       },
       exec: () => '',
       fetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
@@ -977,6 +978,12 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
                   key: 'AUTH_SECRET',
                   type: 'sensitive',
                   target: ['preview', 'development']
+                },
+                {
+                  id: 'env_otel_prev',
+                  key: 'OTEL_EXPORTER_OTLP_ENDPOINT',
+                  type: 'sensitive',
+                  target: ['preview']
                 },
                 {
                   id: 'env_combined_owner',
@@ -1022,6 +1029,12 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
     const ownerEntry = postedEnvOrder[ownerHashIdx]!
     assert.deepEqual(ownerEntry.target, ['production'])
     assert.ok(deletedEnvIds.includes('env_prev_only'), 'Existing preview/development copy must be deleted')
+    assert.ok(
+      deletedEnvIds.includes('env_otel_prev'),
+      'Value-classified sensitive OTEL_EXPORTER_OTLP_ENDPOINT preview copy must be deleted'
+    )
+    const otelPost = postedEnvOrder.find((e) => e.key === 'OTEL_EXPORTER_OTLP_ENDPOINT')
+    assert.deepEqual(otelPost?.target, ['production'])
     assert.ok(
       patchedEnvCalls.some(
         (c) => c.id === 'env_combined_owner' && c.body === JSON.stringify({ target: ['production'] })
