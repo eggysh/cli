@@ -18,6 +18,10 @@ import {
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
+import {
+  collectConfiguredStaffStoreRelPaths,
+  isConfiguredStaffStoreOrSidecarPath
+} from '../backend-preset.js'
 import { readStoredEggyCloudCredentials } from './login.js'
 import {
   validateMergerFeatureConfiguration,
@@ -59,9 +63,9 @@ const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024 // 50 MiB hard guard before git c
 const MAX_EGGY_CONFIG_BYTES = 65_536 // 64 KiB cap on .github/eggy.json
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const FORBIDDEN_SECRET_BASENAME_RE =
-  /^(?:\.env(?:\..+)?|[^/]+\.env|\.dev\.vars|master\.key|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|\.eggy-backoffice-staff\.json|\.eggy-platform-telemetry\.json|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
+  /^(?:\.env(?:\..+)?|[^/]+\.env|\.dev\.vars|master\.key|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|kubeconfig|\.eggy-local-session\.enc|\.eggy-backoffice-staff\.json(?:\.[^/]+)?|\.eggy-platform-telemetry\.json|(?:credentials|auth)\.json|[^/]*(?:service-account|firebase-adminsdk)[^/]*\.json|[^/]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|ovpn|ppk|tfstate)|[^/]*\.tfstate\.backup|id_(?:rsa|dsa|ed25519|ed25519_sk|ecdsa|ecdsa_sk))$/i
 const ALLOWED_ENV_TEMPLATE_BASENAME_RE =
-  /^(?:\.env|[^/]+\.env)\.(?:example|sample|template)$/i
+  /^(?:\.env(?:[._-][A-Za-z0-9._-]+)?|[^/]+\.env)\.(?:example|sample|template)$/i
 
 function isAllowedEnvTemplatePath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, '/')
@@ -1536,6 +1540,14 @@ export function assertSafeStagedFilesBeforeCommit(options: {
   const stagedPaths: string[] = []
   const violations: string[] = []
   const violatingRelPathSet = new Set<string>()
+  let configuredStaffStoreRelPaths: string[] = []
+  try {
+    configuredStaffStoreRelPaths = collectConfiguredStaffStoreRelPaths(repoRoot, env)
+  } catch (staffErr) {
+    throw new CliError(
+      `Invalid BACKOFFICE_STAFF_STORE_PATH configuration: ${staffErr instanceof Error ? staffErr.message : String(staffErr)}`
+    )
+  }
 
   const recordViolation = (relPath: string, reason: string): void => {
     violatingRelPathSet.add(relPath)
@@ -1572,7 +1584,9 @@ export function assertSafeStagedFilesBeforeCommit(options: {
 
     const isForbiddenSecretPath =
       isForbiddenSecretFilePath(normalizedPath) ||
-      isForbiddenSecretFilePath(trimmedNormalizedPath)
+      isForbiddenSecretFilePath(trimmedNormalizedPath) ||
+      isConfiguredStaffStoreOrSidecarPath(normalizedPath, configuredStaffStoreRelPaths) ||
+      isConfiguredStaffStoreOrSidecarPath(trimmedNormalizedPath, configuredStaffStoreRelPaths)
     if (isForbiddenSecretPath) {
       recordViolation(relPath, 'sensitive credential/private-key file')
       continue
@@ -1610,7 +1624,13 @@ export function assertSafeStagedFilesBeforeCommit(options: {
         if (existsSync(absPath)) {
           const targetReal = realpathSync(absPath)
           const normalizedReal = targetReal.replace(/\\/g, '/')
-          if (isForbiddenSecretFilePath(normalizedReal)) {
+          if (
+            isForbiddenSecretFilePath(normalizedReal) ||
+            isConfiguredStaffStoreOrSidecarPath(
+              relative(rootReal, targetReal).replace(/\\/g, '/'),
+              configuredStaffStoreRelPaths
+            )
+          ) {
             recordViolation(relPath, 'symlink resolving to sensitive credential/private-key file')
             continue
           }
@@ -3172,9 +3192,21 @@ export async function runFastUncommittedFileChecks(options: {
 
     // Security scan on uncommitted files during `--check` (Trojan Source BiDi + sensitive paths)
     if (!stagedIndex) {
+      const uncommittedStaffStorePaths = (() => {
+        try {
+          return collectConfiguredStaffStoreRelPaths(repoRoot, env)
+        } catch (staffErr) {
+          throw new CliError(
+            `Invalid BACKOFFICE_STAFF_STORE_PATH configuration: ${staffErr instanceof Error ? staffErr.message : String(staffErr)}`
+          )
+        }
+      })()
       for (const relPath of safeExistingFiles) {
         const normRel = relPath.replace(/\\/g, '/')
-        if (isForbiddenSecretFilePath(normRel)) {
+        if (
+          isForbiddenSecretFilePath(normRel) ||
+          isConfiguredStaffStoreOrSidecarPath(normRel, uncommittedStaffStorePaths)
+        ) {
           throw new CliError(
             `Security check failed: sensitive credential/private-key file '${relPath}' detected in uncommitted changes.`
           )

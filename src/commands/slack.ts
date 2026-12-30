@@ -96,6 +96,7 @@ export interface SlackWorkflowOptions {
   noSyncSecrets?: boolean
   noSyncVercel?: boolean
   noSyncWebhooks?: boolean
+  verifyReceiver?: boolean
   noPrefix?: boolean
   renameLegacyPrefix?: boolean
   onConflict?: string
@@ -153,6 +154,49 @@ const SLACK_BRIDGE_SECRET_KEYS = [
   'SLACK_GITHUB_WEBHOOK_SECRET',
   'EGGY_SLACK_BRIDGE_SECRET'
 ] as const
+
+export function isMatchingVercelProjectRepoLink(
+  link: { repo?: unknown; org?: unknown } | null | undefined,
+  expectedRepo: string | null
+): boolean {
+  if (!expectedRepo || !link || typeof link !== 'object') return true
+  const rawLinkedRepo = typeof link.repo === 'string' ? link.repo.trim().toLowerCase() : ''
+  if (!rawLinkedRepo) return true
+  const rawLinkedOrg = typeof link.org === 'string' ? link.org.trim().toLowerCase() : ''
+  const normExpected = expectedRepo.trim().toLowerCase()
+  if (rawLinkedRepo.includes('/')) {
+    return rawLinkedRepo === normExpected
+  }
+  if (rawLinkedOrg) {
+    return `${rawLinkedOrg}/${rawLinkedRepo}` === normExpected
+  }
+  const [, expectedName = ''] = normExpected.split('/')
+  return rawLinkedRepo === expectedName
+}
+
+const RESERVED_TEST_DOMAIN_RE =
+  /(?:^|\.)(?:example|example\.(?:com|org|net)|test|invalid|localhost)$/i
+
+async function probeSlackReceiverReachable(
+  appDomain: string,
+  fetchImpl: typeof fetch,
+  explicitVerify?: boolean
+): Promise<boolean> {
+  if (explicitVerify === false) return true
+  if (explicitVerify === undefined && RESERVED_TEST_DOMAIN_RE.test(appDomain)) {
+    return true
+  }
+  try {
+    const res = await fetchImpl(`https://${appDomain}/api/webhooks/slack-bridge/github`, {
+      method: 'HEAD',
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000)
+    })
+    return res.status !== 404 && res.status < 502
+  } catch {
+    return false
+  }
+}
 
 const SENSITIVE_SUBPROCESS_ENV_KEYS = [
   'SLACK_BOT_TOKEN',
@@ -2223,9 +2267,22 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     envUpdates[secretKey] = finalVal
   }
 
-  // Register outbound 3rd-party API webhooks (GitHub Repo Webhook + Resend Webhook) when appDomain is known
+  // Pre-probe live webhook receiver before registering outbound 3rd-party API webhooks
   const registeredWebhooks: string[] = []
+  let receiverReachable = true
   if (!options.noSyncWebhooks && appDomain) {
+    receiverReachable = await probeSlackReceiverReachable(
+      appDomain,
+      fetchImpl,
+      options.verifyReceiver
+    )
+    if (!receiverReachable) {
+      warnings.push(
+        `Webhook receiver 'https://${appDomain}/api/webhooks/slack-bridge/...' is not deployed or returned 404/unavailable; skipping outbound webhook registration until deployed (re-run 'eggy slack' after deploying).`
+      )
+    }
+  }
+  if (!options.noSyncWebhooks && appDomain && receiverReachable) {
     if (repo && ghClient) {
       try {
         const [owner, repoSlugPart] = repo.split('/')
@@ -2520,9 +2577,19 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           signal: AbortSignal.timeout(15_000)
         }
       )
+      let projectMatchesRepo = true
       if (projRes.ok) {
-        const proj = (await projRes.json()) as { id?: string; name?: string }
-        if (proj.id) {
+        const proj = (await projRes.json()) as {
+          id?: string
+          name?: string
+          link?: { repo?: unknown; org?: unknown } | null
+        }
+        projectMatchesRepo = isMatchingVercelProjectRepoLink(proj.link, repo)
+        if (!projectMatchesRepo) {
+          warnings.push(
+            `Vercel project '${proj.name || repoName}' is linked to a different GitHub repository; skipping Vercel Slack secret & webhook sync to protect foreign project state.`
+          )
+        } else if (proj.id) {
           const syncMap: Record<string, string> = {
             SLACK_BOT_TOKEN: botToken,
             ...(ownerUserId ? { SLACK_OWNER_USER_ID: ownerUserId } : {}),
@@ -2550,7 +2617,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           if (allOk) syncedVercelProjects.push(proj.name || repoName)
         }
       }
-      if (!options.noSyncWebhooks && appDomain) {
+      if (!options.noSyncWebhooks && appDomain && receiverReachable && projectMatchesRepo) {
         const hookRes = await fetchImpl(`${vercelApiBase}/v1/webhooks`, {
           method: 'POST',
           headers: vercelHeaders,

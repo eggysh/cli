@@ -136,6 +136,7 @@ export interface VercelWorkflowOptions {
   nestjsMau?: boolean
   dedupeBuilds?: boolean
   backoffice?: boolean
+  isolateProductionSecrets?: boolean
   scaffoldOnly?: boolean
   fallbackToScaffoldWhenNoToken?: boolean
   dryRun?: boolean
@@ -2025,7 +2026,22 @@ export async function runVercelWorkflow(
     ...PUBLIC_PLAIN_ENV_KEYS,
     ...BACKOFFICE_PLAIN_ENV_KEYS
   ])
-  for (const [key, value] of runtimeEnv.entries()) {
+  const OWNER_PRODUCTION_ONLY_SECRET_KEYS = new Set<string>([
+    'BACKOFFICE_OWNER_PASSWORD_HASH',
+    'BACKOFFICE_OWNER_TOTP_SECRET_HEX',
+    'BACKOFFICE_VPN_HEADER_SECRET',
+    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+    'BACKOFFICE_TAILSCALE_API_KEY'
+  ])
+  const orderedRuntimeEntries = [
+    ...[...runtimeEnv.entries()].filter(([k]) => !OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(k)),
+    ...[...runtimeEnv.entries()].filter(([k]) => OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(k))
+  ]
+  for (const [key, value] of orderedRuntimeEntries) {
+    const isIsolatedProdSecret =
+      Boolean(options.isolateProductionSecrets) &&
+      (OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(key) ||
+        resolveVercelEnvType(key, { explicitPlainKeys: mergedExplicitPlainKeys }) === 'sensitive')
     const upsertRes = await upsertVercelEnvVarPrivate({
       fetchFn,
       token: vercelToken,
@@ -2033,7 +2049,7 @@ export async function runVercelWorkflow(
       teamId: readiness.vercelOrgId || teamParam || undefined,
       key,
       value,
-      targets: ['production', 'preview'],
+      targets: isIsolatedProdSecret ? ['production'] : ['production', 'preview'],
       explicitPlainKeys: mergedExplicitPlainKeys,
       timeoutMs
     })

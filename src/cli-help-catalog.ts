@@ -1010,6 +1010,7 @@ Options:
   --[no-]nestjs-mau            Enable/disable Official NestJS Mau hybrid/cloud API deployment (default: false)
   --[no-]dedupe-builds         Disable duplicate native Vercel Git builds so vercel-deploy.yml orchestrates single builds (default: false)
   --[no-]backoffice            Enable/disable automatic Backoffice $0 Tailscale OAuth verification, sensitive secret sync, & Owner bootstrap (default: auto-detected)
+  --[no-]isolate-production-secrets  Target sensitive secrets strictly to Vercel 'production' only (excluding preview PR builds)
   --repo <owner/repo>          GitHub repository slug (auto-detected from origin)
   --main-branch <name>         Production release branch (default: main)
   --scaffold-only              Emit Vercel + NestJS files locally without calling external APIs
