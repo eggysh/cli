@@ -63,6 +63,7 @@ import {
   buildStandardEggyPrDescription,
   detectInProgressGitOperation,
   detectLocalConflicts,
+  EXCLUDED_TRIGGER_BOT_LOGINS,
   isNonBlockingCodeRabbitThread,
   isVerifiedCodeRabbitBotUser,
   loadRepoEggyPushConfig,
@@ -2603,7 +2604,9 @@ export async function runReleaseWorkflow(
 
   let releasePromotedFromDraft = false
   let releaseReadyTransitionAtMs = 0
+  let releaseReadyTimestampFromServer = false
   const preReadyCompletedReleaseCrIds = new Set<number>()
+  const preReadyCompletedReleaseCrStatusKeys = new Set<string>()
 
   async function inspectCommitChecksForSha(
     targetSha: string,
@@ -2616,7 +2619,9 @@ export async function runReleaseWorkflow(
     codeRabbitCheckSeen: boolean
     codeRabbitCheckDone: boolean
     codeRabbitAppSeenAny: boolean
+    onlyQueuedCodeRabbitPending: boolean
     completedCodeRabbitCheckIds: number[]
+    completedCodeRabbitStatusKeys: string[]
   }> {
     const fetchAllCheckRuns = async (): Promise<RawReleaseCheckRun[]> => {
       const allRuns: RawReleaseCheckRun[] = []
@@ -2653,7 +2658,12 @@ export async function runReleaseWorkflow(
     let codeRabbitCheckSeen = false
     let codeRabbitCheckDone = true
     let codeRabbitAppSeenAny = false
+    let nonQueuedOrNonCrPendingCount = 0
     const completedCodeRabbitCheckIds: number[] = []
+    const completedCodeRabbitStatusKeys: string[] = []
+    const readyCutoffMs = releaseReadyTimestampFromServer
+      ? releaseReadyTransitionAtMs
+      : releaseReadyTransitionAtMs - 2_000
 
     for (const check of latestCheckRuns) {
       seenLowerNames.add(check.name.toLowerCase())
@@ -2670,7 +2680,7 @@ export async function runReleaseWorkflow(
           ((check.id !== undefined && preReadyCompletedReleaseCrIds.has(check.id)) ||
             (check.completedAtMs !== undefined &&
               check.completedAtMs !== null &&
-              check.completedAtMs < releaseReadyTransitionAtMs - 2_000) ||
+              check.completedAtMs < readyCutoffMs) ||
             isDraftSkippedCodeRabbitText(check.summary) ||
             (check.conclusion?.toLowerCase() === 'skipped' &&
               (!check.summary || /\bdraft\b/i.test(check.summary))))
@@ -2680,6 +2690,9 @@ export async function runReleaseWorkflow(
         if (!includeCodeRabbit) continue
       }
       if (check.status !== 'completed') {
+        if (!isCr || check.status.toLowerCase() !== 'queued') {
+          nonQueuedOrNonCrPendingCount += 1
+        }
         pending.push(check.name)
       } else if (isFailingConclusion(check.conclusion)) {
         failures.push({
@@ -2711,11 +2724,16 @@ export async function runReleaseWorkflow(
       const isCr = ctx.toLowerCase().includes('coderabbit')
       if (isCr) {
         codeRabbitAppSeenAny = true
+        const statusKey = `${ctx.toLowerCase()}::${st.updatedAtMs ?? ''}`
+        if (st.state !== 'pending') {
+          completedCodeRabbitStatusKeys.push(statusKey)
+        }
         const isStaleDraftStatus =
           includeCodeRabbit &&
           releasePromotedFromDraft &&
           st.state !== 'pending' &&
-          ((st.updatedAtMs !== null && st.updatedAtMs < releaseReadyTransitionAtMs - 2_000) ||
+          (preReadyCompletedReleaseCrStatusKeys.has(statusKey) ||
+            (st.updatedAtMs !== null && st.updatedAtMs < readyCutoffMs) ||
             isDraftSkippedCodeRabbitText(st.description))
         if (isStaleDraftStatus) continue
         codeRabbitCheckSeen = true
@@ -2723,6 +2741,7 @@ export async function runReleaseWorkflow(
         if (!includeCodeRabbit) continue
       }
       if (st.state === 'pending') {
+        nonQueuedOrNonCrPendingCount += 1
         pending.push(ctx)
       } else if (st.state === 'failure' || st.state === 'error') {
         failures.push({
@@ -2742,7 +2761,9 @@ export async function runReleaseWorkflow(
       codeRabbitCheckSeen,
       codeRabbitCheckDone,
       codeRabbitAppSeenAny,
-      completedCodeRabbitCheckIds
+      onlyQueuedCodeRabbitPending: pending.length > 0 && nonQueuedOrNonCrPendingCount === 0,
+      completedCodeRabbitCheckIds,
+      completedCodeRabbitStatusKeys
     }
   }
 
@@ -4107,17 +4128,20 @@ export async function runReleaseWorkflow(
     for (const crId of preReadySnap.completedCodeRabbitCheckIds) {
       preReadyCompletedReleaseCrIds.add(crId)
     }
+    for (const statusKey of preReadySnap.completedCodeRabbitStatusKeys) {
+      preReadyCompletedReleaseCrStatusKeys.add(statusKey)
+    }
     releasePromotedFromDraft = true
     releaseReadyTransitionAtMs = Date.now()
     log(`Marking Release Pull Request #${prNumber} as Ready for Review...`)
     let markedReady = false
     if (prNodeId && client.graphql) {
       const readyGql = await client.graphql<{
-        markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } }
+        markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean; updatedAt?: unknown } }
       }>(
         `mutation($pullRequestId: ID!) {
           markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) {
-            pullRequest { isDraft }
+            pullRequest { isDraft updatedAt }
           }
         }`,
         { pullRequestId: prNodeId }
@@ -4128,10 +4152,17 @@ export async function runReleaseWorkflow(
       ) {
         markedReady = true
         prIsDraft = false
+        const serverReadyMs = parseReleaseIsoTimestampMs(
+          readyGql.data?.markPullRequestReadyForReview?.pullRequest?.updatedAt
+        )
+        if (serverReadyMs !== null) {
+          releaseReadyTransitionAtMs = serverReadyMs
+          releaseReadyTimestampFromServer = true
+        }
       }
     }
     if (!markedReady) {
-      const patchReady = await client.request<{ draft?: unknown }>(
+      const patchReady = await client.request<{ draft?: unknown; updated_at?: unknown }>(
         `${repoPath}/pulls/${prNumber}`,
         { method: 'PATCH', body: { draft: false } }
       )
@@ -4139,6 +4170,11 @@ export async function runReleaseWorkflow(
         throw new CliError(
           `Failed to mark Release Pull Request #${prNumber} as Ready for Review (${patchReady.errorMessage}).`
         )
+      }
+      const serverReadyMs = parseReleaseIsoTimestampMs(patchReady.data?.updated_at)
+      if (serverReadyMs !== null) {
+        releaseReadyTransitionAtMs = serverReadyMs
+        releaseReadyTimestampFromServer = true
       }
       prIsDraft = false
     }
@@ -4151,6 +4187,9 @@ export async function runReleaseWorkflow(
     const login =
       typeof comment.user?.login === 'string' ? comment.user.login.trim().toLowerCase() : ''
     if (!login) return false
+    if (isVerifiedCodeRabbitBotUser(comment.user) || EXCLUDED_TRIGGER_BOT_LOGINS.has(login)) {
+      return false
+    }
     if (login === identity.login.toLowerCase()) return true
     if (typeof comment.user?.type === 'string' && comment.user.type.toLowerCase() === 'bot') {
       return true
@@ -4297,7 +4336,7 @@ export async function runReleaseWorkflow(
       author_association?: unknown
       user?: { login?: unknown; type?: unknown } | null
     }>(`${repoPath}/issues/${prNumber}/comments?per_page=100`)
-    const alreadyRequested =
+    let alreadyRequested =
       existingCommentsRes.ok &&
       existingCommentsRes.items.some(
         (c) =>
@@ -4305,6 +4344,17 @@ export async function runReleaseWorkflow(
           c.body.includes(triggerMarker) &&
           isTrustedReleaseTriggerAuthor(c)
       )
+    if (!alreadyRequested && releasePromotedFromDraft && pollIntervalMs >= 1_000) {
+      const autoWaitStepMs = Math.min(pollIntervalMs, 5_000)
+      for (let probe = 0; probe < 3; probe += 1) {
+        await sleep(autoWaitStepMs)
+        const probeSnap = await inspectHeadChecks(true)
+        if (probeSnap.codeRabbitCheckSeen) {
+          alreadyRequested = true
+          break
+        }
+      }
+    }
     let triggerPostedOk = false
     if (!alreadyRequested) {
       log(`Requesting CodeRabbit review on Release Pull Request #${prNumber}...`)
@@ -4383,6 +4433,7 @@ export async function runReleaseWorkflow(
         { state: string; body: string; isBot: boolean; authorAssociation: string; commitId: string }
       >()
       let codeRabbitResponded = false
+      let codeRabbitReviewedTerminalHead = false
       hasPeerHumanApproval = false
 
       for (const rev of reviewsRes.items) {
@@ -4405,6 +4456,12 @@ export async function runReleaseWorkflow(
         }
         if (isCrBot && (!commitId || commitId === releaseHeadSha)) {
           codeRabbitResponded = true
+          if (
+            commitId === releaseHeadSha &&
+            (state === 'APPROVED' || state === 'CHANGES_REQUESTED')
+          ) {
+            codeRabbitReviewedTerminalHead = true
+          }
         }
       }
 
@@ -4467,9 +4524,11 @@ export async function runReleaseWorkflow(
         })
       }
 
+      const releaseSettledWithOrphanQueued =
+        codeRabbitReviewedTerminalHead && checkSnap.onlyQueuedCodeRabbitPending
       const reviewSettled =
         (checkSnap.codeRabbitCheckSeen && checkSnap.codeRabbitCheckDone) || codeRabbitResponded
-      if (reviewSettled && checkSnap.pending.length === 0) {
+      if (reviewSettled && (checkSnap.pending.length === 0 || releaseSettledWithOrphanQueued)) {
         if (findings.length > 0) {
           return buildChangesRequestedReleaseResult(findings)
         }
