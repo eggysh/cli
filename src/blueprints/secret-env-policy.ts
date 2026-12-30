@@ -61,6 +61,7 @@ export interface UpsertVercelEnvPrivateParams {
   readonly token: string
   readonly projectRef: string
   readonly teamId?: string | null
+  readonly teamSlug?: string | null
   readonly key: string
   readonly value: string
   readonly targets?: readonly string[]
@@ -214,7 +215,7 @@ export function isSecretOrSensitiveEnvKey(key: string, value?: string): boolean 
 export function assertNoClientExposedSecret(key: string, value?: string): void {
   const cleanKey = String(key ?? '').trim()
   if (!PUBLIC_CLIENT_PREFIX_RE.test(cleanKey)) return
-  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) {
+  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey) || SECRET_KEY_NAME_RE.test(cleanKey)) {
     throw new Error(
       `Refusing to configure '${cleanKey}' with a client-exposed public prefix; move secrets to server-only env vars.`
     )
@@ -394,6 +395,33 @@ async function classifyVercelUpsertResponse(
   return { accepted: true, status: resp.status }
 }
 
+const vercelEnvKeyMutationLocks = new Map<string, Promise<void>>()
+
+export async function withVercelEnvKeyMutationLock<T>(
+  lockKey: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = vercelEnvKeyMutationLocks.get(lockKey) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const tail = prev.then(
+    () => gate,
+    () => gate
+  )
+  vercelEnvKeyMutationLocks.set(lockKey, tail)
+  await prev.catch(() => undefined)
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (vercelEnvKeyMutationLocks.get(lockKey) === tail) {
+      vercelEnvKeyMutationLocks.delete(lockKey)
+    }
+  }
+}
+
 /**
  * Upserts a Vercel env var while enforcing `sensitive` for secrets/unknown server keys,
  * isolating `production`, and reconciling legacy non-sensitive or combined-target conflicts.
@@ -402,11 +430,25 @@ async function classifyVercelUpsertResponse(
 export async function upsertVercelEnvVarPrivate(
   params: UpsertVercelEnvPrivateParams
 ): Promise<UpsertVercelEnvPrivateResult> {
-  const fetchImpl = params.fetchFn ?? globalThis.fetch
   const apiBase = validateSafeVercelApiBase(params.apiBase)
+  const scopeKey = params.teamId ? `t:${params.teamId}` : params.teamSlug ? `s:${params.teamSlug}` : ''
+  const lockKey = `${apiBase}::${scopeKey}::${params.projectRef}::${params.key}::${params.gitBranch || ''}`
+  return withVercelEnvKeyMutationLock(lockKey, () => upsertVercelEnvVarPrivateLocked(params, apiBase))
+}
+
+async function upsertVercelEnvVarPrivateLocked(
+  params: UpsertVercelEnvPrivateParams,
+  apiBase: string
+): Promise<UpsertVercelEnvPrivateResult> {
+  const fetchImpl = params.fetchFn ?? globalThis.fetch
   const timeoutMs = params.timeoutMs ?? 15_000
-  const teamQs = params.teamId ? `?teamId=${encodeURIComponent(params.teamId)}` : ''
-  const teamAmpQs = params.teamId ? `&teamId=${encodeURIComponent(params.teamId)}` : ''
+  const scopeParam = params.teamId
+    ? `teamId=${encodeURIComponent(params.teamId)}`
+    : params.teamSlug
+      ? `slug=${encodeURIComponent(params.teamSlug)}`
+      : ''
+  const teamQs = scopeParam ? `?${scopeParam}` : ''
+  const teamAmpQs = scopeParam ? `&${scopeParam}` : ''
   const projPath = encodeURIComponent(params.projectRef)
 
   const { envType, targetGroups, payloads } = buildVercelEnvUpsertPayloads({
@@ -791,7 +833,7 @@ export function isPublicClientEnvKey(key: string): boolean {
 export function assertNoClientExposedSecret(key: string, value?: string): void {
   const cleanKey = String(key ?? '').trim()
   if (!PUBLIC_CLIENT_PREFIX_RE.test(cleanKey)) return
-  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey)) {
+  if (FORBIDDEN_CLIENT_SECRET_SUFFIX_RE.test(cleanKey) || SECRET_KEY_NAME_RE.test(cleanKey)) {
     throw new Error(
       \`Refusing to configure '\${cleanKey}' with a client-exposed public prefix; move secrets to server-only env vars.\`
     )

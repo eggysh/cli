@@ -126,7 +126,8 @@ const FORBIDDEN_SECRET_PATH_RE =
 const FORBIDDEN_DEEPSEC_PATH_RE = /(?:^|\\/)\\.deepsec(?:\\/|$)/i;
 const FORBIDDEN_TRACKED_RUNTIME_STORE_RE =
   /(?:^|\\/)(\\.eggy-local-session\\.enc|\\.eggy-backoffice-staff\\.json(?:\\.[^/]+)?|\\.eggy-platform-telemetry\\.json)$/i;
-const ALLOWED_ENV_TEMPLATE_RE = /(?:^|\\/)(\\.env|[^/]+\\.env)\\.(?:example|sample|template|test)$/i;
+const ALLOWED_ENV_TEMPLATE_RE =
+  /(?:^|\\/)(\\.env(?:[._-][A-Za-z0-9._-]+)?|[^/]+\\.env)\\.(?:example|sample|template)$/i;
 
 function resolveRealWithTail(targetPath) {
   let cur = resolve(targetPath);

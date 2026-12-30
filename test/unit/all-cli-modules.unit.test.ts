@@ -5,7 +5,17 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -84,6 +94,7 @@ import * as presetCatalogsAndState from '../../src/presets/preset-catalogs-and-s
 import * as presetCatalogs from '../../src/presets/preset-catalogs.js'
 import * as presetStateAndMatrix from '../../src/presets/preset-state-and-matrix.js'
 import * as presetTokenCodec from '../../src/presets/preset-token-codec.js'
+import * as presetTokenLegacyDecoders from '../../src/presets/preset-token-legacy-decoders.js'
 import * as publicSuffixList from '../../src/presets/public-suffix-list.js'
 import * as promptsMod from '../../src/prompts.js'
 import * as qrSvg from '../../src/qr-svg.js'
@@ -171,6 +182,7 @@ const DIRECTLY_TESTED_MODULES: Record<string, unknown> = {
   'presets/preset-catalogs.ts': presetCatalogs,
   'presets/preset-state-and-matrix.ts': presetStateAndMatrix,
   'presets/preset-token-codec.ts': presetTokenCodec,
+  'presets/preset-token-legacy-decoders.ts': presetTokenLegacyDecoders,
   'presets/public-suffix-list.ts': publicSuffixList,
   'prompts.ts': promptsMod,
   'qr-svg.ts': qrSvg,
@@ -648,10 +660,29 @@ test('run-compiled-tests resolveSafeCompiledTestTargets maps .ts filters safely 
       rawArgs: string[],
       defaultPatterns: string[]
     ) => { targets: string[]; forwardedNodeTestFlags: string[] }
+    resolveChangedTestTargets: (
+      pkgDir: string,
+      defaultPatterns: string[],
+      runGit?: (...args: unknown[]) => string
+    ) => string[]
+    parseRunnerOptions: (argv: string[]) => {
+      project: string
+      emitOverride: boolean
+      clean: boolean
+      changed: boolean
+      defaults: string[]
+    }
+    pruneStaleCompiledTestArtifacts: (outDirFull: string, pkgDir: string) => void
+    cleanOwnedTestBuildDir: (outDirFull: string) => void
+    runCompiledTests: (opts: {
+      cwd: string
+      argv: string[]
+      runExec: (...args: unknown[]) => string
+    }) => void
   }
   const defaults = ['.test-build/test/**/*.test.js']
   const mapped = runnerMod.resolveSafeCompiledTestTargets(
-    ['--project', 'tsconfig.json', '--emit-override', '--', './test/cli.test.ts'],
+    ['--project', 'tsconfig.test.json', '--emit-override', '--changed', '--clean', '--', './test/cli.test.ts'],
     defaults
   )
   assert.deepEqual(mapped.targets, ['.test-build/test/cli.test.js'])
@@ -673,4 +704,260 @@ test('run-compiled-tests resolveSafeCompiledTestTargets maps .ts filters safely 
     () => runnerMod.resolveSafeCompiledTestTargets(['--out-dir', 'linked/output'], defaults),
     /Custom --out-dir is forbidden/
   )
+
+  const parsedOpts = runnerMod.parseRunnerOptions([
+    '--project',
+    'tsconfig.test.json',
+    '--emit-override',
+    '--clean',
+    '--changed',
+    '--default',
+    '.test-build/test/unit/*.test.js',
+    '--',
+    'ignored'
+  ])
+  assert.equal(parsedOpts.clean, true)
+  assert.equal(parsedOpts.changed, true)
+  assert.equal(parsedOpts.emitOverride, true)
+
+  const changedTargets = runnerMod.resolveChangedTestTargets(
+    process.cwd(),
+    ['.test-build/test/unit/*.test.js'],
+    () => 'src/commands/coolify.ts\ntest/cli.test.ts\n'
+  )
+  assert.ok(changedTargets.includes('.test-build/test/unit/*.test.js'))
+  assert.ok(changedTargets.includes('.test-build/test/coolify.test.js'))
+  assert.ok(changedTargets.includes('.test-build/test/cli.test.js'))
+
+  const tmpRunner = mkdtempSync(join(process.cwd(), '.tmp-runner-cov-'))
+  try {
+    mkdirSync(join(tmpRunner, 'src'), { recursive: true })
+    writeFileSync(join(tmpRunner, 'src', 'keep.ts'), 'export const x = 1\n', 'utf8')
+    const outDir = join(tmpRunner, '.test-build')
+    mkdirSync(join(outDir, 'src'), { recursive: true })
+    mkdirSync(join(outDir, 'orphan-dir'), { recursive: true })
+    writeFileSync(join(outDir, 'tsconfig.tsbuildinfo'), '{}', 'utf8')
+    writeFileSync(join(outDir, 'src', 'keep.js'), 'export const x = 1\n', 'utf8')
+    writeFileSync(join(outDir, 'src', 'stale.js'), 'export const y = 2\n', 'utf8')
+    writeFileSync(join(outDir, 'orphan-dir', 'gone.js'), '', 'utf8')
+
+    runnerMod.pruneStaleCompiledTestArtifacts(outDir, tmpRunner)
+    assert.equal(existsSync(join(outDir, 'src', 'keep.js')), true)
+    assert.equal(existsSync(join(outDir, 'tsconfig.tsbuildinfo')), true)
+    assert.equal(existsSync(join(outDir, 'src', 'stale.js')), false)
+    assert.equal(existsSync(join(outDir, 'orphan-dir')), false)
+
+    const execCalls: unknown[][] = []
+    runnerMod.runCompiledTests({
+      cwd: tmpRunner,
+      argv: [
+        '--changed',
+        '--default',
+        '.test-build/test/unit/*.test.js',
+        '--test-reporter=lcov',
+        '--test-reporter-destination',
+        'coverage/sub/lcov.info'
+      ],
+      runExec: (...callArgs: unknown[]) => {
+        execCalls.push(callArgs)
+        return ''
+      }
+    })
+    assert.equal(execCalls.length, 5)
+    assert.equal(existsSync(join(tmpRunner, 'coverage', 'sub')), true)
+    runnerMod.cleanOwnedTestBuildDir(outDir)
+    assert.equal(existsSync(outDir), false)
+  } finally {
+    rmSync(tmpRunner, { recursive: true, force: true })
+  }
+})
+
+test('core v0.8.0 synced modules behavioral coverage: legacy v1-v3 decoders, Golden CodeRabbit YAML, staff store parser, & Vercel key lock', async () => {
+  // 1. Golden customer .coderabbit.yaml + approveOnSkippedReview option
+  const crDefault = featuresPreset.buildCodeRabbitYamlContent({
+    reviewer: featuresPreset.validateReviewerFeatureConfiguration({ provider: 'coderabbit' }),
+    mainBranch: 'main',
+    devBranch: 'dev'
+  })
+  assert.match(crDefault, /enable_prompt_for_ai_agents: false/)
+  assert.match(crDefault, /filePatterns:/)
+  assert.match(crDefault, /approve_on_skipped_review: false/)
+  const crOptIn = featuresPreset.buildCodeRabbitYamlContent({
+    reviewer: featuresPreset.validateReviewerFeatureConfiguration({
+      provider: 'coderabbit',
+      approveOnSkippedReview: true
+    }),
+    mainBranch: 'main',
+    devBranch: 'dev'
+  })
+  assert.match(crOptIn, /approve_on_skipped_review: true/)
+
+  // 2. withVercelEnvKeyMutationLock, teamSlug support, & pre-commit strip_edge_quotes
+  const order: number[] = []
+  await Promise.all([
+    secretEnvPolicy.withVercelEnvKeyMutationLock('proj_a:AUTH_SECRET', async () => {
+      order.push(1)
+      await new Promise((r) => setTimeout(r, 15))
+      order.push(2)
+    }),
+    secretEnvPolicy.withVercelEnvKeyMutationLock('proj_a:AUTH_SECRET', async () => {
+      order.push(3)
+    })
+  ])
+  assert.deepEqual(order, [1, 2, 3])
+  assert.throws(
+    () => secretEnvPolicy.assertNoClientExposedSecret('NEXT_PUBLIC_STRIPE_SECRET_KEY'),
+    /client/i
+  )
+  const seenTeamUrls: string[] = []
+  const upTeamRes = await secretEnvPolicy.upsertVercelEnvVarPrivate({
+    fetchFn: (async (input: string | URL | Request) => {
+      seenTeamUrls.push(String(input))
+      return new Response(JSON.stringify({ envs: [], created: true }), { status: 200 })
+    }) as typeof fetch,
+    token: 'vercel-test-tok',
+    projectRef: 'eggy-api',
+    teamSlug: 'eggy-org',
+    key: 'AUTH_SECRET',
+    value: 's'.repeat(32),
+    targets: ['production']
+  })
+  assert.equal(upTeamRes.ok, true)
+  assert.ok(seenTeamUrls.some((u) => u.includes('slug=eggy-org')))
+  assert.match(scaffoldingWorkflows.buildPreCommitHookContent(['main', 'dev']), /strip_edge_quotes/)
+  assert.match(backofficeScaffold.buildBackofficeVpnModuleTs(), /BackofficeVpnEvaluation/)
+
+  // 3. Staff store path parser & sidecar matcher
+  const tmpStaff = mkdtempSync(join(tmpdir(), 'eggy-cli-staff-cov-'))
+  try {
+    writeFileSync(join(tmpStaff, '.env'), "BACKOFFICE_STAFF_STORE_PATH='var/staff.json' # comment\n", 'utf8')
+    writeFileSync(join(tmpStaff, '.env.local'), 'BACKOFFICE_STAFF_STORE_PATH=var/staff2.json # comment\n', 'utf8')
+    assert.deepEqual(
+      backendPreset
+        .collectConfiguredStaffStoreRelPaths(tmpStaff, { BACKOFFICE_STAFF_STORE_PATH: 'var/s\\$3.json' })
+        .sort(),
+      ['var/s$3.json', 'var/s/$3.json', 'var/staff.json', 'var/staff2.json']
+    )
+    assert.equal(
+      backendPreset.isConfiguredStaffStoreOrSidecarPath('var/staff.json.1234.tmp', ['var/staff.json']),
+      true
+    )
+    assert.equal(
+      backendPreset.isConfiguredStaffStoreOrSidecarPath('src/index.ts', ['var/staff.json']),
+      false
+    )
+    writeFileSync(join(tmpStaff, '.env'), 'BACKOFFICE_STAFF_STORE_PATH=`bad.json`\n', 'utf8')
+    assert.throws(() => backendPreset.collectConfiguredStaffStoreRelPaths(tmpStaff, {}), /single-line/)
+    rmSync(join(tmpStaff, '.env'), { force: true })
+    symlinkSync(join(tmpStaff, '.env.local'), join(tmpStaff, '.env'))
+    assert.throws(() => backendPreset.collectConfiguredStaffStoreRelPaths(tmpStaff, {}), /non-symlink/)
+  } finally {
+    rmSync(tmpStaff, { recursive: true, force: true })
+  }
+
+  // 4. Legacy v1 & v3 preset token decoders full branch coverage
+  assert.throws(
+    () => presetTokenLegacyDecoders.decodeLegacyEggyV1PresetToken('not_a_v1_token'),
+    /Invalid Eggy preset token format/
+  )
+  const v1Body = Buffer.from(
+    JSON.stringify({
+      v: 1,
+      a: 'backend',
+      t: 'light',
+      cl: [255],
+      sc: ['b44FiwNyC', 'radix', 'maia', 3],
+      dp: ['coolify', 'hetzner', 'eu-central', 3],
+      db: ['postgres', 'supabase', 'prisma', 3],
+      dm: ['stage', 'dev', 3],
+      ph: 7,
+      so: ['google', 'github'],
+      au: 15,
+      sf: 63
+    }),
+    'utf8'
+  ).toString('base64url')
+  const v1Tok = `eggy1_${v1Body}_${presetTokenLegacyDecoders.computeLegacyPresetFnv1aHex8(`eggy1:${v1Body}`)}`
+  const v1Decoded = presetTokenLegacyDecoders.decodeLegacyEggyV1PresetToken(v1Tok)
+  assert.equal(v1Decoded.architecture, 'backend')
+  assert.equal(v1Decoded.deployment.target, 'coolify')
+
+  let bitBuf = 0n
+  let bitPos = 0n
+  const pushBits = (val: number | bigint, width: number): void => {
+    const mask = (1n << BigInt(width)) - 1n
+    bitBuf |= (BigInt(val) & mask) << bitPos
+    bitPos += BigInt(width)
+  }
+  pushBits(0, 1)
+  pushBits(0x1fff, 13)
+  pushBits(2, 3); pushBits(1, 1); pushBits(0b101100011, 9)
+  pushBits(0, 3); pushBits(0, 2); pushBits(0, 2); pushBits(0, 2); pushBits(0, 2); pushBits(0b101, 12)
+  let presetCodeVal = 0n
+  for (const ch of '44FiwNyC') {
+    presetCodeVal = presetCodeVal * 62n + BigInt('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'.indexOf(ch))
+  }
+  pushBits(1, 1); pushBits(0, 1); pushBits(8, 4); pushBits(presetCodeVal, 62)
+  pushBits(0, 2); pushBits(0, 3); pushBits(0b1011, 4)
+  pushBits(1, 2); pushBits(1, 3); pushBits(0b0101, 4)
+  pushBits(0, 3); pushBits(0, 4); pushBits(0, 3); pushBits(3, 2)
+  pushBits(1, 3); pushBits(1, 3); pushBits(3, 4); pushBits(4, 3)
+  pushBits(0b11111, 5); pushBits(0b000101, 6)
+  pushBits(0b111, 3); pushBits(0b111, 14); pushBits(0b1111, 4); pushBits(0b111111, 6)
+  pushBits(1, 1); pushBits(1, 1); pushBits(0, 2); pushBits(1, 1); pushBits(0, 2)
+  pushBits(1, 1); pushBits(0, 2); pushBits(0, 2); pushBits(1, 1); pushBits(0, 2)
+  pushBits(0, 2); pushBits(0, 2); pushBits(1, 1)
+  pushBits(0b1111, 4); pushBits(0, 2)
+  const extJson = Buffer.from(
+    JSON.stringify({
+      langs: ['zig'],
+      subs: ['portal'],
+      stg: 'stage',
+      dev: 'develop',
+      api: 'gateway',
+      bof: 'ops',
+      cfy: 'paas',
+      pm: 'custom',
+      pc: 'console'
+    }),
+    'utf8'
+  )
+  pushBits(extJson.length, 10)
+  for (const b of extJson) pushBits(b, 8)
+  const v3FullPayload = bitBuf | (1n << bitPos)
+  const v3FullCombined =
+    (v3FullPayload << 12n) |
+    BigInt(presetTokenLegacyDecoders.computeLegacyPresetFnv1a12(`e3:${v3FullPayload.toString(36)}`))
+  const mkReader = (withSentinel: bigint) => {
+    let msb = 0
+    for (let t = withSentinel; t > 1n; t >>= 1n) msb += 1
+    let v = msb > 0 ? withSentinel & ((1n << BigInt(msb)) - 1n) : 0n
+    let rem = msb
+    return {
+      read(w: number): number {
+        const out = Number(v & ((1n << BigInt(w)) - 1n))
+        v >>= BigInt(w); rem -= w
+        return out
+      },
+      readBigInt(w: number): bigint {
+        const out = v & ((1n << BigInt(w)) - 1n)
+        v >>= BigInt(w); rem -= w
+        return out
+      },
+      readEnum<T>(arr: readonly T[], fb: T): T {
+        let bits = 1
+        while ((1 << bits) < arr.length) bits += 1
+        const idx = this.read(bits)
+        return rem >= -bits ? (arr[idx] ?? fb) : fb
+      }
+    }
+  }
+  const v3FullState = presetTokenLegacyDecoders.decodeLegacyEggyV2OrV3Token({
+    trimmed: 'eFullV3Token',
+    combined: v3FullCombined,
+    createReader: mkReader
+  })
+  assert.equal(v3FullState.defaultTheme, 'light')
+  assert.equal(v3FullState.deployment.target, 'coolify')
+  assert.deepEqual(v3FullState.customLayers.customProgrammingLanguages, ['zig'])
 })
