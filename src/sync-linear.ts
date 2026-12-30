@@ -1135,12 +1135,21 @@ export async function promoteSyncBranchLinearlyOntoDevCli(options: {
     // Protected branch fallback: restore `headRef` to its verified CI-passing `headSha` (if mutated) and delegate via `/sync-dev`
     if (patchRes.status === 403 || patchRes.status === 422) {
       if (headRefMutated && headSha !== verifiedSyncTipSha) {
-        await client
-          .request(`${repoPath}/git/refs/heads/${encodeRefPath(headRef)}`, {
-            method: 'PATCH',
-            body: { sha: headSha, force: true }
-          })
-          .catch(() => undefined)
+        const restoredHead = await patchTargetBranchDirectCas({
+          client,
+          repoPath,
+          targetBranch: headRef,
+          nextSha: headSha,
+          expectedOldSha: verifiedSyncTipSha,
+          force: true,
+          mainBranch
+        })
+        if (!restoredHead.ok) {
+          return {
+            status: 'failed',
+            reason: `Could not atomically restore '${headRef}' from ${verifiedSyncTipSha.slice(0, 7)} to ${headSha.slice(0, 7)} (${restoredHead.err || `HTTP ${restoredHead.status}`}); stopping before '/sync-dev' to preserve concurrent branch updates.`
+          }
+        }
       }
       const delegated = await delegateSyncDevToApp(
         `Direct ref update on '${devBranch}' requires Eggy App bypass permission (HTTP ${patchRes.status})`,
