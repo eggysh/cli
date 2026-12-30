@@ -2367,3 +2367,149 @@ if (errors.length > 0) {
 console.log(\`Backend Architecture preset (\${LOCKED_BACKEND.framework} + \${LOCKED_BACKEND.packageManager} + \${LOCKED_BACKEND.database}/\${LOCKED_BACKEND.orm}/\${LOCKED_BACKEND.databaseProvider} + \${LOCKED_BACKEND.deployment}) verified cleanly.\`);
 `
 }
+
+export const BACKOFFICE_STAFF_STORE_ENV_FILES: readonly string[] = [
+  '.env',
+  '.env.local',
+  '.env.development',
+  '.env.development.local',
+  '.env.production',
+  '.env.production.local',
+  'apps/backoffice/.env',
+  'apps/backoffice/.env.local',
+  'apps/backoffice/.env.development',
+  'apps/backoffice/.env.development.local',
+  'apps/backoffice/.env.production',
+  'apps/backoffice/.env.production.local',
+] as const
+
+export function isConfiguredStaffStoreOrSidecarPath(
+  relPath: string,
+  configuredRelPaths: readonly string[]
+): boolean {
+  const norm = String(relPath || '').replace(/\\/g, '/')
+  return configuredRelPaths.some(
+    (cfg) => norm === cfg || (norm.startsWith(`${cfg}.`) && !norm.slice(cfg.length + 1).includes('/'))
+  )
+}
+
+function decodeEscapedDollarOrFail(val: string, sourceLabel: string): string {
+  let out = ''
+  for (let i = 0; i < val.length; i += 1) {
+    if (val[i] === '$') {
+      let bs = 0
+      while (i - 1 - bs >= 0 && val[i - 1 - bs] === '\\') bs += 1
+      if (bs % 2 === 0) {
+        throw new GitOpsError(
+          `Security check failed: ${sourceLabel} BACKOFFICE_STAFF_STORE_PATH must not contain unescaped '$' variable expansion.`
+        )
+      }
+      out = `${out.slice(0, -1)}$`
+      continue
+    }
+    out += val[i]
+  }
+  return out.trim()
+}
+
+function parseStaffStoreEnvScalar(rawValue: string, sourceLabel: string): string {
+  const trimmed = String(rawValue || '').trim()
+  if (!trimmed) return ''
+  if (/[\r\n]/.test(trimmed) || trimmed[0] === '`') {
+    throw new GitOpsError(
+      `Security check failed: ${sourceLabel} BACKOFFICE_STAFF_STORE_PATH must be a single-line plain, single-quoted, or double-quoted literal path.`
+    )
+  }
+  if (trimmed[0] === '"') {
+    let end = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === '\\') i += 1
+      else if (trimmed[i] === '"') {
+        end = i
+        break
+      }
+    }
+    const rest = end > 0 ? trimmed.slice(end + 1).trim() : 'unclosed'
+    if (end > 0 && (!rest || rest.startsWith('#'))) {
+      const inner = trimmed.slice(1, end)
+      if (/\\[nr]/.test(inner)) {
+        throw new GitOpsError(
+          `Security check failed: ${sourceLabel} BACKOFFICE_STAFF_STORE_PATH must not contain newline escape sequences.`
+        )
+      }
+      return decodeEscapedDollarOrFail(inner, sourceLabel)
+    }
+    return decodeEscapedDollarOrFail(trimmed.replace(/^['"]|['"]$/g, '').trim(), sourceLabel)
+  }
+  if (trimmed[0] === "'") {
+    const idx = trimmed.indexOf("'", 1)
+    const after = idx > 0 ? trimmed.slice(idx + 1).trim() : 'unclosed'
+    const inner = idx > 0 && (!after || after.startsWith('#')) ? trimmed.slice(1, idx) : trimmed.replace(/^['"]|['"]$/g, '')
+    return decodeEscapedDollarOrFail(inner.trim(), sourceLabel)
+  }
+  const hashMatch = /\s+#/.exec(trimmed)
+  const plain = hashMatch ? trimmed.slice(0, hashMatch.index).trim() : trimmed
+  return decodeEscapedDollarOrFail(plain, sourceLabel)
+}
+
+export function collectConfiguredStaffStoreRelPaths(
+  repoRoot: string,
+  env: Record<string, string | undefined> = typeof process !== 'undefined' ? process.env : {}
+): string[] {
+  const getBuiltin = (
+    globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }
+  ).process?.getBuiltinModule
+  if (typeof getBuiltin !== 'function') {
+    throw new GitOpsError('collectConfiguredStaffStoreRelPaths requires Node.js >= 24.')
+  }
+  const fsMod = getBuiltin('node:fs') as typeof import('node:fs')
+  const pathMod = getBuiltin('node:path') as typeof import('node:path')
+  const resolveReal = (targetPath: string): string => {
+    let cur = pathMod.resolve(targetPath)
+    const tail: string[] = []
+    while (!fsMod.existsSync(cur)) {
+      const parent = pathMod.dirname(cur)
+      if (parent === cur) break
+      tail.unshift(pathMod.basename(cur))
+      cur = parent
+    }
+    const realBase = fsMod.existsSync(cur) ? fsMod.realpathSync(cur) : cur
+    return tail.length > 0 ? pathMod.join(realBase, ...tail) : realBase
+  }
+  const realRoot = resolveReal(repoRoot)
+  const relPaths = new Set<string>()
+  const addLiteral = (rawVal: string | undefined, decodeOddBs = false): void => {
+    const rawTrimmed = String(rawVal || '').trim()
+    if (!rawTrimmed) return
+    if (/[\r\n]/.test(rawTrimmed)) {
+      throw new GitOpsError('Security check failed: BACKOFFICE_STAFF_STORE_PATH must not contain line breaks.')
+    }
+    const trimmed = decodeOddBs ? rawTrimmed.replace(/((?:^|[^\\])(?:\\\\)*)\\\$/g, '$1$') : rawTrimmed
+    const absLex = pathMod.resolve(repoRoot, trimmed)
+    for (const cand of [
+      pathMod.join(resolveReal(pathMod.dirname(absLex)), pathMod.basename(absLex)),
+      resolveReal(absLex),
+    ]) {
+      const rel = pathMod.relative(realRoot, cand).replace(/\\/g, '/')
+      if (rel === '' || rel === '.') {
+        throw new GitOpsError('Security check failed: BACKOFFICE_STAFF_STORE_PATH must not resolve to the repository root.')
+      }
+      if (rel !== '..' && !rel.startsWith('../') && !pathMod.isAbsolute(rel)) relPaths.add(rel)
+    }
+  }
+  addLiteral(env.BACKOFFICE_STAFF_STORE_PATH, false)
+  addLiteral(env.BACKOFFICE_STAFF_STORE_PATH, true)
+  for (const relEnvFile of BACKOFFICE_STAFF_STORE_ENV_FILES) {
+    const envFile = pathMod.join(repoRoot, relEnvFile)
+    if (!fsMod.existsSync(envFile)) continue
+    const lst = fsMod.lstatSync(envFile)
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 1_048_576) {
+      throw new GitOpsError(`Security check failed: '${relEnvFile}' must be a regular non-symlink file <= 1 MiB.`)
+    }
+    for (const line of fsMod.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+      const m = /^(?:export\s+)?BACKOFFICE_STAFF_STORE_PATH\s*=\s*(.*)$/.exec(line.trim())
+      if (m?.[1] !== undefined) addLiteral(parseStaffStoreEnvScalar(m[1], `'${relEnvFile}'`), false)
+    }
+  }
+  return [...relPaths]
+}

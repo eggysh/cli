@@ -15,6 +15,7 @@ import {
 import { dirname, join, resolve, sep } from 'node:path'
 import {
   buildStandardVercelGitDeploymentEnabled,
+  collectConfiguredStaffStoreRelPaths,
   type BackendConfiguration
 } from '../backend-preset.js'
 import { renderUserSlackOpsRuntimeModule } from '../commands/slack.js'
@@ -47,6 +48,33 @@ import {
   type ValidatedMarketplaceIconUpload
 } from '../eggy-preset-token.js'
 import { CliError } from '../auth.js'
+
+function buildRunnableDockerignoreContent(localPath: string, extraDirs: string[] = []): string {
+  let customStaffPaths: string[] = []
+  try {
+    customStaffPaths = collectConfiguredStaffStoreRelPaths(localPath, {})
+  } catch {
+    customStaffPaths = []
+  }
+  const lines = new Set<string>([
+    'node_modules',
+    '.git',
+    ...extraDirs,
+    'coverage',
+    '.env',
+    '.env.*',
+    '!.env.example',
+    '*.pem',
+    '*.key',
+    '.deepsec',
+    '.eggy-local-session.enc',
+    '.eggy-backoffice-staff.json',
+    '.eggy-backoffice-staff.json.*',
+    '.eggy-platform-telemetry.json',
+    ...customStaffPaths.flatMap((p) => [p, `${p}.*`])
+  ])
+  return `${[...lines].join('\n')}\n`
+}
 import {
   buildBackofficeBlueprintMarkdown,
   buildBackofficeEnvLines,
@@ -5312,7 +5340,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n`
+          buildRunnableDockerignoreContent(options.localPath)
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5532,7 +5560,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n`
+          buildRunnableDockerignoreContent(options.localPath)
         ]
       )
       if (options.includeDocker) {
@@ -5655,7 +5683,7 @@ test('OCI container service exposes deterministic health payload', () => {
       ],
       [
         '.dockerignore',
-        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n`
+        buildRunnableDockerignoreContent(options.localPath, ['.next', 'dist'])
       ],
       [
         '.github/workflows/docker-publish.yml',
@@ -5790,7 +5818,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n`
+          buildRunnableDockerignoreContent(options.localPath, ['.next', 'dist'])
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -5875,7 +5903,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
         ],
         [
           '.dockerignore',
-          `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n.deepsec\n`
+          buildRunnableDockerignoreContent(options.localPath, ['.next', 'dist'])
         ],
         [
           '.github/workflows/docker-publish.yml',
@@ -9941,7 +9969,7 @@ fn main() {
       ],
       [
         '.dockerignore',
-        `node_modules\n.git\n.next\ndist\ncoverage\n.env\n.env.*\n*.pem\n*.key\n`
+        buildRunnableDockerignoreContent(options.localPath, ['.next', 'dist'])
       ],
       [
         '.github/workflows/docker-publish.yml',

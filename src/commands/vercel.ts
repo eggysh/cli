@@ -136,6 +136,7 @@ export interface VercelWorkflowOptions {
   nestjsMau?: boolean
   dedupeBuilds?: boolean
   backoffice?: boolean
+  isolateProductionSecrets?: boolean
   scaffoldOnly?: boolean
   fallbackToScaffoldWhenNoToken?: boolean
   dryRun?: boolean
@@ -2025,7 +2026,29 @@ export async function runVercelWorkflow(
     ...PUBLIC_PLAIN_ENV_KEYS,
     ...BACKOFFICE_PLAIN_ENV_KEYS
   ])
-  for (const [key, value] of runtimeEnv.entries()) {
+  const OWNER_PRODUCTION_ONLY_SECRET_KEYS = new Set<string>([
+    'BACKOFFICE_OWNER_PASSWORD_HASH',
+    'BACKOFFICE_OWNER_TOTP_SECRET_HEX',
+    'BACKOFFICE_VPN_HEADER_SECRET',
+    'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+    'BACKOFFICE_TAILSCALE_API_KEY'
+  ])
+  const orderedRuntimeEntries = [
+    ...[...runtimeEnv.entries()].filter(([k]) => !OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(k)),
+    ...[...runtimeEnv.entries()].filter(([k]) => OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(k))
+  ]
+  const isolatedProdSecretKeys = new Set<string>()
+  for (const [key, value] of orderedRuntimeEntries) {
+    const isIsolatedProdSecret =
+      Boolean(options.isolateProductionSecrets) &&
+      (OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(key) ||
+        resolveVercelEnvType(key, {
+          value,
+          explicitPlainKeys: mergedExplicitPlainKeys
+        }) === 'sensitive')
+    if (isIsolatedProdSecret) {
+      isolatedProdSecretKeys.add(key)
+    }
     const upsertRes = await upsertVercelEnvVarPrivate({
       fetchFn,
       token: vercelToken,
@@ -2033,7 +2056,7 @@ export async function runVercelWorkflow(
       teamId: readiness.vercelOrgId || teamParam || undefined,
       key,
       value,
-      targets: ['production', 'preview'],
+      targets: isIsolatedProdSecret ? ['production'] : ['production', 'preview'],
       explicitPlainKeys: mergedExplicitPlainKeys,
       timeoutMs
     })
@@ -2043,6 +2066,161 @@ export async function runVercelWorkflow(
       )
     }
     readiness.syncedVercelEnvKeys.push(key)
+  }
+
+  if (isolatedProdSecretKeys.size > 0) {
+    type ExistingVercelEnvEntry = {
+      id?: unknown
+      key?: unknown
+      target?: unknown
+      gitBranch?: unknown
+      customEnvironmentIds?: unknown
+    }
+    const encProj = encodeURIComponent(targetProjectRef)
+    const authHeaders = {
+      Authorization: `Bearer ${vercelToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json'
+    }
+    const listCompleteProjectEnvEntries = async (): Promise<ExistingVercelEnvEntry[]> => {
+      const collected: ExistingVercelEnvEntry[] = []
+      const seenUntilCursors = new Set<string>()
+      let untilCursor: string | null = null
+      let listingComplete = false
+      for (let page = 0; page < 15; page += 1) {
+        const pageQs = untilCursor
+          ? `${teamOnlyQs ? `${teamOnlyQs}&` : '?'}until=${encodeURIComponent(untilCursor)}`
+          : teamOnlyQs
+        const listRes = await fetchJsonSafe(
+          fetchFn,
+          `https://api.vercel.com/v9/projects/${encProj}/env${pageQs}`,
+          { headers: authHeaders },
+          timeoutMs
+        )
+        if (!listRes.ok) {
+          throw new CliError(
+            `Failed to inspect existing non-production environment entries on Vercel project '${projectName}' (HTTP ${listRes.status}) for '--isolate-production-secrets' (${[...isolatedProdSecretKeys].sort().join(', ')}).`
+          )
+        }
+        const dataObj = listRes.data as
+          | ExistingVercelEnvEntry[]
+          | { envs?: ExistingVercelEnvEntry[]; pagination?: { next?: unknown } | null }
+          | null
+        if (!Array.isArray(dataObj) && !Array.isArray(dataObj?.envs)) {
+          throw new CliError(
+            `Unexpected response while listing environment entries on Vercel project '${projectName}' for '--isolate-production-secrets'.`
+          )
+        }
+        const pageEntries = Array.isArray(dataObj) ? dataObj : dataObj.envs!
+        collected.push(...pageEntries)
+        const rawNext = !Array.isArray(dataObj) ? dataObj?.pagination?.next : null
+        if (rawNext === null || rawNext === undefined || rawNext === '') {
+          listingComplete = true
+          break
+        }
+        const nextStr = String(rawNext).trim()
+        if (!nextStr || seenUntilCursors.has(nextStr)) {
+          throw new CliError(
+            `Incomplete environment listing on Vercel project '${projectName}' (repeated or empty pagination cursor) for '--isolate-production-secrets'.`
+          )
+        }
+        seenUntilCursors.add(nextStr)
+        untilCursor = nextStr
+      }
+      if (!listingComplete) {
+        throw new CliError(
+          `Incomplete environment listing on Vercel project '${projectName}' after 15 pages for '--isolate-production-secrets'.`
+        )
+      }
+      return collected
+    }
+
+    const isPureProductionEntry = (row: ExistingVercelEnvEntry): boolean => {
+      const targets = Array.isArray(row.target)
+        ? row.target.filter((t): t is string => typeof t === 'string')
+        : typeof row.target === 'string' && row.target
+          ? [row.target]
+          : []
+      const hasBranch = typeof row.gitBranch === 'string' && row.gitBranch.trim().length > 0
+      const hasCustomEnv =
+        Array.isArray(row.customEnvironmentIds) && row.customEnvironmentIds.length > 0
+      return targets.length === 1 && targets[0] === 'production' && !hasBranch && !hasCustomEnv
+    }
+
+    const allEnvEntries = await listCompleteProjectEnvEntries()
+    const pureProdCountByKey = new Map<string, number>()
+    for (const row of allEnvEntries) {
+      const k = typeof row?.key === 'string' ? row.key : ''
+      if (!isolatedProdSecretKeys.has(k)) continue
+      if (isPureProductionEntry(row)) {
+        pureProdCountByKey.set(k, (pureProdCountByKey.get(k) ?? 0) + 1)
+      }
+    }
+
+    const failedCleanupKeys = new Set<string>()
+    for (const row of allEnvEntries) {
+      const k = typeof row?.key === 'string' ? row.key : ''
+      if (!isolatedProdSecretKeys.has(k)) continue
+      const targets = Array.isArray(row.target)
+        ? row.target.filter((t): t is string => typeof t === 'string')
+        : typeof row.target === 'string' && row.target
+          ? [row.target]
+          : []
+      const hasBranch = typeof row.gitBranch === 'string' && row.gitBranch.trim().length > 0
+      const hasCustomEnv =
+        Array.isArray(row.customEnvironmentIds) && row.customEnvironmentIds.length > 0
+      const hasNonProdTarget =
+        targets.some((t) => t !== 'production') || hasBranch || hasCustomEnv
+      if (!hasNonProdTarget) continue
+      const rowId = typeof row.id === 'string' ? row.id.trim() : ''
+      if (!rowId) {
+        failedCleanupKeys.add(k)
+        continue
+      }
+      const shouldDeleteEntry =
+        !targets.includes('production') || hasBranch || (pureProdCountByKey.get(k) ?? 0) > 0
+      if (shouldDeleteEntry) {
+        const delRes = await fetchJsonSafe(
+          fetchFn,
+          `https://api.vercel.com/v9/projects/${encProj}/env/${encodeURIComponent(rowId)}${teamOnlyQs}`,
+          { method: 'DELETE', headers: authHeaders },
+          timeoutMs
+        )
+        if (!delRes.ok && delRes.status !== 404) {
+          failedCleanupKeys.add(k)
+        }
+      } else {
+        const patchRes = await fetchJsonSafe(
+          fetchFn,
+          `https://api.vercel.com/v9/projects/${encProj}/env/${encodeURIComponent(rowId)}${teamOnlyQs}`,
+          {
+            method: 'PATCH',
+            headers: authHeaders,
+            body: JSON.stringify({ target: ['production'] })
+          },
+          timeoutMs
+        )
+        if (!patchRes.ok) {
+          failedCleanupKeys.add(k)
+        } else {
+          const refreshedEntries = await listCompleteProjectEnvEntries()
+          const refreshedRow = refreshedEntries.find(
+            (r) => typeof r?.id === 'string' && r.id.trim() === rowId
+          )
+          if (!refreshedRow || !isPureProductionEntry(refreshedRow)) {
+            failedCleanupKeys.add(k)
+          } else {
+            pureProdCountByKey.set(k, (pureProdCountByKey.get(k) ?? 0) + 1)
+          }
+        }
+      }
+    }
+
+    if (failedCleanupKeys.size > 0) {
+      throw new CliError(
+        `Failed to remove non-production ('preview'/'development') targets for isolated secret(s) [${[...failedCleanupKeys].sort().join(', ')}] on Vercel project '${projectName}'. Remove remaining preview/development entries and rotate any exposed secrets.`
+      )
+    }
   }
 
   // 5. Attach domains on Vercel (custom `<domain>`, `dev.<domain>`, `stg.<domain>`, `hot.<domain>` OR zero-domain `<slug>-dev.vercel.app`, `<slug>-stg.vercel.app`, `<slug>-hot.vercel.app`) + optional Cloudflare DNS CNAME
