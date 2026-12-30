@@ -196,6 +196,13 @@ function encodeRefPath(ref: string): string {
  * Verify that a GitHub user object belongs to the authentic CodeRabbit bot (`coderabbitai[bot]`),
  * blocking human accounts with usernames starting with `coderabbit...` from spoofing review approval.
  */
+export const EXCLUDED_TRIGGER_BOT_LOGINS = new Set<string>([
+  'coderabbitai',
+  'coderabbitai[bot]',
+  'coderabbit',
+  'coderabbit[bot]'
+])
+
 export type CodeRabbitThreadSeverity = 'critical' | 'major' | 'minor' | 'trivial' | 'unknown'
 
 export function classifyCodeRabbitThreadSeverity(rawBody: unknown): CodeRabbitThreadSeverity {
@@ -1677,6 +1684,7 @@ export async function runPushWorkflow(
   let readyTransitionAtMs = 0
   let readyTimestampFromServer = false
   const preReadyCompletedCrCheckIds = new Set<number>()
+  const preReadyCompletedCrStatusKeys = new Set<string>()
 
   // Helper to inspect Check Runs + legacy Commit Statuses on `headSha`
   async function inspectCommitChecks(includeCodeRabbit: boolean): Promise<{
@@ -1688,7 +1696,9 @@ export async function runPushWorkflow(
     codeRabbitCheckDone: boolean
     codeRabbitCheckSeen: boolean
     codeRabbitAppSeenAny: boolean
+    onlyQueuedCodeRabbitPending: boolean
     completedCodeRabbitCheckIds: number[]
+    completedCodeRabbitStatusKeys: string[]
     apiError: boolean
     retryAfterMs: number
   }> {
@@ -1774,7 +1784,9 @@ export async function runPushWorkflow(
     let codeRabbitCheckSeen = false
     let codeRabbitCheckDone = true
     let codeRabbitAppSeenAny = false
+    let nonQueuedOrNonCrPendingCount = 0
     const completedCodeRabbitCheckIds: number[] = []
+    const completedCodeRabbitStatusKeys: string[] = []
 
     for (const check of latestByName.values()) {
       seenLowerNames.add(check.name.toLowerCase())
@@ -1810,6 +1822,9 @@ export async function runPushWorkflow(
 
       if (check.status !== 'completed') {
         const lowerStatus = check.status.toLowerCase()
+        if (!isCr || lowerStatus !== 'queued') {
+          nonQueuedOrNonCrPendingCount += 1
+        }
         if (lowerStatus === 'waiting' || lowerStatus === 'requested') {
           waitingChecks.push({ name: check.name, detailsUrl: check.detailsUrl || `${prHtmlUrl}/checks` })
         }
@@ -1847,6 +1862,10 @@ export async function runPushWorkflow(
       const isCrStatus = ctx.toLowerCase().includes('coderabbit')
       if (isCrStatus) {
         codeRabbitAppSeenAny = true
+        const statusKey = `${ctx.toLowerCase()}::${st.updatedAtMs ?? ''}`
+        if (st.state !== 'pending') {
+          completedCodeRabbitStatusKeys.push(statusKey)
+        }
         const statusReadyCutoffMs = readyTimestampFromServer
           ? readyTransitionAtMs
           : readyTransitionAtMs - 2_000
@@ -1854,7 +1873,8 @@ export async function runPushWorkflow(
           includeCodeRabbit &&
           wasPromotedFromDraft &&
           st.state !== 'pending' &&
-          ((st.updatedAtMs !== null && st.updatedAtMs < statusReadyCutoffMs) ||
+          (preReadyCompletedCrStatusKeys.has(statusKey) ||
+            (st.updatedAtMs !== null && st.updatedAtMs < statusReadyCutoffMs) ||
             isDraftSkippedCodeRabbitText(st.description))
         if (isStaleDraftStatus) {
           continue
@@ -1864,6 +1884,7 @@ export async function runPushWorkflow(
         if (!includeCodeRabbit) continue
       }
       if (st.state === 'pending') {
+        nonQueuedOrNonCrPendingCount += 1
         pending.push(ctx)
       } else if (st.state === 'failure' || st.state === 'error') {
         failures.push({
@@ -1885,7 +1906,9 @@ export async function runPushWorkflow(
       codeRabbitCheckDone,
       codeRabbitCheckSeen,
       codeRabbitAppSeenAny,
+      onlyQueuedCodeRabbitPending: pending.length > 0 && nonQueuedOrNonCrPendingCount === 0,
       completedCodeRabbitCheckIds,
+      completedCodeRabbitStatusKeys,
       apiError,
       retryAfterMs
     }
@@ -2077,6 +2100,9 @@ export async function runPushWorkflow(
     for (const crId of preReadySnap.completedCodeRabbitCheckIds) {
       preReadyCompletedCrCheckIds.add(crId)
     }
+    for (const statusKey of preReadySnap.completedCodeRabbitStatusKeys) {
+      preReadyCompletedCrStatusKeys.add(statusKey)
+    }
     wasPromotedFromDraft = true
     readyTransitionAtMs = Date.now()
     log(
@@ -2134,6 +2160,9 @@ export async function runPushWorkflow(
   }): boolean {
     const login = typeof comment.user?.login === 'string' ? comment.user.login.trim().toLowerCase() : ''
     if (!login) return false
+    if (isVerifiedCodeRabbitBotUser(comment.user) || EXCLUDED_TRIGGER_BOT_LOGINS.has(login)) {
+      return false
+    }
     if (login === identity.login.toLowerCase()) return true
     if (typeof comment.user?.type === 'string' && comment.user.type.toLowerCase() === 'bot') {
       return true
@@ -2152,6 +2181,7 @@ export async function runPushWorkflow(
 
   async function inspectPullRequestReviewsAndThreads(): Promise<{
     codeRabbitResponded: boolean
+    codeRabbitReviewedTerminalHead: boolean
     codeRabbitSkippedReason: string | null
     changesRequested: boolean
     hasHumanApproval: boolean
@@ -2231,6 +2261,7 @@ export async function runPushWorkflow(
     if (isTransientFetchError(reviewsRes) || isTransientFetchError(commentsRes)) {
       return {
         codeRabbitResponded: false,
+        codeRabbitReviewedTerminalHead: false,
         codeRabbitSkippedReason: null,
         changesRequested: false,
         hasHumanApproval: false,
@@ -2265,6 +2296,7 @@ export async function runPushWorkflow(
       { state: string; body: string; htmlUrl: string; isBot: boolean; authorAssociation: string; commitId: string }
     >()
     let codeRabbitReviewedHead = false
+    let codeRabbitReviewedTerminalHead = false
 
     for (const rev of reviewsRes.items) {
       const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
@@ -2304,6 +2336,9 @@ export async function runPushWorkflow(
       }
       if (isCrBot && (!commitId || commitId === headSha)) {
         codeRabbitReviewedHead = true
+        if (commitId === headSha && (state === 'APPROVED' || state === 'CHANGES_REQUESTED')) {
+          codeRabbitReviewedTerminalHead = true
+        }
       }
     }
 
@@ -2377,6 +2412,7 @@ export async function runPushWorkflow(
 
     return {
       codeRabbitResponded: codeRabbitReviewedHead || codeRabbitCommented,
+      codeRabbitReviewedTerminalHead,
       codeRabbitSkippedReason,
       changesRequested,
       hasHumanApproval: humanApproved,
@@ -2445,7 +2481,7 @@ export async function runPushWorkflow(
       author_association?: unknown
       user?: { login?: unknown; type?: unknown } | null
     }>(`${repoPath}/issues/${prNumber}/comments?per_page=100`)
-    const alreadyRequestedForSha =
+    let alreadyRequestedForSha =
       existingCommentsRes.ok &&
       existingCommentsRes.items.some(
         (c) =>
@@ -2453,6 +2489,30 @@ export async function runPushWorkflow(
           c.body.includes(pushReviewMarker) &&
           isTrustedTriggerCommentAuthor(c)
       )
+    if (!alreadyRequestedForSha && wasPromotedFromDraft && pollIntervalMs >= 1_000) {
+      const openPrsRes = await client.request<Array<{ number?: unknown; draft?: unknown }>>(
+        `${repoPath}/pulls?state=open&per_page=20`
+      )
+      if (openPrsRes.ok && Array.isArray(openPrsRes.data)) {
+        const otherReadyCount = openPrsRes.data.filter(
+          (p) => typeof p?.number === 'number' && p.number !== prNumber && !p.draft
+        ).length
+        if (otherReadyCount > 0) {
+          log(
+            `Note: ${otherReadyCount} other open Ready Pull Request(s) detected on '${fullRepo}'; CodeRabbit may queue reviews sequentially.`
+          )
+        }
+      }
+      const autoWaitStepMs = Math.min(pollIntervalMs, 5_000)
+      for (let probe = 0; probe < 3; probe += 1) {
+        await sleep(autoWaitStepMs)
+        const probeSnap = await inspectCommitChecks(true)
+        if (probeSnap.codeRabbitCheckSeen) {
+          alreadyRequestedForSha = true
+          break
+        }
+      }
+    }
     let triggerPostedOk = false
     if (!alreadyRequestedForSha) {
       log(`Requesting CodeRabbit review on Pull Request #${prNumber}...`)
@@ -2539,10 +2599,12 @@ export async function runPushWorkflow(
         }
       }
 
+      const crSettledWithOrphanQueued =
+        reviewSnap.codeRabbitReviewedTerminalHead && checkSnap.onlyQueuedCodeRabbitPending
       const crFinished =
         reviewSnap.codeRabbitResponded &&
-        (!checkSnap.codeRabbitCheckSeen || checkSnap.codeRabbitCheckDone) &&
-        checkSnap.pending.length === 0
+        (!checkSnap.codeRabbitCheckSeen || checkSnap.codeRabbitCheckDone || crSettledWithOrphanQueued) &&
+        (checkSnap.pending.length === 0 || crSettledWithOrphanQueued)
 
       if (crFinished) {
         if (reviewSnap.changesRequested || reviewSnap.findings.length > 0) {

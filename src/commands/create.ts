@@ -535,6 +535,8 @@ export interface FullCreateOptions {
   skipInstall?: boolean
   /** Delegate initial `feat: init scaff` Draft PR CI/CodeRabbit/Squash-Merge to Eggy Cloud Auto-Merge in background and hand off `feat/init-feat` immediately (0 local daemon). */
   asyncMode?: boolean
+  /** Optional turnkey local `coderabbit` CLI detection/auth probe (`CR_CLI_SKIP_LOGIN=1`, PII-redacted, non-blocking). */
+  coderabbitCli?: boolean
   /** Poll interval & timeout when waiting for initial `feat: init scaff` PR CI & CodeRabbit checks. */
   pollIntervalMs?: number
   waitTimeoutMs?: number
@@ -604,6 +606,7 @@ export interface FullCreateResult {
   } | null
   deploymentProvisioning: CreateDeploymentProvisioningSummary
   slackProvisioning?: CreateSlackProvisioningSummary
+  coderabbitCli?: LocalCodeRabbitCliProbeResult
   localTestsVerified?: boolean
   deletedLocalBranches?: string[]
   localBranches: string[]
@@ -611,6 +614,91 @@ export interface FullCreateResult {
   scaffoldingFiles: string[]
   creator: AuthenticatedIdentity
   warnings: string[]
+}
+
+export interface LocalCodeRabbitCliProbeResult {
+  enabled: boolean
+  installed: boolean
+  authenticated: boolean
+  summary: string
+}
+
+export function probeLocalCodeRabbitCli(params: {
+  coderabbitCli?: boolean
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  exec?: ExecRunner
+  log?: (msg: string) => void
+}): LocalCodeRabbitCliProbeResult {
+  const env = params.env ?? process.env
+  const exec = params.exec ?? defaultExecRunner
+  const log = params.log ?? (() => {})
+  if (params.coderabbitCli === false) {
+    return {
+      enabled: false,
+      installed: false,
+      authenticated: false,
+      summary: 'Skipped (--no-coderabbit-cli).'
+    }
+  }
+  const isImplicitNonInteractive =
+    params.coderabbitCli === undefined &&
+    (env.CI === 'true' || env.CI === '1' || env.NODE_ENV === 'test')
+  if (isImplicitNonInteractive) {
+    return {
+      enabled: false,
+      installed: false,
+      authenticated: false,
+      summary: 'Skipped in non-interactive CI/test runtime.'
+    }
+  }
+
+  const probeEnv: NodeJS.ProcessEnv = {
+    ...env,
+    CR_CLI_SKIP_LOGIN: '1',
+    NO_COLOR: '1'
+  }
+  for (const secretKey of [
+    'GH_TOKEN',
+    'GITHUB_TOKEN',
+    'EGGY_TOKEN',
+    'NPM_TOKEN',
+    'VERCEL_TOKEN',
+    'COOLIFY_API_TOKEN',
+    'CLOUDFLARE_API_TOKEN'
+  ]) {
+    delete probeEnv[secretKey]
+  }
+
+  try {
+    const rawOut = exec('coderabbit', ['auth', 'status', '--agent'], {
+      cwd: params.cwd,
+      env: probeEnv,
+      timeoutMs: 8_000
+    })
+    const cleaned = String(rawOut ?? '')
+      .replace(/\x1B\[[0-9;]*[A-Za-z]/g, '')
+      .replace(/[\x00-\x1f\x7f]+/g, ' ')
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<redacted-email>')
+      .replace(/(?:gh[pousr]_|github_pat_|cr_|sk-)[A-Za-z0-9_-]{8,}/g, '<redacted-token>')
+      .trim()
+      .slice(0, 200)
+    const authenticated =
+      cleaned.length > 0 &&
+      !/not\s+logged\s+in|unauthenticated|login\s+required|no\s+active\s+session/i.test(cleaned)
+    const summary = authenticated
+      ? `Local CodeRabbit CLI ready (${cleaned}).`
+      : "Local CodeRabbit CLI detected (run 'coderabbit auth login' to authenticate optional local pre-push reviews)."
+    log(summary)
+    return { enabled: true, installed: true, authenticated, summary }
+  } catch {
+    const summary =
+      "Optional local 'coderabbit' CLI not detected (cloud CodeRabbit PR reviews remain active)."
+    if (params.coderabbitCli === true) {
+      log(summary)
+    }
+    return { enabled: true, installed: false, authenticated: false, summary }
+  }
 }
 
 export function resolveMultiEnvDomains(rawInput?: string | null): {
@@ -4827,6 +4915,19 @@ export async function runFullCreateWorkflow(
       }
     }
 
+    const codeRabbitCliProbe = probeLocalCodeRabbitCli({
+      coderabbitCli:
+        resolvedReviewer.provider === 'coderabbit'
+          ? options.coderabbitCli
+          : options.coderabbitCli === true
+            ? true
+            : false,
+      cwd: localPath,
+      env,
+      exec: options.exec,
+      log
+    })
+
     const { localBranches, remoteBranches } = listRepositoryBranches({
       localPath,
       exec: options.exec,
@@ -4875,6 +4976,7 @@ export async function runFullCreateWorkflow(
       domains: resolvedDomains,
       deploymentProvisioning,
       slackProvisioning,
+      coderabbitCli: codeRabbitCliProbe,
       localTestsVerified,
       deletedLocalBranches,
       localBranches,

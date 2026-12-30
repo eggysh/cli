@@ -71,7 +71,13 @@ import {
   renderReferenceTransactionHook,
   renderStandaloneGitopsActionWorkflows
 } from '../templates.js'
-import { parseRepoTarget, validateBranchNameInput, validateEggyAppInput } from './create.js'
+import {
+  parseRepoTarget,
+  probeLocalCodeRabbitCli,
+  validateBranchNameInput,
+  validateEggyAppInput,
+  type LocalCodeRabbitCliProbeResult
+} from './create.js'
 import { embedEggyTaskBaseMarker } from './task.js'
 import {
   inspectRepositoryStashes,
@@ -260,6 +266,7 @@ export interface InitWorkflowOptions {
   devBranch?: string
   accountType?: GovernanceAccountMode
   eggyApp?: string
+  coderabbitCli?: boolean
   overwrite?: boolean
   dryRun?: boolean
   timeoutMs?: string | number
@@ -278,6 +285,7 @@ export interface InitWorkflowResult {
   devBranchCreated: boolean
   rulesetsApplied: boolean
   eggyAppSlug: string
+  coderabbitCli?: LocalCodeRabbitCliProbeResult
   writtenFiles: string[]
   warnings: string[]
   actor: AuthenticatedIdentity
@@ -406,6 +414,15 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       devBranchCreated: false,
       rulesetsApplied: false,
       eggyAppSlug,
+      coderabbitCli: {
+        enabled: options.coderabbitCli !== false,
+        installed: false,
+        authenticated: false,
+        summary:
+          options.coderabbitCli === false
+            ? 'Skipped (--no-coderabbit-cli).'
+            : 'Dry-run preview (probe skipped).'
+      },
       writtenFiles: wouldWrite,
       warnings,
       actor: {
@@ -1073,6 +1090,14 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     )
   }
 
+  const codeRabbitCliProbe = probeLocalCodeRabbitCli({
+    coderabbitCli: options.coderabbitCli,
+    cwd: repoRoot,
+    env,
+    exec,
+    log
+  })
+
   return {
     repository: fullRepo,
     ecosystem,
@@ -1081,6 +1106,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     devBranchCreated,
     rulesetsApplied: rulesetRes.applied,
     eggyAppSlug,
+    coderabbitCli: codeRabbitCliProbe,
     writtenFiles,
     warnings,
     actor: identity
