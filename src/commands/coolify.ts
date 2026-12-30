@@ -1079,11 +1079,47 @@ if [ "$EGGY_NET_MODE" = "tailscale" ]; then
     . /etc/os-release
     TS_DISTRO="\${ID:-ubuntu}"
     TS_CODENAME="\${VERSION_CODENAME:-noble}"
-    mkdir -p --mode=0755 /usr/share/keyrings
-    curl --proto '=https' --tlsv1.2 -fsSL "https://pkgs.tailscale.com/stable/\${TS_DISTRO}/\${TS_CODENAME}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
-    chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg
-    curl --proto '=https' --tlsv1.2 -fsSL "https://pkgs.tailscale.com/stable/\${TS_DISTRO}/\${TS_CODENAME}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
-    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tailscale
+    TS_VER_RAW="\${VERSION_ID:-}"
+    TS_MAJOR="\${TS_VER_RAW%%.*}"
+    if command -v apt-get >/dev/null 2>&1; then
+      mkdir -p --mode=0755 /usr/share/keyrings
+      curl --proto '=https' --tlsv1.2 -fsSL "https://pkgs.tailscale.com/stable/\${TS_DISTRO}/\${TS_CODENAME}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+      chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg
+      curl --proto '=https' --tlsv1.2 -fsSL "https://pkgs.tailscale.com/stable/\${TS_DISTRO}/\${TS_CODENAME}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
+      apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tailscale
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+      if [ "$TS_DISTRO" = "fedora" ]; then
+        TS_REPO_URL="https://pkgs.tailscale.com/stable/fedora/tailscale.repo"
+      elif [ "$TS_DISTRO" = "centos" ] && [ "$TS_MAJOR" = "7" ]; then
+        TS_REPO_URL="https://pkgs.tailscale.com/stable/centos/7/tailscale.repo"
+      else
+        TS_REPO_URL="https://pkgs.tailscale.com/stable/rhel/\${TS_MAJOR:-9}/tailscale.repo"
+      fi
+      mkdir -p /etc/yum.repos.d
+      curl --proto '=https' --tlsv1.2 -fsSL "$TS_REPO_URL" -o /etc/yum.repos.d/tailscale.repo
+      if command -v dnf >/dev/null 2>&1; then dnf install -y -q tailscale; else yum install -y -q tailscale; fi
+    elif command -v zypper >/dev/null 2>&1; then
+      if [ "$TS_DISTRO" = "opensuse-tumbleweed" ]; then
+        TS_ZYP_URL="https://pkgs.tailscale.com/stable/opensuse/tumbleweed/tailscale.repo"
+      else
+        TS_ZYP_URL="https://pkgs.tailscale.com/stable/opensuse/leap/\${TS_VER_RAW:-15.5}/tailscale.repo"
+      fi
+      mkdir -p /etc/zypp/repos.d
+      curl --proto '=https' --tlsv1.2 -fsSL "$TS_ZYP_URL" -o /etc/zypp/repos.d/tailscale.repo
+      zypper --non-interactive --gpg-auto-import-keys refresh
+      zypper --non-interactive install tailscale
+    elif command -v pacman >/dev/null 2>&1; then
+      pacman -Sy --noconfirm tailscale
+    elif command -v apk >/dev/null 2>&1; then
+      apk add --no-cache tailscale
+      if command -v rc-update >/dev/null 2>&1; then
+        rc-update add tailscale default >/dev/null 2>&1 || true
+        service tailscale start >/dev/null 2>&1 || true
+      fi
+    else
+      echo "ERROR: Unsupported package manager for automatic Tailscale installation; pre-install tailscale or use --network-security ufw-only." >&2
+      exit 1
+    fi
   fi
   systemctl enable --now tailscaled >/dev/null 2>&1 || true
   if [ -n "$EGGY_TS_KEY_B64" ]; then

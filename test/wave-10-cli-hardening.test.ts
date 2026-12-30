@@ -764,6 +764,12 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
   })
   assert.match(bootstrapSh, /pkgs\.tailscale\.com\/stable/)
   assert.match(bootstrapSh, /tailscale-archive-keyring\.gpg/)
+  assert.match(bootstrapSh, /command -v dnf/)
+  assert.match(bootstrapSh, /command -v zypper/)
+  assert.match(bootstrapSh, /command -v pacman/)
+  assert.match(bootstrapSh, /command -v apk/)
+  assert.match(bootstrapSh, /TS_VER_RAW="\$\{VERSION_ID:-\}"/)
+  assert.doesNotMatch(bootstrapSh, /VERSION_ID%%/)
   assert.doesNotMatch(bootstrapSh, /tailscale\.com\/install\.sh/)
 
   const coolifyBundleNoPkgs = buildCoolifyScaffoldingBundle({
@@ -921,11 +927,14 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
     rmSync(slackHome, { recursive: true, force: true })
   }
 
-  // 6. vercel.ts enforces filter-first owner secret ordering & --isolate-production-secrets targets=['production']
+  // 6. vercel.ts enforces filter-first owner secret ordering & --isolate-production-secrets purges/narrows preview & development copies
   const vercelDir = mkdtempSync(join(tmpdir(), 'eggy-w10-vercel-iso-'))
   try {
     writeFileSync(join(vercelDir, 'package.json'), '{"name":"iso-app","version":"0.1.0"}\n', 'utf8')
     const postedEnvOrder: Array<{ key: string; target: unknown }> = []
+    const deletedEnvIds: string[] = []
+    const patchedEnvCalls: Array<{ id: string; body: string }> = []
+    let combinedOwnerTargets = ['production', 'preview']
     const fakeOAuth = ['tskey', 'client', 'kIso123', 'secretIso999'].join('-')
     const vRes = await runVercelWorkflow({
       cwd: vercelDir,
@@ -944,6 +953,7 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
       exec: () => '',
       fetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
         const u = new URL(String(input))
+        const method = init?.method || 'GET'
         if (u.hostname === 'api.tailscale.com') {
           if (u.pathname.endsWith('/oauth/token')) {
             return new Response(JSON.stringify({ access_token: 'ts_acc_1' }), { status: 200 })
@@ -955,14 +965,45 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
         if (u.pathname === '/v2/user') {
           return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
         }
-        if (u.pathname.startsWith('/v9/projects/')) {
+        if (u.pathname.startsWith('/v9/projects/') && !u.pathname.includes('/env')) {
           return new Response(JSON.stringify({ id: 'prj_iso_1', name: 'iso-app' }), { status: 200 })
         }
-        if (u.pathname.endsWith('/env') && (!init?.method || init.method === 'GET')) {
-          return new Response(JSON.stringify({ envs: [] }), { status: 200 })
+        if (u.pathname.endsWith('/env') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              envs: [
+                {
+                  id: 'env_prev_only',
+                  key: 'AUTH_SECRET',
+                  type: 'sensitive',
+                  target: ['preview', 'development']
+                },
+                {
+                  id: 'env_combined_owner',
+                  key: 'BACKOFFICE_OWNER_PASSWORD_HASH',
+                  type: 'sensitive',
+                  target: combinedOwnerTargets
+                }
+              ]
+            }),
+            { status: 200 }
+          )
         }
-        if (u.pathname.endsWith('/env') && init?.method === 'POST') {
-          const parsedBody = JSON.parse(String(init.body || '{}')) as {
+        if (u.pathname.includes('/env/') && method === 'DELETE') {
+          deletedEnvIds.push(u.pathname.split('/env/')[1] ?? '')
+          return new Response('{}', { status: 200 })
+        }
+        if (u.pathname.includes('/env/') && method === 'PATCH') {
+          const patchedId = u.pathname.split('/env/')[1] ?? ''
+          const bodyText = String(init?.body || '')
+          patchedEnvCalls.push({ id: patchedId, body: bodyText })
+          if (patchedId === 'env_combined_owner') {
+            combinedOwnerTargets = ['production']
+          }
+          return new Response('{}', { status: 200 })
+        }
+        if (u.pathname.endsWith('/env') && method === 'POST') {
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as {
             key?: string
             target?: unknown
           }
@@ -980,7 +1021,179 @@ test('STEP-W10.3 security hardening: commit & coolify BACKOFFICE_STAFF_STORE_PAT
     assert.ok(tailnetIdx >= 0 && ownerHashIdx > tailnetIdx, 'Plain/standard keys must sync before owner secrets')
     const ownerEntry = postedEnvOrder[ownerHashIdx]!
     assert.deepEqual(ownerEntry.target, ['production'])
+    assert.ok(deletedEnvIds.includes('env_prev_only'), 'Existing preview/development copy must be deleted')
+    assert.ok(
+      patchedEnvCalls.some(
+        (c) => c.id === 'env_combined_owner' && c.body === JSON.stringify({ target: ['production'] })
+      ),
+      'Combined production+preview entry must be narrowed to production only'
+    )
   } finally {
     rmSync(vercelDir, { recursive: true, force: true })
+  }
+
+  // 7. vercel.ts --isolate-production-secrets follows pagination.next and fails closed when preview cleanup fails
+  const failDir = mkdtempSync(join(tmpdir(), 'eggy-w10-vercel-iso-fail-'))
+  try {
+    writeFileSync(join(failDir, 'package.json'), '{"name":"iso-fail","version":"0.1.0"}\n', 'utf8')
+    await assert.rejects(
+      () =>
+        runVercelWorkflow({
+          cwd: failDir,
+          projectName: 'iso-fail',
+          dbProvider: 'none',
+          backoffice: false,
+          isolateProductionSecrets: true,
+          openBrowser: false,
+          yes: true,
+          env: {
+            ...process.env,
+            VERCEL_TOKEN: 'vtok_fail_123',
+            AUTH_SECRET: 's'.repeat(32)
+          },
+          exec: () => '',
+          fetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
+            const u = new URL(String(input))
+            const method = init?.method || 'GET'
+            if (u.pathname === '/v2/user') {
+              return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
+            }
+            if (u.pathname.startsWith('/v9/projects/') && !u.pathname.includes('/env')) {
+              return new Response(JSON.stringify({ id: 'prj_fail_1', name: 'iso-fail' }), { status: 200 })
+            }
+            if (u.pathname.endsWith('/env') && method === 'GET') {
+              const until = u.searchParams.get('until')
+              if (!until) {
+                return new Response(
+                  JSON.stringify({
+                    envs: [{ id: 'env_prod_ok', key: 'AUTH_SECRET', target: ['production'] }],
+                    pagination: { next: 1700000000 }
+                  }),
+                  { status: 200 }
+                )
+              }
+              return new Response(
+                JSON.stringify({
+                  envs: [{ id: 'env_prev_stuck', key: 'AUTH_SECRET', target: ['preview'] }],
+                  pagination: { next: null }
+                }),
+                { status: 200 }
+              )
+            }
+            if (u.pathname.includes('/env/') && method === 'DELETE') {
+              return new Response(JSON.stringify({ error: { message: 'Internal Error' } }), {
+                status: 500
+              })
+            }
+            return new Response(JSON.stringify({ created: true }), { status: 200 })
+          }) as typeof fetch
+        }),
+      /Failed to remove non-production.*AUTH_SECRET/
+    )
+  } finally {
+    rmSync(failDir, { recursive: true, force: true })
+  }
+
+  // 8. vercel.ts --isolate-production-secrets fails closed on unexpected listing shape, repeated cursor, 15-page cap, and lingering customEnvironmentIds after PATCH (without deleting the sole production row)
+  const edgeDir = mkdtempSync(join(tmpdir(), 'eggy-w10-vercel-iso-edge-'))
+  try {
+    writeFileSync(join(edgeDir, 'package.json'), '{"name":"iso-edge","version":"0.1.0"}\n', 'utf8')
+    const runEdgeCase = (
+      envHandler: (u: URL, method: string, deletedIds: string[]) => Response,
+      deletedOut: string[] = []
+    ) =>
+      runVercelWorkflow({
+        cwd: edgeDir,
+        projectName: 'iso-edge',
+        dbProvider: 'none',
+        backoffice: false,
+        isolateProductionSecrets: true,
+        openBrowser: false,
+        yes: true,
+        env: {
+          ...process.env,
+          VERCEL_TOKEN: 'vtok_edge_123',
+          AUTH_SECRET: 's'.repeat(32)
+        },
+        exec: () => '',
+        fetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
+          const u = new URL(String(input))
+          const method = init?.method || 'GET'
+          if (u.pathname === '/v2/user') {
+            return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
+          }
+          if (u.pathname.startsWith('/v9/projects/') && !u.pathname.includes('/env')) {
+            return new Response(JSON.stringify({ id: 'prj_edge_1', name: 'iso-edge' }), { status: 200 })
+          }
+          if (u.pathname.includes('/env') && (method === 'GET' || method === 'PATCH' || method === 'DELETE')) {
+            return envHandler(u, method, deletedOut)
+          }
+          return new Response(JSON.stringify({ created: true }), { status: 200 })
+        }) as typeof fetch
+      })
+
+    // 8a. Unexpected listing shape (neither array nor { envs: [] })
+    await assert.rejects(
+      () => runEdgeCase(() => new Response(JSON.stringify({ unexpected: true }), { status: 200 })),
+      /Unexpected response while listing environment entries/
+    )
+
+    // 8b. Repeated pagination cursor
+    await assert.rejects(
+      () =>
+        runEdgeCase(() =>
+          new Response(JSON.stringify({ envs: [], pagination: { next: 'same-cursor' } }), {
+            status: 200
+          })
+        ),
+      /repeated or empty pagination cursor/
+    )
+
+    // 8c. 15-page truncation cap while pagination.next remains set
+    let pageCounter = 0
+    await assert.rejects(
+      () =>
+        runEdgeCase(() => {
+          pageCounter += 1
+          return new Response(
+            JSON.stringify({ envs: [], pagination: { next: `cursor-${pageCounter}` } }),
+            { status: 200 }
+          )
+        }),
+      /after 15 pages/
+    )
+
+    // 8d. Production row with customEnvironmentIds remaining after PATCH fails closed without deleting the sole production row
+    const deletedCustomIds: string[] = []
+    await assert.rejects(
+      () =>
+        runEdgeCase((u, method, delIds) => {
+          if (method === 'DELETE') {
+            delIds.push(u.pathname.split('/env/')[1] ?? '')
+            return new Response('{}', { status: 200 })
+          }
+          if (method === 'PATCH') {
+            return new Response('{}', { status: 200 })
+          }
+          return new Response(
+            JSON.stringify({
+              envs: [
+                {
+                  id: 'env_sole_prod_custom',
+                  key: 'AUTH_SECRET',
+                  target: ['production'],
+                  customEnvironmentIds: ['env_custom_qa']
+                }
+              ],
+              pagination: { next: null }
+            }),
+            { status: 200 }
+          )
+        }, deletedCustomIds),
+      /Failed to remove non-production.*AUTH_SECRET/
+    )
+    assert.deepEqual(deletedCustomIds, [], 'Sole production row must never be deleted')
+  } finally {
+    rmSync(edgeDir, { recursive: true, force: true })
   }
 })
