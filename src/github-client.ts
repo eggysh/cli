@@ -142,6 +142,7 @@ function isTrustedBotComment(
   if (!hasMarker) return false
 
   const actualLogin = normalizeBotLogin(comment.user?.login)
+  if (!actualLogin) return false
   if (options?.authorLogin?.trim()) {
     const expectedLogin = normalizeBotLogin(options.authorLogin)
     if (!actualLogin || actualLogin !== expectedLogin) return false

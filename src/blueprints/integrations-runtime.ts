@@ -161,7 +161,7 @@ export async function verifyTurnstileChallenge(
   if (!res.ok) return false
   const data = (await res.json()) as { success?: boolean; action?: string }
   if (!data.success) return false
-  if (expectedAction && data.action && data.action !== expectedAction) return false
+  if (expectedAction && data.action !== expectedAction) return false
   return true
 }
 
@@ -1861,17 +1861,38 @@ export interface CookieConsentPreferences {
   updatedAt: string
 }
 
+export function isGlobalPrivacyControlEnabled(
+  headers?: Headers | Record<string, string | string[] | undefined> | null
+): boolean {
+  if (!headers) return false
+  const read = (name: string): string => {
+    if (typeof (headers as Headers).get === 'function') {
+      return ((headers as Headers).get(name) ?? '').trim()
+    }
+    const rec = headers as Record<string, string | string[] | undefined>
+    for (const [k, v] of Object.entries(rec)) {
+      if (k.toLowerCase() !== name) continue
+      return (Array.isArray(v) ? v[0] ?? '' : v ?? '').trim()
+    }
+    return ''
+  }
+  return read('sec-gpc') === '1' || read('dnt') === '1'
+}
+
 export function createCookieConsentPreferences(input?: {
   preferences?: boolean
   analytics?: boolean
+  gpc?: boolean
+  headers?: Headers | Record<string, string | string[] | undefined> | null
   now?: Date
 }): CookieConsentPreferences {
+  const gpcActive = Boolean(input?.gpc) || isGlobalPrivacyControlEnabled(input?.headers)
   return {
     version: COOKIE_CONSENT_VERSION,
     confirmed: true,
     essential: true,
-    preferences: input?.preferences ?? true,
-    analytics: input?.analytics ?? true,
+    preferences: input?.preferences ?? false,
+    analytics: gpcActive ? false : (input?.analytics ?? false),
     updatedAt: (input?.now ?? new Date()).toISOString(),
   }
 }

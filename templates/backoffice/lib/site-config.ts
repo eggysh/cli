@@ -45,6 +45,20 @@ export function resolveBackofficeOrigin(): string {
   return "__EGGY_BO_ORIGIN__"
 }
 
+export function sanitizeRelativeCallbackPath(raw: unknown): string {
+  if (typeof raw !== 'string') return '/'
+  const trimmed = raw.trim()
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    /[\r\n\0]/.test(trimmed)
+  ) {
+    return '/'
+  }
+  return trimmed
+}
+
 /**
  * Top-left Brand Mark click ALWAYS navigates to the main application Landing Page.
  */

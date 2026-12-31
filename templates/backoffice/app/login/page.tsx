@@ -5,6 +5,7 @@
  */
 import type { Metadata } from 'next'
 import { BackofficeLoginShell } from '@/components/backoffice-login-shell'
+import { sanitizeRelativeCallbackPath } from '@/lib/site-config'
 
 export const metadata: Metadata = {
   title: 'Sign In',
@@ -17,10 +18,7 @@ export default async function BackofficeLoginPage({
   searchParams: Promise<{ next?: string; reset?: string }>
 }) {
   const query = await searchParams
-  const nextPath =
-    typeof query.next === 'string' && query.next.startsWith('/') && !query.next.startsWith('//')
-      ? query.next
-      : '/'
+  const nextPath = sanitizeRelativeCallbackPath(query.next)
   return (
     <BackofficeLoginShell
       nextPath={nextPath}

@@ -136,7 +136,15 @@ export type EmailProvider = (typeof EMAIL_PROVIDERS)[number]
 export const EMAIL_PLANS = ['free', 'pro'] as const
 export type EmailPlan = (typeof EMAIL_PLANS)[number]
 
-export const REVIEWER_PROVIDERS = ['coderabbit', 'none'] as const
+export const REVIEWER_PROVIDERS = [
+  'coderabbit',
+  'greptile',
+  'cursor',
+  'copilot',
+  'gemini',
+  'claude',
+  'none',
+] as const
 export type ReviewerProvider = (typeof REVIEWER_PROVIDERS)[number]
 
 export const REVIEWER_PLANS = ['free', 'pro'] as const
@@ -298,6 +306,14 @@ export const CREATE_AI_MODELS = [
   'gpt-5.4',
 ] as const
 export type EggyCreateAiModelId = (typeof CREATE_AI_MODELS)[number]
+
+export const COMMIT_AI_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'claude-sonnet-4-6',
+  'gpt-4.1-mini',
+] as const
+export type EggyCommitAiModelId = (typeof COMMIT_AI_MODELS)[number]
 
 export const CREATE_AI_THINKING_LEVELS = [
   'low',

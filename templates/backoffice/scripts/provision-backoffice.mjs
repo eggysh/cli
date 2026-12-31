@@ -44,6 +44,40 @@ const PLAIN_KEYS = new Set([
   'BACKOFFICE_TAILSCALE_STRICT_EXACT_IP',
 ])
 
+const PRODUCTION_ONLY_SECRET_KEYS = new Set([
+  'BACKOFFICE_OWNER_PASSWORD_HASH',
+  'BACKOFFICE_OWNER_TOTP_SECRET_HEX',
+  'BACKOFFICE_VPN_HEADER_SECRET',
+  'BACKOFFICE_TAILSCALE_OAUTH_CLIENT_SECRET',
+  'BACKOFFICE_TAILSCALE_API_KEY',
+])
+
+function decodeEscapedDollar(raw) {
+  return String(raw || '').replace(/\\\$/g, '$')
+}
+
+function formatEnvFileValue(raw) {
+  const val = String(raw ?? '').replace(/[\r\n\0]+/g, '')
+  if (!/[$#'"\s\\]/.test(val)) return val
+  let out = "'"
+  for (let i = 0; i < val.length; i += 1) {
+    const ch = val[i]
+    if (ch === '$') out += '\\$'
+    else if (ch === "'") out += "'\\''"
+    else out += ch
+  }
+  return `${out}'`
+}
+
+function isLoopbackUrl(rawUrl) {
+  try {
+    const h = new URL(String(rawUrl || '').trim()).hostname.toLowerCase()
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
+  } catch {
+    return false
+  }
+}
+
 function parseEnvScalarValue(raw) {
   const trimmed = String(raw || '').trim()
   if (!trimmed) return ''
@@ -63,17 +97,17 @@ function parseEnvScalarValue(raw) {
     if (end > 0) {
       const rest = trimmed.slice(end + 1).trim()
       if (!rest || rest.startsWith('#')) {
-        return trimmed.slice(1, end).trim()
+        return decodeEscapedDollar(trimmed.slice(1, end).trim())
       }
     }
-    return trimmed.replace(/^['"]|['"]$/g, '').trim()
+    return decodeEscapedDollar(trimmed.replace(/^['"]|['"]$/g, '').trim())
   }
   for (let i = 1; i < trimmed.length; i += 1) {
     if (trimmed[i] === '#' && /\s/.test(trimmed[i - 1])) {
-      return trimmed.slice(0, i - 1).trim()
+      return decodeEscapedDollar(trimmed.slice(0, i - 1).trim())
     }
   }
-  return trimmed
+  return decodeEscapedDollar(trimmed)
 }
 
 function readEnvFile(path) {
@@ -102,10 +136,10 @@ function upsertEnvFile(path, updates) {
     if (!remaining.has(key)) return line
     const val = remaining.get(key)
     remaining.delete(key)
-    return `${key}=${val}`
+    return `${key}=${formatEnvFileValue(val)}`
   })
   for (const [key, val] of remaining.entries()) {
-    next.push(`${key}=${val}`)
+    next.push(`${key}=${formatEnvFileValue(val)}`)
   }
   const normalized = next.join('\n').replace(/\n+$/, '') + '\n'
   writeFileSync(path, normalized, { mode: 0o600 })
@@ -187,30 +221,82 @@ async function verifyTailscale({ tailnet, clientId, clientSecret, apiKey }) {
   }
 }
 
-async function upsertVercelSensitiveEnv({ token, projectRef, teamId, key, value }) {
+async function upsertVercelSensitiveEnv({
+  token,
+  projectRef,
+  teamId,
+  key,
+  value,
+  includePreviewSecrets = false,
+}) {
   const isPlain = PLAIN_KEYS.has(key) || key.startsWith('NEXT_PUBLIC_')
   const envType = isPlain ? 'plain' : 'sensitive'
-  const teamQs = teamId ? `&teamId=${encodeURIComponent(teamId)}` : ''
-  const targetGroups = envType === 'sensitive'
-    ? [['production'], ['preview', 'development']]
-    : [['production', 'preview', 'development']]
+  const teamQs = teamId ? `?teamId=${encodeURIComponent(teamId)}` : ''
+  const teamAmpQs = teamId ? `&teamId=${encodeURIComponent(teamId)}` : ''
+  const isProdOnlySecret = envType === 'sensitive' && PRODUCTION_ONLY_SECRET_KEYS.has(key)
+  // Vercel /v10/projects/:id/env rejects `sensitive` on `development` target (HTTP 400).
+  const targetGroups =
+    envType === 'plain'
+      ? [['production', 'preview', 'development']]
+      : isProdOnlySecret && !includePreviewSecrets
+        ? [['production']]
+        : [['production'], ['preview']]
+
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  }
+  const projPath = encodeURIComponent(projectRef)
 
   for (const target of targetGroups) {
     const res = await fetch(
-      `https://api.vercel.com/v10/projects/${encodeURIComponent(projectRef)}/env?upsert=true${teamQs}`,
+      `https://api.vercel.com/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`,
       {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
+        headers,
         body: JSON.stringify({ key, value, type: envType, target }),
         redirect: 'error',
         signal: AbortSignal.timeout(10_000),
       }
     )
-    if (!res.ok) {
+    const bodyJson = await res.json().catch(() => null)
+    const hasBodyConflict =
+      Array.isArray(bodyJson?.failed) &&
+      bodyJson.failed.length > 0 &&
+      bodyJson.failed.every((item) => /CONFLICT|ALREADY_EXISTS/i.test(String(item?.error?.code || '')))
+    if (!res.ok || (Array.isArray(bodyJson?.failed) && bodyJson.failed.length > 0)) {
+      if (res.status === 400 || res.status === 409 || hasBodyConflict) {
+        const listRes = await fetch(`https://api.vercel.com/v9/projects/${projPath}/env${teamQs}`, {
+          method: 'GET',
+          headers,
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        }).catch(() => null)
+        const listJson = await listRes?.json().catch(() => null)
+        const existing = Array.isArray(listJson?.envs)
+          ? listJson.envs.find(
+              (e) =>
+                e?.id &&
+                e.key === key &&
+                Array.isArray(e.target) &&
+                target.every((t) => e.target.includes(t))
+            )
+          : null
+        if (existing?.id) {
+          const patchRes = await fetch(
+            `https://api.vercel.com/v9/projects/${projPath}/env/${encodeURIComponent(existing.id)}${teamQs}`,
+            {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify({ value, type: envType, target }),
+              redirect: 'error',
+              signal: AbortSignal.timeout(10_000),
+            }
+          )
+          if (patchRes.ok) continue
+        }
+      }
       throw new Error(`Failed to sync '${key}' to Vercel project '${projectRef}' (HTTP ${res.status}).`)
     }
   }
@@ -278,31 +364,50 @@ async function main() {
   const boModeEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', `.env.${activeEnvMode}`))
   const boLocalEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', '.env.local'))
   const boModeLocalEnv = readEnvFile(join(ROOT, 'apps', 'backoffice', `.env.${activeEnvMode}.local`))
-  const pick = (...keys) => {
-    for (const source of [
-      process.env,
-      boModeLocalEnv,
-      modeLocalEnv,
-      boLocalEnv,
-      localEnv,
-      boModeEnv,
-      modeEnv,
-      boEnv,
-      dotEnv,
-    ]) {
+  const prodSources = [process.env, boModeLocalEnv, modeLocalEnv, boModeEnv, modeEnv, boEnv, dotEnv]
+  const nonProdSources = [
+    process.env,
+    boModeLocalEnv,
+    modeLocalEnv,
+    boLocalEnv,
+    localEnv,
+    boModeEnv,
+    modeEnv,
+    boEnv,
+    dotEnv,
+  ]
+  const activeSources = useProductionMode ? prodSources : nonProdSources
+  const pickFrom = (sources, ...keys) => {
+    for (const source of sources) {
       for (const k of keys) {
         const raw = source instanceof Map ? source.get(k) : source[k]
-        const val = String(raw || '').trim()
+        const val = decodeEscapedDollar(String(raw || '').trim())
         if (val) return val
       }
     }
     return ''
   }
+  const pick = (...keys) => pickFrom(activeSources, ...keys)
+  const pickNonLoopbackUrl = (...keys) => {
+    for (const source of [...activeSources, ...nonProdSources]) {
+      for (const k of keys) {
+        const raw = source instanceof Map ? source.get(k) : source[k]
+        const val = decodeEscapedDollar(String(raw || '').trim())
+        if (val && !isLoopbackUrl(val)) return val
+      }
+    }
+    return ''
+  }
 
+  const explicitBackofficeUrl = readFlag('--backoffice-url')
   const backofficeUrl =
-    readFlag('--backoffice-url') ||
-    pick('NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL') ||
-    DEFAULT_ORIGIN
+    explicitBackofficeUrl ||
+    (useProductionMode
+      ? pickNonLoopbackUrl('NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL') ||
+        (!isLoopbackUrl(DEFAULT_ORIGIN) ? DEFAULT_ORIGIN : '') ||
+        pick('NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL') ||
+        DEFAULT_ORIGIN
+      : pick('NEXT_PUBLIC_BACKOFFICE_URL', 'BACKOFFICE_URL') || DEFAULT_ORIGIN)
   const ownerEmail =
     readFlag('--email').toLowerCase() ||
     pick('BACKOFFICE_OWNER_EMAIL', 'BACKOFFICE_SUPERADMIN_EMAILS', 'RESEND_INBOUND_FORWARD_TO')
@@ -497,13 +602,21 @@ async function main() {
     vercelEnvToSync.BACKOFFICE_TAILSCALE_ALLOW_CGNAT_ASN = vercelAllowCgnat
   }
 
+  const includePreviewSecrets = args.includes('--include-preview-secrets')
   const syncedVercelKeys = []
   const projectRef = readFlag('--project') || pick('VERCEL_BACKOFFICE_PROJECT_ID', 'VERCEL_PROJECT_ID') || DEFAULT_PROJECT
   const teamId = readFlag('--team') || pick('VERCEL_ORG_ID', 'VERCEL_TEAM_ID')
   if (willSyncVercel) {
     for (const [key, value] of Object.entries(vercelEnvToSync)) {
       if (!value) continue
-      await upsertVercelSensitiveEnv({ token: vercelToken, projectRef, teamId, key, value })
+      await upsertVercelSensitiveEnv({
+        token: vercelToken,
+        projectRef,
+        teamId,
+        key,
+        value,
+        includePreviewSecrets,
+      })
       syncedVercelKeys.push(key)
     }
   }

@@ -467,7 +467,33 @@ async function upsertVercelEnvVarPrivateLocked(
   }
 
   const reconciledDeletedIds: string[] = []
+  const patchedGroupIndices = new Set<number>()
   let reconciled = false
+
+  const patchExistingEntryInPlace = async (
+    entryId: string,
+    targetGroup: (typeof targetGroups)[number]
+  ): Promise<boolean> => {
+    const patchBody: Record<string, unknown> = {
+      value: params.value,
+      type: envType,
+      target: [...targetGroup],
+    }
+    if (params.gitBranch) {
+      patchBody.gitBranch = params.gitBranch
+    }
+    const patchRes = await fetchImpl(
+      `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entryId)}${teamQs}`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(patchBody),
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      }
+    ).catch(() => null)
+    return Boolean(patchRes?.ok)
+  }
 
   const reconcileConflictingEntries = async (): Promise<void> => {
     if (reconciled) return
@@ -494,10 +520,11 @@ async function upsertVercelEnvVarPrivateLocked(
         group.some((t) => entryTargets.includes(t))
       )
       if (!overlapsWanted) continue
-      const exactGroupMatch = targetGroups.some(
+      const exactGroupIdx = targetGroups.findIndex(
         (group) =>
           group.length === entryTargets.length && group.every((t) => entryTargets.includes(t))
       )
+      const exactGroupMatch = exactGroupIdx >= 0
       if (entry.type !== envType || !exactGroupMatch) {
         const unrequestedTargets = entryTargets.filter((t) => !wantedTargetSet.has(t))
         if (unrequestedTargets.length > 0) {
@@ -516,6 +543,13 @@ async function upsertVercelEnvVarPrivateLocked(
           }
           // Preserve unrequested targets if in-place narrowing did not succeed
           continue
+        }
+        if (exactGroupMatch && params.reconcileExisting) {
+          const patched = await patchExistingEntryInPlace(entry.id, targetGroups[exactGroupIdx]!)
+          if (patched) {
+            patchedGroupIndices.add(exactGroupIdx)
+            continue
+          }
         }
         const delRes = await fetchImpl(
           `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(entry.id)}${teamQs}`,
@@ -538,7 +572,10 @@ async function upsertVercelEnvVarPrivateLocked(
   }
 
   let lastStatus = 200
-  for (const body of payloads) {
+  for (let i = 0; i < payloads.length; i += 1) {
+    if (patchedGroupIndices.has(i)) continue
+    const body = payloads[i]!
+    const targetGroup = targetGroups[i]!
     const url = `${apiBase}/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`
     let res = await fetchImpl(url, {
       method: 'POST',
@@ -550,6 +587,10 @@ async function upsertVercelEnvVarPrivateLocked(
     let verdict = await classifyVercelUpsertResponse(res)
     if (!verdict.accepted && !res.ok && (res.status === 400 || res.status === 409) && !reconciled) {
       await reconcileConflictingEntries()
+      if (patchedGroupIndices.has(i)) {
+        lastStatus = 200
+        continue
+      }
       res = await fetchImpl(url, {
         method: 'POST',
         headers,
@@ -558,6 +599,30 @@ async function upsertVercelEnvVarPrivateLocked(
         signal: AbortSignal.timeout(timeoutMs),
       })
       verdict = await classifyVercelUpsertResponse(res)
+    } else if (!verdict.accepted && verdict.status === 409 && params.reconcileExisting) {
+      const listRes = await fetchImpl(`${apiBase}/v9/projects/${projPath}/env${teamQs}`, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      }).catch(() => null)
+      const listBody = (await listRes?.json().catch(() => ({}))) as {
+        envs?: Array<{ id?: string; key?: string; target?: string[]; gitBranch?: string }>
+      }
+      const wantedBranch = params.gitBranch || null
+      const match = (Array.isArray(listBody.envs) ? listBody.envs : []).find(
+        (entry) =>
+          entry?.id &&
+          entry.key === params.key &&
+          (entry.gitBranch || null) === wantedBranch &&
+          Array.isArray(entry.target) &&
+          entry.target.length === targetGroup.length &&
+          targetGroup.every((t) => entry.target!.includes(t))
+      )
+      if (match?.id && (await patchExistingEntryInPlace(match.id, targetGroup))) {
+        lastStatus = 200
+        continue
+      }
     }
     lastStatus = verdict.status
     if (!verdict.accepted) {

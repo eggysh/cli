@@ -40,6 +40,7 @@ import {
   CREATE_STORAGE_PROVIDERS,
   CREATE_UPTIME_PROVIDERS,
   EGGY_PRIMARY_PROJECT_TYPES,
+  REVIEWER_PROVIDERS,
   SHADCN_BASE_COLORS,
   SHADCN_BASES,
   SHADCN_CHART_COLORS,
@@ -61,6 +62,7 @@ import {
   type EggyCreatePaymentGatewayId,
   type EggyCreateProdSubdomainMode,
   type EggyCreateProgrammingLanguageId,
+  type ReviewerProvider,
   type SocialIdentityProviderId,
 } from '../enums/index.js'
 import {
@@ -299,6 +301,26 @@ const SPARSE_PATCH_FIELD_WIDTHS: readonly number[] = [
   6, // 26: tpBools (6)
   14, // 27: tpEnumsPacked (14)
 ]
+
+function normalizeThirdPartyReviewerForCodec(
+  raw: EggyCreateThirdPartySelection
+): EggyCreateThirdPartySelection {
+  const out: EggyCreateThirdPartySelection = { ...raw }
+  if (out.reviewerProvider !== undefined) {
+    if (out.reviewerProvider === 'coderabbit') {
+      out.coderabbit = true
+      delete out.reviewerProvider
+    } else if (out.reviewerProvider === 'none') {
+      out.coderabbit = false
+      delete out.reviewerProvider
+    } else if ((REVIEWER_PROVIDERS as readonly string[]).includes(out.reviewerProvider)) {
+      out.coderabbit = false
+    } else {
+      delete out.reviewerProvider
+    }
+  }
+  return out
+}
 
 function packThirdPartyBools(tp: EggyCreateThirdPartySelection): number {
   return (
@@ -1464,10 +1486,10 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
     (state.surfaces.backoffice ? 32 : 0)
   const g9Dirty = sfBits !== 31
 
-  const tp: EggyCreateThirdPartySelection = {
+  const tp = normalizeThirdPartyReviewerForCodec({
     ...createDefaultThirdPartySelection(),
     ...(state.thirdParties ?? {}),
-  }
+  })
   const dTp = createDefaultThirdPartySelection()
   const tpBools = packThirdPartyBools(tp)
   const defaultTpBools = packThirdPartyBools(dTp)
@@ -1584,6 +1606,7 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
   if (Object.keys(govDiff).length > 0) ext.gov = govDiff
 
   const planTpKeys = [
+    'reviewerProvider',
     'coderabbitPlan',
     'coderabbitReviewDrafts',
     'codecovPlan',
@@ -1728,6 +1751,11 @@ export function encodeEggyCreatePresetPayload(state: EggyCreatePresetState): str
   }
   if (hasExt) {
     const extBytes = new TextEncoder().encode(JSON.stringify(ext))
+    if (extBytes.length > 1023) {
+      throw new Error(
+        'Eggy preset token extension exceeds maximum 1023-byte payload.'
+      )
+    }
     wg.write(extBytes.length, 10)
     for (const byte of extBytes) {
       wg.write(byte, 8)
@@ -1937,11 +1965,12 @@ function tryEncodeV6InlinePayload(state: EggyCreatePresetState): bigint | null {
   }
 
   const dTp = createDefaultThirdPartySelection()
-  const tp: EggyCreateThirdPartySelection = {
+  const tp = normalizeThirdPartyReviewerForCodec({
     ...dTp,
     ...(state.thirdParties ?? {}),
-  }
+  })
   const planTpKeys = [
+    'reviewerProvider',
     'coderabbitPlan',
     'coderabbitReviewDrafts',
     'codecovPlan',
@@ -2466,6 +2495,15 @@ function applyPresetFreeTextExt(
       ...baseTp,
       coderabbit:
         typeof t.coderabbit === 'boolean' ? t.coderabbit : baseTp.coderabbit,
+      ...(typeof t.reviewerProvider === 'string' &&
+      (REVIEWER_PROVIDERS as readonly string[]).includes(t.reviewerProvider) &&
+      t.reviewerProvider !== 'coderabbit' &&
+      t.reviewerProvider !== 'none'
+        ? {
+            reviewerProvider: t.reviewerProvider as ReviewerProvider,
+            coderabbit: false,
+          }
+        : {}),
       codecov: typeof t.codecov === 'boolean' ? t.codecov : baseTp.codecov,
       merger: (CREATE_MERGER_PROVIDERS as readonly string[]).includes(String(t.merger ?? ''))
         ? (t.merger as EggyCreateThirdPartySelection['merger'])

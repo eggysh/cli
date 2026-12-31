@@ -1496,8 +1496,8 @@ set -eu
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ -z "$remote_ref" ] && continue
   case "$remote_ref" in
-    refs/tags/v[0-9]*.[0-9]*.[0-9]*)
-      echo "eggy: direct push or overwrite of SemVer release tag '$remote_ref' is blocked. Release tags are published exclusively via 'eggy production' / GitHub Release CI." >&2
+    refs/tags/v[0-9]*.[0-9]*.[0-9]*|refs/tags/v[0-9]*.[0-9]*|refs/tags/v[0-9]*)
+      echo "eggy: direct push or overwrite of release or floating tag '$remote_ref' is blocked. Release tags are published exclusively via 'eggy production' / GitHub Release CI." >&2
       exit 1
       ;;
   esac

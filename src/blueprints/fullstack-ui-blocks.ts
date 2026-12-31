@@ -216,7 +216,7 @@ export function FarRightThemeToggle() {
 
 export function StickyPageHeader({
   brandName = ${JSON.stringify(brandTitle)},
-  landingHref = "/surface?to=landing",
+  landingHref = "/",
   rightSlot,
   onBrandToLanding,
 }: {
@@ -476,24 +476,23 @@ function RightActivitySidebarInner({
         )}
       </SidebarContent>
 
-      <SidebarFooter className="border-t border-sidebar-border/60 group-data-[collapsible=icon]:border-transparent">
-        <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton
-              isActive={isExpanded && activePanel === "ai-chat"}
-              tooltip={{ children: \`\${brandName} AI Chat (Coming Soon)\`, side: "left" }}
-              aria-label={\`\${brandName} AI Chat (Coming Soon)\`}
-              onClick={() => handleToggle("ai-chat")}
-            >
-              <BotIcon className="size-4 text-primary" />
-              <span className="font-medium">AI Chat</span>
-              <Badge variant="outline" className="ml-auto group-data-[collapsible=icon]:hidden">
-                Soon
-              </Badge>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-        </SidebarMenu>
-      </SidebarFooter>
+      {chatboxSlot ? (
+        <SidebarFooter className="border-t border-sidebar-border/60 group-data-[collapsible=icon]:border-transparent">
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                isActive={isExpanded && activePanel === "ai-chat"}
+                tooltip={{ children: \`\${brandName} AI Chat\`, side: "left" }}
+                aria-label={\`\${brandName} AI Chat\`}
+                onClick={() => handleToggle("ai-chat")}
+              >
+                <BotIcon className="size-4 text-primary" />
+                <span className="font-medium">AI Chat</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        </SidebarFooter>
+      ) : null}
     </Sidebar>
   )
 }
@@ -910,10 +909,10 @@ export function SiteLegalFooter({
   stage,
   currentSurface = "web",
   backofficeRole = null,
-  backofficeUrl,
-  docsUrl,
-  supportUrl,
-  statusUrl,
+  backofficeUrl = null,
+  docsUrl = null,
+  supportUrl = null,
+  statusUrl = null,
   defaultEmail = "",
   surface,
   showFeedback = true,
@@ -2309,17 +2308,26 @@ export function readBrowserCookieConsent(): ScaffoldCookieConsentPreferences | n
   return null
 }
 
+export function isBrowserGlobalPrivacyControlEnabled(): boolean {
+  if (typeof navigator === "undefined") return false
+  return (
+    (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true ||
+    navigator.doNotTrack === "1"
+  )
+}
+
 export function writeBrowserCookieConsent(input: {
   preferences: boolean
   analytics: boolean
 }): ScaffoldCookieConsentPreferences {
   const now = new Date()
+  const gpcHonored = isBrowserGlobalPrivacyControlEnabled()
   const saved: ScaffoldCookieConsentPreferences = {
     version: 1,
     confirmed: true,
     essential: true,
     preferences: input.preferences,
-    analytics: input.analytics,
+    analytics: gpcHonored ? false : input.analytics,
     updatedAt: now.toISOString(),
   }
   if (typeof document !== "undefined") {
@@ -2340,6 +2348,7 @@ export function writeBrowserCookieConsent(input: {
         body: JSON.stringify({
           preferences: saved.preferences,
           analytics: saved.analytics,
+          gpcHonored,
           surface: "web",
           updatedAt: saved.updatedAt,
         }),
@@ -2417,6 +2426,7 @@ export function CookieConsentDialog({
   const [analyticsEnabled, setAnalyticsEnabled] = React.useState(
     initialConsent?.analytics ?? false
   )
+  const [gpcHonored, setGpcHonored] = React.useState(false)
 
   React.useEffect(() => {
     if (fallbackOnly) return
@@ -2432,11 +2442,15 @@ export function CookieConsentDialog({
   }, [fallbackOnly])
 
   React.useEffect(() => {
+    const gpc = isBrowserGlobalPrivacyControlEnabled()
+    setGpcHonored(gpc)
     const live = readBrowserCookieConsent()
     if (live) {
       setConsent(live)
       setPreferencesEnabled(live.preferences)
-      setAnalyticsEnabled(live.analytics)
+      setAnalyticsEnabled(gpc ? false : live.analytics)
+    } else if (gpc) {
+      setAnalyticsEnabled(false)
     }
     setHydrated(true)
 
@@ -2529,7 +2543,7 @@ export function CookieConsentDialog({
             </div>
             <Badge variant="secondary">
               <ShieldCheckIcon data-icon="inline-start" />
-              Privacy First
+              {gpcHonored ? "Sec-GPC Honored" : "Privacy First"}
             </Badge>
           </div>
           <DialogDescription className="text-xs leading-relaxed">
@@ -2582,7 +2596,8 @@ export function CookieConsentDialog({
               </div>
               <Switch
                 size="sm"
-                checked={analyticsEnabled}
+                checked={gpcHonored ? false : analyticsEnabled}
+                disabled={gpcHonored}
                 onCheckedChange={(v) => setAnalyticsEnabled(Boolean(v))}
                 aria-label="Privacy-safe analytics cookies"
               />
@@ -2614,11 +2629,11 @@ export function CookieConsentDialog({
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => save(preferencesEnabled, analyticsEnabled)}
+                onClick={() => save(preferencesEnabled, gpcHonored ? false : analyticsEnabled)}
               >
                 Save Preferences
               </Button>
-              <Button type="button" size="sm" onClick={() => save(true, true)}>
+              <Button type="button" size="sm" onClick={() => save(true, !gpcHonored)}>
                 <CheckIcon data-icon="inline-start" />
                 Accept All
               </Button>
@@ -2642,7 +2657,7 @@ export function CookieConsentDialog({
               >
                 Essential Only
               </Button>
-              <Button type="button" size="sm" onClick={() => save(true, true)}>
+              <Button type="button" size="sm" onClick={() => save(true, !gpcHonored)}>
                 <CheckIcon data-icon="inline-start" />
                 Accept Cookies
               </Button>

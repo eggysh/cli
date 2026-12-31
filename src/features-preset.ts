@@ -10,6 +10,7 @@ import {
   BILLING_PROVIDERS,
   BOT_PROTECTION_PROVIDERS,
   CACHE_PROVIDERS,
+  COMMIT_AI_MODELS,
   CONTAINER_REGISTRY_PROVIDERS,
   E2E_PROVIDERS,
   EMAIL_PLANS,
@@ -40,6 +41,7 @@ import {
   type CacheProvider,
   type ContainerRegistryStackProvider,
   type E2EProvider,
+  type EggyCommitAiModelId,
   type EggyProjectType,
   type EmailPlan,
   type EmailProvider,
@@ -70,6 +72,7 @@ export {
   BILLING_PROVIDERS,
   BOT_PROTECTION_PROVIDERS,
   CACHE_PROVIDERS,
+  COMMIT_AI_MODELS,
   CONTAINER_REGISTRY_PROVIDERS,
   E2E_PROVIDERS,
   EMAIL_PLANS,
@@ -100,6 +103,7 @@ export {
   type CacheProvider,
   type ContainerRegistryStackProvider,
   type E2EProvider,
+  type EggyCommitAiModelId,
   type EmailPlan,
   type EmailProvider,
   type MergerPlan,
@@ -184,15 +188,72 @@ export function detectRuntimeScaffoldingRegion(
   return { countryIso, timeZone, locale }
 }
 
+export const DEFAULT_COMMIT_AI_MODELS = {
+  gemini: 'gemini-3.5-flash-lite',
+  geminiFallback: 'gemini-4-hydrogen',
+  claude: 'claude-sonnet-4-6',
+  openai: 'gpt-4.1-mini',
+} as const
+
 export const CODERABBIT_GITHUB_APP_SLUG = 'coderabbitai'
 export const CODERABBIT_BOT_LOGIN = 'coderabbitai[bot]'
+export const GREPTILE_GITHUB_APP_SLUG = 'greptile-apps'
+export const GREPTILE_BOT_LOGIN = 'greptile-apps[bot]'
+export const CURSOR_GITHUB_APP_SLUG = 'cursor'
+export const CURSOR_BOT_LOGIN = 'cursor[bot]'
+export const COPILOT_GITHUB_APP_SLUG = 'copilot-pull-request-reviewer'
+export const COPILOT_BOT_LOGIN = 'copilot-pull-request-reviewer[bot]'
+export const GEMINI_GITHUB_APP_SLUG = 'gemini-code-assist'
+export const GEMINI_BOT_LOGIN = 'gemini-code-assist[bot]'
+export const CLAUDE_GITHUB_APP_SLUG = 'claude'
+export const CLAUDE_BOT_LOGIN = 'claude[bot]'
 export const CODECOV_GITHUB_APP_SLUG = 'codecov'
 export const CODECOV_BOT_LOGIN = 'codecov[bot]'
 export const MERGIFY_GITHUB_APP_SLUG = 'mergify'
 export const MERGIFY_BOT_LOGIN = 'mergify[bot]'
 
+export type ActiveReviewerProvider = Exclude<ReviewerProvider, 'none'>
+
+export const REVIEWER_GITHUB_APP_SLUGS: Readonly<Record<ActiveReviewerProvider, string>> = {
+  coderabbit: CODERABBIT_GITHUB_APP_SLUG,
+  greptile: GREPTILE_GITHUB_APP_SLUG,
+  cursor: CURSOR_GITHUB_APP_SLUG,
+  copilot: COPILOT_GITHUB_APP_SLUG,
+  gemini: GEMINI_GITHUB_APP_SLUG,
+  claude: CLAUDE_GITHUB_APP_SLUG,
+}
+
+export const REVIEWER_BOT_LOGINS: Readonly<Record<ActiveReviewerProvider, string>> = {
+  coderabbit: CODERABBIT_BOT_LOGIN,
+  greptile: GREPTILE_BOT_LOGIN,
+  cursor: CURSOR_BOT_LOGIN,
+  copilot: COPILOT_BOT_LOGIN,
+  gemini: GEMINI_BOT_LOGIN,
+  claude: CLAUDE_BOT_LOGIN,
+}
+
+export const REVIEWER_TRIGGER_COMMANDS: Readonly<Record<ActiveReviewerProvider, string>> = {
+  coderabbit: '@coderabbitai review',
+  greptile: '@greptileai',
+  cursor: 'cursor review',
+  copilot: '',
+  gemini: '/gemini review',
+  claude: '@claude review once',
+}
+
+export function resolveConfiguredActiveReviewers(
+  reviewer?: Partial<ReviewerFeatureConfiguration> | null
+): ActiveReviewerProvider[] {
+  const list =
+    Array.isArray(reviewer?.providers) && reviewer.providers.length > 0
+      ? reviewer.providers
+      : [reviewer?.provider ?? 'coderabbit']
+  return [...new Set(list.filter((p): p is ActiveReviewerProvider => Boolean(p) && p !== 'none'))]
+}
+
 export interface ReviewerFeatureConfiguration {
   provider: ReviewerProvider
+  providers?: ReviewerProvider[]
   plan: ReviewerPlan
   reviewDrafts: boolean
   approveOnSkippedReview?: boolean
@@ -439,15 +500,43 @@ export function createDefaultMergerFeatureConfiguration(): MergerFeatureConfigur
   }
 }
 
+const REVIEWER_PROVIDER_ALIASES: Readonly<Record<string, ReviewerProvider>> = {
+  coderabbit: 'coderabbit', coderabbitai: 'coderabbit',
+  greptile: 'greptile', 'greptile-apps': 'greptile', greptileai: 'greptile',
+  cursor: 'cursor', 'cursor-bugbot': 'cursor', bugbot: 'cursor',
+  copilot: 'copilot', 'github-copilot': 'copilot', 'copilot-pull-request-reviewer': 'copilot',
+  gemini: 'gemini', 'gemini-code-assist': 'gemini',
+  claude: 'claude', 'claude-code': 'claude',
+  none: 'none',
+}
+
+function cleanReviewerAliasKey(raw?: string | null): string {
+  return String(raw ?? '').trim().toLowerCase().replace(/^@+/, '').replace(/\[bot\]$/i, '')
+}
+
+export function resolveReviewerProviderFromInput(raw?: string | null): ReviewerProvider {
+  const clean = cleanReviewerAliasKey(raw)
+  if (!clean) return 'none'
+  return Object.hasOwn(REVIEWER_PROVIDER_ALIASES, clean) ? REVIEWER_PROVIDER_ALIASES[clean]! : 'coderabbit'
+}
+
+export function normalizeSingleReviewerProviderToken(raw: string): ReviewerProvider {
+  const clean = cleanReviewerAliasKey(raw)
+  if (Object.hasOwn(REVIEWER_PROVIDER_ALIASES, clean)) return REVIEWER_PROVIDER_ALIASES[clean]!
+  throw new GitOpsError(
+    `Unsupported reviewer provider '${raw}'. Supported values: ${REVIEWER_PROVIDERS.join(', ')}.`
+  )
+}
+
 export function resolveReviewerGitHubAppSlug(raw?: string | null): string {
-  const clean = String(raw ?? '')
-    .trim()
-    .replace(/\[bot\]$/i, '')
-  if (!clean || clean.toLowerCase() === 'none') return ''
-  if (clean.toLowerCase() === 'coderabbit' || clean.toLowerCase() === 'coderabbitai') {
-    return CODERABBIT_GITHUB_APP_SLUG
+  const trimmed = String(raw ?? '').trim().replace(/^@+/, '').replace(/\[bot\]$/i, '')
+  if (!trimmed || trimmed.toLowerCase() === 'none') return ''
+  const lower = trimmed.toLowerCase()
+  if (Object.hasOwn(REVIEWER_PROVIDER_ALIASES, lower)) {
+    const provider = REVIEWER_PROVIDER_ALIASES[lower]!
+    return provider === 'none' ? '' : REVIEWER_GITHUB_APP_SLUGS[provider]
   }
-  return clean
+  return trimmed
 }
 
 export function validateReviewerFeatureConfiguration(
@@ -455,30 +544,40 @@ export function validateReviewerFeatureConfiguration(
 ): ReviewerFeatureConfiguration {
   const defaults = createDefaultReviewerFeatureConfiguration()
   if (!raw) return defaults
+  const rawProviderStr = String(raw.provider ?? defaults.provider).trim()
+  const csvParts = rawProviderStr.includes(',')
+    ? rawProviderStr.split(',').map((s) => s.trim()).filter(Boolean)
+    : null
+  const explicitList =
+    Array.isArray(raw.providers) && raw.providers.length > 0
+      ? raw.providers.map((p) => normalizeSingleReviewerProviderToken(String(p)))
+      : csvParts && csvParts.length > 0
+        ? csvParts.map((p) => normalizeSingleReviewerProviderToken(p))
+        : null
 
-  const rawProvider = String(raw.provider ?? defaults.provider).trim().toLowerCase()
-  const normalizedProvider =
-    rawProvider === 'coderabbitai' ? 'coderabbit' : rawProvider
-  if (!(REVIEWER_PROVIDERS as readonly string[]).includes(normalizedProvider)) {
-    throw new GitOpsError(
-      `Unsupported reviewer provider '${String(raw.provider)}'. Supported values: ${REVIEWER_PROVIDERS.join(', ')}.`
-    )
+  let normalizedProvider: ReviewerProvider
+  let dedupedProviders: ReviewerProvider[] | undefined
+  if (explicitList && explicitList.length > 0) {
+    const uniq = [...new Set(explicitList)]
+    if (uniq.length > 1 && uniq.includes('none')) {
+      throw new GitOpsError("Reviewer provider 'none' cannot be combined with active reviewer providers.")
+    }
+    normalizedProvider = uniq[0]!
+    if (uniq.length > 1) dedupedProviders = uniq
+  } else {
+    normalizedProvider = normalizeSingleReviewerProviderToken(rawProviderStr)
   }
 
   const plan = (raw.plan ?? defaults.plan) as ReviewerPlan
   if (!REVIEWER_PLANS.includes(plan)) {
-    throw new GitOpsError(
-      `Unsupported reviewer plan '${String(plan)}'. Supported values: ${REVIEWER_PLANS.join(', ')}.`
-    )
+    throw new GitOpsError(`Unsupported reviewer plan '${String(plan)}'. Supported values: ${REVIEWER_PLANS.join(', ')}.`)
   }
-
-  const reviewDrafts =
-    raw.reviewDrafts !== undefined ? Boolean(raw.reviewDrafts) : defaults.reviewDrafts
+  const reviewDrafts = raw.reviewDrafts !== undefined ? Boolean(raw.reviewDrafts) : defaults.reviewDrafts
   const approveOnSkippedReview =
     raw.approveOnSkippedReview !== undefined ? Boolean(raw.approveOnSkippedReview) : undefined
-
   return {
-    provider: normalizedProvider as ReviewerProvider,
+    provider: normalizedProvider,
+    ...(dedupedProviders ? { providers: dedupedProviders } : {}),
     plan,
     reviewDrafts,
     ...(approveOnSkippedReview !== undefined ? { approveOnSkippedReview } : {}),
@@ -667,6 +766,73 @@ knowledge_base:
   learnings:
     scope: "global"
   automatic_linking_mode: "auto"
+`
+}
+
+export function buildCodeInvariantsMarkdown(repoName: string): string {
+  return `# Architectural & Zero-Ping-Pong Code Review Invariants — ${repoName}
+
+1. **Blocking Scope Only:** Reserve blocking severities (\`Critical\`, \`Major\`, \`High\`, \`P0\`, \`P1\`) strictly for deterministic security vulnerabilities, data-loss bugs, crashes, race conditions, or public API contract regressions in modified lines.
+2. **Zero Over-Engineering:** Prefer a 5–15 line fail-closed preflight refusal or a single atomic database/cache primitive over multi-step rollback state machines, sidecar journals, or custom IPC locks.
+3. **Synthetic Test Fixtures:** Files matching \`test/**\`, \`*.test.*\`, and \`*.spec.*\` intentionally use RFC 2606 domains (\`*.example\`, \`example.com\`), loopback HTTP, and synthetic fixture tokens.
+4. **Config Isolation:** Reviewer configuration files must not be modified inside active feature or bugfix pull requests.
+`
+}
+
+export function buildGreptileJsonContent(reviewer: ReviewerFeatureConfiguration): string {
+  return `${JSON.stringify(
+    {
+      strictness: 2,
+      commentTypes: ['logic', 'syntax'],
+      triggerOnDrafts: Boolean(reviewer.reviewDrafts),
+      autoReview: ['open', 'push'],
+      ignorePatterns: ['**/dist/**', '**/.next/**', '**/.turbo/**', '**/coverage/**', '**/pnpm-lock.yaml'],
+      instructions:
+        'Report only deterministic security, data-loss, crash, race-condition, or public-contract bugs. Omit style preferences and speculative multi-step rollback redesigns.',
+    },
+    null,
+    2
+  )}\n`
+}
+
+export function buildCursorBugbotMarkdownContent(repoName: string): string {
+  return `# Cursor Bugbot Review Rules — ${repoName}
+
+- Flag **only** deterministic security flaws, data-loss or corruption bugs, unhandled crashes, race conditions, and broken public contracts in modified code.
+- Ignore stylistic preferences, Subjective naming nitpicks, and synthetic RFC 2606 / loopback test fixtures in \`*.test.*\` or \`*.spec.*\`.
+- Prefer fail-closed preflight validation or a single atomic primitive over speculative multi-step rollback state machines.
+`
+}
+
+export function buildGeminiConfigYamlContent(
+  reviewer: ReviewerFeatureConfiguration
+): string {
+  return `# Managed by Eggy (https://eggy.sh) — Gemini Code Assist
+have_fun: false
+ignore_patterns:
+  - "**/dist/**"
+  - "**/.next/**"
+  - "**/.turbo/**"
+  - "**/coverage/**"
+  - "**/pnpm-lock.yaml"
+code_review:
+  disable: false
+  comment_severity_threshold: HIGH
+  max_review_comments: -1
+  pull_request_opened:
+    help: false
+    summary: true
+    code_review: true
+    include_drafts: ${reviewer.reviewDrafts ? 'true' : 'false'}
+`
+}
+
+export function buildGeminiStyleguideMarkdownContent(repoName: string): string {
+  return `# Gemini Code Assist Styleguide — ${repoName}
+
+- Emit review comments only for \`HIGH\` or \`CRITICAL\` deterministic security, data-loss, race-condition, crash, or public-contract defects.
+- Respect documented repository invariants in \`AGENTS.md\` and \`eggy/*.md\`.
+- Prefer concise fail-closed validation or single atomic primitives over multi-step rollback subsystems.
 `
 }
 

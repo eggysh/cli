@@ -318,18 +318,17 @@ export function extractTrustedBackofficeClientIp(
     const vercelIp = readHeaderValue(headers, 'x-vercel-forwarded-for')?.split(',')[0]?.trim()
     return normalizeClientIp(vercelIp)
   }
-  if (env.TRUST_CLOUDFLARE_PROXY === '1') {
+  const parsedHops = Math.floor(Number(env.TRUSTED_PROXY_HOPS ?? 1) || 1)
+  const explicitMultiHop = env.TRUST_PROXY === '1' && parsedHops > 1
+  if (!explicitMultiHop && env.TRUST_CLOUDFLARE_PROXY === '1') {
     const cfIp = readHeaderValue(headers, 'cf-connecting-ip')?.split(',')[0]?.trim()
     return normalizeClientIp(cfIp)
   }
-  if (env.TRUST_FLY_PROXY === '1' || Boolean(env.FLY_APP_NAME)) {
+  if (!explicitMultiHop && (env.TRUST_FLY_PROXY === '1' || Boolean(env.FLY_APP_NAME))) {
     const flyIp = readHeaderValue(headers, 'fly-client-ip')?.split(',')[0]?.trim()
     return normalizeClientIp(flyIp)
   }
   if (env.TRUST_PROXY === '1') {
-    const realIp = readHeaderValue(headers, 'x-real-ip')?.split(',')[0]?.trim()
-    const normReal = normalizeClientIp(realIp)
-    if (normReal) return normReal
     const xff = readHeaderValue(headers, 'x-forwarded-for')
     if (xff) {
       const hops = xff
@@ -337,11 +336,14 @@ export function extractTrustedBackofficeClientIp(
         .map((s) => normalizeClientIp(s))
         .filter((s): s is string => Boolean(s))
       if (hops.length > 0) {
-        const trustedHops = Math.max(1, Number(env.TRUSTED_PROXY_HOPS ?? 1) || 1)
+        const trustedHops = Math.max(1, parsedHops)
         const idx = Math.max(0, hops.length - trustedHops)
         return hops[idx] ?? hops[0] ?? null
       }
     }
+    const realIp = readHeaderValue(headers, 'x-real-ip')?.split(',')[0]?.trim()
+    const normReal = normalizeClientIp(realIp)
+    if (normReal) return normReal
   }
   return null
 }
@@ -397,6 +399,17 @@ export function evaluateBackofficeVpnAccess(
     .filter(Boolean)
   const customCidrs = rawCustomCidrs.filter(isValidCidrSpec)
 
+  const nodeEnv = String(env.NODE_ENV ?? '').trim().toLowerCase()
+  const appEnv = readEnvFallback(env, 'APP_ENV', 'NEXT_PUBLIC_APP_ENV', 'VERCEL_ENV').toLowerCase()
+  const isHostedOrProdRuntime =
+    nodeEnv === 'production' ||
+    env.VERCEL === '1' ||
+    Boolean(env.COOLIFY_FQDN || env.COOLIFY_URL || env.FLY_APP_NAME || env.RAILWAY_ENVIRONMENT) ||
+    appEnv === 'production' ||
+    appEnv === 'staging' ||
+    appEnv === 'hotfix' ||
+    appEnv === 'preview'
+
   let hostIsLocal: boolean
   if (request.url) {
     try {
@@ -410,11 +423,8 @@ export function evaluateBackofficeVpnAccess(
       hostIsLocal = false
     }
   } else {
-    const hostHeader = (readHeaderValue(request.headers, 'host') ?? '').toLowerCase()
-    hostIsLocal =
-      hostHeader.startsWith('localhost') ||
-      hostHeader.startsWith('127.0.0.1') ||
-      hostHeader.startsWith('[::1]')
+    const hostHeader = (readHeaderValue(request.headers, 'host') ?? '').trim().toLowerCase()
+    hostIsLocal = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/.test(hostHeader)
   }
 
   const checkLocalInterfaces =
@@ -422,6 +432,7 @@ export function evaluateBackofficeVpnAccess(
     env.BACKOFFICE_CHECK_LOCAL_VPN_INTERFACES === '1' ||
     env.EGGY_BACKOFFICE_CHECK_LOCAL_VPN_INTERFACES === '1'
   if (
+    !isHostedOrProdRuntime &&
     hostIsLocal &&
     (!clientIp || isLoopbackIp(clientIp)) &&
     checkLocalInterfaces &&

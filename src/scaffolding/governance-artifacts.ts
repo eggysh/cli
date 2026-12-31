@@ -56,14 +56,21 @@ import {
   AUTH_OAUTH_FIELD_BY_PROVIDER,
   AUTH_OAUTH_PROVIDERS,
   buildCodecovYamlContent,
+  buildCodeInvariantsMarkdown,
   buildCodeRabbitYamlContent,
+  buildCursorBugbotMarkdownContent,
   buildFeaturesEnvLines,
   buildFeaturesGuideMarkdown,
+  buildGeminiConfigYamlContent,
+  buildGeminiStyleguideMarkdownContent,
+  buildGreptileJsonContent,
   buildMergifyYamlContent,
   createDefaultAuthFeatureConfiguration,
   createDefaultEmailFeatureConfiguration,
   createDefaultMonitoringFeatureConfiguration,
   createDefaultStackFeatureConfiguration,
+  resolveConfiguredActiveReviewers,
+  resolveReviewerProviderFromInput,
   validateAuthFeatureConfiguration,
   validateEmailFeatureConfiguration,
   validateMergerFeatureConfiguration,
@@ -164,29 +171,36 @@ export function buildServerEnvTemplate(cfg: EggyUserConfiguration): string {
   )
   const featureLines = featureEnv.length > 0 ? [...featureEnv, ''] : []
 
+  const includeBrokerEnv = projectPublishesGitHubApp(projectType) || isLegacyStandaloneTokenBroker(cfg.brokerUrl)
+  const brokerEnvLines = includeBrokerEnv
+    ? [
+        `GITHUB_APP_ID=${safeAppId}`,
+        "# Encode locally: base64 -i private-key.pem | tr -d '\\n'",
+        'GITHUB_PRIVATE_KEY_BASE64=',
+        'GITHUB_WEBHOOK_SECRET=',
+        `OIDC_AUDIENCE=${audience}`,
+        '',
+        'UPSTASH_REDIS_REST_URL=',
+        'UPSTASH_REDIS_REST_TOKEN=',
+        '',
+        `ALLOWED_OWNER_IDS=${sanitizeNumericCsvEnv(cfg.allowedOwnerIds)}`,
+        `ALLOWED_REPO_IDS=${sanitizeNumericCsvEnv(cfg.allowedRepoIds)}`,
+        `BLOCKED_OWNER_IDS=${sanitizeNumericCsvEnv(cfg.blockedOwnerIds)}`,
+        `BLOCKED_REPO_IDS=${sanitizeNumericCsvEnv(cfg.blockedRepoIds)}`,
+        `RATE_LIMIT_PER_MINUTE=${repoLimit}`,
+        `OWNER_RATE_LIMIT_PER_MINUTE=${ownerLimit}`,
+        `GLOBAL_RATE_LIMIT_PER_MINUTE=${globalLimit}`,
+        ''
+      ]
+    : []
+
   return [
     '# Eggy Secret & Environment Policy (eggy/SECRET_ENV_POLICY.md):',
     '# ALWAYS store server secrets as Private/Sensitive (Vercel type: "sensitive", gh secret set, Coolify is_shown_once); NEVER put secrets in NEXT_PUBLIC_* / VITE_* / EXPO_PUBLIC_*.',
     '',
     ...dbLines,
     ...featureLines,
-    `GITHUB_APP_ID=${safeAppId}`,
-    "# Encode locally: base64 -i private-key.pem | tr -d '\\n'",
-    'GITHUB_PRIVATE_KEY_BASE64=',
-    'GITHUB_WEBHOOK_SECRET=',
-    `OIDC_AUDIENCE=${audience}`,
-    '',
-    'UPSTASH_REDIS_REST_URL=',
-    'UPSTASH_REDIS_REST_TOKEN=',
-    '',
-    `ALLOWED_OWNER_IDS=${sanitizeNumericCsvEnv(cfg.allowedOwnerIds)}`,
-    `ALLOWED_REPO_IDS=${sanitizeNumericCsvEnv(cfg.allowedRepoIds)}`,
-    `BLOCKED_OWNER_IDS=${sanitizeNumericCsvEnv(cfg.blockedOwnerIds)}`,
-    `BLOCKED_REPO_IDS=${sanitizeNumericCsvEnv(cfg.blockedRepoIds)}`,
-    `RATE_LIMIT_PER_MINUTE=${repoLimit}`,
-    `OWNER_RATE_LIMIT_PER_MINUTE=${ownerLimit}`,
-    `GLOBAL_RATE_LIMIT_PER_MINUTE=${globalLimit}`,
-    ''
+    ...brokerEnvLines
   ].join('\n')
 }
 
@@ -249,9 +263,14 @@ export function buildEggyCreateCliCommand(
     parts.push('--account-type organization')
   }
   const resolvedReviewer = validateReviewerFeatureConfiguration(cfg.reviewer)
-  if (resolvedReviewer.provider !== 'coderabbit') {
-    parts.push(`--reviewer ${resolvedReviewer.provider}`)
-  } else {
+  const reviewerFlagValue =
+    resolvedReviewer.providers && resolvedReviewer.providers.length > 1
+      ? resolvedReviewer.providers.join(',')
+      : resolvedReviewer.provider
+  if (reviewerFlagValue !== 'coderabbit') {
+    parts.push(`--reviewer ${reviewerFlagValue}`)
+  }
+  if (resolvedReviewer.provider !== 'none') {
     if (resolvedReviewer.plan !== 'free') {
       parts.push(`--reviewer-plan ${resolvedReviewer.plan}`)
     }
@@ -887,29 +906,48 @@ changelog:
 
   const validReviewer = validateReviewerFeatureConfiguration(
     cfg.reviewer ?? {
-      provider:
-        cfg.botReviewer.trim().toLowerCase() === 'none' || !cfg.botReviewer.trim()
-          ? 'none'
-          : 'coderabbit'
+      provider: resolveReviewerProviderFromInput(cfg.botReviewer)
     }
   )
+  const activeReviewers = resolveConfiguredActiveReviewers(validReviewer)
   const validTester = validateTesterFeatureConfiguration(cfg.tester)
   const validMerger = validateMergerFeatureConfiguration(cfg.merger)
 
-  if (validReviewer.provider === 'coderabbit') {
-    out.push({
-      path: '.coderabbit.yaml',
-      category: 'governance',
-      description: `CodeRabbit AI Pull Request auto-reviewer configuration (${validReviewer.plan} plan).`,
-      content: buildCodeRabbitYamlContent({
-        reviewer: validReviewer,
-        mainBranch,
-        devBranch,
-        releaseBranch: cfg.releaseBranch,
-        hotfixBranch,
-        isPublic: cfg.visibility !== 'private'
-      })
-    })
+  if (activeReviewers.includes('coderabbit')) {
+    out.push(
+      {
+        path: '.coderabbit.yaml',
+        category: 'governance',
+        description: `CodeRabbit AI Pull Request auto-reviewer configuration (${validReviewer.plan} plan).`,
+        content: buildCodeRabbitYamlContent({
+          reviewer: validReviewer,
+          mainBranch,
+          devBranch,
+          releaseBranch: cfg.releaseBranch,
+          hotfixBranch,
+          isPublic: cfg.visibility !== 'private'
+        })
+      },
+      {
+        path: '.coderabbit/CODE_INVARIANTS.md',
+        category: 'governance',
+        description: 'Architectural and zero-ping-pong code review invariants loaded by CodeRabbit.',
+        content: buildCodeInvariantsMarkdown(safeRepoName)
+      }
+    )
+  }
+
+  if (activeReviewers.includes('greptile')) {
+    out.push({ path: 'greptile.json', category: 'governance', description: 'Greptile AI PR reviewer configuration.', content: buildGreptileJsonContent(validReviewer) })
+  }
+  if (activeReviewers.includes('cursor')) {
+    out.push({ path: '.cursor/BUGBOT.md', category: 'governance', description: 'Cursor Bugbot defect-only review rules.', content: buildCursorBugbotMarkdownContent(safeRepoName) })
+  }
+  if (activeReviewers.includes('gemini')) {
+    out.push(
+      { path: '.gemini/config.yaml', category: 'governance', description: 'Gemini Code Assist HIGH-severity PR review config.', content: buildGeminiConfigYamlContent(validReviewer) },
+      { path: '.gemini/styleguide.md', category: 'governance', description: 'Gemini Code Assist defect-only review styleguide.', content: buildGeminiStyleguideMarkdownContent(safeRepoName) }
+    )
   }
 
   if (validTester.provider === 'codecov') {
@@ -1408,16 +1446,16 @@ changelog:
       }
     }
 
-    const importHeaders = [
-      '@eggy/GITFLOW_STRICT.md',
-      '@eggy/AI_AUTOPILOT.md',
-      '@eggy/CODE_REVIEW_ZERO_PING_PONG.md',
-      ...(validShadcn ? ['@eggy/DESIGN_SYSTEM.md'] : []),
-      ...(hasNextJs ? ['@eggy/NEXTJS_BEST_PRACTICES.md'] : []),
-      ...(validBackend ? ['@eggy/BACKEND_ARCHITECTURE.md'] : []),
-      '@eggy/THIRD_PARTY_STACK.md',
-      '@eggy/PRODUCTION_READINESS.md',
-      '@eggy/SECRET_ENV_POLICY.md'
+    const onDemandSpecLinks = [
+      '- [eggy/GITFLOW_STRICT.md](./eggy/GITFLOW_STRICT.md)',
+      '- [eggy/AI_AUTOPILOT.md](./eggy/AI_AUTOPILOT.md)',
+      '- [eggy/CODE_REVIEW_ZERO_PING_PONG.md](./eggy/CODE_REVIEW_ZERO_PING_PONG.md)',
+      ...(validShadcn ? ['- [eggy/DESIGN_SYSTEM.md](./eggy/DESIGN_SYSTEM.md)'] : []),
+      ...(hasNextJs ? ['- [eggy/NEXTJS_BEST_PRACTICES.md](./eggy/NEXTJS_BEST_PRACTICES.md)'] : []),
+      ...(validBackend ? ['- [eggy/BACKEND_ARCHITECTURE.md](./eggy/BACKEND_ARCHITECTURE.md)'] : []),
+      '- [eggy/THIRD_PARTY_STACK.md](./eggy/THIRD_PARTY_STACK.md)',
+      '- [eggy/PRODUCTION_READINESS.md](./eggy/PRODUCTION_READINESS.md)',
+      '- [eggy/SECRET_ENV_POLICY.md](./eggy/SECRET_ENV_POLICY.md)'
     ].join('\n')
 
     const bootstrapSections = [
@@ -1447,11 +1485,11 @@ changelog:
     const ruleItems = [
       '1. **Exclusive `pnpm`, GitHub supply-chain, & production safety (`eggy/PRODUCTION_READINESS.md` & `eggy/THIRD_PARTY_STACK.md`).** Use `pnpm` exclusively (`package-lock.json` and `yarn.lock` are forbidden). Never commit secrets (`.env*`, `*.pem`), never bypass `.githooks/pre-commit`, pin third-party GitHub Actions to full 40-char commit SHAs with `persist-credentials: false`, keep CodeQL & Dependency Review active, reuse zero-bloat blueprints in `eggy/scaffolding/*`, and pass `node scripts/verify-production-readiness.mjs`.',
       `2. **Strict Eggy GitFlow, \`release/*\` & \`hotfix/v*\` \`fix/*\`-ONLY Rule, Mandatory Auto-\`${devBranch}\` Task Creation, Cloud-Signed Tags, & Zero Out-of-Band Deployments (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`).** Direct commits and local merges on ${protectedList.map((b) => `\`${b}\``).join(', ')} are blocked, and manual \`git checkout -b\` / \`git switch -c\` is forbidden. **Every \`release/*\` (\`release/vX.Y.Z\`) and \`${hotfixBranch ?? 'hotfix'}/v*\` branch strictly accepts ONLY non-breaking \`fix/*\` (\`fix: <summary>\`) changes** — whenever a user requests ANY non-\`fix\` task (\`feat\`, \`docs\`, \`refactor\`, \`perf\`, \`test\`, \`chore\`, \`ci\`, \`build\`, \`style\`, \`revert\`, or any breaking \`!\` change), even while currently checked out on \`release/*\`, \`${hotfixBranch ?? 'hotfix'}/v*\`, \`${mainBranch}\`, \`${devBranch}\`, or an active \`fix/*\` staging/hotfix branch, the AI agent **MUST** immediately run \`eggy task <non-fix-type> "<summary>"\` (add \`--carry\` only if uncommitted edits already exist) to automatically create the 1:1 GitHub Issue and create-or-checkout \`<type>/<slug>\` from \`origin/${devBranch}\`. For bugfixes specifically targeting an active staged \`release/vX.Y.Z\`, run \`eggy task fix "<bug>" --release\`; for urgent production fixes, run \`eggy hotfix "<bug>"\` (or \`eggy task fix "<bug>" --hotfix\`). Keep 1:1 Issue<->branch naming (\`<type>: <summary>\` <-> \`<type>/<slug>\`; multiple commits allowed inside that branch via \`eggy commit\`), keep only standing \`${mainBranch}\` and \`${devBranch}\` branches locally once tasks/releases merge, never ask users for local GPG keys (Eggy signs release & floating tags in the cloud on \`api.eggy.sh\`), and use 1-time \`eggy npm trust\` (never manual browser \`/access\` clicks) for public npm packages. NEVER deploy uncommitted or unmerged code to \`dev\`, \`stg\`, \`hot\`, or \`prod\` via ad-hoc CLI commands (\`vercel deploy\`, \`vercel --prod\`, \`npm publish\`, \`docker push\`, etc.) before governed PR merge & SemVer release, and NEVER tag, push, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user.`,
-      `3. **Mandatory Per-Prompt Remote-First Base Sync, Conflict Resolution, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`) + 5 Strict Eggy Task Rules.** Every new task started via \`eggy task\` or Eggy Studio **MUST**: (1) always add/update **unit tests** (plus **integration**, **component**, and **E2E tests** when applicable); (2) always update **\`README.md\`** whenever the task relates to documented behavior or affects repository users/readers; (3) always run **unit, integration, component, and E2E test suites** at the end of the task (100% pass); (4) always run **code lint checks** (\`eslint\` by default, zero errors/warnings); and (5) always run **security checks** (secret/Trojan-Source scan + \`scripts/verify-production-readiness.mjs\` / security verifiers). Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing) on a governed work branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`; if dirty edits occurred on a protected branch, rescue them first via \`eggy task feat "<short-task-title>" --carry\`) and **100%** of all 5 checks pass: (a) always sync/pull from its base branch first — prioritizing its remote \`origin/<baseBranch>\` (e.g. \`origin/${devBranch}\`), falling back to local \`<baseBranch>\` only when offline; (b) if any conflict markers (\`<<<<<<< / ======= / >>>>>>>\`) occur, immediately resolve all conflicts semantically preserving both upstream \`origin/<baseBranch>\` changes and the branch's intent (never blindly drop code with \`--ours\`/\`--theirs\`); (c) re-run non-committing checks scoped strictly to **only the uncommitted / newly affected files** (incremental lint/security/typecheck, targeted verifiers, and targeted tests) so checking stays fast while guaranteeing **100% pass**; and (d) **before ending your reply**, auto-commit locally once via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli@latest commit --check ...\` if \`eggy\` is not globally in \`PATH\`; following the task's scope when applicable or omitting scope when unscoped/unrelated, without pushing — **1 completed prompt = 1 new local commit**, all squashing cleanly when merged into \`${devBranch}\`).`
+      `3. **Per-Prompt Base Sync, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`) + 5 Smart Engineering & Security Rules.** Every task started via \`eggy task\` (or \`eggy task --offline\`) **MUST**: (1) add/update real behavioral **unit**, **integration**, **component**, and **E2E** tests for runtime logic (zero fake import-scanner tests); (2) update **\`README.md\`** only when public commands, flags, env vars, or external API contracts change; (3) run Two-Speed Verification (targeted local checks per prompt and full unit, integration, component, and E2E test suites before push/release); (4) pass **code lint** (\`eslint --max-warnings=0\`) & strict unused-vars; and (5) pass **security** checks (\`scripts/verify-security.mjs\` + \`scripts/verify-production-readiness.mjs\`). Whenever any prompt modifies files (\`git status --porcelain\` non-empty): (a) sync from \`origin/<baseBranch>\` (e.g. \`origin/${devBranch}\`, using Smart 5-Min Fetch TTL or falling back to local \`<baseBranch>\` only when offline); (b) resolve conflicts semantically without \`--ours\`/\`--theirs\`; (c) run non-committing checks scoped to uncommitted changes until 100% pass; and (d) auto-commit locally once via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` (or \`npx --yes @eggysh/cli@latest commit --check ...\`, without pushing).`
     ]
     if (validShadcn) {
       ruleItems.push(
-        `${ruleItems.length + 1}. **Immutable UI Design System, Universal Scrollability & Shell Standards (\`eggy/DESIGN_SYSTEM.md\` — \`shadcn\` preset \`${validShadcn.presetCode}\`, \`rtl: ${validShadcn.rtl}\`).** Every UI change MUST strictly obey \`eggy/DESIGN_SYSTEM.md\` (universal width/height scrollability via \`min-w-0 grid-cols-1\` + horizontal-scroll \`<Table>\`/\`<TabsList>\`/\`<pre>\` + vertical-scroll overlays, direct \`<CardAction>\` inside \`<CardHeader>\`, top-left Brand click -> Landing Page, zero redundant \`Surfaces\`/\`Ecosystem\` groups in Left \`<Sidebar>\`, zero env/stage badges or switchers in any header, zero app-name double naming in header breadcrumbs, standardized \`SiteLegalFooter\` across every route including error/not-found boundaries, and a default-collapsed \`defaultOpen={false}\` Right Activity Sidebar for Notifications + Chatbox on every authenticated workspace/backoffice shell) and pass \`node scripts/verify-design-system.mjs\`.`
+        `${ruleItems.length + 1}. **Clean UI Design System & Scrollability (\`eggy/DESIGN_SYSTEM.md\` — \`shadcn\` preset \`${validShadcn.presetCode}\`, \`rtl: ${validShadcn.rtl}\`).** Obey \`eggy/DESIGN_SYSTEM.md\` (universal width/height scrollability via \`min-w-0 grid-cols-1\`, horizontal-scroll \`<Table>\`/\`<TabsList>\`, direct \`<CardAction>\` inside \`<CardHeader>\`, top-left Brand click navigating to \`/\`, and clean project legal footer across routes) and pass \`node scripts/verify-design-system.mjs\`.`
       )
     }
     if (hasNextJs) {
@@ -1468,12 +1506,11 @@ changelog:
     out.push({
       path: 'AGENTS.md',
       category: 'governance',
-      description: 'Thin root AI agent entrypoint importing all specifications and blueprints from eggy/.',
-      content: `${importHeaders}
+      description: 'Thin root AI agent entrypoint routing to domain specifications in eggy/.',
+      content: `# AGENTS.md
 
-# AGENTS.md
-
-Instructions for AI coding agents working in **${safeRepoName}** (${safeDescription}). All detailed AI specifications and reference blueprints live in \`eggy/\`.
+Instructions for AI coding agents working in **${safeRepoName}** (${safeDescription}). Load domain specifications in \`eggy/\` on demand:
+${onDemandSpecLinks}
 ${bootstrapBlock}
 ## Required Verification
 
@@ -1487,41 +1524,30 @@ ${ruleItems.join('\n')}
 `
     })
 
-    const agentEntrypointImports = [
-      '@AGENTS.md',
-      '@eggy/GITFLOW_STRICT.md',
-      '@eggy/AI_AUTOPILOT.md',
-      '@eggy/CODE_REVIEW_ZERO_PING_PONG.md',
-      ...(validShadcn ? ['@eggy/DESIGN_SYSTEM.md'] : []),
-      ...(hasNextJs ? ['@eggy/NEXTJS_BEST_PRACTICES.md'] : []),
-      ...(validBackend ? ['@eggy/BACKEND_ARCHITECTURE.md'] : []),
-      '@eggy/THIRD_PARTY_STACK.md',
-      '@eggy/PRODUCTION_READINESS.md',
-      '@eggy/SECRET_ENV_POLICY.md'
-    ].join('\n')
+    const agentEntrypointLinks = `@AGENTS.md\n\nOn-demand domain specifications (read only the spec relevant to your edit):\n${onDemandSpecLinks}`
 
     out.push({
       path: 'CLAUDE.md',
       category: 'governance',
-      description: 'Claude Code instruction entrypoint importing eggy/ specifications.',
-      content: `${agentEntrypointImports}\n`
+      description: 'Claude Code thin pointer entrypoint referencing AGENTS.md and on-demand eggy/ specs.',
+      content: `${agentEntrypointLinks}\n`
     })
 
     out.push({
       path: 'GEMINI.md',
       category: 'governance',
-      description: 'Gemini CLI / Antigravity instruction entrypoint importing eggy/ specifications.',
-      content: `${agentEntrypointImports}\n`
+      description: 'Gemini CLI / Antigravity thin pointer entrypoint referencing AGENTS.md and on-demand eggy/ specs.',
+      content: `${agentEntrypointLinks}\n`
     })
 
     if (validShadcn?.monorepo) {
-      const webAgentsImports = [
-        '@../../AGENTS.md',
-        '@../../eggy/DESIGN_SYSTEM.md',
-        ...(hasNextJs ? ['@../../eggy/NEXTJS_BEST_PRACTICES.md'] : [])
+      const webAgentsLinks = [
+        '- [../../AGENTS.md](../../AGENTS.md)',
+        '- [../../eggy/DESIGN_SYSTEM.md](../../eggy/DESIGN_SYSTEM.md)',
+        ...(hasNextJs ? ['- [../../eggy/NEXTJS_BEST_PRACTICES.md](../../eggy/NEXTJS_BEST_PRACTICES.md)'] : [])
       ].join('\n')
       const webAgentsNextTail = hasNextJs
-        ? `, strictly obey \`eggy/NEXTJS_BEST_PRACTICES.md\`, and pass both \`node scripts/verify-design-system.mjs\` and \`node scripts/verify-nextjs-best-practices.mjs\`.`
+        ? `, obey \`eggy/NEXTJS_BEST_PRACTICES.md\`, and pass \`node scripts/verify-design-system.mjs\` + \`node scripts/verify-nextjs-best-practices.mjs\`.`
         : ` and pass \`node scripts/verify-design-system.mjs\`.`
       out.push({
         path: 'apps/web/AGENTS.md',
@@ -1529,11 +1555,12 @@ ${ruleItems.join('\n')}
         description: hasNextJs
           ? 'Web workspace agent instructions enforcing eggy/DESIGN_SYSTEM.md and eggy/NEXTJS_BEST_PRACTICES.md.'
           : 'Web workspace agent instructions enforcing eggy/DESIGN_SYSTEM.md.',
-        content: `${webAgentsImports}
+        content: `# Web Application UI Rule (\`apps/web\`)
 
-# Web Application UI Rule (\`apps/web\`)
+References:
+${webAgentsLinks}
 
-All pages, layouts, charts, and components in \`apps/web\` MUST strictly follow \`eggy/DESIGN_SYSTEM.md\` (official \`shadcn\` preset \`${validShadcn.presetCode}\`, \`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`, universal width/height scrollability with \`min-w-0 grid-cols-1\` & direct \`<CardAction>\`, top-left Brand -> Landing Page, zero redundant \`Surfaces\` menus in Left \`<Sidebar>\`, zero env/stage badges in headers, zero app-name double naming in header breadcrumbs, standardized \`SiteLegalFooter\` across all routes, and a default-collapsed Right Activity Sidebar for Notifications & Chatbox on workspace/backoffice shells)${webAgentsNextTail} For every task, add unit/component (+ integration/E2E) tests, update \`README.md\` when user-facing behavior changes, run unit/integration/component/E2E tests, code lint (\`eslint\` default), and security checks, and finish every completed prompt that modifies any file by running \`eggy commit --check\` (or \`npx --yes @eggysh/cli@latest commit --check\`) from the repository root without pushing (\`1 prompt completed = 1 new local commit\`).
+All pages, layouts, and components in \`apps/web\` MUST follow \`eggy/DESIGN_SYSTEM.md\` (\`shadcn\` preset \`${validShadcn.presetCode}\`, \`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`, universal scrollability via \`min-w-0 grid-cols-1\` & direct \`<CardAction>\`, top-left Brand navigating to \`/\`, and clean project legal footer)${webAgentsNextTail} Add real behavioral tests, update \`README.md\` only on public contract changes, pass \`eslint\` & security checks, and commit locally via \`eggy commit --check\` without pushing.
 `
       })
 
@@ -1541,12 +1568,11 @@ All pages, layouts, charts, and components in \`apps/web\` MUST strictly follow 
         path: 'packages/ui/AGENTS.md',
         category: 'governance',
         description: 'UI package agent instructions enforcing eggy/DESIGN_SYSTEM.md.',
-        content: `@../../AGENTS.md
-@../../eggy/DESIGN_SYSTEM.md
+        content: `# Shared UI Package Rule (\`packages/ui\`)
 
-# Shared UI Package Rule (\`packages/ui\`)
+References: [../../AGENTS.md](../../AGENTS.md), [../../eggy/DESIGN_SYSTEM.md](../../eggy/DESIGN_SYSTEM.md)
 
-\`packages/ui\` is locked to official \`shadcn\` preset \`${validShadcn.presetCode}\` (\`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`). Never drift from \`eggy/DESIGN_SYSTEM.md\`, add/update unit & component tests for every task, update \`README.md\` when relevant, run tests, \`eslint\` lint, security checks, and \`node scripts/verify-design-system.mjs\`, and finish every prompt that changes files with \`eggy commit --check\` (or \`npx --yes @eggysh/cli@latest commit --check\`) without pushing (\`1 prompt completed = 1 new local commit\`).
+\`packages/ui\` is locked to \`shadcn\` preset \`${validShadcn.presetCode}\` (\`rtl: ${validShadcn.rtl}\`, \`pointer: ${validShadcn.pointer}\`). Keep primitives compliant with \`eggy/DESIGN_SYSTEM.md\`, add behavioral component tests when editing custom wrappers, pass \`eslint\`, security checks, and \`node scripts/verify-design-system.mjs\`, and commit locally via \`eggy commit --check\` without pushing.
 `
       })
     }
@@ -1556,12 +1582,11 @@ All pages, layouts, charts, and components in \`apps/web\` MUST strictly follow 
         path: 'apps/api/AGENTS.md',
         category: 'governance',
         description: 'NestJS API workspace agent instructions enforcing eggy/BACKEND_ARCHITECTURE.md.',
-        content: `@../../AGENTS.md
-@../../eggy/BACKEND_ARCHITECTURE.md
+        content: `# NestJS Monorepo Backend Rule (\`apps/api\`)
 
-# NestJS Monorepo Backend Rule (\`apps/api\`)
+References: [../../AGENTS.md](../../AGENTS.md), [../../eggy/BACKEND_ARCHITECTURE.md](../../eggy/BACKEND_ARCHITECTURE.md)
 
-All modules, controllers, services, database schemas, and serverless entrypoints in \`apps/api\` MUST strictly follow \`eggy/BACKEND_ARCHITECTURE.md\` (\`${validBackend.framework}\`, \`${validBackend.packageManager}\`, \`${validBackend.database}/${validBackend.orm}/${validBackend.databaseProvider}\`, \`${validBackend.deployment}\`), add/update unit & integration/E2E tests for every task, update \`README.md\` when relevant, pass \`eslint\` lint, security checks, full test suites, and \`node scripts/verify-backend-architecture.mjs\`, and finish every prompt that changes files with \`eggy commit --check\` (or \`npx --yes @eggysh/cli@latest commit --check\`) without pushing (\`1 prompt completed = 1 new local commit\`).
+All modules, controllers, services, and database schemas in \`apps/api\` MUST follow \`eggy/BACKEND_ARCHITECTURE.md\` (\`${validBackend.framework}\`, \`${validBackend.packageManager}\`, \`${validBackend.database}/${validBackend.orm}/${validBackend.databaseProvider}\`, \`${validBackend.deployment}\`), add real behavioral unit/integration tests, pass \`eslint\`, security checks, and \`node scripts/verify-backend-architecture.mjs\`, and commit locally via \`eggy commit --check\` without pushing.
 `
       })
     }
@@ -1618,7 +1643,7 @@ See ${copilotRefs} for full repository rules.
 - Pin all GitHub Actions in \`.github/workflows/*.yml\` to full 40-char commit SHAs with minimal \`permissions\` and \`persist-credentials: false\`.
 ${copilotPresetBullets}
 - Follow governed GitFlow branch rules: **\`release/*\` and \`${hotfixBranch ?? 'hotfix'}/v*\` accept ONLY non-breaking \`fix/*\` (\`fix: <summary>\`) tasks**. Whenever asked for any non-\`fix\` task (\`feat\`, \`docs\`, \`refactor\`, \`perf\`, \`test\`, \`chore\`, \`ci\`, \`build\`, \`style\`, \`revert\`, or breaking \`!\`) — even while on \`release/*\` or \`${hotfixBranch ?? 'hotfix'}/v*\` — immediately run \`eggy task <type> "<summary>"\` to create the 1:1 GitHub Issue and create-or-checkout \`<type>/<slug>\` from \`origin/${devBranch}\` (never manual \`git checkout -b\`). Squash-merge \`<type>: <summary>\` PRs into \`${devBranch}\`, use \`eggy task fix "<bug>" --release\` for staging fixes, use \`eggy hotfix "<bug>"\` (\`fix/<slug> -> ${hotfixBranch ?? 'hotfix'}/v* -> ${mainBranch}\`) for signed production hotfixes, and merge-commit \`release: v<version>\` PRs into \`${mainBranch}\`.
-- **Per-Prompt Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`) + 5 Strict Eggy Task Rules**: For every task started via \`eggy task\` or Eggy Studio, ALWAYS: (1) add/update unit tests (+ integration, component, & E2E tests as needed), (2) update \`README.md\` when related to documented behavior or affecting users/readers, (3) execute unit, integration, component, and E2E test suites at task completion, (4) run code lint (\`eslint\` by default), and (5) run security checks. Every single time you finish executing **any** user prompt that changes files (\`git status --porcelain\` non-empty) and passes 100% of all checks, always sync from the task's base branch first (\`origin/<baseBranch>\`, e.g. \`origin/${devBranch}\`, falling back to local \`<baseBranch>\` only when offline; resolving any conflicts semantically while preserving both \`origin/<baseBranch>\` and branch intent), re-run fast non-committing checks scoped to uncommitted changes (incremental lint/security/typecheck and targeted tests) until 100% pass, and auto-commit locally once before ending your reply via \`eggy commit --check\` (or \`npx --yes @eggysh/cli@latest commit --check\` if \`eggy\` is not globally installed; following task scope when relevant or omitting unrelated scope, without pushing unless requested).${reviewerBullet}
+- **Per-Prompt Base-Branch Sync, Fast Uncommitted Re-Check, & Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`) + 5 Smart Engineering & Security Rules**: For every task started via \`eggy task\` (or \`--offline\`), ALWAYS: (1) add/update real behavioral unit, integration, component, and E2E tests for runtime logic (zero fake import-scanner tests), (2) update \`README.md\` only when public commands, flags, env vars, or API contracts change, (3) run Two-Speed Verification (targeted local tests per prompt; full unit, integration, component, and E2E test suites before push/release), (4) pass code lint (\`eslint --max-warnings=0\`) & strict unused-vars, and (5) pass security checks. Whenever any prompt changes files (\`git status --porcelain\` non-empty), sync from \`origin/<baseBranch>\` (e.g. \`origin/${devBranch}\`, using Smart 5-Min Fetch TTL or falling back to local \`<baseBranch>\` only when offline) and resolve conflicts semantically, re-run fast non-committing checks scoped to uncommitted changes until 100% pass, and auto-commit locally once before ending your reply via \`eggy commit --check\` (or \`npx --yes @eggysh/cli@latest commit --check\`, without pushing unless requested).${reviewerBullet}
 `
     })
   }
