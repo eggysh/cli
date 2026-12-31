@@ -31,6 +31,7 @@ export {
   isLoopbackHostname,
   KNOWN_EGGY_GITHUB_APPS,
   normalizeApiUrl,
+  parsePositiveIntFlag,
   parseTimeoutMs,
   resolveEggyDocsOrigin,
   resolveEggyDocsStage,

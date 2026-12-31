@@ -354,30 +354,42 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
   try {
     let argv = rawArgv
     let io = rawIo
-    while (argv.length > 0) {
-      const head = argv[0]!
-      if (head === '-C' || head === '--cwd') {
-        const nextDir = argv[1]
+    const VALUE_TAKING_FLAGS = new Set([
+      '-m', '-t', '-d', '-s', '-f', '-b',
+      '--title', '--message', '--desc', '--description', '--scope', '--file',
+      '--repo', '--base', '--dev-branch', '--main-branch', '--release-branch', '--hotfix-branch',
+      '--ai-prompt', '--dir', '--domain', '--reviewer', '--reviewer-plan', '--timeout-ms',
+      '--poll-timeout-ms', '--wait-timeout-ms', '--poll-interval-ms', '--confirm', '--pr'
+    ])
+    const hoistedArgv: string[] = []
+    for (let i = 0; i < argv.length; i += 1) {
+      const tok = argv[i]!
+      if (tok === '--') {
+        hoistedArgv.push(...argv.slice(i))
+        break
+      }
+      const prevTok = i > 0 ? argv[i - 1]! : ''
+      const consumedByPrev = VALUE_TAKING_FLAGS.has(prevTok)
+      if (!consumedByPrev && (tok === '-C' || tok === '--cwd')) {
+        const nextDir = argv[i + 1]
         if (!nextDir || !nextDir.trim()) {
-          throw new CliError(`Option '${head}' requires a directory path (e.g. 'eggy -C ./my-repo commit').`)
+          throw new CliError(`Option '${tok}' requires a directory path (e.g. 'eggy -C ./my-repo commit').`)
         }
-        const resolvedDir = resolve(io?.cwd ?? process.cwd(), nextDir.trim())
-        io = { ...(io ?? {}), cwd: resolvedDir }
-        argv = argv.slice(2)
+        io = { ...(io ?? {}), cwd: resolve(io?.cwd ?? process.cwd(), nextDir.trim()) }
+        i += 1
         continue
       }
-      if (head.startsWith('--cwd=')) {
-        const eqDir = head.slice('--cwd='.length).trim()
+      if (!consumedByPrev && tok.startsWith('--cwd=')) {
+        const eqDir = tok.slice('--cwd='.length).trim()
         if (!eqDir) {
           throw new CliError("Option '--cwd' requires a directory path (e.g. 'eggy --cwd=./my-repo commit').")
         }
-        const resolvedDir = resolve(io?.cwd ?? process.cwd(), eqDir)
-        io = { ...(io ?? {}), cwd: resolvedDir }
-        argv = argv.slice(1)
+        io = { ...(io ?? {}), cwd: resolve(io?.cwd ?? process.cwd(), eqDir) }
         continue
       }
-      break
+      hoistedArgv.push(tok)
     }
+    argv = hoistedArgv
 
     if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help') {
       stdout(ROOT_HELP.trimEnd())
@@ -2558,9 +2570,16 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       }
 
       const yes = Boolean(values.yes)
+      const isCreateTty =
+        io?.isInteractiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)
+      if (!isCreateTty && !yes && !positionals[0]?.trim() && !io?.prompter) {
+        throw new CliError(
+          "Interactive 'eggy create' requires a TTY terminal (or pass 'eggy create <repo-name> --yes' for non-interactive mode)."
+        )
+      }
       const ownedPrompter = !io?.prompter
       const prompter: Prompter =
-        io?.prompter ?? (yes ? createStaticPrompter() : createReadlinePrompter())
+        io?.prompter ?? (yes || !isCreateTty ? createStaticPrompter() : createReadlinePrompter())
 
       try {
         const result = await runFullCreateWorkflow({
@@ -5030,14 +5049,20 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
 
     if (argv[0] === 'watch') {
       const rest = argv.slice(1)
-      const usage = 'Usage: eggy watch <pr-number> [--repo <owner/repo>] [--reviewer <provider[,provider...]>] [--interval-sec 5] [--timeout-sec 1800] [--auto-trigger] [--json]'
-      if (rest.includes('-h') || rest.includes('--help')) { stdout(usage); return 0 }
-      const parsed = parseArgs({
-        args: rest, allowPositionals: true, strict: true,
-        options: { repo: { type: 'string' }, reviewer: { type: 'string' }, 'interval-sec': { type: 'string' }, 'timeout-sec': { type: 'string' }, 'auto-trigger': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } }
-      })
-      const prNum = Number(parsed.positionals[0] ?? '')
-      if (!Number.isInteger(prNum) || prNum <= 0) throw new CliError(usage)
+      if (rest.includes('-h') || rest.includes('--help')) { stdout(getTopicHelp('watch')); return 0 }
+      let parsed: ReturnType<typeof parseArgs>
+      try {
+        parsed = parseArgs({
+          args: rest, allowPositionals: true, strict: true,
+          options: { pr: { type: 'string' }, repo: { type: 'string' }, reviewer: { type: 'string' }, 'interval-sec': { type: 'string' }, 'timeout-sec': { type: 'string' }, 'auto-trigger': { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } }
+        })
+      } catch (err) {
+        throw new CliError(err instanceof Error ? err.message : String(err))
+      }
+      const prNum = Number((parsed.values.pr as string | undefined) ?? parsed.positionals[0] ?? '')
+      if (!Number.isInteger(prNum) || prNum <= 0) {
+        throw new CliError("Missing or invalid PR number. Usage: eggy watch <pr-number> [--reviewer <csv>] [--auto-trigger] [--json]")
+      }
       const result = await runWatchPrReviewWorkflow({
         cwd: io?.cwd, repo: parsed.values.repo as string | undefined, prNumber: prNum,
         reviewers: parsed.values.reviewer as string | undefined,
@@ -5423,6 +5448,8 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             repo: { type: 'string' },
             'dev-branch': { type: 'string' },
             'timeout-ms': { type: 'string' },
+            'poll-timeout-ms': { type: 'string' },
+            yes: { type: 'boolean', short: 'y' },
             json: { type: 'boolean' },
             help: { type: 'boolean', short: 'h' }
           }
@@ -5487,6 +5514,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         repo: parsed.values.repo as string | undefined,
         devBranch: parsed.values['dev-branch'] as string | undefined,
         timeoutMs: parsed.values['timeout-ms'] as string | undefined,
+        pollTimeoutMs: parsed.values['poll-timeout-ms'] as string | undefined,
         env,
         exec: io?.exec,
         readGhCliToken: io?.readGhCliToken,
@@ -5545,10 +5573,25 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         stdout(getTopicHelp('sync'))
         return 0
       }
+      const normalizedSyncArgs: string[] = []
+      for (let i = 0; i < rest.length; i += 1) {
+        const arg = rest[i]!
+        if (arg === '--resolve') {
+          const next = rest[i + 1]
+          if (next && !next.startsWith('-')) {
+            normalizedSyncArgs.push(`--resolve=${next}`)
+            i += 1
+          } else {
+            normalizedSyncArgs.push('--resolve=auto')
+          }
+          continue
+        }
+        normalizedSyncArgs.push(arg)
+      }
       let parsed: ReturnType<typeof parseArgs>
       try {
         parsed = parseArgs({
-          args: rest,
+          args: normalizedSyncArgs,
           allowPositionals: false,
           strict: true,
           options: {
@@ -5556,10 +5599,11 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             carry: { type: 'boolean' },
             'no-carry': { type: 'boolean' },
             clean: { type: 'boolean' },
-            resolve: { type: 'boolean' },
+            resolve: { type: 'string' },
             'prune-remote': { type: 'boolean' },
             'no-prune-remote': { type: 'boolean' },
             'dry-run': { type: 'boolean' },
+            yes: { type: 'boolean', short: 'y' },
             json: { type: 'boolean' },
             help: { type: 'boolean', short: 'h' }
           }
@@ -5573,12 +5617,22 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       if (parsed.values['prune-remote'] && parsed.values['no-prune-remote']) {
         throw new CliError('Cannot specify both --prune-remote and --no-prune-remote.')
       }
+      let syncResolveOpt: boolean | 'auto' | 'ours' | 'theirs' = false
+      if (parsed.values.resolve !== undefined) {
+        const rawMode = String(parsed.values.resolve).trim().toLowerCase()
+        if (rawMode !== 'auto' && rawMode !== 'ours' && rawMode !== 'theirs') {
+          throw new CliError(
+            `Invalid --resolve mode '${parsed.values.resolve}'. Expected 'auto', 'ours', or 'theirs'.`
+          )
+        }
+        syncResolveOpt = rawMode
+      }
       const result = await runSyncWorkflow({
         cwd: io?.cwd,
         devBranch: parsed.values['dev-branch'] as string | undefined,
         carry: parsed.values['no-carry'] ? false : true,
         clean: Boolean(parsed.values.clean),
-        resolve: Boolean(parsed.values.resolve),
+        resolve: syncResolveOpt,
         pruneRemote: parsed.values['no-prune-remote'] ? false : true,
         dryRun: Boolean(parsed.values['dry-run']),
         env,
@@ -6244,6 +6298,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             carry: { type: 'boolean' },
             'no-carry': { type: 'boolean' },
             'pop-stash': { type: 'boolean' },
+            offline: { type: 'boolean' },
             desc: { type: 'string', short: 'd' },
             description: { type: 'string' },
             'desc-file': { type: 'string' },
@@ -6470,6 +6525,9 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
               return ownedCarryPrompter
             })()
 
+      if ((values.carry || values['pop-stash']) && values['no-carry']) {
+        throw new CliError('Cannot specify both --carry and --no-carry.')
+      }
       let result: Awaited<ReturnType<typeof runTaskWorkflow>>
       try {
         result = await runTaskWorkflow({
@@ -6482,6 +6540,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
           releaseBranch: explicitReleaseBranch,
           cherryPick: values['cherry-pick'] as string | undefined,
           carryChanges: values['no-carry'] ? false : true,
+          offline: Boolean(values.offline),
           dryRun: Boolean(values['dry-run']),
           description: resolvedDesc,
           descriptionFile: values['desc-file'] as string | undefined,
@@ -6541,11 +6600,15 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         `  Base Target  : ${stripControlChars(result.baseBranch)} (${result.baseSource === 'hotfix' ? 'production hotfix' : result.baseSource === 'release' ? 'staging UAT release fix' : 'development integration'})`
       )
       stdout(
-        `  Issue        : #${result.issue.number} — ${stripControlChars(result.issue.title)} (${stripControlChars(result.issue.htmlUrl)})`
+        result.offline
+          ? `  Issue        : ${stripControlChars(result.issue.title)} (offline — auto-created on first online 'eggy push')`
+          : `  Issue        : #${result.issue.number} — ${stripControlChars(result.issue.title)} (${stripControlChars(result.issue.htmlUrl)})`
       )
       stdout(`  Assigned To  : @${stripControlChars(result.assignedTo)}`)
       stdout(
-        `  Work Branch  : ${stripControlChars(result.branchName)} (linked to Issue #${result.issue.number}, tracking origin/${stripControlChars(result.branchName)})`
+        result.offline
+          ? `  Work Branch  : ${stripControlChars(result.branchName)} (local offline branch, eggyBase=${stripControlChars(result.baseBranch)})`
+          : `  Work Branch  : ${stripControlChars(result.branchName)} (linked to Issue #${result.issue.number}, tracking origin/${stripControlChars(result.branchName)})`
       )
       if (result.stashed && result.stashMessage) {
         stdout(

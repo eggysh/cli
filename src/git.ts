@@ -54,6 +54,10 @@ function resolveAllowedExecBinary(file: string): string {
       return 'xdg-open'
     case 'rundll32':
       return 'rundll32'
+    case 'powershell.exe':
+      return 'powershell.exe'
+    case 'pwsh':
+      return 'pwsh'
     default:
       if (file === process.execPath) {
         return process.execPath

@@ -38,8 +38,8 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
 }
 
 test('STEP-020 (A4, P2-12, P2-15, P3-15): every advertised CLI alias dispatches to its canonical command, eggy org + billing cancel + team members + --broker-url/--dedupe-builds work end-to-end', async () => {
-  // 1. Every single alias across all 39 catalog commands executes its canonical command (--help returns canonical usage!)
-  assert.equal(CLI_COMMAND_CATALOG.length, 39)
+  // 1. Every single alias across all 40 catalog commands executes its canonical command (--help returns canonical usage!)
+  assert.equal(CLI_COMMAND_CATALOG.length, 40)
   assert.ok(CLI_COMMAND_CATALOG.some((c) => c.command === 'org'))
 
   for (const entry of CLI_COMMAND_CATALOG) {
