@@ -27,6 +27,7 @@ import {
   buildBackendCoolifyDockerfile,
   buildBackendDockerignoreContent,
   buildBackendEnvExampleContent,
+  collectConfiguredStaffStoreRelPaths,
   buildBackendMauDeployWorkflowYaml,
   buildBackendMauJsonContent,
   buildBackendVercelDeployWorkflowYaml,
@@ -2786,9 +2787,16 @@ ${ciPresetBlock}
         ['eggy/NESTJS_MAU_DEPLOYMENT.md', buildNestJsMauGuideMarkdown(repoName, mainBranch)]
       )
     } else if (validBackend.deployment === 'coolify') {
+      const configuredStaffStorePaths = collectConfiguredStaffStoreRelPaths(localPath)
       filesToWrite.push(
         ['Dockerfile', buildBackendCoolifyDockerfile(validBackend)],
-        ['.dockerignore', buildBackendDockerignoreContent()],
+        [
+          '.dockerignore',
+          buildBackendDockerignoreContent({
+            backofficeStaffStorePaths: configuredStaffStorePaths,
+            contextRoot: localPath
+          })
+        ],
         [
           'coolify.compose.yaml',
           buildBackendCoolifyComposeYaml(validBackend, repoName, mainBranch)

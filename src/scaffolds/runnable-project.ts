@@ -50,12 +50,7 @@ import {
 import { CliError } from '../auth.js'
 
 function buildRunnableDockerignoreContent(localPath: string, extraDirs: string[] = []): string {
-  let customStaffPaths: string[] = []
-  try {
-    customStaffPaths = collectConfiguredStaffStoreRelPaths(localPath, {})
-  } catch {
-    customStaffPaths = []
-  }
+  const customStaffPaths = collectConfiguredStaffStoreRelPaths(localPath)
   const lines = new Set<string>([
     'node_modules',
     '.git',
@@ -8093,7 +8088,13 @@ export async function POST(request: Request) {
   }
 
   const clientIp =
-    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local'
+    process.env.VERCEL === '1'
+      ? request.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim() || 'local'
+      : process.env.TRUST_PROXY === '1'
+        ? request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+          request.headers.get('x-real-ip')?.trim() ||
+          'local'
+        : 'local'
   if (!checkFeedbackRateLimit(clientIp)) {
     return NextResponse.json(
       { ok: false, error: 'Too many feedback submissions. Please try again shortly.' },
