@@ -24,6 +24,7 @@ import {
 } from '../backend-preset.js'
 import { readStoredEggyCloudCredentials } from './login.js'
 import {
+  resolveReviewerProviderFromInput,
   validateMergerFeatureConfiguration,
   validateReviewerFeatureConfiguration,
   validateTesterFeatureConfiguration,
@@ -31,6 +32,7 @@ import {
   type ReviewerFeatureConfiguration,
   type TesterFeatureConfiguration
 } from '../features-preset.js'
+import { parseReviewerProvidersInput } from '../scaffolding/reviewer-adapter.js'
 import {
   checkRequiredCommands,
   defaultExecRunner,
@@ -1164,14 +1166,26 @@ export function loadRepoEggyPushConfig(
       ? [...new Set(validAllowedTypes)]
       : [...DEFAULT_PUSH_ALLOWED_TYPES]
 
-  const botReviewerRaw =
-    typeof rawObj.botReviewer === 'string' ? rawObj.botReviewer.trim().toLowerCase() : undefined
+  const rawReviewerInput = rawObj.reviewerProvider ?? rawObj.botReviewer
   const reviewer = validateReviewerFeatureConfiguration(
     rawObj.reviewer && typeof rawObj.reviewer === 'object'
       ? (rawObj.reviewer as Partial<ReviewerFeatureConfiguration>)
-      : botReviewerRaw !== undefined
-        ? { provider: !botReviewerRaw || botReviewerRaw === 'none' ? 'none' : 'coderabbit' }
-        : undefined
+      : Array.isArray(rawReviewerInput)
+        ? (() => {
+            const parsedList = parseReviewerProvidersInput(rawReviewerInput.map(String))
+            return { provider: parsedList[0] ?? 'coderabbit', providers: parsedList }
+          })()
+        : typeof rawReviewerInput === 'string'
+          ? (() => {
+              const trimmed = rawReviewerInput.trim()
+              if (!trimmed) return { provider: 'none' }
+              if (trimmed.includes(',')) {
+                const parsedList = parseReviewerProvidersInput(trimmed)
+                return { provider: parsedList[0] ?? 'coderabbit', providers: parsedList }
+              }
+              return { provider: resolveReviewerProviderFromInput(trimmed) }
+            })()
+          : undefined
   )
   const tester = validateTesterFeatureConfiguration(
     rawObj.tester && typeof rawObj.tester === 'object'
