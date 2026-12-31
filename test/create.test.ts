@@ -305,7 +305,7 @@ test('writeInitialRepositoryFiles and writeCommonScaffoldingFiles support action
       year: 2026,
       includeReadme: false
     })
-    assert.deepEqual(initialNoReadme, ['.gitignore', 'LICENSE'])
+    assert.deepEqual(initialNoReadme, ['.gitignore', '.nvmrc', '.node-version', 'LICENSE'])
     assert.equal(existsSync(join(rootActions, 'README.md')), false)
     assert.match(
       readFileSync(join(rootActions, 'LICENSE'), 'utf8'),
@@ -958,11 +958,11 @@ test('Official shadcn preset codec & web-frontend scaffolding generate executabl
     )
     assert.equal(existsSync(join(webRoot, 'eggy/FULLSTACK_APP_BLUEPRINT.md')), true)
     assert.equal(existsSync(join(webRoot, 'eggy/scaffolding/fullstack-ui-blocks.tsx')), true)
-    assert.match(readFileSync(join(webRoot, 'CLAUDE.md'), 'utf8'), /@eggy\/DESIGN_SYSTEM\.md/)
-    assert.match(readFileSync(join(webRoot, 'CLAUDE.md'), 'utf8'), /@eggy\/NEXTJS_BEST_PRACTICES\.md/)
-    assert.match(readFileSync(join(webRoot, 'CLAUDE.md'), 'utf8'), /@eggy\/PRODUCTION_READINESS\.md/)
-    assert.match(readFileSync(join(webRoot, 'GEMINI.md'), 'utf8'), /@eggy\/DESIGN_SYSTEM\.md/)
-    assert.match(readFileSync(join(webRoot, 'AGENTS.md'), 'utf8'), /@eggy\/DESIGN_SYSTEM\.md/)
+    assert.match(readFileSync(join(webRoot, 'CLAUDE.md'), 'utf8'), /\[eggy\/DESIGN_SYSTEM\.md\]/)
+    assert.match(readFileSync(join(webRoot, 'CLAUDE.md'), 'utf8'), /\[eggy\/NEXTJS_BEST_PRACTICES\.md\]/)
+    assert.match(readFileSync(join(webRoot, 'CLAUDE.md'), 'utf8'), /\[eggy\/PRODUCTION_READINESS\.md\]/)
+    assert.match(readFileSync(join(webRoot, 'GEMINI.md'), 'utf8'), /\[eggy\/DESIGN_SYSTEM\.md\]/)
+    assert.match(readFileSync(join(webRoot, 'AGENTS.md'), 'utf8'), /\[eggy\/DESIGN_SYSTEM\.md\]/)
 
     // Execute all generated verifiers on clean scaffolding -> exits 0!
     const cleanProdOut = execFileSync(

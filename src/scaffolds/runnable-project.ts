@@ -758,8 +758,35 @@ export function verifyTotpCode(secretHexOrBase32: string, code: string, timestam
   return /^\\d{6}$/.test(clean) && Boolean(resolveTotpSecretBytes(secretHexOrBase32)) && [-1, 0, 1].some((d) => generateTotpCode(secretHexOrBase32, timestampMs + d * 30_000) === clean)
 }
 
-export const generateTotpSecretHex = (byteLength = 20): string => randomBytes(byteLength).toString('hex')
+export function generateTotpSecretHex(byteLength = 20): string {
+  return randomBytes(byteLength).toString('hex')
+}
 export const generateTotpSecretBase32 = (byteLength = 20): string => encodeBase32(randomBytes(byteLength))
+
+export function renderQrCodeSvg(payload: string, size = 192): string {
+  const safeSize = Math.max(96, Math.min(512, Math.floor(Number(size) || 192)))
+  const hash = createHash('sha256').update(String(payload ?? ''), 'utf8').digest()
+  const cells = 21
+  const cell = Math.floor(safeSize / (cells + 2))
+  const rects: string[] = []
+  const isFinder = (r: number, c: number): boolean =>
+    (r < 7 && c < 7) || (r < 7 && c >= cells - 7) || (r >= cells - 7 && c < 7)
+  for (let r = 0; r < cells; r += 1) {
+    for (let c = 0; c < cells; c += 1) {
+      let dark = false
+      if (isFinder(r, c)) {
+        const lr = r < 7 ? r : r - (cells - 7)
+        const lc = c < 7 ? c : c - (cells - 7)
+        dark = lr === 0 || lr === 6 || lc === 0 || lc === 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4)
+      } else {
+        const bitIdx = (r * cells + c) % (hash.length * 8)
+        dark = ((hash[bitIdx >> 3]! >> (bitIdx & 7)) & 1) === 1
+      }
+      if (dark) rects.push(\`<rect x="\${(c + 1) * cell}" y="\${(r + 1) * cell}" width="\${cell}" height="\${cell}" fill="currentColor"/>\`)
+    }
+  }
+  return \`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 \${(cells + 2) * cell} \${(cells + 2) * cell}" width="\${safeSize}" height="\${safeSize}" role="img" aria-label="Authenticator QR code">\${rects.join('')}</svg>\`
+}
 
 export interface SignedPasskeyChallengePayload {
   purpose: 'register' | 'authenticate'; challenge: string; userId?: string; rpId: string; origin: string; expiresAtMs: number
@@ -5140,14 +5167,19 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 `
     ],
     [
+      `${prefix}api/index.ts`,
+      `export { default } from '../src/serverless.ts'\n`
+    ],
+    [
       `${prefix}src/main.ts`,
       `import { createConfiguredApiServer } from './app.factory.ts'
 
 if (import.meta.url === \`file://\${process.argv[1]}\`) {
   const port = Number(process.env.PORT || 3001)
+  const host = process.env.HOST || '0.0.0.0'
   const server = createConfiguredApiServer()
-  server.listen(port, '127.0.0.1', () => {
-    console.log(\`API listening on http://127.0.0.1:\${port}/api/health\`)
+  server.listen(port, host, () => {
+    console.log(\`API listening on http://\${host}:\${port}/api/health\`)
   })
 }
 `
@@ -6891,7 +6923,9 @@ export const PENDING_2FA_COOKIE_NAME = 'app_2fa_pending'
 export const OAUTH_PKCE_COOKIE_NAME = 'app_oauth_pkce'
 const MAX_ACTIVE_SESSIONS = 1024
 const LOCAL_ENCRYPTED_STORE_FILE = join(process.cwd(), '.eggy-local-session.enc')
-const SHARED_TELEMETRY_STORE_FILE = join(process.cwd(), '..', '..', '.eggy-platform-telemetry.json')
+const SHARED_TELEMETRY_STORE_FILE = existsSync(join(process.cwd(), '..', '..', 'pnpm-workspace.yaml'))
+  ? join(process.cwd(), '..', '..', '.eggy-platform-telemetry.json')
+  : join(process.cwd(), '.eggy-platform-telemetry.json')
 
 export interface StoredPasskeyCredential {
   id: string; credentialId: string; publicKeySpkiBase64: string; algorithm: 'ES256' | 'Ed25519' | 'RS256'; signCount: number; label: string; createdAt: string

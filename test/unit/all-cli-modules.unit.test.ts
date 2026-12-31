@@ -603,7 +603,7 @@ test('Unit Tests: presets/*, blueprints/*, templates.ts, & scaffolds/runnable-pr
       readFileSync(join(sandbox, '.github/CODEOWNERS'), 'utf8'),
       /\/scripts\/verify-security\.mjs @acme/
     )
-    assert.match(readFileSync(join(sandbox, 'AGENTS.md'), 'utf8'), /zero untested code/i)
+    assert.match(readFileSync(join(sandbox, 'AGENTS.md'), 'utf8'), /zero fake import-scanner tests/i)
     assert.match(readFileSync(join(sandbox, 'AGENTS.md'), 'utf8'), /eslint --max-warnings=0/)
     assert.match(
       readFileSync(join(sandbox, 'AGENTS.md'), 'utf8'),
