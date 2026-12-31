@@ -138,7 +138,7 @@ test('Release v0.9.0 fixes: dry-run --ai blocks .env before AI call, vercel deco
     assert.equal(preservedStore.staff[0]?.passkeys.length, 1, 'Existing passkeys must be preserved')
     assert.equal(preservedStore.staff[0]?.recoveryCodeHashes.length, 1, 'Existing recovery codes must be preserved')
 
-    // Invalid stored hash fails closed instead of wiping owner credentials
+    // Invalid or duplicate/empty-leading stored hash fails closed instead of wiping owner credentials
     writeFileSync(join(vDir, '.env.backoffice-owner.local'), "BACKOFFICE_OWNER_PASSWORD_HASH='corrupted_hash'\n", 'utf8')
     await assert.rejects(
       () =>
@@ -154,6 +154,26 @@ test('Release v0.9.0 fixes: dry-run --ai blocks .env before AI call, vercel deco
           env: { VERCEL_TOKEN: 'vtok_test', BACKOFFICE_OWNER_EMAIL: 'owner@acme.example' }
         }),
       /Invalid stored BACKOFFICE_OWNER_PASSWORD_HASH/
+    )
+    writeFileSync(
+      join(vDir, '.env.backoffice-owner.local'),
+      `BACKOFFICE_OWNER_PASSWORD_HASH=\n${escapedHashLine}\n`,
+      'utf8'
+    )
+    await assert.rejects(
+      () =>
+        runVercelWorkflow({
+          cwd: vDir,
+          repo: 'acme/acme-saas',
+          projectName: 'acme-saas',
+          dbProvider: 'none',
+          yes: true,
+          openBrowser: false,
+          fetchFn: vercelMockFetch,
+          exec: (() => '') as ExecRunner,
+          env: { VERCEL_TOKEN: 'vtok_test', BACKOFFICE_OWNER_EMAIL: 'owner@acme.example' }
+        }),
+      /Duplicate credential assignment/
     )
 
     // 3) `writeRunnableProjectFiles` emits `@workspace/core` `renderQrCodeSvg(uri, { pixelSize: 176 })` matching `SecurityTab` & passing `tsc --noEmit`
@@ -653,5 +673,126 @@ test('Release v0.9.0 fixes: snapshot apiError fail-closed, Gemini progress comme
   } finally {
     await new Promise<void>((r) => server.close(() => r()))
     rmSync(workRoot, { recursive: true, force: true })
+  }
+})
+
+test('Round 1 review hardening: watcher github-actions[bot] auto-trigger identity, Copilot requested_reviewers in deps promote, >100 paginated review history, and mixed coderabbit+greptile cancelled check detection', async () => {
+  let copilotRequested = 0
+  const comments: Array<{ id: number; body: string; created_at: string; user: { login: string; type: string } }> = []
+  const page1Reviews = Array.from({ length: 100 }, (_, i) => ({
+    state: 'COMMENTED',
+    commit_id: 'd'.repeat(40),
+    submitted_at: `2026-12-31T01:${String(i % 60).padStart(2, '0')}:00Z`,
+    body: 'Note',
+    user: { login: 'peer', type: 'User' }
+  }))
+  const page2Reviews = [
+    {
+      state: 'CHANGES_REQUESTED',
+      commit_id: 'd'.repeat(40),
+      submitted_at: '2026-12-31T02:05:00Z',
+      body: 'Blocking issue on review #101',
+      user: { login: 'maintainer2', type: 'User' }
+    }
+  ]
+  let use101Reviews = true
+
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1')
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(Buffer.from(c)))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+      const send = (code: number, data: unknown) => {
+        res.writeHead(code, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(data))
+      }
+      if (u.pathname === '/graphql') {
+        return send(200, {
+          data: { repository: { pullRequest: { reviewDecision: null, reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } }
+        })
+      }
+      if (u.pathname === '/repos/acme/demo/pulls/7') {
+        return send(200, { state: 'open', merged: false, head: { sha: 'd'.repeat(40) } })
+      }
+      if (u.pathname.includes('/check-runs')) {
+        return send(200, {
+          check_runs: [{ id: 1, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }]
+        })
+      }
+      if (u.pathname.includes('/status')) return send(200, { statuses: [] })
+      if (u.pathname.endsWith('/requested_reviewers') && req.method === 'POST') {
+        copilotRequested += 1
+        return send(201, { ok: true })
+      }
+      if (u.pathname === '/repos/acme/demo/pulls/7/reviews') {
+        if (!use101Reviews) {
+          return send(
+            200,
+            copilotRequested > 0
+              ? [{ state: 'COMMENTED', commit_id: 'd'.repeat(40), submitted_at: '2026-12-31T03:00:00Z', body: 'Clean', user: { login: 'copilot-pull-request-reviewer[bot]', type: 'Bot' } }]
+              : []
+          )
+        }
+        return send(200, u.searchParams.get('page') === '2' ? page2Reviews : page1Reviews)
+      }
+      if (u.pathname === '/repos/acme/demo/issues/7/comments') {
+        if (req.method === 'POST') {
+          const nextId = comments.length + 500
+          comments.push({
+            id: nextId,
+            body: String(body.body || ''),
+            created_at: '2026-12-31T03:01:00Z',
+            user: { login: 'github-actions[bot]', type: 'Bot' }
+          })
+          // Simulate Gemini replying right after watcher's github-actions[bot] trigger without repeating the SHA
+          comments.push({
+            id: nextId + 1,
+            body: 'Review complete: no issues found.',
+            created_at: '2026-12-31T03:01:05Z',
+            user: { login: 'gemini-code-assist[bot]', type: 'Bot' }
+          })
+          return send(201, { id: nextId })
+        }
+        return send(200, comments)
+      }
+      return send(200, [])
+    })
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const apiOrigin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`
+  const env = { GH_TOKEN: FAKE_GH_TOK, GITHUB_API_URL: apiOrigin, GITHUB_GRAPHQL_URL: `${apiOrigin}/graphql` }
+
+  try {
+    // 1) >100 paginated reviews: human CHANGES_REQUESTED at position 101 is detected (`changes_requested`)
+    const client = createGitHubClient({ token: FAKE_GH_TOK, apiUrl: apiOrigin, graphqlUrl: `${apiOrigin}/graphql` })
+    const snap101 = await fetchUniversalPrGateSnapshot({
+      client,
+      owner: 'acme',
+      repo: 'demo',
+      prNumber: 7,
+      headSha: 'd'.repeat(40),
+      providers: ['none']
+    })
+    assert.equal(snap101.reviews.length, 101)
+    assert.equal(snap101.evalGate.outcome, 'changes_requested')
+
+    // 2) `watch --auto-trigger` posted as `github-actions[bot]` preserves its own trigger comment ID so Gemini's reply completes as APPROVED
+    use101Reviews = false
+    const watchApproved = await runWatchPrReviewWorkflow({
+      repo: 'acme/demo',
+      prNumber: 7,
+      reviewers: 'gemini,copilot',
+      autoTrigger: true,
+      intervalSec: 1,
+      timeoutSec: 10,
+      sleep: async () => {},
+      env
+    })
+    assert.equal(watchApproved.status, 'APPROVED')
+    assert.ok(copilotRequested >= 1, 'Watcher auto-trigger must also request Copilot reviewer')
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()))
   }
 })

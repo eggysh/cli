@@ -494,6 +494,25 @@ async function waitForRebasedHeadSha(options: {
   )
 }
 
+async function requestConfiguredDepsReviewersIfNeeded(
+  client: ReturnType<typeof createGitHubClient>, repoPath: string, prNumber: number, headSha: string, activeReviewers: readonly ActiveReviewerProvider[]
+): Promise<void> {
+  if (activeReviewers.length === 0 || !headSha) return
+  const checksNow = await fetchCheckSummaryForSha(client, repoPath, headSha, activeReviewers)
+  if (checksNow.hasCompletedReviewer) return
+  if (activeReviewers.includes('copilot') && !checksNow.completedReviewerProviders.has('copilot')) {
+    await client.request(`${repoPath}/pulls/${prNumber}/requested_reviewers`, { method: 'POST', body: { reviewers: ['copilot-pull-request-reviewer[bot]'] } }).catch(() => undefined)
+  }
+  const triggers = activeReviewers.filter((prov) => !checksNow.completedReviewerProviders.has(prov)).map((prov) => getReviewerTriggerCommand(prov)).filter(Boolean)
+  if (triggers.length > 0) {
+    const marker = `<!-- eggy-push-review:${headSha} -->`
+    const existing = await client.request<Array<{ body?: unknown }>>(`${repoPath}/issues/${prNumber}/comments?per_page=100`).catch(() => null)
+    if (!existing?.ok || !Array.isArray(existing.data) || !existing.data.some((c) => typeof c?.body === 'string' && c.body.includes(marker))) {
+      await client.request(`${repoPath}/issues/${prNumber}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n${marker}` } }).catch(() => undefined)
+    }
+  }
+}
+
 async function assertChecksAndReviewsReadyForMerge(options: {
   client: ReturnType<typeof createGitHubClient>
   repoPath: string
@@ -2166,42 +2185,14 @@ export async function runDepsWorkflow(
       typeof poolPr.html_url === 'string' ? poolPr.html_url : ''
     )
 
+    const activePoolReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
+    await requestConfiguredDepsReviewersIfNeeded(client, repoPath, poolPrNumber, poolHeadSha, activePoolReviewers)
+
     if (options.noWait) {
-      return {
-        action,
-        dryRun,
-        repository,
-        mainBranch: cfg.mainBranch,
-        devBranch: cfg.devBranch,
-        dependabotMode: cfg.dependabotMode,
-        poolBranchStatus,
-        prs: allBotPrs,
-        processed: [
-          {
-            number: poolPrNumber,
-            title: POOL_ISSUE_TITLE,
-            action: 'marked-ready',
-            headSha: poolHeadSha,
-            htmlUrl: poolHtmlUrl
-          }
-        ]
-      }
+      return { action, dryRun, repository, mainBranch: cfg.mainBranch, devBranch: cfg.devBranch, dependabotMode: cfg.dependabotMode, poolBranchStatus, prs: allBotPrs, processed: [{ number: poolPrNumber, title: POOL_ISSUE_TITLE, action: 'marked-ready', headSha: poolHeadSha, htmlUrl: poolHtmlUrl }] }
     }
 
-    const activePoolReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
-    await assertChecksAndReviewsReadyForMerge({
-      client,
-      repoPath,
-      owner,
-      repo,
-      prNumber: poolPrNumber,
-      headSha: poolHeadSha,
-      requiredChecks: cfg.expectedRequiredChecks,
-      expectReviewer: activePoolReviewers.length > 0,
-      reviewerProviders: activePoolReviewers,
-      timeoutMs: pollTimeoutMs,
-      log
-    })
+    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: poolPrNumber, headSha: poolHeadSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activePoolReviewers.length > 0, reviewerProviders: activePoolReviewers, timeoutMs: pollTimeoutMs, log })
 
     log(`Squash-merging '${poolBranch}' PR #${poolPrNumber} into '${cfg.devBranch}'...`)
     const mergeRes = await client.request<{ sha?: unknown }>(
@@ -2480,42 +2471,17 @@ export async function runDepsWorkflow(
       }
 
       const activeDirectReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
-      if (activeDirectReviewers.length > 0) {
-        const checksNow = await fetchCheckSummaryForSha(client, repoPath, headSha, activeDirectReviewers)
-        if (!checksNow.hasCompletedReviewer) {
-          const triggers = activeDirectReviewers.map((prov) => getReviewerTriggerCommand(prov)).filter(Boolean)
-          if (triggers.length > 0) {
-            await client.request(`${repoPath}/issues/${target.number}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n<!-- eggy-push-review:${headSha} -->` } }).catch(() => undefined)
-          }
-        }
-      }
+      await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers)
     }
 
     if (options.noWait) {
-      processed.push({
-        number: target.number,
-        title: target.title,
-        action: 'marked-ready',
-        headSha,
-        htmlUrl: target.htmlUrl
-      })
+      processed.push({ number: target.number, title: target.title, action: 'marked-ready', headSha, htmlUrl: target.htmlUrl })
       continue
     }
 
     const activeDirectReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
-    await assertChecksAndReviewsReadyForMerge({
-      client,
-      repoPath,
-      owner,
-      repo,
-      prNumber: target.number,
-      headSha,
-      requiredChecks: cfg.expectedRequiredChecks,
-      expectReviewer: activeDirectReviewers.length > 0,
-      reviewerProviders: activeDirectReviewers,
-      timeoutMs,
-      log
-    })
+    await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers)
+    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: target.number, headSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activeDirectReviewers.length > 0, reviewerProviders: activeDirectReviewers, timeoutMs, log })
 
     log(`Squash-merging PR #${target.number} (${headSha.slice(0, 7)}) into '${cfg.devBranch}'...`)
     const mergeRes = await client.request<{ sha?: unknown; merged?: unknown }>(

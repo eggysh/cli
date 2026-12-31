@@ -4589,21 +4589,21 @@ export async function runReleaseWorkflow(
     const reviewStart = Date.now()
     let multiReleasePolls = 0
     let providerActivitySeen = false
+    const includeCrInChecks = activeReleaseReviewers.includes('coderabbit')
     while (true) {
-      const [checkSnap, snap, reviewsRes] = await Promise.all([
-        inspectHeadChecks(false),
-        fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber, headSha: releaseHeadSha, providers: activeReleaseReviewers, readyAfterIso: releaseReadyIso, trustedActorLogin: identity.login }),
-        fetchPaginatedArray<{ state?: unknown; commit_id?: unknown; author_association?: unknown; user?: { login?: unknown; type?: unknown } | null }>(`${repoPath}/pulls/${prNumber}/reviews?per_page=100`)
+      const [checkSnap, snap] = await Promise.all([
+        inspectHeadChecks(includeCrInChecks),
+        fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber, headSha: releaseHeadSha, providers: activeReleaseReviewers, readyAfterIso: releaseReadyIso, trustedActorLogin: identity.login })
       ])
       if (checkSnap.failures.length > 0) return buildPostReadyChecksFailedReleaseResult(checkSnap.failures)
-      if (snap.apiError || !reviewsRes.ok) {
+      if (snap.apiError) {
         if (Date.now() - reviewStart >= waitTimeoutMs) {
           throw new CliError(`GitHub API error while checking Release Pull Request #${prNumber} reviews (${snap.apiErrorMessage || 'review snapshot unavailable'}).`)
         }
         await sleep(pollIntervalMs)
         continue
       }
-      hasPeerHumanApproval = reviewsRes.items.some((rev) => {
+      hasPeerHumanApproval = snap.reviews.some((rev) => {
         const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
         const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
         const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : ''
