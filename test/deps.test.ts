@@ -300,7 +300,15 @@ test('eggy deps & eggy dependabot alias: status, security retarget, rebase, undr
       }
     }
 
+    const reviewsMatch = path.match(/^\/repos\/mnrendra\/demo\/pulls\/(\d+)\/reviews$/)
+    if (reviewsMatch && req.method === 'GET') {
+      return send(200, [])
+    }
+
     const commentMatch = path.match(/^\/repos\/mnrendra\/demo\/issues\/(\d+)\/comments$/)
+    if (commentMatch && req.method === 'GET') {
+      return send(200, [])
+    }
     if (commentMatch && req.method === 'POST') {
       const num = Number(commentMatch[1])
       const text = String(body.body || '')
@@ -565,6 +573,12 @@ test('eggy deps branch-pool: init-pool, chore/dependabot -> dev signed squash pr
         poolIssueNum = 0
       }
       return send(200, { number: num, state: body.state })
+    }
+    if (path.match(/^\/repos\/mnrendra\/demo\/pulls\/\d+\/reviews$/) && req.method === 'GET') {
+      return send(200, [])
+    }
+    if (path.match(/^\/repos\/mnrendra\/demo\/issues\/\d+\/comments$/) && req.method === 'GET') {
+      return send(200, [])
     }
     if (path.match(/^\/repos\/mnrendra\/demo\/issues\/\d+\/comments$/) && req.method === 'POST') {
       events.push(`comment:${String(body.body)}`)

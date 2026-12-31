@@ -316,6 +316,7 @@ test('Release v0.9.0 fixes: snapshot apiError fail-closed, Gemini progress comme
   let greptileCheckDone = false
   let greptilePolls = 0
   let poolPrMerged = false
+  let greptileBlockingCommentedReview = false
   let releasePrCreated = false
   let releasePrDraft = true
   const postedReleaseComments: string[] = []
@@ -564,7 +565,22 @@ test('Release v0.9.0 fixes: snapshot apiError fail-closed, Gemini progress comme
           base: { ref: 'main' }
         })
       }
-      if (reqUrl.pathname.endsWith('/reviews')) return send(200, [])
+      if (reqUrl.pathname.endsWith('/reviews')) {
+        return send(
+          200,
+          greptileBlockingCommentedReview
+            ? [
+                {
+                  state: 'COMMENTED',
+                  commit_id: devSha,
+                  submitted_at: '2026-12-31T06:03:00Z',
+                  body: '[P1] Blocking issue outside diff even though check passed',
+                  user: { login: 'greptile-apps[bot]', type: 'Bot' }
+                }
+              ]
+            : []
+        )
+      }
       if (reqUrl.pathname.endsWith('/comments')) {
         if (req.method === 'POST') {
           postedReleaseComments.push(String(body.body || ''))
@@ -636,7 +652,25 @@ test('Release v0.9.0 fixes: snapshot apiError fail-closed, Gemini progress comme
     assert.equal(geminiProgressSnap.evalGate.outcome, 'pending')
     assert.equal(geminiProgressSnap.providerActivitySeen, true)
 
-    // 4) `eggy deps promote --pool` succeeds with Greptile check run (without CodeRabbit installed!)
+    // 4) `eggy deps promote --pool` inspects review findings even when Greptile check run passed, blocking on `[P1]` COMMENTED review and merging once clean
+    greptileCheckDone = true
+    greptileBlockingCommentedReview = true
+    await assert.rejects(
+      () =>
+        runDepsWorkflow({
+          action: 'promote',
+          pool: true,
+          noLocalVerify: true,
+          cwd: repoDir,
+          repo: 'acme/greptile-rel',
+          pollTimeoutMs: 5_000,
+          env: testEnv
+        }),
+      /has CHANGES_REQUESTED or blocking findings from \[greptile\]/
+    )
+    assert.equal(poolPrMerged, false)
+
+    greptileBlockingCommentedReview = false
     greptileCheckDone = false
     greptilePolls = 0
     const depsRes = await runDepsWorkflow({

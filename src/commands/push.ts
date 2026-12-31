@@ -4303,7 +4303,7 @@ export async function fetchUniversalPrGateSnapshot(params: {
   const threadsValid = client.graphql
     ? threadsRes.ok &&
       Array.isArray(rawThreadNodes) &&
-      rawThreadNodes.every((t) => Boolean(t && typeof t === 'object' && Array.isArray(t.comments?.nodes)))
+      rawThreadNodes.every((t) => Boolean(t && typeof t === 'object' && (t.isResolved === true || Array.isArray(t.comments?.nodes))))
     : true
   const apiError = !checksRes.ok || !reviewsRes.ok || !commentsRes.ok || !threadsValid
   const apiErrorMessage =

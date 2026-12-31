@@ -10,7 +10,8 @@ import { join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { stripControlChars } from '../cli-help-catalog.js'
 import { REVIEWER_GITHUB_APP_SLUGS, resolveConfiguredActiveReviewers, type ActiveReviewerProvider } from '../features-preset.js'
-import { evaluateUniversalPrReviewGate, getReviewerTriggerCommand } from '../scaffolding/reviewer-adapter.js'
+import { getReviewerTriggerCommand } from '../scaffolding/reviewer-adapter.js'
+import { fetchUniversalPrGateSnapshot } from './push.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
 import {
   buildDependabotPoolIssueBody,
@@ -547,22 +548,17 @@ async function assertChecksAndReviewsReadyForMerge(options: {
     }
 
     const missingRequired = effectiveRequired.filter((req) => !checks.passed.has(req))
-    let reviewerDone = !options.expectReviewer || checks.hasCompletedReviewer
-    if (!reviewerDone && !checks.hasPendingAny && missingRequired.length === 0) {
-      const [revsRes, cmtsRes] = await Promise.all([
-        options.client.request<Array<{ state?: string; commit_id?: string; submitted_at?: string; body?: string; user?: { login?: string; type?: string } | null }>>(`${options.repoPath}/pulls/${options.prNumber}/reviews?per_page=100`),
-        options.client.request<Array<{ body?: string; created_at?: string; updated_at?: string; author_association?: string; user?: { login?: string; type?: string } | null }>>(`${options.repoPath}/issues/${options.prNumber}/comments?per_page=100`)
-      ])
-      if (revsRes.ok && Array.isArray(revsRes.data) && cmtsRes.ok && Array.isArray(cmtsRes.data)) {
-        const evalGate = evaluateUniversalPrReviewGate({
-          providers: activeReviewers, headSha: options.headSha,
-          reviews: revsRes.data.map((rv) => ({ author: { login: rv.user?.login ?? null, type: rv.user?.type ?? null }, state: String(rv.state ?? ''), body: rv.body ?? null, submittedAt: rv.submitted_at ?? null, commitId: rv.commit_id ?? null })),
-          comments: cmtsRes.data.map((cm) => ({ author: { login: cm.user?.login ?? null, type: cm.user?.type ?? null }, authorAssociation: cm.author_association ?? null, body: cm.body ?? null, createdAt: cm.created_at ?? null, updatedAt: cm.updated_at ?? null }))
-        })
-        if (evalGate.outcome === 'changes_requested') {
+    let reviewerDone = !options.expectReviewer
+    if (options.expectReviewer && !checks.hasPendingAny && missingRequired.length === 0 && checks.total > 0) {
+      const snap = await fetchUniversalPrGateSnapshot({
+        client: options.client, owner: options.owner, repo: options.repo,
+        prNumber: options.prNumber, headSha: options.headSha, providers: activeReviewers
+      })
+      if (!snap.apiError) {
+        if (snap.evalGate.outcome === 'changes_requested' || snap.hasMoreThreads) {
           throw new CliError(`Pull Request #${options.prNumber} has CHANGES_REQUESTED or blocking findings from [${activeReviewers.join(', ')}].`)
         }
-        const combinedDone = new Set([...checks.completedReviewerProviders, ...evalGate.completedProviders])
+        const combinedDone = new Set([...checks.completedReviewerProviders, ...snap.evalGate.completedProviders])
         reviewerDone = activeReviewers.every((prov) => combinedDone.has(prov))
       }
     }
