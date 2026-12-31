@@ -499,40 +499,36 @@ const DEPS_TRUSTED_TRIGGER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORA
 
 interface ResolvedDepsActorIdentity { loginLower: string; isBot: boolean }
 
-async function resolveAuthenticatedDepsActor(client: ReturnType<typeof createGitHubClient>): Promise<ResolvedDepsActorIdentity | null> {
+interface ResolvedDepsActorResult { actor: ResolvedDepsActorIdentity | null; ok: boolean }
+
+async function resolveAuthenticatedDepsActor(client: ReturnType<typeof createGitHubClient>): Promise<ResolvedDepsActorResult> {
   const userRes = await client.request<{ login?: unknown; type?: unknown }>('/user').catch(() => null)
   if (userRes?.ok && typeof userRes.data?.login === 'string' && userRes.data.login.trim()) {
     const raw = userRes.data.login.trim().toLowerCase()
     const isBot = String(userRes.data.type ?? '').toLowerCase() === 'bot' || raw.endsWith('[bot]')
-    return { loginLower: isBot && !raw.endsWith('[bot]') ? `${raw}[bot]` : raw, isBot }
+    return { actor: { loginLower: isBot && !raw.endsWith('[bot]') ? `${raw}[bot]` : raw, isBot }, ok: true }
   }
+  if (userRes?.status === 404) return { actor: null, ok: true }
   if (client.graphql) {
     const gqlRes = await client.graphql<{ viewer?: { __typename?: unknown; login?: unknown } }>('query { viewer { __typename login } }').catch(() => null)
     const rawViewer = typeof gqlRes?.data?.viewer?.login === 'string' ? gqlRes.data.viewer.login.trim().toLowerCase() : ''
     if (gqlRes?.ok && rawViewer) {
       const isBot = String(gqlRes.data?.viewer?.__typename ?? '') === 'Bot' || rawViewer.endsWith('[bot]')
-      return { loginLower: isBot && !rawViewer.endsWith('[bot]') ? `${rawViewer}[bot]` : rawViewer, isBot }
+      return { actor: { loginLower: isBot && !rawViewer.endsWith('[bot]') ? `${rawViewer}[bot]` : rawViewer, isBot }, ok: true }
     }
   }
-  return null
+  return { actor: null, ok: false }
 }
 
-async function requestConfiguredDepsReviewersIfNeeded(
-  client: ReturnType<typeof createGitHubClient>,
-  repoPath: string,
-  prNumber: number,
-  headSha: string,
-  activeReviewers: readonly ActiveReviewerProvider[],
-  actor: ResolvedDepsActorIdentity | null,
-  trustedIds = new Set<number | string>()
-): Promise<Set<number | string>> {
-  if (activeReviewers.length === 0 || !headSha) return trustedIds
+async function recoverDepsHeadTriggerComments(
+  client: ReturnType<typeof createGitHubClient>, repoPath: string, prNumber: number, headSha: string, actor: ResolvedDepsActorIdentity | null, trustedIds: Set<number | string>
+): Promise<{ complete: boolean; alreadyTriggeredByTrusted: boolean }> {
   const marker = `<!-- eggy-push-review:${headSha} -->`
   let alreadyTriggeredByTrusted = trustedIds.size > 0
   for (let page = 1; page <= 20; page += 1) {
     const url = page === 1 ? `${repoPath}/issues/${prNumber}/comments?per_page=100` : `${repoPath}/issues/${prNumber}/comments?per_page=100&page=${page}`
     const existing = await client.request<Array<{ id?: number | string; body?: unknown; author_association?: unknown; user?: { login?: string | null; type?: string | null } | null }>>(url).catch(() => null)
-    if (!existing?.ok || !Array.isArray(existing.data)) break
+    if (!existing?.ok || !Array.isArray(existing.data)) return { complete: false, alreadyTriggeredByTrusted }
     for (const c of existing.data) {
       if (typeof c?.body !== 'string' || !c.body.includes(marker)) continue
       const rawLogin = typeof c.user?.login === 'string' ? c.user.login.trim().toLowerCase() : ''
@@ -547,21 +543,27 @@ async function requestConfiguredDepsReviewersIfNeeded(
         if (isOwnActor && (typeof c.id === 'number' || typeof c.id === 'string')) trustedIds.add(c.id)
       }
     }
-    if (existing.data.length < 100) break
+    if (existing.data.length < 100) return { complete: true, alreadyTriggeredByTrusted }
   }
+  return { complete: false, alreadyTriggeredByTrusted }
+}
+
+async function requestConfiguredDepsReviewersIfNeeded(
+  client: ReturnType<typeof createGitHubClient>, repoPath: string, prNumber: number, headSha: string, activeReviewers: readonly ActiveReviewerProvider[], actorRes: ResolvedDepsActorResult, trustedIds = new Set<number | string>()
+): Promise<{ trustedIds: Set<number | string>; complete: boolean }> {
+  if (activeReviewers.length === 0 || !headSha) return { trustedIds, complete: true }
+  const rec = actorRes.ok ? await recoverDepsHeadTriggerComments(client, repoPath, prNumber, headSha, actorRes.actor, trustedIds) : { complete: false, alreadyTriggeredByTrusted: false }
   const checksNow = await fetchCheckSummaryForSha(client, repoPath, headSha, activeReviewers)
-  if (checksNow.hasCompletedReviewer) return trustedIds
+  if (checksNow.hasCompletedReviewer) return { trustedIds, complete: rec.complete }
   if (activeReviewers.includes('copilot') && !checksNow.completedReviewerProviders.has('copilot')) {
     await client.request(`${repoPath}/pulls/${prNumber}/requested_reviewers`, { method: 'POST', body: { reviewers: ['copilot-pull-request-reviewer[bot]'] } }).catch(() => undefined)
   }
   const triggers = activeReviewers.filter((prov) => !checksNow.completedReviewerProviders.has(prov)).map((prov) => getReviewerTriggerCommand(prov)).filter(Boolean)
-  if (triggers.length > 0 && !alreadyTriggeredByTrusted) {
-    const postRes = await client.request<{ id?: number | string }>(`${repoPath}/issues/${prNumber}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n${marker}` } }).catch(() => null)
-    if (postRes?.ok && (typeof postRes.data?.id === 'number' || typeof postRes.data?.id === 'string')) {
-      trustedIds.add(postRes.data.id)
-    }
+  if (triggers.length > 0 && rec.complete && !rec.alreadyTriggeredByTrusted) {
+    const postRes = await client.request<{ id?: number | string }>(`${repoPath}/issues/${prNumber}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n<!-- eggy-push-review:${headSha} -->` } }).catch(() => null)
+    if (postRes?.ok && (typeof postRes.data?.id === 'number' || typeof postRes.data?.id === 'string')) trustedIds.add(postRes.data.id)
   }
-  return trustedIds
+  return { trustedIds, complete: rec.complete }
 }
 
 async function assertChecksAndReviewsReadyForMerge(options: {
@@ -574,8 +576,9 @@ async function assertChecksAndReviewsReadyForMerge(options: {
   requiredChecks: string[]
   expectReviewer: boolean
   reviewerProviders?: readonly ActiveReviewerProvider[]
-  trustedTriggerCommentIds?: ReadonlySet<number | string>
-  trustedActorLogin?: string | null
+  trustedTriggerCommentIds?: Set<number | string>
+  triggerRecoveryComplete?: boolean
+  actorState?: ResolvedDepsActorResult
   timeoutMs: number
   log: (line: string) => void
 }): Promise<void> {
@@ -583,58 +586,47 @@ async function assertChecksAndReviewsReadyForMerge(options: {
   const pollIntervalMs = Math.min(5_000, Math.max(50, Math.floor(effectiveTimeoutMs / 20)))
   const deadline = Date.now() + effectiveTimeoutMs
   const effectiveRequired = [...new Set(['validate', ...options.requiredChecks])]
-  const activeReviewers: readonly ActiveReviewerProvider[] =
-    options.reviewerProviders ?? (options.expectReviewer ? ['coderabbit'] : [])
+  const activeReviewers: readonly ActiveReviewerProvider[] = options.reviewerProviders ?? (options.expectReviewer ? ['coderabbit'] : [])
+  const trustedIds = options.trustedTriggerCommentIds ?? new Set<number | string>()
+  let actorState: ResolvedDepsActorResult = options.actorState ?? { actor: null, ok: true }
+  let recoveryComplete = options.triggerRecoveryComplete ?? true
 
   while (true) {
-    const checks = await fetchCheckSummaryForSha(
-      options.client,
-      options.repoPath,
-      options.headSha,
-      activeReviewers
-    )
-    if (checks.hasFailed) {
-      throw new CliError(
-        `Pull Request #${options.prNumber} has failing check(s) on ${options.headSha.slice(0, 7)}.`
-      )
-    }
+    const checks = await fetchCheckSummaryForSha(options.client, options.repoPath, options.headSha, activeReviewers)
+    if (checks.hasFailed) throw new CliError(`Pull Request #${options.prNumber} has failing check(s) on ${options.headSha.slice(0, 7)}.`)
 
     const missingRequired = effectiveRequired.filter((req) => !checks.passed.has(req))
     let reviewerDone = !options.expectReviewer
     if (options.expectReviewer && !checks.hasPendingAny && missingRequired.length === 0 && checks.total > 0) {
-      const snap = await fetchUniversalPrGateSnapshot({
-        client: options.client, owner: options.owner, repo: options.repo,
-        prNumber: options.prNumber, headSha: options.headSha, providers: activeReviewers,
-        trustedActorLogin: options.trustedActorLogin ?? null,
-        trustedTriggerCommentIds: options.trustedTriggerCommentIds
-      })
-      if (!snap.apiError) {
-        if (snap.evalGate.outcome === 'changes_requested' || snap.hasMoreThreads) {
-          throw new CliError(`Pull Request #${options.prNumber} has CHANGES_REQUESTED or blocking findings from [${activeReviewers.join(', ')}].`)
+      if (!recoveryComplete) {
+        if (!actorState.ok) actorState = await resolveAuthenticatedDepsActor(options.client)
+        if (actorState.ok) recoveryComplete = (await recoverDepsHeadTriggerComments(options.client, options.repoPath, options.prNumber, options.headSha, actorState.actor, trustedIds)).complete
+      }
+      if (recoveryComplete) {
+        const trustedActorLogin = actorState.actor && !actorState.actor.isBot ? actorState.actor.loginLower : null
+        const snap = await fetchUniversalPrGateSnapshot({ client: options.client, owner: options.owner, repo: options.repo, prNumber: options.prNumber, headSha: options.headSha, providers: activeReviewers, trustedActorLogin, trustedTriggerCommentIds: trustedIds })
+        if (!snap.apiError) {
+          if (snap.evalGate.outcome === 'changes_requested' || snap.hasMoreThreads) {
+            throw new CliError(`Pull Request #${options.prNumber} has CHANGES_REQUESTED or blocking findings from [${activeReviewers.join(', ')}].`)
+          }
+          const snapChecks = activeReviewers.filter((prov) => snap.runs.some((r) => matchesConfiguredReviewerCheckInDeps(prov, String(r.app?.slug ?? '').toLowerCase(), String(r.name ?? ''))))
+          const snapPending = activeReviewers.filter((prov) => snap.runs.some((r) => matchesConfiguredReviewerCheckInDeps(prov, String(r.app?.slug ?? '').toLowerCase(), String(r.name ?? '')) && String(r.status ?? '').toLowerCase() !== 'completed'))
+          const combinedDone = new Set([...[...checks.completedReviewerProviders].filter((p) => !snapChecks.includes(p)), ...snap.evalGate.completedProviders])
+          reviewerDone = snapPending.length === 0 && activeReviewers.every((prov) => combinedDone.has(prov))
         }
-        const combinedDone = new Set([...checks.completedReviewerProviders, ...snap.evalGate.completedProviders])
-        reviewerDone = activeReviewers.every((prov) => combinedDone.has(prov))
       }
     }
     const waitingForReviewer = options.expectReviewer && !reviewerDone
-    if (
-      !checks.hasPendingAny &&
-      missingRequired.length === 0 &&
-      !waitingForReviewer &&
-      checks.total > 0
-    ) {
-      break
-    }
+    if (!checks.hasPendingAny && missingRequired.length === 0 && !waitingForReviewer && checks.total > 0) break
 
     if (Date.now() >= deadline) {
       const reasons: string[] = []
       if (checks.hasPendingAny) reasons.push('pending checks')
       if (missingRequired.length > 0) reasons.push(`missing required checks: ${missingRequired.join(', ')}`)
+      if (!recoveryComplete) reasons.push('incomplete trigger comment recovery')
       if (waitingForReviewer) reasons.push(`pending [${activeReviewers.join(', ')}] review`)
       if (checks.total === 0) reasons.push('no check-runs reported yet')
-      throw new CliError(
-        `Timed out waiting for Pull Request #${options.prNumber} checks (${reasons.join('; ')}).`
-      )
+      throw new CliError(`Timed out waiting for Pull Request #${options.prNumber} checks (${reasons.join('; ')}).`)
     }
     options.log(`Waiting for checks/review on #${options.prNumber} (${options.headSha.slice(0, 7)})...`)
     await sleepMs(pollIntervalMs)
@@ -2236,14 +2228,14 @@ export async function runDepsWorkflow(
     )
 
     const activePoolReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
-    const poolActor = activePoolReviewers.length > 0 ? await resolveAuthenticatedDepsActor(client) : null
-    const poolTrustedTriggerIds = await requestConfiguredDepsReviewersIfNeeded(client, repoPath, poolPrNumber, poolHeadSha, activePoolReviewers, poolActor)
+    const poolActorState: ResolvedDepsActorResult = activePoolReviewers.length > 0 ? await resolveAuthenticatedDepsActor(client) : { actor: null, ok: true }
+    const poolTrig = await requestConfiguredDepsReviewersIfNeeded(client, repoPath, poolPrNumber, poolHeadSha, activePoolReviewers, poolActorState)
 
     if (options.noWait) {
       return { action, dryRun, repository, mainBranch: cfg.mainBranch, devBranch: cfg.devBranch, dependabotMode: cfg.dependabotMode, poolBranchStatus, prs: allBotPrs, processed: [{ number: poolPrNumber, title: POOL_ISSUE_TITLE, action: 'marked-ready', headSha: poolHeadSha, htmlUrl: poolHtmlUrl }] }
     }
 
-    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: poolPrNumber, headSha: poolHeadSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activePoolReviewers.length > 0, reviewerProviders: activePoolReviewers, trustedTriggerCommentIds: poolTrustedTriggerIds, trustedActorLogin: poolActor && !poolActor.isBot ? poolActor.loginLower : null, timeoutMs: pollTimeoutMs, log })
+    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: poolPrNumber, headSha: poolHeadSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activePoolReviewers.length > 0, reviewerProviders: activePoolReviewers, trustedTriggerCommentIds: poolTrig.trustedIds, triggerRecoveryComplete: poolTrig.complete, actorState: poolActorState, timeoutMs: pollTimeoutMs, log })
 
     log(`Squash-merging '${poolBranch}' PR #${poolPrNumber} into '${cfg.devBranch}'...`)
     const mergeRes = await client.request<{ sha?: unknown }>(
@@ -2491,40 +2483,22 @@ export async function runDepsWorkflow(
     }
 
     const activeDirectReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
-    const directActor = activeDirectReviewers.length > 0 ? await resolveAuthenticatedDepsActor(client) : null
+    const directActorState: ResolvedDepsActorResult = activeDirectReviewers.length > 0 ? await resolveAuthenticatedDepsActor(client) : { actor: null, ok: true }
     const directTrustedTriggerIds = new Set<number | string>()
     if (currentPr.draft) {
       log(`Promoting Draft PR #${target.number} to Ready for Review...`)
       const nodeId = typeof currentPr.node_id === 'string' ? currentPr.node_id : target.nodeId
       if (nodeId && client.graphql) {
-        const readyRes = await client.graphql<{
-          markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } }
-        }>(
-          `mutation($input: MarkPullRequestReadyForReviewInput!) {
-            markPullRequestReadyForReview(input: $input) {
-              pullRequest { isDraft }
-            }
-          }`,
+        const readyRes = await client.graphql<{ markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } } }>(
+          `mutation($input: MarkPullRequestReadyForReviewInput!) { markPullRequestReadyForReview(input: $input) { pullRequest { isDraft } } }`,
           { input: { pullRequestId: nodeId } }
         )
-        if (!readyRes.ok) {
-          throw new CliError(
-            `Failed to mark PR #${target.number} Ready for Review (${readyRes.errorMessage}).`
-          )
-        }
+        if (!readyRes.ok) throw new CliError(`Failed to mark PR #${target.number} Ready for Review (${readyRes.errorMessage}).`)
       } else {
-        const readyPatch = await client.request(`${repoPath}/pulls/${target.number}`, {
-          method: 'PATCH',
-          body: { draft: false }
-        })
-        if (!readyPatch.ok) {
-          throw new CliError(
-            `Failed to mark PR #${target.number} Ready for Review (${readyPatch.errorMessage}).`
-          )
-        }
+        const readyPatch = await client.request(`${repoPath}/pulls/${target.number}`, { method: 'PATCH', body: { draft: false } })
+        if (!readyPatch.ok) throw new CliError(`Failed to mark PR #${target.number} Ready for Review (${readyPatch.errorMessage}).`)
       }
-
-      await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers, directActor, directTrustedTriggerIds)
+      await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers, directActorState, directTrustedTriggerIds)
     }
 
     if (options.noWait) {
@@ -2532,8 +2506,8 @@ export async function runDepsWorkflow(
       continue
     }
 
-    await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers, directActor, directTrustedTriggerIds)
-    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: target.number, headSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activeDirectReviewers.length > 0, reviewerProviders: activeDirectReviewers, trustedTriggerCommentIds: directTrustedTriggerIds, trustedActorLogin: directActor && !directActor.isBot ? directActor.loginLower : null, timeoutMs, log })
+    const directTrig = await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers, directActorState, directTrustedTriggerIds)
+    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: target.number, headSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activeDirectReviewers.length > 0, reviewerProviders: activeDirectReviewers, trustedTriggerCommentIds: directTrustedTriggerIds, triggerRecoveryComplete: directTrig.complete, actorState: directActorState, timeoutMs, log })
 
     log(`Squash-merging PR #${target.number} (${headSha.slice(0, 7)}) into '${cfg.devBranch}'...`)
     const mergeRes = await client.request<{ sha?: unknown; merged?: unknown }>(

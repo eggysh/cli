@@ -844,6 +844,8 @@ test('CI-driven deps promote preserves github-actions[bot] trigger comment ID ac
   let poolMerged = false
   let postTriggerCount = 0
   let geminiCheckComplete = false
+  let failCommentsGetRemaining = 0
+  let simulate20FullCommentPages = false
   const prComments: Array<{
     id: number
     body: string
@@ -952,6 +954,22 @@ test('CI-driven deps promote preserves github-actions[bot] trigger comment ID ac
       }
       if (u.pathname === '/repos/acme/ci-deps/pulls/9/reviews') return send(200, [])
       if (u.pathname === '/repos/acme/ci-deps/issues/9/comments') {
+        if (req.method === 'GET' && failCommentsGetRemaining > 0) {
+          failCommentsGetRemaining -= 1
+          return send(503, { message: 'Service Unavailable' })
+        }
+        if (req.method === 'GET' && simulate20FullCommentPages) {
+          return send(
+            200,
+            Array.from({ length: 100 }, (_, i) => ({
+              id: 2000 + i,
+              body: 'filler',
+              created_at: '2026-12-31T04:00:00Z',
+              author_association: 'NONE',
+              user: { login: 'bot', type: 'User' }
+            }))
+          )
+        }
         if (req.method === 'POST') {
           postTriggerCount += 1
           const trigId = 900 + postTriggerCount
@@ -1022,6 +1040,41 @@ test('CI-driven deps promote preserves github-actions[bot] trigger comment ID ac
     )
     assert.equal(postTriggerCount, 1, 'Rerun with completed reviewer check must not post a new trigger')
     assert.equal(poolMerged, false)
+
+    // Run 2b (initial recovery GET fails with 503 while reviewer check is green and [P1] comment exists): retries recovery in merge gate and STILL rejects promotion!
+    failCommentsGetRemaining = 4 // exhausts createGitHubClient's 3x retry on initial recovery read
+    await assert.rejects(
+      () =>
+        runDepsWorkflow({
+          action: 'promote',
+          pool: true,
+          noLocalVerify: true,
+          cwd: tmpDir,
+          repo: 'acme/ci-deps',
+          pollTimeoutMs: 5_000,
+          env
+        }),
+      /has CHANGES_REQUESTED or blocking findings from \[gemini\]/
+    )
+    assert.equal(poolMerged, false)
+
+    // Run 2c (20-page limit exhaustion fails closed as incomplete trigger comment recovery instead of passing!)
+    simulate20FullCommentPages = true
+    await assert.rejects(
+      () =>
+        runDepsWorkflow({
+          action: 'promote',
+          pool: true,
+          noLocalVerify: true,
+          cwd: tmpDir,
+          repo: 'acme/ci-deps',
+          pollTimeoutMs: 1_000,
+          env
+        }),
+      /incomplete trigger comment recovery/
+    )
+    assert.equal(poolMerged, false)
+    simulate20FullCommentPages = false
 
     // Run 3 (rerun once reviewer comment is clean): recovers own trigger ID 901 without reposting, and merges cleanly!
     geminiCheckComplete = false
