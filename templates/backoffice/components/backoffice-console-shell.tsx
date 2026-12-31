@@ -109,6 +109,14 @@ export function BackofficeConsoleShell({
   const [theme, setTheme] = React.useState<'dark' | 'light'>('dark' /* __EGGY_BO_DEFAULT_THEME__ */)
 
   React.useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem('eggy_bo_theme')
+      if (saved === 'dark' || saved === 'light') {
+        document.documentElement.classList.toggle('dark', saved === 'dark')
+        setTheme(saved)
+        return
+      }
+    } catch { /* ignore storage restrictions */ }
     setTheme(document.documentElement.classList.contains('dark') ? 'dark' : 'light')
   }, [])
 
@@ -116,6 +124,7 @@ export function BackofficeConsoleShell({
     const next = theme === 'dark' ? 'light' : 'dark'
     setTheme(next)
     document.documentElement.classList.toggle('dark', next === 'dark')
+    try { window.localStorage.setItem('eggy_bo_theme', next) } catch { /* ignore */ }
   }
 
   async function handleSignOut() {

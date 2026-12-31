@@ -2929,6 +2929,68 @@ export function getIntegrationProviderSpec(providerId: string): IntegrationProvi
   return null
 }
 
+const SAFE_PLAINTEXT_URL_QUERY_KEYS = new Set(['sslmode', 'ssl', 'tls', 'pgbouncer', 'schema'])
+
+function maskUrlQueryParameters(rawRest: string, isHttpScheme = false): { maskedRest: string; redactedAny: boolean } {
+  const hIdx = isHttpScheme
+    ? rawRest.indexOf('#')
+    : rawRest.indexOf('#', Math.max(0, rawRest.indexOf('?')))
+  const preHash = hIdx === -1 ? rawRest : rawRest.slice(0, hIdx)
+  const qIdx = preHash.indexOf('?')
+  if (qIdx === -1 && hIdx === -1) return { maskedRest: rawRest, redactedAny: false }
+  let redactedAny = false
+  let maskedHash = ''
+  if (hIdx !== -1) {
+    const hashBody = rawRest.slice(hIdx + 1)
+    if (isHttpScheme && hashBody.length > 0) {
+      redactedAny = true
+      maskedHash = '#••••••••'
+    } else {
+      maskedHash = rawRest.slice(hIdx)
+    }
+  }
+  if (qIdx === -1) {
+    return { maskedRest: `${preHash}${maskedHash}`, redactedAny }
+  }
+  const pathPart = preHash.slice(0, qIdx)
+  const queryPart = preHash.slice(qIdx + 1)
+  if (!queryPart) {
+    return { maskedRest: `${pathPart}?${maskedHash}`, redactedAny }
+  }
+  const maskedPairs = queryPart.split('&').map((pair) => {
+    const eqIdx = pair.indexOf('=')
+    if (eqIdx === -1) {
+      if (isHttpScheme && pair.length > 0) {
+        redactedAny = true
+        return '••••••••'
+      }
+      return pair
+    }
+    const rawKey = pair.slice(0, eqIdx)
+    const rawVal = pair.slice(eqIdx + 1)
+    let cleanKey = rawKey.toLowerCase()
+    try {
+      cleanKey = decodeURIComponent(rawKey).trim().toLowerCase()
+    } catch {
+      // Preserve raw lowercase key on malformed percent encoding
+    }
+    if (SAFE_PLAINTEXT_URL_QUERY_KEYS.has(cleanKey)) return pair
+    if (!rawVal || (isHttpScheme && /^=+$/.test(rawVal))) {
+      if (isHttpScheme && rawKey.length > 0) {
+        redactedAny = true
+        return '••••••••'
+      }
+      return pair
+    }
+    redactedAny = true
+    return `${rawKey}=••••••••`
+  })
+  return {
+    maskedRest: `${pathPart}?${maskedPairs.join('&')}${maskedHash}`,
+    redactedAny,
+  }
+}
+
 export function maskIntegrationFieldValue(value: string, isSecret: boolean): string {
   const trimmed = String(value ?? '').trim()
   if (!trimmed) return ''
@@ -2936,24 +2998,52 @@ export function maskIntegrationFieldValue(value: string, isSecret: boolean): str
   if (trimmed.length <= 8) {
     return `${trimmed.slice(0, 2)}••••••`
   }
-  // Mask passwords inside postgresql:// and mongodb(+srv):// URLs cleanly while keeping host recognizable
-  if (/^(?:postgres(?:ql)?|mongodb(?:\+srv)?):\/\//i.test(trimmed)) {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
     const schemeIdx = trimmed.indexOf('://')
+    const scheme = trimmed.slice(0, schemeIdx).toLowerCase()
+    const isHttpScheme = scheme === 'http' || scheme === 'https'
     const authorityStart = schemeIdx + 3
-    const slashIdx = trimmed.indexOf('/', authorityStart)
-    const authorityEnd = slashIdx === -1 ? trimmed.length : slashIdx
-    const authority = trimmed.slice(authorityStart, authorityEnd)
-    const atIdx = authority.lastIndexOf('@')
-    const colonIdx = atIdx > 0 ? authority.indexOf(':') : -1
-    if (
-      colonIdx > 0 &&
-      colonIdx < atIdx &&
-      !authority.slice(0, colonIdx).includes('?') &&
-      !authority.slice(0, colonIdx).includes('#')
-    ) {
-      return `${trimmed.slice(0, authorityStart)}${authority.slice(0, colonIdx)}:••••••••@${authority.slice(atIdx + 1)}${trimmed.slice(authorityEnd)}`
+    let authorityEnd = trimmed.length
+    for (const sep of ['/', '?', '#']) {
+      const idx = trimmed.indexOf(sep, authorityStart)
+      if (idx !== -1 && idx < authorityEnd) authorityEnd = idx
     }
-    return trimmed
+    const authority = trimmed.slice(authorityStart, authorityEnd)
+    const rest = trimmed.slice(authorityEnd)
+    const atIdx = authority.lastIndexOf('@')
+    const { maskedRest, redactedAny } = maskUrlQueryParameters(rest, isHttpScheme)
+    if (atIdx >= 0) {
+      const userinfo = authority.slice(0, atIdx)
+      const hostPort = authority.slice(atIdx + 1)
+      const colonIdx = userinfo.indexOf(':')
+      const maskedUserinfo = isHttpScheme
+        ? colonIdx > 0
+          ? '••••••••:••••••••'
+          : colonIdx === 0
+            ? ':••••••••'
+            : '••••••••'
+        : colonIdx >= 0
+          ? `${userinfo.slice(0, colonIdx)}:••••••••`
+          : '••••••••'
+      if (isHttpScheme) {
+        const qOrHashIdx = maskedRest.search(/[?#]/)
+        const pathOnly = qOrHashIdx === -1 ? maskedRest : maskedRest.slice(0, qOrHashIdx)
+        const tailOnly = qOrHashIdx === -1 ? '' : maskedRest.slice(qOrHashIdx)
+        const safeHttpPath = pathOnly && pathOnly !== '/' ? '/••••••••' : pathOnly
+        return `${trimmed.slice(0, authorityStart)}${maskedUserinfo}@${hostPort}${safeHttpPath}${tailOnly}`
+      }
+      return `${trimmed.slice(0, authorityStart)}${maskedUserinfo}@${hostPort}${maskedRest}`
+    }
+    if (redactedAny) {
+      if (isHttpScheme) {
+        const qOrHashIdx = maskedRest.search(/[?#]/)
+        const pathOnly = qOrHashIdx === -1 ? maskedRest : maskedRest.slice(0, qOrHashIdx)
+        const tailOnly = qOrHashIdx === -1 ? '' : maskedRest.slice(qOrHashIdx)
+        const safeHttpPath = pathOnly && pathOnly !== '/' ? '/••••••••' : pathOnly
+        return `${trimmed.slice(0, authorityStart)}${authority}${safeHttpPath}${tailOnly}`
+      }
+      return `${trimmed.slice(0, authorityStart)}${authority}${maskedRest}`
+    }
   }
   return `${trimmed.slice(0, 4)}••••••••${trimmed.slice(-4)}`
 }

@@ -6,7 +6,8 @@
 "use client"
 
 import * as React from 'react'
-import { CheckCircle2, Copy, Download, Fingerprint, KeyRound, ShieldCheck, Smartphone } from 'lucide-react'
+import { CheckCircle2, Copy, Download, Fingerprint, KeyRound, ShieldCheck, Smartphone, Trash2 } from 'lucide-react'
+import { renderQrCodeSvg } from '@workspace/core'
 import { Alert, AlertDescription, AlertTitle } from '@workspace/ui/components/alert'
 import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
@@ -26,6 +27,9 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
   )
   const [passkeys, setPasskeys] = React.useState(viewer.user?.passkeys ?? [])
   const [totpEnabled, setTotpEnabled] = React.useState(Boolean(viewer.user?.totpEnabled))
+  const [recoveryCodesCount, setRecoveryCodesCount] = React.useState(
+    viewer.user?.recoveryCodesRemaining ?? 10
+  )
   const [phoneNumber, setPhoneNumber] = React.useState(viewer.user?.phoneE164 ?? '')
   const [telegramChatId, setTelegramChatId] = React.useState(viewer.user?.telegramChatId ?? '')
   const [verifiedChannels, setVerifiedChannels] = React.useState<PhoneOtpChannel[]>(
@@ -39,6 +43,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
   const [recoveryCodes, setRecoveryCodes] = React.useState<string[]>([])
   const [hasSavedRecoveryCodes, setHasSavedRecoveryCodes] = React.useState(false)
   const [notice, setNotice] = React.useState<string | null>(null)
+  const [errorNotice, setErrorNotice] = React.useState<string | null>(null)
 
   function downloadRecoveryCodesTxt() {
     if (recoveryCodes.length === 0 || typeof window === 'undefined') return
@@ -111,22 +116,43 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
   async function handlePasswordUpdate(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (newPassword.length < 8) return
+    setErrorNotice(null)
     const res = await fetch('/api/auth/change-password', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ currentPassword, newPassword }),
     })
-    if (res.ok) {
-      clearOwnerSetupHandoff()
-      setCurrentPassword('')
-      setNewPassword('')
-      setMustChangePassword(false)
-      setNotice('Step 1 complete: Backoffice password replaced cleanly.')
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string }
+    if (!res.ok || data.ok === false) {
+      setErrorNotice(data.error || 'Incorrect current password or invalid new passphrase.')
+      return
     }
+    clearOwnerSetupHandoff()
+    setCurrentPassword('')
+    setNewPassword('')
+    setMustChangePassword(false)
+    setNotice('Step 1 complete: Backoffice password replaced cleanly.')
   }
+
+  const totpQrDataUri = React.useMemo(() => {
+    const uri = viewer.user?.totpOtpAuthUri
+    if (totpEnabled || !uri) return null
+    try {
+      const svg = renderQrCodeSvg(uri, { pixelSize: 176 })
+      return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
+    } catch {
+      return null
+    }
+  }, [totpEnabled, viewer.user?.totpOtpAuthUri])
 
   return (
     <div className="grid min-w-0 grid-cols-1 gap-6">
+      {errorNotice ? (
+        <Alert variant="destructive">
+          <AlertTitle>Security update failed</AlertTitle>
+          <AlertDescription>{errorNotice}</AlertDescription>
+        </Alert>
+      ) : null}
       {notice ? (
         <Alert>
           <AlertTitle>Security settings updated</AlertTitle>
@@ -333,7 +359,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                     }}
                   >
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    Verify via {chLabel}
+                    {active ? `Remove ${chLabel}` : `Verify via ${chLabel}`}
                   </Button>
                 )
               })}
@@ -403,18 +429,29 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
             </CardDescription>
             <CardAction>
               <Badge variant={totpEnabled ? 'secondary' : 'outline'}>
-                {totpEnabled ? 'Active (10/10 codes)' : 'Not Enabled'}
+                {totpEnabled ? `Active (${recoveryCodesCount}/10 codes)` : 'Not Enabled'}
               </Badge>
             </CardAction>
           </CardHeader>
           <CardContent className="grid min-w-0 grid-cols-1 gap-3">
-            <div className="rounded-xl border border-border bg-muted/40 p-3 text-xs">
-              <p className="font-medium text-foreground">QR Issuer Label: {totpIssuer}</p>
-              <p className="mt-1 break-all font-mono text-muted-foreground">
-                {totpEnabled
-                  ? 'Authenticator secret is active and hidden for security.'
-                  : viewer.user?.totpOtpAuthUri}
-              </p>
+            <div className="grid gap-3 rounded-xl border border-border bg-muted/40 p-3 text-xs">
+              {totpQrDataUri ? (
+                <img
+                  src={totpQrDataUri}
+                  alt={`${totpIssuer} 2FA Authenticator QR Code`}
+                  width={176}
+                  height={176}
+                  className="rounded-lg border border-border bg-white p-1.5"
+                />
+              ) : null}
+              <div>
+                <p className="font-medium text-foreground">QR Issuer Label: {totpIssuer}</p>
+                <p className="mt-1 break-all font-mono text-muted-foreground">
+                  {totpEnabled
+                    ? 'Authenticator secret is active and hidden for security.'
+                    : viewer.user?.totpOtpAuthUri}
+                </p>
+              </div>
             </div>
             <div className="grid max-w-xs gap-1.5">
               <Label htmlFor="backoffice-totp-code">
@@ -475,6 +512,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 setTotpEnabled(true)
                 setTotpCode('')
                 setRecoveryCodes(data.recoveryCodes)
+                setRecoveryCodesCount(data.recoveryCodes.length)
                 setHasSavedRecoveryCodes(false)
                 setNotice(
                   `Step 3 complete: Enabled ${totpIssuer} 2FA TOTP with 10 server-persisted recovery codes.`
@@ -568,7 +606,37 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 className="flex items-center justify-between gap-2 rounded-xl border border-border p-3 text-xs"
               >
                 <span className="font-medium">{pk.label}</span>
-                <Badge variant="outline">Active</Badge>
+                <div className="flex items-center gap-2">
+                  <Badge variant="outline">Active</Badge>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Remove ${pk.label}`}
+                    onClick={async () => {
+                      setErrorNotice(null)
+                      const res = await fetch('/api/auth/passkey-delete', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ passkeyId: pk.id }),
+                      })
+                      const data = (await res.json().catch(() => ({}))) as {
+                        ok?: boolean
+                        passkeys?: typeof passkeys
+                        error?: string
+                      }
+                      if (!res.ok || !data.ok || !Array.isArray(data.passkeys)) {
+                        setErrorNotice(data.error || 'Unable to remove Passkey.')
+                        return
+                      }
+                      setPasskeys(data.passkeys)
+                      setNotice(`Removed ${pk.label}.`)
+                    }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Remove
+                  </Button>
+                </div>
               </div>
             ))}
             <Button

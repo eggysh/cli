@@ -103,6 +103,7 @@ import * as scaffoldingRoot from '../../src/scaffolding.js'
 import * as scaffoldingActionPins from '../../src/scaffolding/action-pins-and-config.js'
 import * as scaffoldingGovernance from '../../src/scaffolding/governance-artifacts.js'
 import * as scaffoldingIndex from '../../src/scaffolding/index.js'
+import * as scaffoldingReviewerAdapter from '../../src/scaffolding/reviewer-adapter.js'
 import * as scaffoldingWorkflows from '../../src/scaffolding/workflows-and-hooks.js'
 import * as runnableProject from '../../src/scaffolds/runnable-project.js'
 import * as shadcnPreset from '../../src/shadcn-preset.js'
@@ -191,6 +192,7 @@ const DIRECTLY_TESTED_MODULES: Record<string, unknown> = {
   'scaffolding/action-pins-and-config.ts': scaffoldingActionPins,
   'scaffolding/governance-artifacts.ts': scaffoldingGovernance,
   'scaffolding/index.ts': scaffoldingIndex,
+  'scaffolding/reviewer-adapter.ts': scaffoldingReviewerAdapter,
   'scaffolding/workflows-and-hooks.ts': scaffoldingWorkflows,
   'scaffolds/runnable-project.ts': runnableProject,
   'shadcn-preset.ts': shadcnPreset,
@@ -485,9 +487,22 @@ test('Unit Tests: presets/*, blueprints/*, templates.ts, & scaffolds/runnable-pr
     branchName: 'feat/strict-qa',
     baseBranch: 'dev'
   })
-  assert.match(issueBody, /zero untested code/i)
+  assert.match(issueBody, /zero fake import-scanner tests/i)
   assert.match(issueBody, /eslint --max-warnings=0/)
   assert.match(issueBody, /verify-security\.mjs/)
+  assert.deepEqual(
+    scaffoldingReviewerAdapter.parseReviewerProvidersInput('coderabbit,cursor'),
+    ['coderabbit', 'cursor']
+  )
+  const adapterPass = scaffoldingReviewerAdapter.evaluateUniversalPrReviewGate({
+    providers: ['cursor'],
+    headSha: 'abc1234',
+    checkRuns: [{ name: 'Cursor Bugbot', appSlug: 'cursor', headSha: 'abc1234', status: 'completed', conclusion: 'success' }],
+    reviews: [],
+    comments: [],
+    threads: []
+  })
+  assert.equal(adapterPass.outcome, 'passed')
   assert.match(
     generatedHeader.stampEggyGeneratedFileHeader('src/demo.ts', 'export const ok = true\n'),
     /Scaffolded with Eggy/

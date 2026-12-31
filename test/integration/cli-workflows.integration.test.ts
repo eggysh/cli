@@ -476,7 +476,7 @@ test('Integration: init -> hotfix -> stash -> commit --check -> status across re
     const hotfixIssue = createdIssues.find((i) => i.title === 'fix: urgent auth bug')
     assert.ok(hotfixIssue)
     assert.match(hotfixIssue.body, /<!-- eggy-task-dod: v1 -->/)
-    assert.match(hotfixIssue.body, /zero untested code/i)
+    assert.match(hotfixIssue.body, /zero fake import-scanner tests/i)
 
     // 3. `eggy stash` lists, shows, and pops WIP changes cleanly
     writeFileSync(

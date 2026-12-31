@@ -117,8 +117,10 @@ const DOWNLOAD_CHANNELS = Object.freeze({
 })
 
 function resolveSafeRedirectTarget(requestUrl: URL): string {
+  const rawStable = String(DOWNLOAD_CHANNELS.stableDownloadUrl || '').trim()
+  if (!rawStable) return GITHUB_RELEASES_LATEST_URL
   try {
-    const candidate = new URL(DOWNLOAD_CHANNELS.stableDownloadUrl, requestUrl.origin)
+    const candidate = new URL(rawStable, requestUrl.origin)
     const normalizedCandidatePath = candidate.pathname.replace(/\\/+$/, '') || '/'
     const normalizedRequestPath = requestUrl.pathname.replace(/\\/+$/, '') || '/'
     if (

@@ -8,7 +8,7 @@
 import * as React from 'react'
 import { Alert, AlertDescription, AlertTitle } from '@workspace/ui/components/alert'
 import { Button } from '@workspace/ui/components/button'
-import { Dialog, DialogContent } from '@workspace/ui/components/dialog'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@workspace/ui/components/dialog'
 import { Input } from '@workspace/ui/components/input'
 import { Label } from '@workspace/ui/components/label'
 import { Textarea } from '@workspace/ui/components/textarea'
@@ -121,12 +121,12 @@ export function FeedbackActionLink({
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-h-[min(90svh,calc(100vh-2rem))] overflow-y-auto overflow-x-hidden sm:max-w-md">
           <div className="grid gap-4">
-          <div className="grid gap-1">
-            <h2 className="font-heading text-lg font-semibold text-foreground">Send Feedback</h2>
-            <p className="text-xs text-muted-foreground">
+          <DialogHeader className="grid gap-1">
+            <DialogTitle className="font-heading text-lg font-semibold text-foreground">Send Feedback</DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
               Tell us what works well, what felt confusing, or what you wish {BRAND_NAME} could improve next.
-            </p>
-          </div>
+            </DialogDescription>
+          </DialogHeader>
 
           <form onSubmit={handleSubmit} className="grid gap-4">
             <div className="grid gap-2">

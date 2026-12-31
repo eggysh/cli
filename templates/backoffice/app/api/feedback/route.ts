@@ -40,8 +40,10 @@ export async function POST(request: Request) {
   const csrfErr = assertSameOriginMutation(request)
   if (csrfErr) return csrfErr
 
-  const clientIp =
-    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local'
+  const trustProxy = process.env.VERCEL === '1' || process.env.TRUST_PROXY === '1'
+  const clientIp = trustProxy
+    ? request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local'
+    : 'local'
   if (!checkFeedbackRateLimit(clientIp)) {
     return NextResponse.json(
       { ok: false, error: 'Too many feedback submissions. Please try again shortly.' },

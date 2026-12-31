@@ -27,6 +27,7 @@ import {
   createDefaultStackFeatureConfiguration,
   createDefaultTesterFeatureConfiguration,
   resolveReviewerGitHubAppSlug,
+  resolveReviewerProviderFromInput,
   validateAuthFeatureConfiguration,
   validateEmailFeatureConfiguration,
   validateMergerFeatureConfiguration,
@@ -176,7 +177,7 @@ export const PUBLISHED_ACTION_REFS = {
     'github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7',
   tokenSetup: 'mnrendra/eggy-token-setup@6398dd3fea1f931eb2cfbdfa073aa44992135f49 # v0.1.0',
   gitops: 'mnrendra/eggy-gitops@2ab9954e11e7c3f341d5043d3dcd012f1b813652 # v0.1.1',
-  eggyshGitops: 'eggysh/gitops@a9af374888f36c26d101409d7e481c197dab7cdc # v0.5.7',
+  eggyshGitops: 'eggysh/gitops@1a4adf7bddc958de5c9b4945b8fcf40de97064f1 # v0.5.8',
   eggyAppPlaceholder: 'eggysh/gitops@0000000000000000000000000000000000000000 # v0.3.0'
 } as const
 
@@ -301,14 +302,14 @@ for (const [docPath, marker] of [
   ["AGENTS.md", "eggy commit"],
   ["eggy/GITFLOW_STRICT.md", "eggy commit"],
   ["eggy/AI_AUTOPILOT.md", "eggy commit"],
-  ["CLAUDE.md", "@eggy/GITFLOW_STRICT.md"],
-  ["CLAUDE.md", "@eggy/PRODUCTION_READINESS.md"],
-  ["CLAUDE.md", "@eggy/SECRET_ENV_POLICY.md"],
-  ["CLAUDE.md", "@eggy/AI_AUTOPILOT.md"],
-  ["GEMINI.md", "@eggy/GITFLOW_STRICT.md"],
-  ["GEMINI.md", "@eggy/PRODUCTION_READINESS.md"],
-  ["GEMINI.md", "@eggy/SECRET_ENV_POLICY.md"],
-  ["GEMINI.md", "@eggy/AI_AUTOPILOT.md"],
+  ["CLAUDE.md", "eggy/GITFLOW_STRICT.md"],
+  ["CLAUDE.md", "eggy/PRODUCTION_READINESS.md"],
+  ["CLAUDE.md", "eggy/SECRET_ENV_POLICY.md"],
+  ["CLAUDE.md", "eggy/AI_AUTOPILOT.md"],
+  ["GEMINI.md", "eggy/GITFLOW_STRICT.md"],
+  ["GEMINI.md", "eggy/PRODUCTION_READINESS.md"],
+  ["GEMINI.md", "eggy/SECRET_ENV_POLICY.md"],
+  ["GEMINI.md", "eggy/AI_AUTOPILOT.md"],
   [".github/copilot-instructions.md", "eggy/GITFLOW_STRICT.md"],
   [".github/copilot-instructions.md", "eggy/PRODUCTION_READINESS.md"],
   [".github/copilot-instructions.md", "eggy/SECRET_ENV_POLICY.md"],
@@ -886,10 +887,7 @@ export function buildEggyJsonContent(cfg: EggyUserConfiguration): string {
   }
   const validReviewer = validateReviewerFeatureConfiguration(
     cfg.reviewer ?? {
-      provider:
-        cfg.botReviewer.trim().toLowerCase() === 'none' || !cfg.botReviewer.trim()
-          ? 'none'
-          : 'coderabbit'
+      provider: resolveReviewerProviderFromInput(cfg.botReviewer)
     }
   )
   const resolvedBotSlug =
