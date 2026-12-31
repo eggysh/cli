@@ -238,7 +238,12 @@ import {
   type InteractiveExecRunner
 } from './commands/npm.js'
 import { parseConventionalCommitHeader, runCommitWorkflow } from './commands/commit.js'
-import { loadRepoEggyPushConfig, runPushWorkflow, runWatchPrReviewWorkflow } from './commands/push.js'
+import {
+  extractActionableReviewBodyForTerminal,
+  loadRepoEggyPushConfig,
+  runPushWorkflow,
+  runWatchPrReviewWorkflow
+} from './commands/push.js'
 import {
   runProductionWorkflow,
   runReleaseWorkflow,
@@ -3403,9 +3408,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       }
 
       if (result.status === 'review-changes-requested') {
+        const compactAgentOut = env.EGGY_AGENT === '1' || !(io?.isInteractiveTty ?? process.stderr.isTTY)
         stderr('')
         stderr(
-          `✖ CodeRabbit / PR review requested fixes on Pull Request #${result.pullRequest.number} (${stripControlChars(result.pullRequest.htmlUrl)}):`
+          `✖ PR review requested fixes on Pull Request #${result.pullRequest.number} (${stripControlChars(result.pullRequest.htmlUrl)}):`
         )
         if (result.reviewFindings.length === 0) {
           stderr(
@@ -3417,8 +3423,11 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             const loc = finding.path
               ? `${stripControlChars(finding.path)}${finding.line ? `:${finding.line}` : ''}`
               : 'PR Review'
+            const formattedBody = extractActionableReviewBodyForTerminal(finding.body, {
+              compact: compactAgentOut
+            })
             stderr(
-              `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(finding.body.replace(/\s+/g, ' '))}`
+              `  • [${loc}] @${stripControlChars(finding.author)}: ${stripControlChars(formattedBody)}`
             )
             stderr(
               `    Link: ${stripControlChars(finding.htmlUrl || result.pullRequest.htmlUrl)}`
@@ -5021,22 +5030,24 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
 
     if (argv[0] === 'watch') {
       const rest = argv.slice(1)
-      const usage = 'Usage: eggy watch <pr-number> [--repo <owner/repo>] [--interval-sec 5] [--timeout-sec 1800] [--auto-trigger] [--json]'
+      const usage = 'Usage: eggy watch <pr-number> [--repo <owner/repo>] [--reviewer <provider[,provider...]>] [--interval-sec 5] [--timeout-sec 1800] [--auto-trigger] [--json]'
       if (rest.includes('-h') || rest.includes('--help')) { stdout(usage); return 0 }
       const parsed = parseArgs({
         args: rest, allowPositionals: true, strict: true,
-        options: { repo: { type: 'string' }, 'interval-sec': { type: 'string' }, 'timeout-sec': { type: 'string' }, 'auto-trigger': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } }
+        options: { repo: { type: 'string' }, reviewer: { type: 'string' }, 'interval-sec': { type: 'string' }, 'timeout-sec': { type: 'string' }, 'auto-trigger': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } }
       })
       const prNum = Number(parsed.positionals[0] ?? '')
       if (!Number.isInteger(prNum) || prNum <= 0) throw new CliError(usage)
       const result = await runWatchPrReviewWorkflow({
         cwd: io?.cwd, repo: parsed.values.repo as string | undefined, prNumber: prNum,
+        reviewers: parsed.values.reviewer as string | undefined,
         intervalSec: parsed.values['interval-sec'] ? Number(parsed.values['interval-sec']) : undefined,
         timeoutSec: parsed.values['timeout-sec'] ? Number(parsed.values['timeout-sec']) : undefined,
         autoTrigger: Boolean(parsed.values['auto-trigger']), env, exec: io?.exec, fetchImpl: io?.fetchImpl, readGhCliToken: io?.readGhCliToken
       })
-      stdout(parsed.values.json ? JSON.stringify(result, null, 2) : `PR #${result.pr} (${stripControlChars(result.repository)} @ ${result.headSha.slice(0, 7)}) -> ${result.status} (${result.elapsedSec}s)`)
-      return result.status === 'CHANGES_REQUESTED' || result.status === 'TIMEOUT' ? 1 : 0
+      const ciFailed = (result.failedCi?.length ?? 0) > 0
+      stdout(parsed.values.json ? JSON.stringify(result, null, 2) : `PR #${result.pr} (${stripControlChars(result.repository)} @ ${result.headSha.slice(0, 7)}) -> ${result.status}${ciFailed ? ` [CI FAILED: ${stripControlChars(result.failedCi!.join(', '))}]` : ''}${result.circuitBreakerTriggered ? ' [2-ROUND CIRCUIT BREAKER]' : ''} (${result.elapsedSec}s)`)
+      return result.status === 'CHANGES_REQUESTED' || result.status === 'TIMEOUT' || ciFailed ? 1 : 0
     }
 
     if (argv[0] === 'init') {
@@ -5057,6 +5068,10 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             'dev-branch': { type: 'string' },
             'account-type': { type: 'string' },
             eggy: { type: 'string' },
+            reviewer: { type: 'string' },
+            'reviewer-plan': { type: 'string' },
+            'reviewer-drafts': { type: 'boolean' },
+            'no-reviewer-drafts': { type: 'boolean' },
             'coderabbit-cli': { type: 'boolean' },
             'no-coderabbit-cli': { type: 'boolean' },
             overwrite: { type: 'boolean' },
@@ -5072,6 +5087,12 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       const accountType = parsed.values['account-type']
         ? validateAccountTypeFlag(String(parsed.values['account-type']))
         : undefined
+      const rawRevPlan = parsed.values['reviewer-plan']
+        ? String(parsed.values['reviewer-plan']).trim().toLowerCase()
+        : undefined
+      if (rawRevPlan !== undefined && rawRevPlan !== 'free' && rawRevPlan !== 'pro') {
+        throw new CliError("Invalid --reviewer-plan value. Expected 'free' or 'pro'.")
+      }
       const result = await runInitWorkflow({
         cwd: io?.cwd,
         repo: parsed.values.repo as string | undefined,
@@ -5079,6 +5100,13 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
         devBranch: parsed.values['dev-branch'] as string | undefined,
         accountType,
         eggyApp: parsed.values.eggy as string | undefined,
+        reviewer: parsed.values.reviewer as string | undefined,
+        reviewerPlan: rawRevPlan as ReviewerPlan | undefined,
+        reviewerDrafts: parsed.values['no-reviewer-drafts']
+          ? false
+          : parsed.values['reviewer-drafts']
+            ? true
+            : undefined,
         coderabbitCli: parsed.values['no-coderabbit-cli']
           ? false
           : parsed.values['coderabbit-cli']

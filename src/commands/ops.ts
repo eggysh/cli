@@ -33,10 +33,19 @@ import {
 } from '../eggy-blueprint.js'
 import { resolveFourStageCustomDomains } from '../eggy-preset-token.js'
 import {
+  buildCodeInvariantsMarkdown,
   buildCodeRabbitYamlContent,
+  buildCursorBugbotMarkdownContent,
+  buildGeminiConfigYamlContent,
+  buildGeminiStyleguideMarkdownContent,
+  buildGreptileJsonContent,
   CODERABBIT_GITHUB_APP_SLUG,
-  CODECOV_GITHUB_APP_SLUG
+  CODECOV_GITHUB_APP_SLUG,
+  validateReviewerFeatureConfiguration,
+  type ReviewerFeatureConfiguration,
+  type ReviewerPlan
 } from '../features-preset.js'
+import { parseReviewerProvidersInput } from '../scaffolding/reviewer-adapter.js'
 import {
   checkRequiredCommands,
   defaultExecRunner,
@@ -266,6 +275,9 @@ export interface InitWorkflowOptions {
   devBranch?: string
   accountType?: GovernanceAccountMode
   eggyApp?: string
+  reviewer?: string
+  reviewerPlan?: ReviewerPlan
+  reviewerDrafts?: boolean
   coderabbitCli?: boolean
   overwrite?: boolean
   dryRun?: boolean
@@ -355,9 +367,26 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
   }
   const fullRepo = `${parsedRemote.owner}/${parsedRemote.repo}`
 
+  const parsedReviewerProviders = parseReviewerProvidersInput(options.reviewer)
+  const resolvedReviewerConfig: ReviewerFeatureConfiguration = validateReviewerFeatureConfiguration({
+    provider: parsedReviewerProviders[0] ?? 'coderabbit',
+    providers: parsedReviewerProviders,
+    plan: options.reviewerPlan ?? 'free',
+    reviewDrafts: Boolean(options.reviewerDrafts)
+  })
+  const reviewerFilesForSelection: string[] = [
+    ...(parsedReviewerProviders.includes('coderabbit') ? ['.coderabbit.yaml'] : []),
+    ...(parsedReviewerProviders.includes('greptile') ? ['greptile.json'] : []),
+    ...(parsedReviewerProviders.includes('cursor') ? ['.cursor/BUGBOT.md'] : []),
+    ...(parsedReviewerProviders.includes('gemini')
+      ? ['.gemini/config.yaml', '.gemini/styleguide.md']
+      : []),
+    ...(!parsedReviewerProviders.includes('none') ? ['eggy/CODE_INVARIANTS.md'] : [])
+  ]
+
   const plannedGovernanceFiles = [
     '.github/eggy.json',
-    '.coderabbit.yaml',
+    ...reviewerFilesForSelection,
     'codecov.yml',
     '.github/release.yml',
     '.github/workflows/ci.yml',
@@ -832,23 +861,43 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
         devQueueLock: detectedAccountType === 'organization' ? 'ready-only' : 'all',
         autoMerge: true,
         syncFloatingTags: true,
-        requiredChecks: ['test']
+        requiredChecks: ['test'],
+        ...(resolvedReviewerConfig.provider !== 'coderabbit' ||
+        (resolvedReviewerConfig.providers?.length ?? 0) > 1 ||
+        resolvedReviewerConfig.reviewDrafts
+          ? { reviewer: resolvedReviewerConfig }
+          : {})
       },
       null,
       2
     )}\n`
   )
-  writeIfAllowed(
-    '.coderabbit.yaml',
-    buildCodeRabbitYamlContent({
-      reviewer: { provider: 'coderabbit', plan: 'free', reviewDrafts: false },
-      mainBranch,
-      devBranch,
-      releaseBranch: 'release/v*',
-      hotfixBranch: 'hotfix/v*',
-      isPublic: !repoMeta.data.private
-    })
-  )
+  if (parsedReviewerProviders.includes('coderabbit')) {
+    writeIfAllowed(
+      '.coderabbit.yaml',
+      buildCodeRabbitYamlContent({
+        reviewer: resolvedReviewerConfig,
+        mainBranch,
+        devBranch,
+        releaseBranch: 'release/v*',
+        hotfixBranch: 'hotfix/v*',
+        isPublic: !repoMeta.data.private
+      })
+    )
+  }
+  if (parsedReviewerProviders.includes('greptile')) {
+    writeIfAllowed('greptile.json', buildGreptileJsonContent(resolvedReviewerConfig))
+  }
+  if (parsedReviewerProviders.includes('cursor')) {
+    writeIfAllowed('.cursor/BUGBOT.md', buildCursorBugbotMarkdownContent(parsedRemote.repo))
+  }
+  if (parsedReviewerProviders.includes('gemini')) {
+    writeIfAllowed('.gemini/config.yaml', buildGeminiConfigYamlContent(resolvedReviewerConfig))
+    writeIfAllowed('.gemini/styleguide.md', buildGeminiStyleguideMarkdownContent(parsedRemote.repo))
+  }
+  if (!parsedReviewerProviders.includes('none')) {
+    writeIfAllowed('eggy/CODE_INVARIANTS.md', buildCodeInvariantsMarkdown(parsedRemote.repo))
+  }
   writeIfAllowed(
     'codecov.yml',
     [
