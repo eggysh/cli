@@ -17,7 +17,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { isIP } from 'node:net'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
   BACKOFFICE_PLAIN_ENV_KEYS,
@@ -358,7 +358,49 @@ function writeSafeWorkspaceFile(rootDir: string, relPath: string, content: strin
   return relPath
 }
 
-export function writeAtomicSecretFile0600(targetPath: string, content: string): void {
+const VALID_SCRYPT_HASH_RE = /^scrypt\$\d+\$\d+\$\d+\$[0-9a-f]{16,}\$[0-9a-f]{64,}$/i
+
+export function assertSafeWorkspaceSecretFile(workspaceRoot: string, targetPath: string): void {
+  const absRoot = resolve(workspaceRoot)
+  const absTarget = resolve(targetPath)
+  if (existsSync(absRoot) && lstatSync(absRoot).isSymbolicLink()) {
+    throw new CliError(`Refusing to write secret file inside symlinked workspace '${workspaceRoot}'.`)
+  }
+  const lexRel = relative(absRoot, absTarget)
+  if (lexRel.startsWith('..') || isAbsolute(lexRel)) {
+    throw new CliError(`Secret file '${targetPath}' escapes workspace root '${workspaceRoot}'.`)
+  }
+  const rootReal = existsSync(absRoot) ? realpathSync(absRoot) : absRoot
+  let probe = absTarget
+  while (!existsSync(probe)) {
+    const parent = dirname(probe)
+    if (parent === probe) break
+    probe = parent
+  }
+  let cur = absTarget
+  while (cur !== absRoot) {
+    if (existsSync(cur) && lstatSync(cur).isSymbolicLink()) {
+      throw new CliError(`Refusing to write secret file through symbolic link '${cur}'.`)
+    }
+    const parent = dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  const existingReal = existsSync(probe) ? realpathSync(probe) : probe
+  const rel = relative(rootReal, existingReal)
+  if (rel.startsWith('..') || isAbsolute(rel) || (rel !== '' && resolve(rootReal, rel) !== existingReal)) {
+    throw new CliError(`Secret file '${targetPath}' escapes workspace root '${workspaceRoot}'.`)
+  }
+}
+
+export function writeAtomicSecretFile0600(
+  targetPath: string,
+  content: string,
+  workspaceRoot?: string
+): void {
+  if (workspaceRoot) {
+    assertSafeWorkspaceSecretFile(workspaceRoot, targetPath)
+  }
   mkdirSync(dirname(targetPath), { recursive: true })
   const tmpPath = `${targetPath}.eggy-tmp-${process.pid}-${randomUUID().slice(0, 8)}`
   try {
@@ -1032,6 +1074,7 @@ export async function runVercelWorkflow(
     { headers: { Authorization: `Bearer ${vercelToken}`, Accept: 'application/json' } },
     timeoutMs
   )
+  const projectPreExisted = projLookup.status !== 404
   if (projLookup.status === 404) {
     const createBody: Record<string, unknown> = {
       name: projectName,
@@ -1801,20 +1844,32 @@ export async function runVercelWorkflow(
 
     if (ownerEmail && ownerEmail.includes('@')) {
       runtimeEnv.set('BACKOFFICE_OWNER_EMAIL', ownerEmail)
-      runtimeEnv.set(
-        'BACKOFFICE_SUPERADMIN_EMAILS',
-        (env.BACKOFFICE_SUPERADMIN_EMAILS || ownerEmail).trim()
-      )
+      const mergedSuperadmins = [
+        ...new Set(
+          [...(env.BACKOFFICE_SUPERADMIN_EMAILS || '').split(','), ownerEmail]
+            .map((entry) => entry.trim().toLowerCase())
+            .filter((entry) => entry.includes('@'))
+        )
+      ]
+      runtimeEnv.set('BACKOFFICE_SUPERADMIN_EMAILS', mergedSuperadmins.join(','))
       const ownerEnvPath = join(cwd, '.env.backoffice-owner.local')
-      let existingHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
+      assertSafeWorkspaceSecretFile(cwd, ownerEnvPath)
+      const rawEnvHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim().replace(/^'|'$/g, '')
+      if (rawEnvHash && !VALID_SCRYPT_HASH_RE.test(rawEnvHash)) {
+        throw new CliError(
+          "Invalid BACKOFFICE_OWNER_PASSWORD_HASH format. Expected 'scrypt$N$r$p$<hex-salt>$<hex-hash>' (wrap in single quotes in .env files so '$' is not expanded)."
+        )
+      }
+      let existingHash = rawEnvHash
       let existingTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
       if (!existingHash && existsSync(ownerEnvPath)) {
         try {
           const prev = readFileSync(ownerEnvPath, 'utf8')
           const hm = /^BACKOFFICE_OWNER_PASSWORD_HASH=(.+)$/m.exec(prev)
           const tm = /^BACKOFFICE_OWNER_TOTP_SECRET_HEX=(.+)$/m.exec(prev)
-          if (hm?.[1]?.trim().startsWith('scrypt$')) existingHash = hm[1].trim()
-          if (tm?.[1]?.trim()) existingTotpHex = tm[1].trim()
+          const candidateHash = hm?.[1]?.trim().replace(/^'|'$/g, '') || ''
+          if (VALID_SCRYPT_HASH_RE.test(candidateHash)) existingHash = candidateHash
+          if (tm?.[1]?.trim()) existingTotpHex = tm[1].trim().replace(/^'|'$/g, '')
         } catch {
           // Best-effort read of existing bootstrap file
         }
@@ -1834,6 +1889,7 @@ export async function runVercelWorkflow(
         const totpIssuer = `${projectName} Backoffice`
 
         const staffStorePath = join(cwd, '.eggy-backoffice-staff.json')
+        assertSafeWorkspaceSecretFile(cwd, staffStorePath)
         let existingStaff: Array<Record<string, unknown>> = []
         let existingRemovedIds: string[] = []
         let existingRevokedBefore: Record<string, number> = {}
@@ -1929,7 +1985,7 @@ export async function runVercelWorkflow(
           revokedStaffBefore: existingRevokedBefore,
           revokedSessionIds: existingRevokedSids
         }
-        writeAtomicSecretFile0600(staffStorePath, `${JSON.stringify(nextSnapshot, null, 2)}\n`)
+        writeAtomicSecretFile0600(staffStorePath, `${JSON.stringify(nextSnapshot, null, 2)}\n`, cwd)
         chmodSync(staffStorePath, 0o600)
 
         const ownerPayload = [
@@ -1938,14 +1994,13 @@ export async function runVercelWorkflow(
           `BACKOFFICE_URL=${backofficeUrl}`,
           `BACKOFFICE_OWNER_EMAIL=${ownerEmail}`,
           `BACKOFFICE_OWNER_TEMP_PASSWORD=${tempPassword}`,
-          `BACKOFFICE_OWNER_PASSWORD_HASH=${existingHash}`,
+          `BACKOFFICE_OWNER_PASSWORD_HASH='${existingHash}'`,
           `BACKOFFICE_OWNER_TOTP_SECRET_HEX=${existingTotpHex}`,
           `BACKOFFICE_TOTP_ISSUER=${totpIssuer}`,
           `BACKOFFICE_VPN_HEADER_SECRET=${vpnHeaderSecret}`,
           ''
         ].join('\n')
-        writeFileSync(ownerEnvPath, ownerPayload, { mode: 0o600 })
-        chmodSync(ownerEnvPath, 0o600)
+        writeAtomicSecretFile0600(ownerEnvPath, ownerPayload, cwd)
         readiness.backofficeOwnerBootstrapped = true
 
         const resendApiKeyForOwner = (env.RESEND_API_KEY || '').trim()
@@ -2039,9 +2094,10 @@ export async function runVercelWorkflow(
   ]
   const isolatedProdSecretKeys = new Set<string>()
   for (const [key, value] of orderedRuntimeEntries) {
+    const isOwnerProdOnly = OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(key)
     const isIsolatedProdSecret =
-      Boolean(options.isolateProductionSecrets) &&
-      (OWNER_PRODUCTION_ONLY_SECRET_KEYS.has(key) ||
+      isOwnerProdOnly ||
+      (Boolean(options.isolateProductionSecrets) &&
         resolveVercelEnvType(key, {
           value,
           explicitPlainKeys: mergedExplicitPlainKeys
@@ -2068,7 +2124,10 @@ export async function runVercelWorkflow(
     readiness.syncedVercelEnvKeys.push(key)
   }
 
-  if (isolatedProdSecretKeys.size > 0) {
+  if (
+    isolatedProdSecretKeys.size > 0 &&
+    (projectPreExisted || Boolean(options.isolateProductionSecrets))
+  ) {
     type ExistingVercelEnvEntry = {
       id?: unknown
       key?: unknown
@@ -2723,9 +2782,7 @@ export async function runVercelHardenSecretsWorkflow(
   const env = options.env ?? process.env
   const timeoutMs = options.timeoutMs ?? 15_000
   const fetchFn = options.fetchFn ?? NATIVE_FETCH
-  const apiBase = stripTrailingSlashes(
-    (options.apiBase || env.VERCEL_API_BASE || 'https://api.vercel.com').trim()
-  )
+  const apiBase = validateSafeVercelApiBase(options.apiBase || env.VERCEL_API_BASE)
   const vercelToken = (env.VERCEL_TOKEN || '').trim()
   if (!vercelToken) {
     throw new CliError(
@@ -2831,17 +2888,6 @@ export async function runVercelHardenSecretsWorkflow(
             other.key === key &&
             (other.gitBranch || null) === (entry.gitBranch || null)
         )
-        for (const other of sameKeyOthers) {
-          const otherTargets = Array.isArray(other.target) ? other.target : []
-          if (otherTargets.includes('production') || otherTargets.some((t) => nonProd.includes(t))) {
-            await fetchJsonSafe(
-              fetchFn,
-              `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(String(other.id))}${teamQs}`,
-              { method: 'DELETE', headers },
-              timeoutMs
-            )
-          }
-        }
         const patchRes = await fetchJsonSafe(
           fetchFn,
           `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(id)}${teamQs}`,
@@ -2857,27 +2903,62 @@ export async function runVercelHardenSecretsWorkflow(
             `Failed to patch '${key}' production target on '${projName}' (HTTP ${patchRes.status}).`
           )
         }
-        const postPayload: Record<string, unknown> = {
-          key,
-          value: rawVal,
-          type: 'sensitive',
-          target: nonProd
-        }
-        if (entry.gitBranch) postPayload.gitBranch = entry.gitBranch
-        const postRes = await fetchJsonSafe(
-          fetchFn,
-          `${apiBase}/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`,
-          {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(postPayload)
-          },
-          timeoutMs
-        )
-        if (!postRes.ok) {
-          throw new CliError(
-            `Failed to create split non-production sensitive env '${key}' on '${projName}' (HTTP ${postRes.status}).`
+        const reusableNonProd = sameKeyOthers.find((other) => {
+          const otherTargets = Array.isArray(other.target) ? other.target : []
+          return !otherTargets.includes('production') && otherTargets.some((t) => nonProd.includes(t))
+        })
+        if (reusableNonProd?.id) {
+          const nonProdPatchRes = await fetchJsonSafe(
+            fetchFn,
+            `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(String(reusableNonProd.id))}${teamQs}`,
+            {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify({ value: rawVal, type: 'sensitive', target: nonProd })
+            },
+            timeoutMs
           )
+          if (!nonProdPatchRes.ok) {
+            throw new CliError(
+              `Failed to patch split non-production sensitive env '${key}' on '${projName}' (HTTP ${nonProdPatchRes.status}).`
+            )
+          }
+        } else {
+          const postPayload: Record<string, unknown> = {
+            key,
+            value: rawVal,
+            type: 'sensitive',
+            target: nonProd
+          }
+          if (entry.gitBranch) postPayload.gitBranch = entry.gitBranch
+          const postRes = await fetchJsonSafe(
+            fetchFn,
+            `${apiBase}/v10/projects/${projPath}/env?upsert=true${teamAmpQs}`,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(postPayload)
+            },
+            timeoutMs
+          )
+          const postFailed = (postRes.data as { failed?: unknown[] } | null)?.failed
+          if (!postRes.ok || (Array.isArray(postFailed) && postFailed.length > 0)) {
+            throw new CliError(
+              `Failed to create split non-production sensitive env '${key}' on '${projName}' (HTTP ${postRes.status}).`
+            )
+          }
+        }
+        for (const other of sameKeyOthers) {
+          if (reusableNonProd?.id && other.id === reusableNonProd.id) continue
+          const otherTargets = Array.isArray(other.target) ? other.target : []
+          if (otherTargets.includes('production') || otherTargets.some((t) => nonProd.includes(t))) {
+            await fetchJsonSafe(
+              fetchFn,
+              `${apiBase}/v9/projects/${projPath}/env/${encodeURIComponent(String(other.id))}${teamQs}`,
+              { method: 'DELETE', headers },
+              timeoutMs
+            )
+          }
         }
         items.push({
           project: projName,

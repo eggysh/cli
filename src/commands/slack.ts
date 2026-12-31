@@ -13,11 +13,12 @@ import {
   realpathSync,
   writeFileSync
 } from 'node:fs'
+import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
-import { upsertVercelEnvVarPrivate } from '../blueprints/secret-env-policy.js'
+import { upsertVercelEnvVarPrivate, validateSafeVercelApiBase } from '../blueprints/secret-env-policy.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
 import { createGitHubClient, inspectRemoteRepositoryProtection } from '../github.js'
 import type { Prompter } from '../prompts.js'
@@ -172,6 +173,54 @@ export function isMatchingVercelProjectRepoLink(
   }
   const [, expectedName = ''] = normExpected.split('/')
   return rawLinkedRepo === expectedName
+}
+
+function validateSafePublicAppDomain(rawInput: string): string {
+  const cleaned = stripTrailingSlashes(rawInput.trim().replace(/^https?:\/\//i, ''))
+  if (
+    !cleaned ||
+    cleaned.length > 253 ||
+    /[\s/?#@:\\\x00-\x1f\x7f]/.test(cleaned) ||
+    isIP(cleaned) !== 0 ||
+    !cleaned.includes('.')
+  ) {
+    throw new CliError(
+      `Invalid '--app-domain' value '${rawInput}'. Expected a bare public HTTPS hostname (e.g. 'api.acme.com') without port, path, or IP address.`
+    )
+  }
+  const lower = cleaned.toLowerCase()
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.home.arpa') ||
+    !lower
+      .split('.')
+      .every((lbl) => lbl.length >= 1 && lbl.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(lbl))
+  ) {
+    throw new CliError(
+      `Invalid '--app-domain' value '${rawInput}'. Private, loopback, and malformed hostnames are not permitted.`
+    )
+  }
+  return lower
+}
+
+function resolveVercelTeamId(cwd: string, env: NodeJS.ProcessEnv): string | undefined {
+  const fromEnv = (env.VERCEL_ORG_ID || env.VERCEL_TEAM_ID || '').trim()
+  if (fromEnv.startsWith('team_')) return fromEnv
+  const vercelProjectJson = join(cwd, '.vercel', 'project.json')
+  if (existsSync(vercelProjectJson)) {
+    try {
+      const parsed = JSON.parse(readFileSync(vercelProjectJson, 'utf8')) as { orgId?: unknown }
+      if (typeof parsed.orgId === 'string' && parsed.orgId.trim().startsWith('team_')) {
+        return parsed.orgId.trim()
+      }
+    } catch {
+      // Ignore malformed .vercel/project.json
+    }
+  }
+  return fromEnv || undefined
 }
 
 const RESERVED_TEST_DOMAIN_RE =
@@ -1657,7 +1706,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
   const env = options.env ?? process.env
   const exec = options.exec ?? defaultExecRunner
   let cwd = initialCwd
-  if (!existsSync(join(cwd, 'package.json')) && !existsSync(join(cwd, '.git'))) {
+  if (!existsSync(join(cwd, '.git'))) {
     try {
       const topLevel = exec('git', ['rev-parse', '--show-toplevel'], {
         cwd: initialCwd,
@@ -1705,7 +1754,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     .join(' ')
   const appName = (options.appName || `${titlePrefix} Ops`).trim().slice(0, 35)
   const appDomain = options.appDomain?.trim()
-    ? stripTrailingSlashes(options.appDomain.trim().replace(/^https?:\/\//, ''))
+    ? validateSafePublicAppDomain(options.appDomain)
     : null
 
   let catalog = buildSlackChannelCatalog(effectivePrefix, preset)
@@ -2002,11 +2051,12 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     }
   }
 
-  // List existing public & private channels (including creator for Smart Collision Guard)
+  // List existing public & private channels (including creator & privacy for Smart Collision Guard)
   type ExistingChannelRec = {
     id: string
     name: string
     isMember: boolean
+    isPrivate: boolean
     topic: string
     creator: string
   }
@@ -2030,6 +2080,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         id?: string
         name?: string
         is_member?: boolean
+        is_private?: boolean
         creator?: string
         topic?: { value?: string }
       }>
@@ -2042,6 +2093,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           id: ch.id,
           name: ch.name,
           isMember: Boolean(ch.is_member),
+          isPrivate: Boolean(ch.is_private),
           topic: String(ch.topic?.value || ''),
           creator: String(ch.creator || '')
         })
@@ -2143,11 +2195,22 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
       }
     }
 
-    // Smart Collision Guard on foreign pre-existing channels
-    if (existing && !effectivePrefix && !isOwnChannel(existing, chSpec.topic)) {
+    const mustBePrivate = Boolean(options.allPrivate || chSpec.isPrivate)
+
+    // Never route a private/sensitive channel spec into an existing public Slack channel
+    if (existing && mustBePrivate && !existing.isPrivate) {
+      desiredName = legacyPrefixedName
+      const fallbackCandidate = existingByName.get(desiredName)
+      existing = fallbackCandidate?.isPrivate ? fallbackCandidate : undefined
+      warnings.push(
+        `Existing channel #${chSpec.name} is public while #${chSpec.name} requires private visibility; isolated as private #${desiredName}.`
+      )
+    } else if (existing && !effectivePrefix && !isOwnChannel(existing, chSpec.topic)) {
+      // Smart Collision Guard on foreign pre-existing channels
       if (conflictPolicy === 'prefix-conflict') {
         desiredName = legacyPrefixedName
-        existing = existingByName.get(desiredName)
+        const fallbackCandidate = existingByName.get(desiredName)
+        existing = !mustBePrivate || fallbackCandidate?.isPrivate ? fallbackCandidate : undefined
         warnings.push(
           `Existing non-bot channel #${chSpec.name} detected; isolated this project's channel as #${desiredName}.`
         )
@@ -2438,6 +2501,19 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
   for (const envName of targetEnvNames) {
     const fullEnvPath = join(cwd, envName)
     assertNotSymlinkTarget(fullEnvPath, cwd)
+    try {
+      const tracked = exec('git', ['ls-files', '--', envName], {
+        cwd,
+        env: buildSanitizedSubprocessEnv(env)
+      }).trim()
+      if (tracked.split(/\r?\n/).map((line) => line.trim()).includes(envName)) {
+        throw new CliError(
+          `Refusing to write Slack secrets into git-tracked file '${envName}'. Untrack it ('git rm --cached ${envName}') and add it to .gitignore first.`
+        )
+      }
+    } catch (err) {
+      if (err instanceof CliError) throw err
+    }
     const baseText = existsSync(fullEnvPath) ? readFileSync(fullEnvPath, 'utf8') : ''
     writeFileSync(fullEnvPath, upsertEnvContent(baseText, envUpdates), { mode: 0o600 })
     chmodSync(fullEnvPath, 0o600)
@@ -2528,7 +2604,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
       )
       writeFileSync(
         luauPath,
-        `local home = tern.getenv("HOME") or ""\nlocal notify_script = home .. "/.config/${repoSlug}-slack/notify.mjs"\nlocal function send(sev, title, summary)\n  if home == "" then return end\n  tern.process.run({"node", notify_script, "--channel", "tern", "--source", "tern-host", "--severity", sev, "--title", title, "--summary", summary}, { timeout_ms = 5000 }, function() end)\nend\ntern.on("command_finished", function(ev)\n  local status = tonumber(ev.status or 0) or 0\n  local took = tonumber(ev.took_ms or 0) or 0\n  if status ~= 0 then send("warning", "Tern command failed (exit " .. tostring(status) .. ")", "Command: " .. tostring(ev.line or "unknown"))\n  elseif took >= 15000 then send("success", "Tern long command finished (" .. tostring(math.floor(took / 1000)) .. "s)", "Command: " .. tostring(ev.line or "unknown")) end\nend)\n`,
+        `local home = tern.getenv("HOME") or ""\nlocal notify_script = home .. "/.config/${repoSlug}-slack/notify.mjs"\nlocal function send(sev, title, summary)\n  if home == "" then return end\n  tern.process.run({"node", notify_script, "--channel", "tern", "--source", "tern-host", "--severity", sev, "--title", title, "--summary", summary}, { timeout_ms = 5000 }, function() end)\nend\ntern.on("command_finished", function(ev)\n  local status = tonumber(ev.status or 0) or 0\n  local took = tonumber(ev.took_ms or 0) or 0\n  local cmd_name = string.match(tostring(ev.line or ""), "^%s*([%w._/-]+)") or "command"\n  if status ~= 0 then send("warning", "Tern command failed (exit " .. tostring(status) .. ")", "Executable: " .. cmd_name .. " | Duration: " .. tostring(took) .. "ms")\n  elseif took >= 15000 then send("success", "Tern long command finished (" .. tostring(math.floor(took / 1000)) .. "s)", "Executable: " .. cmd_name) end\nend)\n`,
         'utf8'
       )
       localBridgesInstalled.push(ternPluginDir)
@@ -2563,14 +2639,16 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
   let vercelWebhookRegistered = false
   const vercelToken = options.noSyncVercel ? null : resolveVercelCliToken(env, homeDir)
   if (vercelToken) {
-    const vercelApiBase = resolveSafeApiBase(env.VERCEL_API_BASE, 'https://api.vercel.com')
+    const vercelApiBase = validateSafeVercelApiBase(env.VERCEL_API_BASE)
+    const vercelTeamId = resolveVercelTeamId(cwd, env)
+    const vercelTeamQs = vercelTeamId ? `?teamId=${encodeURIComponent(vercelTeamId)}` : ''
     const vercelHeaders = {
       authorization: `Bearer ${vercelToken}`,
       'content-type': 'application/json; charset=utf-8'
     }
     try {
       const projRes = await fetchImpl(
-        `${vercelApiBase}/v9/projects/${encodeURIComponent(repoName)}`,
+        `${vercelApiBase}/v9/projects/${encodeURIComponent(repoName)}${vercelTeamQs}`,
         {
           headers: vercelHeaders,
           redirect: 'error',
@@ -2607,6 +2685,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
               apiBase: vercelApiBase,
               token: vercelToken,
               projectRef: proj.id,
+              teamId: vercelTeamId,
               key: k,
               value: v,
               targets: ['production', 'preview', 'development'],
@@ -2618,7 +2697,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
         }
       }
       if (!options.noSyncWebhooks && appDomain && receiverReachable && projectMatchesRepo) {
-        const hookRes = await fetchImpl(`${vercelApiBase}/v1/webhooks`, {
+        const hookRes = await fetchImpl(`${vercelApiBase}/v1/webhooks${vercelTeamQs}`, {
           method: 'POST',
           headers: vercelHeaders,
           body: JSON.stringify({
