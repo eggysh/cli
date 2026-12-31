@@ -527,40 +527,38 @@ async function requestConfiguredDepsReviewersIfNeeded(
   trustedIds = new Set<number | string>()
 ): Promise<Set<number | string>> {
   if (activeReviewers.length === 0 || !headSha) return trustedIds
+  const marker = `<!-- eggy-push-review:${headSha} -->`
+  let alreadyTriggeredByTrusted = trustedIds.size > 0
+  for (let page = 1; page <= 20; page += 1) {
+    const url = page === 1 ? `${repoPath}/issues/${prNumber}/comments?per_page=100` : `${repoPath}/issues/${prNumber}/comments?per_page=100&page=${page}`
+    const existing = await client.request<Array<{ id?: number | string; body?: unknown; author_association?: unknown; user?: { login?: string | null; type?: string | null } | null }>>(url).catch(() => null)
+    if (!existing?.ok || !Array.isArray(existing.data)) break
+    for (const c of existing.data) {
+      if (typeof c?.body !== 'string' || !c.body.includes(marker)) continue
+      const rawLogin = typeof c.user?.login === 'string' ? c.user.login.trim().toLowerCase() : ''
+      if (!rawLogin || isVerifiedReviewerBotActor(c.user)) continue
+      const cIsBot = String(c.user?.type ?? '').toLowerCase() === 'bot' || rawLogin.endsWith('[bot]')
+      const cCanonical = cIsBot && !rawLogin.endsWith('[bot]') ? `${rawLogin}[bot]` : rawLogin
+      const isOwnActor = Boolean(actor && cIsBot === actor.isBot && cCanonical === actor.loginLower)
+      const assoc = typeof c.author_association === 'string' ? c.author_association.trim().toUpperCase() : ''
+      const isTrustedMember = !EXCLUDED_TRIGGER_BOT_LOGINS.has(rawLogin) && !EXCLUDED_TRIGGER_BOT_LOGINS.has(cCanonical) && DEPS_TRUSTED_TRIGGER_ASSOCIATIONS.has(assoc)
+      if (isOwnActor || isTrustedMember) {
+        alreadyTriggeredByTrusted = true
+        if (isOwnActor && (typeof c.id === 'number' || typeof c.id === 'string')) trustedIds.add(c.id)
+      }
+    }
+    if (existing.data.length < 100) break
+  }
   const checksNow = await fetchCheckSummaryForSha(client, repoPath, headSha, activeReviewers)
   if (checksNow.hasCompletedReviewer) return trustedIds
   if (activeReviewers.includes('copilot') && !checksNow.completedReviewerProviders.has('copilot')) {
     await client.request(`${repoPath}/pulls/${prNumber}/requested_reviewers`, { method: 'POST', body: { reviewers: ['copilot-pull-request-reviewer[bot]'] } }).catch(() => undefined)
   }
   const triggers = activeReviewers.filter((prov) => !checksNow.completedReviewerProviders.has(prov)).map((prov) => getReviewerTriggerCommand(prov)).filter(Boolean)
-  if (triggers.length > 0) {
-    const marker = `<!-- eggy-push-review:${headSha} -->`
-    let alreadyTriggeredByTrusted = trustedIds.size > 0
-    for (let page = 1; !alreadyTriggeredByTrusted && page <= 20; page += 1) {
-      const url = page === 1 ? `${repoPath}/issues/${prNumber}/comments?per_page=100` : `${repoPath}/issues/${prNumber}/comments?per_page=100&page=${page}`
-      const existing = await client.request<Array<{ id?: number | string; body?: unknown; author_association?: unknown; user?: { login?: string | null; type?: string | null } | null }>>(url).catch(() => null)
-      if (!existing?.ok || !Array.isArray(existing.data)) break
-      for (const c of existing.data) {
-        if (typeof c?.body !== 'string' || !c.body.includes(marker)) continue
-        const rawLogin = typeof c.user?.login === 'string' ? c.user.login.trim().toLowerCase() : ''
-        if (!rawLogin || isVerifiedReviewerBotActor(c.user)) continue
-        const cIsBot = String(c.user?.type ?? '').toLowerCase() === 'bot' || rawLogin.endsWith('[bot]')
-        const cCanonical = cIsBot && !rawLogin.endsWith('[bot]') ? `${rawLogin}[bot]` : rawLogin
-        const isOwnActor = Boolean(actor && cIsBot === actor.isBot && cCanonical === actor.loginLower)
-        const assoc = typeof c.author_association === 'string' ? c.author_association.trim().toUpperCase() : ''
-        const isTrustedMember = !EXCLUDED_TRIGGER_BOT_LOGINS.has(rawLogin) && !EXCLUDED_TRIGGER_BOT_LOGINS.has(cCanonical) && DEPS_TRUSTED_TRIGGER_ASSOCIATIONS.has(assoc)
-        if (isOwnActor || isTrustedMember) {
-          alreadyTriggeredByTrusted = true
-          if (isOwnActor && (typeof c.id === 'number' || typeof c.id === 'string')) trustedIds.add(c.id)
-        }
-      }
-      if (existing.data.length < 100) break
-    }
-    if (!alreadyTriggeredByTrusted) {
-      const postRes = await client.request<{ id?: number | string }>(`${repoPath}/issues/${prNumber}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n${marker}` } }).catch(() => null)
-      if (postRes?.ok && (typeof postRes.data?.id === 'number' || typeof postRes.data?.id === 'string')) {
-        trustedIds.add(postRes.data.id)
-      }
+  if (triggers.length > 0 && !alreadyTriggeredByTrusted) {
+    const postRes = await client.request<{ id?: number | string }>(`${repoPath}/issues/${prNumber}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n${marker}` } }).catch(() => null)
+    if (postRes?.ok && (typeof postRes.data?.id === 'number' || typeof postRes.data?.id === 'string')) {
+      trustedIds.add(postRes.data.id)
     }
   }
   return trustedIds

@@ -843,6 +843,7 @@ test('CI-driven deps promote preserves github-actions[bot] trigger comment ID ac
   const headSha = 'f'.repeat(40)
   let poolMerged = false
   let postTriggerCount = 0
+  let geminiCheckComplete = false
   const prComments: Array<{
     id: number
     body: string
@@ -895,9 +896,19 @@ test('CI-driven deps promote preserves github-actions[bot] trigger comment ID ac
         return send(200, { status: 'ahead', ahead_by: 1, behind_by: 0, commits: [] })
       }
       if (u.pathname.includes('/check-runs')) {
-        return send(200, {
-          check_runs: [{ id: 1, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }]
-        })
+        const checkRuns: Array<Record<string, unknown>> = [
+          { id: 1, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }
+        ]
+        if (geminiCheckComplete) {
+          checkRuns.push({
+            id: 2,
+            name: 'gemini-review',
+            status: 'completed',
+            conclusion: 'success',
+            app: { slug: 'gemini-code-assist' }
+          })
+        }
+        return send(200, { check_runs: checkRuns })
       }
       if (u.pathname.includes('/status')) return send(200, { statuses: [] })
       if (u.pathname === '/repos/acme/ci-deps/issues') {
@@ -987,8 +998,41 @@ test('CI-driven deps promote preserves github-actions[bot] trigger comment ID ac
     assert.equal(run1.processed[0]?.action, 'marked-ready')
     assert.equal(postTriggerCount, 1, 'Stranger marker must not suppress real authenticated trigger')
 
-    // Run 2 (rerun without --no-wait): recovers existing github-actions[bot] trigger ID 901 without reposting, and merges cleanly!
-    const run2 = await runDepsWorkflow({
+    // Run 2 (rerun with green reviewer check AND a blocking [P1] issue comment without head SHA): recovers trigger ID 901 before early return and REJECTS promotion!
+    geminiCheckComplete = true
+    prComments[prComments.length - 1] = {
+      id: 951,
+      body: 'Review summary: [P1] SQL injection found in pooled dependency.',
+      created_at: '2026-12-31T04:01:05Z',
+      author_association: 'NONE',
+      user: { login: 'gemini-code-assist[bot]', type: 'Bot' }
+    }
+    await assert.rejects(
+      () =>
+        runDepsWorkflow({
+          action: 'promote',
+          pool: true,
+          noLocalVerify: true,
+          cwd: tmpDir,
+          repo: 'acme/ci-deps',
+          pollTimeoutMs: 5_000,
+          env
+        }),
+      /has CHANGES_REQUESTED or blocking findings from \[gemini\]/
+    )
+    assert.equal(postTriggerCount, 1, 'Rerun with completed reviewer check must not post a new trigger')
+    assert.equal(poolMerged, false)
+
+    // Run 3 (rerun once reviewer comment is clean): recovers own trigger ID 901 without reposting, and merges cleanly!
+    geminiCheckComplete = false
+    prComments[prComments.length - 1] = {
+      id: 951,
+      body: 'Review complete: no issues found.',
+      created_at: '2026-12-31T04:01:10Z',
+      author_association: 'NONE',
+      user: { login: 'gemini-code-assist[bot]', type: 'Bot' }
+    }
+    const run3 = await runDepsWorkflow({
       action: 'promote',
       pool: true,
       noLocalVerify: true,
@@ -998,7 +1042,7 @@ test('CI-driven deps promote preserves github-actions[bot] trigger comment ID ac
       env
     })
     assert.equal(postTriggerCount, 1, 'Rerun must recover own trigger ID without duplicate posting')
-    assert.equal(run2.processed[0]?.action, 'merged')
+    assert.equal(run3.processed[0]?.action, 'merged')
     assert.equal(poolMerged, true)
   } finally {
     await new Promise<void>((r) => srv.close(() => r()))
