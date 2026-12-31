@@ -199,6 +199,7 @@ import {
 import {
   renderInitialReadme,
   writeCommonScaffoldingFiles,
+  writeFileSafely,
   writeInitialRepositoryFiles,
   type GitopsMode,
   type LicenseKind
@@ -3534,6 +3535,43 @@ export async function runFullCreateWorkflow(
           })
         : []
 
+      if (
+        !shouldGenerateRunnableApp &&
+        options.generateRunnableApp !== false &&
+        projectType !== 'general' &&
+        !existsSync(join(localPath, 'package.json'))
+      ) {
+        const minPkg = `${JSON.stringify(
+          {
+            name: repoName.toLowerCase(),
+            version: '0.1.0',
+            private: true,
+            type: 'module',
+            packageManager: 'pnpm@10.30.0',
+            engines: { node: '>=24.0.0' },
+            scripts: {
+              'check:security': 'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
+              test: 'node --test test/baseline.test.mjs'
+            }
+          },
+          null,
+          2
+        )}\n`
+        if (writeFileSafely(localPath, 'package.json', minPkg, { preserveExisting: true })) {
+          runnableFiles.push('package.json')
+        }
+        if (
+          writeFileSafely(
+            localPath,
+            'test/baseline.test.mjs',
+            "import assert from 'node:assert/strict'\nimport test from 'node:test'\ntest('baseline ready', () => assert.equal(1, 1))\n",
+            { preserveExisting: true }
+          )
+        ) {
+          runnableFiles.push('test/baseline.test.mjs')
+        }
+      }
+
       return [...new Set([...initialExtraFiles, ...governanceFiles, ...runnableFiles])]
     }
 
@@ -4133,6 +4171,9 @@ export async function runFullCreateWorkflow(
           branchName: 'feat/init-feat'
         })
         completedStages.push('linked-feature-branch')
+        warnings.push(
+          `Async handoff: 'feat/init-feat' is branched ahead of Pull Request #${prNumber} ('feat/init-scaff'); wait for PR #${prNumber} to squash-merge into '${devBranch}' (or run 'eggy watch ${prNumber}') before running 'eggy push' on 'feat/init-feat'.`
+        )
 
         if (gitopsMode === 'app') {
           const poolWarning = await provisionDependabotPoolDay0(client, {
@@ -4578,8 +4619,7 @@ export async function runFullCreateWorkflow(
                   method: 'DELETE'
                 })
                 .catch(() => undefined)
-              const shouldWaitForCloudSignedTags =
-                gitopsMode === 'app' && isRealGitHubCom && !options.exec
+              const shouldWaitForCloudSignedTags = isRealGitHubCom && !options.exec
               let cloudTagReady = false
               if (shouldWaitForCloudSignedTags) {
                 for (let attempt = 0; attempt < 6; attempt += 1) {

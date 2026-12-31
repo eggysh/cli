@@ -437,7 +437,7 @@ test('Integration: init -> hotfix -> stash -> commit --check -> status across re
     assert.equal(initRes.ecosystem, 'node')
     assert.equal(initRes.devBranchCreated, true)
     assert.ok(existsSync(join(workRepo, '.github/eggy.json')))
-    assert.match(readFileSync(join(workRepo, 'AGENTS.md'), 'utf8'), /zero untested code/i)
+    assert.match(readFileSync(join(workRepo, 'AGENTS.md'), 'utf8'), /zero fake import-scanner tests/i)
     assert.match(readFileSync(join(workRepo, 'eggy/AI_AUTOPILOT.md'), 'utf8'), /eslint --max-warnings=0/)
 
     // Commit the initialized governance files on a governed chore branch and simulate remote PR merge into origin/main & origin/dev

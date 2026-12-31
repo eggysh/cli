@@ -1322,6 +1322,9 @@ export function buildCoolifyScaffoldingBundle(params: {
     ? '\nRUN pnpm --filter api db:generate 2>/dev/null || npx prisma generate 2>/dev/null || true'
     : ''
 
+  const backendStartCmd = isMonorepo
+    ? '["sh", "-c", "if [ -f apps/api/dist/main.js ]; then exec node apps/api/dist/main.js; else exec node apps/api/src/main.ts; fi"]'
+    : '["sh", "-c", "if [ -f dist/main.js ]; then exec node dist/main.js; else exec node src/main.ts; fi"]'
   let depsBlock: string
   let buildStep: string
   let startCmd: string
@@ -1329,32 +1332,17 @@ export function buildCoolifyScaffoldingBundle(params: {
     depsBlock = `COPY package.json package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi`
     buildStep = 'RUN npm run build'
-    startCmd =
-      projectType === 'backend'
-        ? isMonorepo
-          ? '["node", "apps/api/dist/main.js"]'
-          : '["node", "dist/main.js"]'
-        : '["npm", "run", "start"]'
+    startCmd = projectType === 'backend' ? backendStartCmd : '["npm", "run", "start"]'
   } else if (pkgMgr === 'yarn') {
     depsBlock = `COPY package.json yarn.lock* .yarnrc.yml* ./
 RUN yarn install --immutable || yarn install`
     buildStep = 'RUN yarn build'
-    startCmd =
-      projectType === 'backend'
-        ? isMonorepo
-          ? '["node", "apps/api/dist/main.js"]'
-          : '["node", "dist/main.js"]'
-        : '["yarn", "start"]'
+    startCmd = projectType === 'backend' ? backendStartCmd : '["yarn", "start"]'
   } else if (pkgMgr === 'bun') {
     depsBlock = `COPY package.json bun.lock* bun.lockb* ./
 RUN npm install -g bun && (bun install --frozen-lockfile || bun install)`
     buildStep = 'RUN bun run build'
-    startCmd =
-      projectType === 'backend'
-        ? isMonorepo
-          ? '["node", "apps/api/dist/main.js"]'
-          : '["node", "dist/main.js"]'
-        : '["bun", "run", "start"]'
+    startCmd = projectType === 'backend' ? backendStartCmd : '["bun", "run", "start"]'
   } else {
     const packagesCopyLine = params.hasPackagesDir === false ? '' : '\nCOPY packages ./packages'
     depsBlock = isMonorepo
@@ -1364,12 +1352,7 @@ RUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm ins
       : `COPY package.json pnpm-lock.yaml* ./
 RUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi`
     buildStep = 'RUN pnpm run build'
-    startCmd =
-      projectType === 'backend'
-        ? isMonorepo
-          ? '["node", "apps/api/dist/main.js"]'
-          : '["node", "dist/main.js"]'
-        : '["pnpm", "start"]'
+    startCmd = projectType === 'backend' ? backendStartCmd : '["pnpm", "start"]'
   }
 
   const dockerfile = `# syntax=docker/dockerfile:1.7

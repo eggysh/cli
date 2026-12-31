@@ -2894,12 +2894,6 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
             stdout('    2. Start additional tasks anytime: eggy task (or eggy task feat "<title>")')
             stdout('    3. Stage & release to production: eggy release -> eggy production')
           }
-          if (!result.signingConfigured) {
-            stdout('')
-            stdout(
-              '  Note: Configure local SSH/GPG commit signing (`git config --global commit.gpgsign true`) so your local commits show as Verified on GitHub.'
-            )
-          }
         }
         return 0
       } finally {
