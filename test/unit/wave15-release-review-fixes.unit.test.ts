@@ -830,3 +830,178 @@ test('Round 1 review hardening: watcher github-actions[bot] auto-trigger identit
     await new Promise<void>((r) => srv.close(() => r()))
   }
 })
+
+test('CI-driven deps promote preserves github-actions[bot] trigger comment ID across initial run & rerun while rejecting stranger marker spoofing', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'eggy-deps-ci-trig-'))
+  execFileSync('git', ['init', '-b', 'dev'], { cwd: tmpDir, stdio: 'ignore' })
+  mkdirSync(join(tmpDir, '.github'), { recursive: true })
+  writeFileSync(
+    join(tmpDir, '.github/eggy.json'),
+    JSON.stringify({ mainBranch: 'main', devBranch: 'dev', dependabotMode: 'branch-pool', reviewerProvider: 'gemini' }),
+    'utf8'
+  )
+  const headSha = 'f'.repeat(40)
+  let poolMerged = false
+  let postTriggerCount = 0
+  const prComments: Array<{
+    id: number
+    body: string
+    created_at: string
+    author_association: string
+    user: { login: string; type: string }
+  }> = [
+    // Untrusted stranger comment with marker BEFORE real trigger must NOT suppress real trigger or be trusted!
+    {
+      id: 10,
+      body: `/gemini review\n<!-- eggy-push-review:${headSha} -->`,
+      created_at: '2026-12-31T04:00:00Z',
+      author_association: 'NONE',
+      user: { login: 'stranger', type: 'User' }
+    }
+  ]
+
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1')
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(Buffer.from(c)))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+      const send = (code: number, data: unknown) => {
+        res.writeHead(code, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(data))
+      }
+      if (u.pathname === '/user') {
+        return send(200, { login: 'github-actions[bot]', type: 'Bot' })
+      }
+      if (u.pathname === '/graphql') {
+        return send(200, {
+          data: {
+            repository: {
+              id: 'R_ci',
+              pullRequest: { reviewDecision: null, reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } }
+            }
+          }
+        })
+      }
+      if (u.pathname === '/repos/acme/ci-deps') {
+        return send(200, { id: 1, node_id: 'R_ci', owner: { login: 'acme', type: 'User' } })
+      }
+      if (u.pathname.includes('/rules/branches/')) return send(200, [])
+      if (u.pathname.includes('/git/ref/heads/')) {
+        return send(200, { object: { sha: headSha } })
+      }
+      if (u.pathname.includes('/compare/')) {
+        return send(200, { status: 'ahead', ahead_by: 1, behind_by: 0, commits: [] })
+      }
+      if (u.pathname.includes('/check-runs')) {
+        return send(200, {
+          check_runs: [{ id: 1, name: 'validate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }]
+        })
+      }
+      if (u.pathname.includes('/status')) return send(200, { statuses: [] })
+      if (u.pathname === '/repos/acme/ci-deps/issues') {
+        return send(200, [{ number: 1, node_id: 'I_1', title: 'chore: dependabot', state: 'open' }])
+      }
+      if (u.pathname === '/repos/acme/ci-deps/pulls') {
+        const base = u.searchParams.get('base')
+        if (base === 'dev') {
+          return send(200, [
+            {
+              number: 9,
+              node_id: 'PR_9',
+              title: 'chore: dependabot',
+              html_url: 'https://github.com/acme/ci-deps/pull/9',
+              draft: false,
+              state: 'open',
+              mergeable: true,
+              mergeable_state: 'clean',
+              user: { login: 'github-actions[bot]', type: 'Bot' },
+              head: { ref: 'chore/dependabot', sha: headSha, repo: { full_name: 'acme/ci-deps' } },
+              base: { ref: 'dev' }
+            }
+          ])
+        }
+        return send(200, [])
+      }
+      if (u.pathname === '/repos/acme/ci-deps/pulls/9') {
+        return send(200, {
+          number: 9,
+          node_id: 'PR_9',
+          title: 'chore: dependabot',
+          html_url: 'https://github.com/acme/ci-deps/pull/9',
+          draft: false,
+          merged: poolMerged,
+          state: poolMerged ? 'closed' : 'open',
+          mergeable: true,
+          mergeable_state: 'clean',
+          head: { ref: 'chore/dependabot', sha: headSha, repo: { full_name: 'acme/ci-deps' } },
+          base: { ref: 'dev' }
+        })
+      }
+      if (u.pathname === '/repos/acme/ci-deps/pulls/9/reviews') return send(200, [])
+      if (u.pathname === '/repos/acme/ci-deps/issues/9/comments') {
+        if (req.method === 'POST') {
+          postTriggerCount += 1
+          const trigId = 900 + postTriggerCount
+          prComments.push({
+            id: trigId,
+            body: String(body.body || ''),
+            created_at: '2026-12-31T04:01:00Z',
+            author_association: 'NONE',
+            user: { login: 'github-actions[bot]', type: 'Bot' }
+          })
+          prComments.push({
+            id: trigId + 50,
+            body: 'Review complete: no issues found.',
+            created_at: '2026-12-31T04:01:05Z',
+            author_association: 'NONE',
+            user: { login: 'gemini-code-assist[bot]', type: 'Bot' }
+          })
+          return send(201, { id: trigId })
+        }
+        return send(200, prComments)
+      }
+      if (u.pathname === '/repos/acme/ci-deps/pulls/9/merge' && req.method === 'PUT') {
+        poolMerged = true
+        return send(200, { merged: true, sha: headSha })
+      }
+      return send(200, { ok: true })
+    })
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const apiOrigin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`
+  const env = { GH_TOKEN: FAKE_GH_TOK, GITHUB_API_URL: apiOrigin, GITHUB_GRAPHQL_URL: `${apiOrigin}/graphql` }
+
+  try {
+    // Run 1 (--no-wait): ignores stranger marker, posts github-actions[bot] trigger (id 901), Gemini replies without SHA
+    const run1 = await runDepsWorkflow({
+      action: 'promote',
+      pool: true,
+      noWait: true,
+      noLocalVerify: true,
+      cwd: tmpDir,
+      repo: 'acme/ci-deps',
+      env
+    })
+    assert.equal(run1.processed[0]?.action, 'marked-ready')
+    assert.equal(postTriggerCount, 1, 'Stranger marker must not suppress real authenticated trigger')
+
+    // Run 2 (rerun without --no-wait): recovers existing github-actions[bot] trigger ID 901 without reposting, and merges cleanly!
+    const run2 = await runDepsWorkflow({
+      action: 'promote',
+      pool: true,
+      noLocalVerify: true,
+      cwd: tmpDir,
+      repo: 'acme/ci-deps',
+      pollTimeoutMs: 5_000,
+      env
+    })
+    assert.equal(postTriggerCount, 1, 'Rerun must recover own trigger ID without duplicate posting')
+    assert.equal(run2.processed[0]?.action, 'merged')
+    assert.equal(poolMerged, true)
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()))
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

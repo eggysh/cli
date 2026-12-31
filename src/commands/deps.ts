@@ -10,8 +10,8 @@ import { join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { stripControlChars } from '../cli-help-catalog.js'
 import { REVIEWER_GITHUB_APP_SLUGS, resolveConfiguredActiveReviewers, type ActiveReviewerProvider } from '../features-preset.js'
-import { getReviewerTriggerCommand } from '../scaffolding/reviewer-adapter.js'
-import { fetchUniversalPrGateSnapshot } from './push.js'
+import { getReviewerTriggerCommand, isVerifiedReviewerBotActor } from '../scaffolding/reviewer-adapter.js'
+import { EXCLUDED_TRIGGER_BOT_LOGINS, fetchUniversalPrGateSnapshot } from './push.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
 import {
   buildDependabotPoolIssueBody,
@@ -495,23 +495,75 @@ async function waitForRebasedHeadSha(options: {
   )
 }
 
+const DEPS_TRUSTED_TRIGGER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
+
+interface ResolvedDepsActorIdentity { loginLower: string; isBot: boolean }
+
+async function resolveAuthenticatedDepsActor(client: ReturnType<typeof createGitHubClient>): Promise<ResolvedDepsActorIdentity | null> {
+  const userRes = await client.request<{ login?: unknown; type?: unknown }>('/user').catch(() => null)
+  if (userRes?.ok && typeof userRes.data?.login === 'string' && userRes.data.login.trim()) {
+    const raw = userRes.data.login.trim().toLowerCase()
+    const isBot = String(userRes.data.type ?? '').toLowerCase() === 'bot' || raw.endsWith('[bot]')
+    return { loginLower: isBot && !raw.endsWith('[bot]') ? `${raw}[bot]` : raw, isBot }
+  }
+  if (client.graphql) {
+    const gqlRes = await client.graphql<{ viewer?: { __typename?: unknown; login?: unknown } }>('query { viewer { __typename login } }').catch(() => null)
+    const rawViewer = typeof gqlRes?.data?.viewer?.login === 'string' ? gqlRes.data.viewer.login.trim().toLowerCase() : ''
+    if (gqlRes?.ok && rawViewer) {
+      const isBot = String(gqlRes.data?.viewer?.__typename ?? '') === 'Bot' || rawViewer.endsWith('[bot]')
+      return { loginLower: isBot && !rawViewer.endsWith('[bot]') ? `${rawViewer}[bot]` : rawViewer, isBot }
+    }
+  }
+  return null
+}
+
 async function requestConfiguredDepsReviewersIfNeeded(
-  client: ReturnType<typeof createGitHubClient>, repoPath: string, prNumber: number, headSha: string, activeReviewers: readonly ActiveReviewerProvider[]
-): Promise<void> {
-  if (activeReviewers.length === 0 || !headSha) return
+  client: ReturnType<typeof createGitHubClient>,
+  repoPath: string,
+  prNumber: number,
+  headSha: string,
+  activeReviewers: readonly ActiveReviewerProvider[],
+  actor: ResolvedDepsActorIdentity | null,
+  trustedIds = new Set<number | string>()
+): Promise<Set<number | string>> {
+  if (activeReviewers.length === 0 || !headSha) return trustedIds
   const checksNow = await fetchCheckSummaryForSha(client, repoPath, headSha, activeReviewers)
-  if (checksNow.hasCompletedReviewer) return
+  if (checksNow.hasCompletedReviewer) return trustedIds
   if (activeReviewers.includes('copilot') && !checksNow.completedReviewerProviders.has('copilot')) {
     await client.request(`${repoPath}/pulls/${prNumber}/requested_reviewers`, { method: 'POST', body: { reviewers: ['copilot-pull-request-reviewer[bot]'] } }).catch(() => undefined)
   }
   const triggers = activeReviewers.filter((prov) => !checksNow.completedReviewerProviders.has(prov)).map((prov) => getReviewerTriggerCommand(prov)).filter(Boolean)
   if (triggers.length > 0) {
     const marker = `<!-- eggy-push-review:${headSha} -->`
-    const existing = await client.request<Array<{ body?: unknown }>>(`${repoPath}/issues/${prNumber}/comments?per_page=100`).catch(() => null)
-    if (!existing?.ok || !Array.isArray(existing.data) || !existing.data.some((c) => typeof c?.body === 'string' && c.body.includes(marker))) {
-      await client.request(`${repoPath}/issues/${prNumber}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n${marker}` } }).catch(() => undefined)
+    let alreadyTriggeredByTrusted = trustedIds.size > 0
+    for (let page = 1; !alreadyTriggeredByTrusted && page <= 20; page += 1) {
+      const url = page === 1 ? `${repoPath}/issues/${prNumber}/comments?per_page=100` : `${repoPath}/issues/${prNumber}/comments?per_page=100&page=${page}`
+      const existing = await client.request<Array<{ id?: number | string; body?: unknown; author_association?: unknown; user?: { login?: string | null; type?: string | null } | null }>>(url).catch(() => null)
+      if (!existing?.ok || !Array.isArray(existing.data)) break
+      for (const c of existing.data) {
+        if (typeof c?.body !== 'string' || !c.body.includes(marker)) continue
+        const rawLogin = typeof c.user?.login === 'string' ? c.user.login.trim().toLowerCase() : ''
+        if (!rawLogin || isVerifiedReviewerBotActor(c.user)) continue
+        const cIsBot = String(c.user?.type ?? '').toLowerCase() === 'bot' || rawLogin.endsWith('[bot]')
+        const cCanonical = cIsBot && !rawLogin.endsWith('[bot]') ? `${rawLogin}[bot]` : rawLogin
+        const isOwnActor = Boolean(actor && cIsBot === actor.isBot && cCanonical === actor.loginLower)
+        const assoc = typeof c.author_association === 'string' ? c.author_association.trim().toUpperCase() : ''
+        const isTrustedMember = !EXCLUDED_TRIGGER_BOT_LOGINS.has(rawLogin) && !EXCLUDED_TRIGGER_BOT_LOGINS.has(cCanonical) && DEPS_TRUSTED_TRIGGER_ASSOCIATIONS.has(assoc)
+        if (isOwnActor || isTrustedMember) {
+          alreadyTriggeredByTrusted = true
+          if (isOwnActor && (typeof c.id === 'number' || typeof c.id === 'string')) trustedIds.add(c.id)
+        }
+      }
+      if (existing.data.length < 100) break
+    }
+    if (!alreadyTriggeredByTrusted) {
+      const postRes = await client.request<{ id?: number | string }>(`${repoPath}/issues/${prNumber}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n${marker}` } }).catch(() => null)
+      if (postRes?.ok && (typeof postRes.data?.id === 'number' || typeof postRes.data?.id === 'string')) {
+        trustedIds.add(postRes.data.id)
+      }
     }
   }
+  return trustedIds
 }
 
 async function assertChecksAndReviewsReadyForMerge(options: {
@@ -524,6 +576,8 @@ async function assertChecksAndReviewsReadyForMerge(options: {
   requiredChecks: string[]
   expectReviewer: boolean
   reviewerProviders?: readonly ActiveReviewerProvider[]
+  trustedTriggerCommentIds?: ReadonlySet<number | string>
+  trustedActorLogin?: string | null
   timeoutMs: number
   log: (line: string) => void
 }): Promise<void> {
@@ -552,7 +606,9 @@ async function assertChecksAndReviewsReadyForMerge(options: {
     if (options.expectReviewer && !checks.hasPendingAny && missingRequired.length === 0 && checks.total > 0) {
       const snap = await fetchUniversalPrGateSnapshot({
         client: options.client, owner: options.owner, repo: options.repo,
-        prNumber: options.prNumber, headSha: options.headSha, providers: activeReviewers
+        prNumber: options.prNumber, headSha: options.headSha, providers: activeReviewers,
+        trustedActorLogin: options.trustedActorLogin ?? null,
+        trustedTriggerCommentIds: options.trustedTriggerCommentIds
       })
       if (!snap.apiError) {
         if (snap.evalGate.outcome === 'changes_requested' || snap.hasMoreThreads) {
@@ -2182,13 +2238,14 @@ export async function runDepsWorkflow(
     )
 
     const activePoolReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
-    await requestConfiguredDepsReviewersIfNeeded(client, repoPath, poolPrNumber, poolHeadSha, activePoolReviewers)
+    const poolActor = activePoolReviewers.length > 0 ? await resolveAuthenticatedDepsActor(client) : null
+    const poolTrustedTriggerIds = await requestConfiguredDepsReviewersIfNeeded(client, repoPath, poolPrNumber, poolHeadSha, activePoolReviewers, poolActor)
 
     if (options.noWait) {
       return { action, dryRun, repository, mainBranch: cfg.mainBranch, devBranch: cfg.devBranch, dependabotMode: cfg.dependabotMode, poolBranchStatus, prs: allBotPrs, processed: [{ number: poolPrNumber, title: POOL_ISSUE_TITLE, action: 'marked-ready', headSha: poolHeadSha, htmlUrl: poolHtmlUrl }] }
     }
 
-    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: poolPrNumber, headSha: poolHeadSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activePoolReviewers.length > 0, reviewerProviders: activePoolReviewers, timeoutMs: pollTimeoutMs, log })
+    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: poolPrNumber, headSha: poolHeadSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activePoolReviewers.length > 0, reviewerProviders: activePoolReviewers, trustedTriggerCommentIds: poolTrustedTriggerIds, trustedActorLogin: poolActor && !poolActor.isBot ? poolActor.loginLower : null, timeoutMs: pollTimeoutMs, log })
 
     log(`Squash-merging '${poolBranch}' PR #${poolPrNumber} into '${cfg.devBranch}'...`)
     const mergeRes = await client.request<{ sha?: unknown }>(
@@ -2435,6 +2492,9 @@ export async function runDepsWorkflow(
       headSha = typeof currentPr.head?.sha === 'string' ? currentPr.head.sha : headSha
     }
 
+    const activeDirectReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
+    const directActor = activeDirectReviewers.length > 0 ? await resolveAuthenticatedDepsActor(client) : null
+    const directTrustedTriggerIds = new Set<number | string>()
     if (currentPr.draft) {
       log(`Promoting Draft PR #${target.number} to Ready for Review...`)
       const nodeId = typeof currentPr.node_id === 'string' ? currentPr.node_id : target.nodeId
@@ -2466,8 +2526,7 @@ export async function runDepsWorkflow(
         }
       }
 
-      const activeDirectReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
-      await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers)
+      await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers, directActor, directTrustedTriggerIds)
     }
 
     if (options.noWait) {
@@ -2475,9 +2534,8 @@ export async function runDepsWorkflow(
       continue
     }
 
-    const activeDirectReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
-    await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers)
-    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: target.number, headSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activeDirectReviewers.length > 0, reviewerProviders: activeDirectReviewers, timeoutMs, log })
+    await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers, directActor, directTrustedTriggerIds)
+    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: target.number, headSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activeDirectReviewers.length > 0, reviewerProviders: activeDirectReviewers, trustedTriggerCommentIds: directTrustedTriggerIds, trustedActorLogin: directActor && !directActor.isBot ? directActor.loginLower : null, timeoutMs, log })
 
     log(`Squash-merging PR #${target.number} (${headSha.slice(0, 7)}) into '${cfg.devBranch}'...`)
     const mergeRes = await client.request<{ sha?: unknown; merged?: unknown }>(
