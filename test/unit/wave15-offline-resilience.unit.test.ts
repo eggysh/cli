@@ -42,6 +42,8 @@ function initGovernedBareAndLocalRepo(prefix: string): {
   }
   execFileSync('git', ['init', '--bare', '--initial-branch=main', bare], { env: gitEnv })
   execFileSync('git', ['clone', bare, local], { env: gitEnv, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 'Test Dev'], { cwd: local, env: gitEnv })
+  execFileSync('git', ['config', 'user.email', 'dev@eggy.example'], { cwd: local, env: gitEnv })
   execFileSync('git', ['checkout', '-B', 'main'], { cwd: local, env: gitEnv, stdio: 'ignore' })
   mkdirSync(join(local, '.github'), { recursive: true })
   writeFileSync(
@@ -420,7 +422,12 @@ test('[D-02] parsePositiveIntFlag, createGitHubClient idempotent 3x retry, and d
         local
       ],
       {
-        env: { ...gitEnv, GH_TOKEN: TOKEN, GITHUB_API_URL: `http://127.0.0.1:${port}` },
+        env: {
+          ...gitEnv,
+          GH_TOKEN: TOKEN,
+          GITHUB_API_URL: `http://127.0.0.1:${port}`,
+          GITHUB_GRAPHQL_URL: `http://127.0.0.1:${port}/graphql`
+        },
         stdout: (l) => depsOut.push(l),
         stderr: (l) => depsErr.push(l)
       }
