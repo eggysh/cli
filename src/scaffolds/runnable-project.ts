@@ -763,29 +763,31 @@ export function generateTotpSecretHex(byteLength = 20): string {
 }
 export const generateTotpSecretBase32 = (byteLength = 20): string => encodeBase32(randomBytes(byteLength))
 
-export function renderQrCodeSvg(payload: string, size = 192): string {
-  const safeSize = Math.max(96, Math.min(512, Math.floor(Number(size) || 192)))
+export interface QrSvgRenderOptions { marginModules?: number; darkColor?: string; lightColor?: string; pixelSize?: number }
+
+export function renderQrCodeSvg(payload: string, sizeOrOptions: number | QrSvgRenderOptions = 192): string {
+  const opts: QrSvgRenderOptions = typeof sizeOrOptions === 'number' ? { pixelSize: sizeOrOptions } : (sizeOrOptions ?? {})
+  const safeSize = Math.max(32, Math.min(2048, Math.floor(Number(opts.pixelSize) || 192)))
+  const margin = Math.max(0, Math.min(16, Math.floor(Number(opts.marginModules ?? 1))))
+  const colorRe = /^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,24}|currentColor|transparent)$/
+  const dark = opts.darkColor && colorRe.test(opts.darkColor.trim()) ? opts.darkColor.trim() : 'currentColor'
+  const light = opts.lightColor && colorRe.test(opts.lightColor.trim()) ? opts.lightColor.trim() : ''
   const hash = createHash('sha256').update(String(payload ?? ''), 'utf8').digest()
   const cells = 21
-  const cell = Math.floor(safeSize / (cells + 2))
-  const rects: string[] = []
-  const isFinder = (r: number, c: number): boolean =>
-    (r < 7 && c < 7) || (r < 7 && c >= cells - 7) || (r >= cells - 7 && c < 7)
+  const totalModules = cells + margin * 2
+  const cell = Math.max(1, Math.floor(safeSize / totalModules))
+  const rects: string[] = light ? [\`<rect width="100%" height="100%" fill="\${light}"/>\`] : []
+  const isFinder = (r: number, c: number): boolean => (r < 7 && c < 7) || (r < 7 && c >= cells - 7) || (r >= cells - 7 && c < 7)
   for (let r = 0; r < cells; r += 1) {
     for (let c = 0; c < cells; c += 1) {
-      let dark = false
-      if (isFinder(r, c)) {
-        const lr = r < 7 ? r : r - (cells - 7)
-        const lc = c < 7 ? c : c - (cells - 7)
-        dark = lr === 0 || lr === 6 || lc === 0 || lc === 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4)
-      } else {
-        const bitIdx = (r * cells + c) % (hash.length * 8)
-        dark = ((hash[bitIdx >> 3]! >> (bitIdx & 7)) & 1) === 1
-      }
-      if (dark) rects.push(\`<rect x="\${(c + 1) * cell}" y="\${(r + 1) * cell}" width="\${cell}" height="\${cell}" fill="currentColor"/>\`)
+      const lr = r < 7 ? r : r - (cells - 7)
+      const lc = c < 7 ? c : c - (cells - 7)
+      const bitIdx = (r * cells + c) % (hash.length * 8)
+      const isDark = isFinder(r, c) ? (lr === 0 || lr === 6 || lc === 0 || lc === 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4)) : (((hash[bitIdx >> 3]! >> (bitIdx & 7)) & 1) === 1)
+      if (isDark) rects.push(\`<rect x="\${(c + margin) * cell}" y="\${(r + margin) * cell}" width="\${cell}" height="\${cell}" fill="\${dark}"/>\`)
     }
   }
-  return \`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 \${(cells + 2) * cell} \${(cells + 2) * cell}" width="\${safeSize}" height="\${safeSize}" role="img" aria-label="Authenticator QR code">\${rects.join('')}</svg>\`
+  return \`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 \${totalModules * cell} \${totalModules * cell}" width="\${safeSize}" height="\${safeSize}" role="img" aria-label="Authenticator QR code">\${rects.join('')}</svg>\`
 }
 
 export interface SignedPasskeyChallengePayload {

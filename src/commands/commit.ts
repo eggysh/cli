@@ -1859,6 +1859,62 @@ export function assertSafeStagedFilesBeforeCommit(options: {
   }
 }
 
+function assertSafeCandidateFilesBeforeAiPreview(options: {
+  repoRoot: string; candidatePaths: readonly string[]; scopedPaths?: readonly string[]
+  stagedOnly: boolean; exec: ExecRunner; env: NodeJS.ProcessEnv; commandName: 'eggy commit' | 'eggy push'
+}): string {
+  const { repoRoot, candidatePaths, scopedPaths, stagedOnly, exec, env, commandName } = options
+  let staffRelPaths: string[] = []
+  try {
+    staffRelPaths = collectConfiguredStaffStoreRelPaths(repoRoot, env)
+  } catch (err) {
+    throw new CliError(`Invalid BACKOFFICE_STAFF_STORE_PATH configuration: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  let cachedPaths: string[] = []
+  try {
+    cachedPaths = exec('git', ['diff', '--cached', '-z', '--name-only', '--diff-filter=ACMRT', ...(scopedPaths?.length ? ['--', ...scopedPaths] : [])], { cwd: repoRoot, env }).split('\0').filter(Boolean)
+  } catch { /* ignore */ }
+  const allPaths = [...new Set([...candidatePaths, ...cachedPaths])]
+  const violations: string[] = []
+  const rootReal = realpathSync(repoRoot)
+  for (const relPath of allPaths) {
+    const norm = relPath.replace(/\\/g, '/').trim()
+    if (FORBIDDEN_NODE_MODULES_RE.test(norm) || FORBIDDEN_DEEPSEC_RE.test(norm) || isForbiddenSecretFilePath(norm) || isConfiguredStaffStoreOrSidecarPath(norm, staffRelPaths)) {
+      violations.push(`${relPath} (sensitive credential/private-key or forbidden artifact)`)
+      continue
+    }
+    const absPath = join(repoRoot, relPath)
+    try {
+      const lst = lstatSync(absPath)
+      if (lst.isSymbolicLink()) {
+        const linkTarget = readlinkSync(absPath).replace(/\\/g, '/')
+        const lexRel = relative(rootReal, resolve(dirname(absPath), linkTarget))
+        const targetReal = existsSync(absPath) ? realpathSync(absPath) : ''
+        const relReal = targetReal ? relative(rootReal, targetReal) : ''
+        if (isAbsolute(linkTarget) || linkTarget.trim().startsWith('/') || lexRel.startsWith('..') || isAbsolute(lexRel) || isForbiddenSecretFilePath(linkTarget) || FORBIDDEN_DEEPSEC_RE.test(linkTarget) || (targetReal && (relReal.startsWith('..') || isAbsolute(relReal) || isForbiddenSecretFilePath(targetReal.replace(/\\/g, '/')) || isConfiguredStaffStoreOrSidecarPath(relReal.replace(/\\/g, '/'), staffRelPaths)))) {
+          violations.push(`${relPath} (unsafe symlink target)`)
+        }
+      } else if (lst.isFile() && lst.size > MAX_STAGED_FILE_BYTES) {
+        violations.push(`${relPath} (exceeds 50 MiB safe Git file limit)`)
+      }
+    } catch { /* ignore stat race */ }
+  }
+  if (violations.length > 0) {
+    throw new CliError(`Refusing to send unsafe or secret-bearing candidate files to AI commit preview:\n${violations.map((v) => `  - ${v}`).join('\n')}\nRemove secrets or add unintended paths to '.gitignore', then run '${commandName}' again.`)
+  }
+  if (allPaths.length === 0) return ''
+  let diffSnippet = ''
+  try {
+    diffSnippet = exec('git', ['diff', ...(stagedOnly ? ['--cached'] : ['HEAD']), '--no-ext-diff', '--no-color', '-U2', '--', ...allPaths], { cwd: repoRoot, env })
+  } catch { diffSnippet = '' }
+  for (const line of diffSnippet.split(/\r?\n/)) {
+    if (line.startsWith('+') && !line.startsWith('+++ ') && (STAGED_SECRET_CONTENT_RE.test(line.slice(1)) || TROJAN_SOURCE_BIDI_RE.test(line.slice(1)))) {
+      throw new CliError(`Refusing to invoke AI commit preview: potential secret or bidirectional Unicode detected in uncommitted diff. Clean the diff and run '${commandName}' again.`)
+    }
+  }
+  return diffSnippet
+}
+
 export function collectStagedDiffEntries(options: {
   repoRoot: string
   exec: ExecRunner
@@ -4054,16 +4110,16 @@ export async function runCommitWorkflow(
     }))
     let dryDiffSnippet = ''
     if (options.ai) {
+      dryDiffSnippet = assertSafeCandidateFilesBeforeAiPreview({
+        repoRoot,
+        candidatePaths,
+        ...(validatedTargetPaths.length > 0 ? { scopedPaths: validatedTargetPaths } : {}),
+        stagedOnly: Boolean(options.stagedOnly),
+        exec,
+        env: gitLocalEnv,
+        commandName
+      })
       log('Generating Conventional Commit title & description via AI...')
-      try {
-        dryDiffSnippet = exec(
-          'git',
-          ['diff', ...(options.stagedOnly ? ['--cached'] : ['HEAD']), '--no-color', '-U2'],
-          { cwd: repoRoot, env: gitLocalEnv }
-        )
-      } catch {
-        dryDiffSnippet = ''
-      }
     }
     const msgPlan = await resolveAutoCommitTitleAndDescription({
       currentBranch,

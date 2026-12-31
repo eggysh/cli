@@ -2585,16 +2585,23 @@ export async function runPushWorkflow(
       for (;;) {
         const [lifecycle, snap, humanSnap] = await Promise.all([
           inspectPullRequestLifecycle(),
-          fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber, headSha, providers: activeReviewers, readyAfterIso: readyIso }),
+          fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber, headSha, providers: activeReviewers, readyAfterIso: readyIso, trustedActorLogin: identity.login }),
           inspectPullRequestReviewsAndThreads()
         ])
         if (lifecycle.merged) return { outcome: 'already-merged', mergedSha: lifecycle.mergedSha }
         if (lifecycle.state === 'closed') {
           throw new CliError(`Pull Request #${prNumber} was closed before review completed (${prHtmlUrl}).`)
         }
+        if (snap.apiError || humanSnap.apiError) {
+          if (Date.now() >= workflowDeadlineAt) {
+            throw new CliError(`GitHub API error while checking Pull Request #${prNumber} reviews (${snap.apiErrorMessage || 'review snapshot unavailable'}). Retry 'eggy push' shortly.`)
+          }
+          await sleep(pollIntervalMs)
+          continue
+        }
         hasPeerHumanApproval = humanSnap.hasHumanApproval
         if (snap.providerActivitySeen) providerActivitySeen = true
-        if (snap.evalGate.outcome === 'changes_requested' || humanSnap.changesRequested || snap.hasMoreThreads) {
+        if (snap.evalGate.outcome === 'changes_requested' || humanSnap.changesRequested || snap.hasMoreThreads || humanSnap.hasMoreThreads) {
           const mappedFindings: PushReviewFinding[] = snap.evalGate.blockingFindings.map((bf) => ({
             author: bf.authorLogin,
             ...(bf.path ? { path: bf.path } : {}),
@@ -4257,17 +4264,19 @@ export interface WatchPrReviewResult {
   resolvedFileMemory?: UniversalResolvedThreadMemory[]; reviewFixRounds?: number; circuitBreakerTriggered?: boolean
 }
 
-async function fetchUniversalPrGateSnapshot(params: {
+export async function fetchUniversalPrGateSnapshot(params: {
   client: ReturnType<typeof createGitHubClient>; owner: string; repo: string; prNumber: number
   headSha: string; providers: readonly ReviewerProvider[]; readyAfterIso?: string | null
+  trustedActorLogin?: string | null
 }) {
-  const { client, owner, repo, prNumber, headSha, providers, readyAfterIso } = params
+  const { client, owner, repo, prNumber, headSha, providers, readyAfterIso, trustedActorLogin } = params
   const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
   const activeReviewers = providers.filter((p): p is ActiveReviewerProvider => p !== 'none')
+  const actorLower = String(trustedActorLogin ?? '').trim().toLowerCase()
   const [checksRes, reviewsRes, commentsRes, threadsRes] = await Promise.all([
     client.request<{ check_runs?: Array<{ id?: number; name?: string; status?: string; conclusion?: string | null; started_at?: string | null; completed_at?: string | null; app?: { slug?: string } | null }> }>(`${repoPath}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=100`),
     client.request<Array<{ state?: string; commit_id?: string; submitted_at?: string; body?: string; user?: { login?: string; type?: string } | null }>>(`${repoPath}/pulls/${prNumber}/reviews?per_page=100`),
-    client.request<Array<{ body?: string; created_at?: string; updated_at?: string; user?: { login?: string; type?: string } | null }>>(`${repoPath}/issues/${prNumber}/comments?per_page=100`),
+    client.request<Array<{ body?: string; created_at?: string; updated_at?: string; author_association?: string; user?: { login?: string; type?: string } | null }>>(`${repoPath}/issues/${prNumber}/comments?per_page=100`),
     client.graphql
       ? client.graphql<{ repository?: { pullRequest?: { reviewThreads?: { pageInfo?: { hasNextPage?: boolean }; nodes?: Array<{ id?: string; isResolved?: boolean; isOutdated?: boolean; comments?: { nodes?: Array<{ body?: string; path?: string; line?: number | null; author?: { __typename?: string; login?: string } | null }> } }> } } } }>(
           `query($owner: String!, $name: String!, $pr: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) { reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated comments(first: 5) { nodes { body path line author { __typename login } } } } } } } }`,
@@ -4275,16 +4284,44 @@ async function fetchUniversalPrGateSnapshot(params: {
         )
       : Promise.resolve({ status: 200, ok: true, data: null, errorMessage: '' })
   ])
-  const runs = Array.isArray(checksRes.data?.check_runs) ? checksRes.data!.check_runs! : []
-  const reviews = Array.isArray(reviewsRes.data) ? reviewsRes.data : []
-  const comments = Array.isArray(commentsRes.data) ? commentsRes.data : []
-  const threadNodes = threadsRes.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []
+  const checksValid = checksRes.ok && Array.isArray(checksRes.data?.check_runs)
+  const reviewsValid = reviewsRes.ok && Array.isArray(reviewsRes.data)
+  const commentsValid = commentsRes.ok && Array.isArray(commentsRes.data)
+  const rawThreadNodes = threadsRes.data?.repository?.pullRequest?.reviewThreads?.nodes
+  const threadsValid = client.graphql
+    ? threadsRes.ok &&
+      Array.isArray(rawThreadNodes) &&
+      rawThreadNodes.every((t) => Boolean(t && typeof t === 'object' && Array.isArray(t.comments?.nodes)))
+    : true
+  const apiError = !checksValid || !reviewsValid || !commentsValid || !threadsValid
+  const apiErrorMessage =
+    (!checksValid && (checksRes.errorMessage || 'invalid check-runs response')) ||
+    (!reviewsValid && (reviewsRes.errorMessage || 'invalid reviews response')) ||
+    (!commentsValid && (commentsRes.errorMessage || 'invalid comments response')) ||
+    (!threadsValid && (threadsRes.errorMessage || 'invalid GraphQL reviewThreads response')) ||
+    ''
+  const runs = checksValid ? checksRes.data!.check_runs! : []
+  const reviews = reviewsValid ? reviewsRes.data! : []
+  const comments = commentsValid ? commentsRes.data! : []
+  const threadNodes = threadsValid && Array.isArray(rawThreadNodes) ? rawThreadNodes : []
   const hasMoreThreads = Boolean(threadsRes.data?.repository?.pullRequest?.reviewThreads?.pageInfo?.hasNextPage)
   const evalGate = evaluateUniversalPrReviewGate({
     providers, headSha, readyAfterIso: readyAfterIso ?? null,
     checkRuns: runs.map((r) => ({ id: r.id ?? null, name: String(r.name ?? ''), appSlug: r.app?.slug ?? null, headSha, status: r.status ?? null, conclusion: r.conclusion ?? null, startedAt: r.started_at ?? null, completedAt: r.completed_at ?? null })),
     reviews: reviews.map((rv) => ({ author: { login: rv.user?.login ?? null, type: rv.user?.type ?? null }, state: String(rv.state ?? ''), body: rv.body ?? null, submittedAt: rv.submitted_at ?? null, commitId: rv.commit_id ?? null })),
-    comments: comments.map((cm) => ({ author: { login: cm.user?.login ?? null, type: cm.user?.type ?? null }, body: cm.body ?? null, createdAt: cm.created_at ?? null, updatedAt: cm.updated_at ?? null })),
+    comments: comments.map((cm) => {
+      const login = String(cm.user?.login ?? '').trim().toLowerCase()
+      const userType = String(cm.user?.type ?? '').trim().toLowerCase()
+      const assoc = String(cm.author_association ?? '').trim().toUpperCase()
+      const isTrusted =
+        Boolean(login) &&
+        !isVerifiedReviewerBotActor(cm.user) &&
+        !EXCLUDED_TRIGGER_BOT_LOGINS.has(login) &&
+        ((actorLower && login === actorLower) ||
+          userType === 'bot' ||
+          TRUSTED_TRIGGER_ASSOCIATIONS.has(assoc))
+      return { author: { login: cm.user?.login ?? null, type: cm.user?.type ?? null }, authorAssociation: cm.author_association ?? null, isTrustedTrigger: cm.author_association || actorLower ? isTrusted : undefined, body: cm.body ?? null, createdAt: cm.created_at ?? null, updatedAt: cm.updated_at ?? null }
+    }),
     threads: threadNodes.map((t, idx) => {
       const fc = t.comments?.nodes?.[0]
       return { id: String(t.id ?? `thread_${idx}`), path: fc?.path ?? null, line: fc?.line ?? null, isResolved: Boolean(t.isResolved), isOutdated: Boolean(t.isOutdated), author: { login: fc?.author?.login ?? null, typename: fc?.author?.__typename ?? null }, body: String(fc?.body ?? '') }
@@ -4292,9 +4329,13 @@ async function fetchUniversalPrGateSnapshot(params: {
   })
   const providerActivitySeen =
     evalGate.completedProviders.length > 0 ||
-    runs.some((r) => activeReviewers.some((prov) => (r.app?.slug ?? '').toLowerCase() === REVIEWER_GITHUB_APP_SLUGS[prov].toLowerCase())) ||
-    reviews.some((rv) => isVerifiedReviewerBotActor(rv.user, activeReviewers))
-  return { runs, reviews, comments, hasMoreThreads, evalGate, providerActivitySeen }
+    runs.some((r) => activeReviewers.some((prov) => {
+      const slug = String(r.app?.slug ?? '').toLowerCase()
+      return slug ? slug === REVIEWER_GITHUB_APP_SLUGS[prov].toLowerCase() : String(r.name ?? '').toLowerCase().includes(prov === 'cursor' ? 'bugbot' : prov)
+    })) ||
+    reviews.some((rv) => isVerifiedReviewerBotActor(rv.user, activeReviewers)) ||
+    comments.some((cm) => isVerifiedReviewerBotActor(cm.user, activeReviewers))
+  return { runs, reviews, comments, hasMoreThreads, evalGate, providerActivitySeen, apiError, apiErrorMessage }
 }
 
 export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): Promise<WatchPrReviewResult> {
@@ -4336,11 +4377,16 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
     const elapsedSec = Math.round((Date.now() - startedAt) / 1_000)
     if (prRes.data?.merged) return { status: 'MERGED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, activeReviewers }
     if (prRes.data?.state === 'closed') return { status: 'CLOSED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, activeReviewers }
-    const { runs, reviews, evalGate } = await fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber: options.prNumber, headSha, providers: configuredProviders })
+    const { runs, reviews, evalGate, apiError, apiErrorMessage, hasMoreThreads } = await fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber: options.prNumber, headSha, providers: configuredProviders })
+    if (apiError) {
+      if (Date.now() - startedAt >= timeoutMs) throw new CliError(`GitHub API error while inspecting PR #${options.prNumber} review gate on '${fullRepo}' (${apiErrorMessage}).`)
+      await sleep(intervalMs)
+      continue
+    }
     const failedCi = runs.filter((r) => r.status === 'completed' && !isReviewerRun(r) && isFailingConclusion(r.conclusion ?? null)).map((r) => `${r.name ?? 'check'}:${r.conclusion ?? 'failed'}`)
     const reviewFixRounds = reviews.filter((rv) => rv.state === 'CHANGES_REQUESTED' && isVerifiedReviewerBotActor(rv.user, activeReviewers)).length
     if (runs.every((r) => r.status === 'completed') && evalGate.outcome !== 'pending') {
-      const status = evalGate.outcome === 'passed' ? 'APPROVED' : 'CHANGES_REQUESTED'
+      const status = evalGate.outcome === 'passed' && !hasMoreThreads ? 'APPROVED' : 'CHANGES_REQUESTED'
       return {
         status, repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, failedCi, activeReviewers,
         blockingFindings: evalGate.blockingFindings, resolvedFileMemory: evalGate.resolvedFileMemory,

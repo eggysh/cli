@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { stripControlChars } from '../cli-help-catalog.js'
-import { CODERABBIT_GITHUB_APP_SLUG } from '../features-preset.js'
+import { REVIEWER_GITHUB_APP_SLUGS, resolveConfiguredActiveReviewers, type ActiveReviewerProvider } from '../features-preset.js'
+import { evaluateUniversalPrReviewGate, getReviewerTriggerCommand } from '../scaffolding/reviewer-adapter.js'
 import { defaultExecRunner, type ExecRunner } from '../git.js'
 import {
   buildDependabotPoolIssueBody,
@@ -201,10 +202,18 @@ function resolveRebaseCommandForBot(authorLogin: string): string {
   return '@dependabot rebase'
 }
 
+function matchesConfiguredReviewerCheckInDeps(provider: ActiveReviewerProvider, appSlug: string, nameOrContext: string): boolean {
+  const slug = REVIEWER_GITHUB_APP_SLUGS[provider].toLowerCase()
+  if (appSlug) return appSlug === slug || appSlug.includes(slug)
+  const lower = nameOrContext.toLowerCase()
+  return provider === 'cursor' ? lower.includes('bugbot') || lower.includes('cursor') : lower.includes(provider)
+}
+
 async function fetchCheckSummaryForSha(
   client: ReturnType<typeof createGitHubClient>,
   repoPath: string,
-  headSha: string
+  headSha: string,
+  activeReviewers: readonly ActiveReviewerProvider[] = ['coderabbit']
 ): Promise<{
   total: number
   passed: Set<string>
@@ -212,13 +221,14 @@ async function fetchCheckSummaryForSha(
   hasPendingAny: boolean
   hasFailed: boolean
   hasCompletedReviewer: boolean
+  completedReviewerProviders: Set<ActiveReviewerProvider>
   summaryLabel: string
 }> {
   const passed = new Set<string>()
+  const completedReviewerProviders = new Set<ActiveReviewerProvider>()
   let hasPendingNonReviewer = false
   let hasPendingAny = false
   let hasFailed = false
-  let hasCompletedReviewer = false
   let total = 0
 
   const checksRes = await client.request<{
@@ -265,8 +275,10 @@ async function fetchCheckSummaryForSha(
   for (const run of latestRunByKey.values()) {
     total += 1
     const { name, status, conclusion, appSlug } = run
-    const isReviewer =
-      appSlug.includes(CODERABBIT_GITHUB_APP_SLUG) || name.toLowerCase().includes('coderabbit')
+    const matchedProviders = activeReviewers.filter((prov) =>
+      matchesConfiguredReviewerCheckInDeps(prov, appSlug, name)
+    )
+    const isReviewer = matchedProviders.length > 0
 
     if (status !== 'completed') {
       hasPendingAny = true
@@ -281,11 +293,12 @@ async function fetchCheckSummaryForSha(
     } else if (
       name &&
       (conclusion === 'success' ||
-        (name !== 'validate' && (conclusion === 'neutral' || conclusion === 'skipped')))
+        (name !== 'validate' &&
+          (conclusion === 'neutral' || (!isReviewer && conclusion === 'skipped'))))
     ) {
       passed.add(name)
-      if (isReviewer) {
-        hasCompletedReviewer = true
+      for (const prov of matchedProviders) {
+        completedReviewerProviders.add(prov)
       }
     }
   }
@@ -306,10 +319,13 @@ async function fetchCheckSummaryForSha(
     seenContexts.add(context)
     total += 1
     const state = typeof st?.state === 'string' ? st.state.toLowerCase() : ''
-    const isReviewer = context.toLowerCase().includes('coderabbit')
+    const matchedProviders = activeReviewers.filter((prov) =>
+      matchesConfiguredReviewerCheckInDeps(prov, '', context)
+    )
+    const isReviewer = matchedProviders.length > 0
     if (state === 'success') {
       passed.add(context)
-      if (isReviewer) hasCompletedReviewer = true
+      for (const prov of matchedProviders) completedReviewerProviders.add(prov)
     } else if (state === 'pending') {
       hasPendingAny = true
       if (!isReviewer) hasPendingNonReviewer = true
@@ -317,6 +333,10 @@ async function fetchCheckSummaryForSha(
       hasFailed = true
     }
   }
+
+  const hasCompletedReviewer =
+    activeReviewers.length === 0 ||
+    activeReviewers.every((prov) => completedReviewerProviders.has(prov))
 
   const summaryLabel =
     total === 0
@@ -334,6 +354,7 @@ async function fetchCheckSummaryForSha(
     hasPendingAny,
     hasFailed,
     hasCompletedReviewer,
+    completedReviewerProviders,
     summaryLabel
   }
 }
@@ -482,6 +503,7 @@ async function assertChecksAndReviewsReadyForMerge(options: {
   headSha: string
   requiredChecks: string[]
   expectReviewer: boolean
+  reviewerProviders?: readonly ActiveReviewerProvider[]
   timeoutMs: number
   log: (line: string) => void
 }): Promise<void> {
@@ -489,9 +511,16 @@ async function assertChecksAndReviewsReadyForMerge(options: {
   const pollIntervalMs = Math.min(5_000, Math.max(50, Math.floor(effectiveTimeoutMs / 20)))
   const deadline = Date.now() + effectiveTimeoutMs
   const effectiveRequired = [...new Set(['validate', ...options.requiredChecks])]
+  const activeReviewers: readonly ActiveReviewerProvider[] =
+    options.reviewerProviders ?? (options.expectReviewer ? ['coderabbit'] : [])
 
   while (true) {
-    const checks = await fetchCheckSummaryForSha(options.client, options.repoPath, options.headSha)
+    const checks = await fetchCheckSummaryForSha(
+      options.client,
+      options.repoPath,
+      options.headSha,
+      activeReviewers
+    )
     if (checks.hasFailed) {
       throw new CliError(
         `Pull Request #${options.prNumber} has failing check(s) on ${options.headSha.slice(0, 7)}.`
@@ -499,7 +528,26 @@ async function assertChecksAndReviewsReadyForMerge(options: {
     }
 
     const missingRequired = effectiveRequired.filter((req) => !checks.passed.has(req))
-    const waitingForReviewer = options.expectReviewer && !checks.hasCompletedReviewer
+    let reviewerDone = !options.expectReviewer || checks.hasCompletedReviewer
+    if (!reviewerDone && !checks.hasPendingAny && missingRequired.length === 0) {
+      const [revsRes, cmtsRes] = await Promise.all([
+        options.client.request<Array<{ state?: string; commit_id?: string; submitted_at?: string; body?: string; user?: { login?: string; type?: string } | null }>>(`${options.repoPath}/pulls/${options.prNumber}/reviews?per_page=100`),
+        options.client.request<Array<{ body?: string; created_at?: string; updated_at?: string; author_association?: string; user?: { login?: string; type?: string } | null }>>(`${options.repoPath}/issues/${options.prNumber}/comments?per_page=100`)
+      ])
+      if (revsRes.ok && Array.isArray(revsRes.data) && cmtsRes.ok && Array.isArray(cmtsRes.data)) {
+        const evalGate = evaluateUniversalPrReviewGate({
+          providers: activeReviewers, headSha: options.headSha,
+          reviews: revsRes.data.map((rv) => ({ author: { login: rv.user?.login ?? null, type: rv.user?.type ?? null }, state: String(rv.state ?? ''), body: rv.body ?? null, submittedAt: rv.submitted_at ?? null, commitId: rv.commit_id ?? null })),
+          comments: cmtsRes.data.map((cm) => ({ author: { login: cm.user?.login ?? null, type: cm.user?.type ?? null }, authorAssociation: cm.author_association ?? null, body: cm.body ?? null, createdAt: cm.created_at ?? null, updatedAt: cm.updated_at ?? null }))
+        })
+        if (evalGate.outcome === 'changes_requested') {
+          throw new CliError(`Pull Request #${options.prNumber} has CHANGES_REQUESTED or blocking findings from [${activeReviewers.join(', ')}].`)
+        }
+        const combinedDone = new Set([...checks.completedReviewerProviders, ...evalGate.completedProviders])
+        reviewerDone = activeReviewers.every((prov) => combinedDone.has(prov))
+      }
+    }
+    const waitingForReviewer = options.expectReviewer && !reviewerDone
     if (
       !checks.hasPendingAny &&
       missingRequired.length === 0 &&
@@ -513,7 +561,7 @@ async function assertChecksAndReviewsReadyForMerge(options: {
       const reasons: string[] = []
       if (checks.hasPendingAny) reasons.push('pending checks')
       if (missingRequired.length > 0) reasons.push(`missing required checks: ${missingRequired.join(', ')}`)
-      if (waitingForReviewer) reasons.push('pending CodeRabbit review')
+      if (waitingForReviewer) reasons.push(`pending [${activeReviewers.join(', ')}] review`)
       if (checks.total === 0) reasons.push('no check-runs reported yet')
       throw new CliError(
         `Timed out waiting for Pull Request #${options.prNumber} checks (${reasons.join('; ')}).`
@@ -2140,6 +2188,7 @@ export async function runDepsWorkflow(
       }
     }
 
+    const activePoolReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
     await assertChecksAndReviewsReadyForMerge({
       client,
       repoPath,
@@ -2148,7 +2197,8 @@ export async function runDepsWorkflow(
       prNumber: poolPrNumber,
       headSha: poolHeadSha,
       requiredChecks: cfg.expectedRequiredChecks,
-      expectReviewer: cfg.reviewer.provider !== 'none',
+      expectReviewer: activePoolReviewers.length > 0,
+      reviewerProviders: activePoolReviewers,
       timeoutMs: pollTimeoutMs,
       log
     })
@@ -2429,15 +2479,14 @@ export async function runDepsWorkflow(
         }
       }
 
-      if (cfg.reviewer.provider === 'coderabbit') {
-        const checksNow = await fetchCheckSummaryForSha(client, repoPath, headSha)
+      const activeDirectReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
+      if (activeDirectReviewers.length > 0) {
+        const checksNow = await fetchCheckSummaryForSha(client, repoPath, headSha, activeDirectReviewers)
         if (!checksNow.hasCompletedReviewer) {
-          await client
-            .request(`${repoPath}/issues/${target.number}/comments`, {
-              method: 'POST',
-              body: { body: '@coderabbitai review' }
-            })
-            .catch(() => undefined)
+          const triggers = activeDirectReviewers.map((prov) => getReviewerTriggerCommand(prov)).filter(Boolean)
+          if (triggers.length > 0) {
+            await client.request(`${repoPath}/issues/${target.number}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n<!-- eggy-push-review:${headSha} -->` } }).catch(() => undefined)
+          }
         }
       }
     }
@@ -2453,6 +2502,7 @@ export async function runDepsWorkflow(
       continue
     }
 
+    const activeDirectReviewers = resolveConfiguredActiveReviewers(cfg.reviewer)
     await assertChecksAndReviewsReadyForMerge({
       client,
       repoPath,
@@ -2461,7 +2511,8 @@ export async function runDepsWorkflow(
       prNumber: target.number,
       headSha,
       requiredChecks: cfg.expectedRequiredChecks,
-      expectReviewer: cfg.reviewer.provider === 'coderabbit',
+      expectReviewer: activeDirectReviewers.length > 0,
+      reviewerProviders: activeDirectReviewers,
       timeoutMs,
       log
     })
