@@ -1462,7 +1462,7 @@ export interface SyncWorkflowOptions {
   devBranch?: string
   carry?: boolean
   clean?: boolean
-  resolve?: boolean
+  resolve?: boolean | 'auto' | 'ours' | 'theirs'
   pruneRemote?: boolean
   dryRun?: boolean
   env?: NodeJS.ProcessEnv
@@ -2009,7 +2009,13 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
 
   let resolvedSyncBranch: string | undefined
   let replayedCommits: string[] | undefined
-  if (options.resolve) {
+  const resolveStrategy =
+    options.resolve === 'ours' || options.resolve === 'theirs'
+      ? options.resolve
+      : options.resolve
+        ? 'auto'
+        : null
+  if (resolveStrategy) {
     const syncPrefix = `chore/sync-${cfg.mainBranch}-`
     let targetSyncBranch =
       effectiveCurrentBranch.startsWith(syncPrefix) &&
@@ -2130,7 +2136,15 @@ export async function runSyncWorkflow(options: SyncWorkflowOptions = {}): Promis
         env: localGitEnv
       }).trim()
       try {
-        exec('git', ['cherry-pick', '--empty=drop', sha], {
+        const cherryArgs = [
+          'cherry-pick',
+          '--empty=drop',
+          ...(resolveStrategy === 'ours' || resolveStrategy === 'theirs'
+            ? ['-X', resolveStrategy]
+            : []),
+          sha
+        ]
+        exec('git', cherryArgs, {
           cwd: repoRoot,
           env: localGitEnv
         })

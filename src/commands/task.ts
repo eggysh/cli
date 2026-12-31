@@ -75,11 +75,16 @@ export const RESERVED_CLI_COMMANDS = new Set([
   'task',
   'commit',
   'push',
+  'watch',
   'status',
   'sync',
+  'stash',
+  'deps',
   'rollback',
   'hotfix',
   'coolify',
+  'slack',
+  'npm',
   'vercel',
   'spaces',
   'org',
@@ -367,6 +372,7 @@ export interface TaskWorkflowOptions {
   /** [NOT RECOMMENDED] Backport specific non-breaking `fix` commit SHA(s) onto a governed `fix/* -> release/v*|hotfix/v*` branch. */
   cherryPick?: string | string[]
   carryChanges?: boolean
+  offline?: boolean
   dryRun?: boolean
   description?: string
   descriptionFile?: string
@@ -385,6 +391,7 @@ export interface TaskWorkflowOptions {
 
 export interface TaskWorkflowResult {
   dryRun?: boolean
+  offline?: boolean
   repository: string
   taskType: string
   scope: string | null
@@ -1274,6 +1281,76 @@ export async function runTaskWorkflow(
         accountType: 'personal',
         scopes: []
       }
+    }
+  }
+
+  if (options.offline) {
+    if (cherryPickShas.length > 0) throw new CliError("'--cherry-pick' requires online base verification; omit '--offline'.")
+    const offBaseSource: 'dev' | 'hotfix' | 'release' = effectiveHotfix ? 'hotfix' : effectiveRelease ? 'release' : 'dev'
+    const offBaseBranch = effectiveHotfix
+      ? autoContextHotfixBranch ?? ''
+      : effectiveRelease
+        ? typeof effectiveRelease === 'string' && effectiveRelease.trim()
+          ? normalizeReleaseBranchCandidate(effectiveRelease)
+          : autoContextReleaseBranch ?? ''
+        : repoCfg.devBranch
+    if (!offBaseBranch) {
+      throw new CliError(`Offline mode requires an explicit local/cached base branch (e.g. '--dev-branch ${repoCfg.devBranch}' or '--release vX.Y.Z').`)
+    }
+    let offBaseRef = ''
+    let offBaseSha = ''
+    for (const ref of [`refs/remotes/origin/${offBaseBranch}`, `refs/heads/${offBaseBranch}`]) {
+      try {
+        offBaseSha = exec('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: repoRoot, env: gitLocalEnv }).trim()
+        if (offBaseSha) { offBaseRef = ref; break }
+      } catch { offBaseSha = '' }
+    }
+    if (!offBaseSha) {
+      throw new CliError(`Cannot create offline task branch '${taskSpec.branchName}': neither 'origin/${offBaseBranch}' nor local '${offBaseBranch}' exists in this clone.`)
+    }
+    const shouldCarryOffline = options.carryChanges ?? true
+    const dirtyOff = exec('git', ['status', '--porcelain'], { cwd: repoRoot, env: gitLocalEnv }).trim()
+    let offStashed = false, offStashOid = '', offStashCarried = false, offStashMsg: string | null = null
+    if (dirtyOff.length > 0 && previousBranch !== taskSpec.branchName) {
+      offStashMsg = shouldCarryOffline ? `eggy: auto-stash before ${taskSpec.branchName}` : `eggy: auto-stash before ${taskSpec.branchName} [no-carry]`
+      const pushed = pushManagedEggyStash({ repoRoot, message: offStashMsg, exec, env: gitLocalEnv })
+      offStashed = pushed.created; offStashOid = pushed.oid
+      if (!offStashed) offStashMsg = null
+    }
+    let branchExistsLoc = false
+    try {
+      exec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${taskSpec.branchName}`], { cwd: repoRoot, env: gitLocalEnv })
+      branchExistsLoc = true
+    } catch { branchExistsLoc = false }
+    exec('git', branchExistsLoc ? ['checkout', taskSpec.branchName] : ['checkout', '-b', taskSpec.branchName, offBaseRef], { cwd: repoRoot, env: gitLocalEnv })
+    for (const [k, v] of [
+      [`branch.${taskSpec.branchName}.eggyBase`, offBaseBranch],
+      [`branch.${taskSpec.branchName}.eggyTitle`, taskSpec.issueTitle],
+      [`branch.${taskSpec.branchName}.eggyPendingIssue`, 'true'],
+      ...(taskSpec.scope ? [[`branch.${taskSpec.branchName}.eggyScope`, taskSpec.scope] as const] : [])
+    ] as const) {
+      exec('git', ['config', k, v], { cwd: repoRoot, env: gitLocalEnv })
+    }
+    if (offStashed && shouldCarryOffline && offStashOid) {
+      const rest = await restoreManagedEggyStash({
+        repoRoot, oid: offStashOid, message: offStashMsg ?? `eggy: auto-stash before ${taskSpec.branchName}`,
+        mainBranch: repoCfg.mainBranch, devBranch: repoCfg.devBranch, targetBranch: taskSpec.branchName,
+        prompter: options.prompter, isInteractiveTty: options.isInteractiveTty, exec, env: gitLocalEnv, log
+      })
+      offStashCarried = rest.outcome === 'applied' || rest.outcome === 'dropped-redundant'
+    }
+    warnings.push(`Created offline governed branch '${taskSpec.branchName}' without calling GitHub APIs; matching 1:1 Issue '${taskSpec.issueTitle}' will be reconciled automatically on first online 'eggy push'.`)
+    return {
+      offline: true, repository: fullRepo, taskType: taskSpec.taskType, scope: taskSpec.scope,
+      breaking: taskSpec.breaking, taskTitle: taskSpec.taskTitle, issueTitle: taskSpec.issueTitle,
+      descriptionSourceFile: resolvedDesc.sourceFile, baseBranch: offBaseBranch, baseSource: offBaseSource,
+      devBranch: repoCfg.devBranch, devSha: offBaseSha, branchName: taskSpec.branchName,
+      ...(branchExistsLoc ? { branchReused: true } : {}), previousBranch, stashed: offStashed,
+      stashCarried: offStashCarried, stashMessage: offStashMsg,
+      issue: { number: 0, nodeId: '', title: taskSpec.issueTitle, htmlUrl: `https://github.com/${fullRepo}/issues` },
+      issueReused: false, issueLinkedToBranch: false, assignedTo: 'offline',
+      deletedLocalBranches: [], preservedLocalBranches: [], mandatoryTaskRules: EGGY_MANDATORY_TASK_RULES, warnings,
+      actor: { login: 'offline', id: 0, nodeId: '', name: 'Offline Mode', email: '', accountType: 'personal', scopes: [] }
     }
   }
 

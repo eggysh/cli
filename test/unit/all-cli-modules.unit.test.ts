@@ -345,7 +345,7 @@ test('Unit Tests: commands/hotfix.ts & commands/login.ts strict target normaliza
 
 test('Unit Tests: cli-help-catalog.ts, man.ts, prompts.ts, sync-linear.ts, git.ts, github.ts, & index.ts', async () => {
   // cli-help-catalog.ts
-  assert.equal(cliHelpCatalog.CLI_COMMAND_CATALOG.length, 39)
+  assert.equal(cliHelpCatalog.CLI_COMMAND_CATALOG.length, 40)
   assert.match(cliHelpCatalog.readPackageVersion(), /^\d+\.\d+\.\d+/)
   assert.equal(cliHelpCatalog.suggestClosestCliCommand('comit'), 'commit')
   assert.equal(cliHelpCatalog.resolveCanonicalHelpTopic('hf'), 'hotfix')

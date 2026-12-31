@@ -22,6 +22,7 @@ import {
   ensureDependabotPoolLabels,
   formatUnprotectedRepositoryWarning,
   isGitHubRulesetPlanRestrictionError,
+  parsePositiveIntFlag,
   parseTimeoutMs,
   resolveEnvironmentBypassAppIds,
   resolveEnvironmentEggyAppId,
@@ -48,6 +49,7 @@ export interface DepsWorkflowOptions {
   repo?: string
   devBranch?: string
   timeoutMs?: string | number
+  pollTimeoutMs?: string | number
   env?: NodeJS.ProcessEnv
   exec?: ExecRunner
   readGhCliToken?: (hostname: string) => string | null
@@ -1158,6 +1160,15 @@ export async function runDepsWorkflow(
   const action: DepsSubaction = options.action ?? 'status'
   const dryRun = Boolean(options.dryRun)
   const timeoutMs = parseTimeoutMs(options.timeoutMs, 30_000)
+  const pollTimeoutMs = parsePositiveIntFlag(
+    options.pollTimeoutMs ?? options.timeoutMs,
+    900_000,
+    {
+      min: 1_000,
+      max: 7_200_000,
+      flagName: options.pollTimeoutMs !== undefined ? '--poll-timeout-ms' : '--timeout-ms'
+    }
+  )
 
   let repoRoot: string | null = null
   try {
@@ -1749,7 +1760,7 @@ export async function runDepsWorkflow(
           headSha,
           requiredChecks: cfg.expectedRequiredChecks,
           expectReviewer: false,
-          timeoutMs: Math.max(timeoutMs, 900_000),
+          timeoutMs: pollTimeoutMs,
           log
         })
 
@@ -1984,7 +1995,14 @@ export async function runDepsWorkflow(
   if (
     action === 'promote' &&
     poolBranch &&
-    (options.pool || (requestedNumbers.length === 0 && !options.all))
+    (options.pool ||
+      (requestedNumbers.length === 0 &&
+        (!options.all ||
+          Boolean(
+            poolBranchStatus?.exists &&
+              poolBranchStatus.aheadOfDev > 0 &&
+              allBotPrs.every((p) => p.baseRef === poolBranch)
+          ))))
   ) {
     if (!poolBranchStatus?.exists || poolBranchStatus.aheadOfDev === 0) {
       return {
@@ -2130,8 +2148,8 @@ export async function runDepsWorkflow(
       prNumber: poolPrNumber,
       headSha: poolHeadSha,
       requiredChecks: cfg.expectedRequiredChecks,
-      expectReviewer: cfg.reviewer.provider === 'coderabbit',
-      timeoutMs: Math.max(timeoutMs, 900_000),
+      expectReviewer: cfg.reviewer.provider !== 'none',
+      timeoutMs: pollTimeoutMs,
       log
     })
 
@@ -2348,12 +2366,14 @@ export async function runDepsWorkflow(
           `Failed to retarget PR #${target.number} to '${cfg.devBranch}' (${patchRes.errorMessage}).`
         )
       }
-      await client
-        .request(`${repoPath}/issues/${target.number}/labels`, {
-          method: 'POST',
-          body: { labels: ['security', 'dependencies'] }
-        })
-        .catch(() => undefined)
+      if (currentBase === cfg.mainBranch) {
+        await client
+          .request(`${repoPath}/issues/${target.number}/labels`, {
+            method: 'POST',
+            body: { labels: ['security', 'dependencies'] }
+          })
+          .catch(() => undefined)
+      }
       needsRebase = true
     }
 
@@ -2373,7 +2393,7 @@ export async function runDepsWorkflow(
         repoPath,
         prNumber: target.number,
         previousSha: headSha,
-        timeoutMs
+        timeoutMs: pollTimeoutMs
       })
       headSha = typeof currentPr.head?.sha === 'string' ? currentPr.head.sha : headSha
     }

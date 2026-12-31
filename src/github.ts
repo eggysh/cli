@@ -805,13 +805,24 @@ export function normalizeApiUrl(raw = 'https://api.github.com', label = 'GITHUB_
   return stripTrailingSlashes(url.toString())
 }
 
-export function parseTimeoutMs(raw: string | number | undefined, fallback = 15_000): number {
+export function parsePositiveIntFlag(
+  raw: string | number | undefined,
+  fallback: number,
+  options?: { min?: number; max?: number; flagName?: string }
+): number {
   if (raw === undefined || raw === '') return fallback
   const parsed = Number(raw)
+  const flagName = options?.flagName ?? '--timeout-ms'
   if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new CliError(`Invalid --timeout-ms value: '${String(raw)}'.`)
+    throw new CliError(`Invalid ${flagName} value: '${String(raw)}'.`)
   }
-  return Math.min(120_000, Math.max(1_000, Math.floor(parsed)))
+  const min = options?.min ?? 1_000
+  const max = options?.max ?? Number.MAX_SAFE_INTEGER
+  return Math.min(max, Math.max(min, Math.floor(parsed)))
+}
+
+export function parseTimeoutMs(raw: string | number | undefined, fallback = 15_000): number {
+  return parsePositiveIntFlag(raw, fallback, { min: 1_000, max: 120_000, flagName: '--timeout-ms' })
 }
 
 export function encodeRefPath(ref: string): string {
@@ -1540,6 +1551,8 @@ export function createGitHubClient(options: {
   graphqlUrl?: string
   timeoutMs?: string | number
   fetch?: typeof fetch
+  retryCount?: number
+  retryBaseDelayMs?: number
 }): GitHubClient {
   const token = options.token.trim()
   if (!token) {
@@ -1555,6 +1568,22 @@ export function createGitHubClient(options: {
     throw new CliError('GITHUB_GRAPHQL_URL host must match GITHUB_API_URL host.')
   }
   const timeoutMs = parseTimeoutMs(options.timeoutMs, 15_000)
+  const maxRetries = Math.max(0, Math.min(5, options.retryCount ?? 2))
+  const retryBaseMs = Math.max(1, options.retryBaseDelayMs ?? 250)
+  const isTransientHttpStatus = (s: number): boolean => s === 429 || s === 502 || s === 503 || s === 504
+  const isTransientNetError = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err)
+    const code = err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object'
+      ? String((err.cause as { code?: unknown }).code ?? '') : ''
+    return /ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|socket hang up/i.test(`${msg} ${code}`)
+  }
+  const sleepBackoff = async (attempt: number, retryAfterHeader?: string | null): Promise<void> => {
+    const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN
+    const delay = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+      ? Math.min(5_000, Math.round(retryAfterSec * 1_000))
+      : Math.round(retryBaseMs * Math.pow(3, attempt) + Math.random() * Math.min(100, retryBaseMs))
+    await new Promise((r) => setTimeout(r, delay))
+  }
 
   async function request<T = unknown>(
     path: string,
@@ -1564,30 +1593,43 @@ export function createGitHubClient(options: {
       throw new CliError(`Invalid GitHub API path: '${path}'.`)
     }
     const method = init?.method ?? 'GET'
+    const canRetry = method === 'GET' && maxRetries > 0
     const activeFetch = options.fetch ?? globalThis.fetch
-    let res: Response
-    try {
-      res = await activeFetch(`${baseApi}${path}`, {
-        method,
-        redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': USER_AGENT,
-          ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {})
-        },
-        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined
-      })
-    } catch (err) {
-      if (isNetworkOfflineError(err)) {
-        throw new CliError(
-          'Offline: lost connection to GitHub API. Check your internet connection.'
-        )
+    let res!: Response
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        res = await activeFetch(`${baseApi}${path}`, {
+          method,
+          redirect: 'error',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': USER_AGENT,
+            ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {})
+          },
+          body: init?.body !== undefined ? JSON.stringify(init.body) : undefined
+        })
+        if (canRetry && attempt < maxRetries && isTransientHttpStatus(res.status)) {
+          await res.body?.cancel().catch(() => {})
+          await sleepBackoff(attempt, res.headers.get('retry-after'))
+          continue
+        }
+        break
+      } catch (err) {
+        if (canRetry && attempt < maxRetries && isTransientNetError(err)) {
+          await sleepBackoff(attempt)
+          continue
+        }
+        if (isNetworkOfflineError(err)) {
+          throw new CliError(
+            'Offline: lost connection to GitHub API. Check your internet connection.'
+          )
+        }
+        const msg = err instanceof Error ? err.message : String(err)
+        throw new CliError(`GitHub API request failed (${method} ${path}): ${msg}`)
       }
-      const msg = err instanceof Error ? err.message : String(err)
-      throw new CliError(`GitHub API request failed (${method} ${path}): ${msg}`)
     }
 
     const text = await readBoundedResponseText(res)
@@ -1617,23 +1659,37 @@ export function createGitHubClient(options: {
     variables: Record<string, unknown> = {}
   ): Promise<{ status: number; ok: boolean; data: T | null; errorMessage: string }> {
     const activeFetch = options.fetch ?? globalThis.fetch
-    let res: Response
-    try {
-      res = await activeFetch(baseGraphql, {
-        method: 'POST',
-        redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-          'User-Agent': USER_AGENT
-        },
-        body: JSON.stringify({ query, variables })
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      throw new CliError(`GitHub GraphQL request failed: ${msg}`)
+    const canRetryGraphql =
+      maxRetries > 0 && /^\s*(?:query\b|\{)/i.test(query) && !/^\s*mutation\b/i.test(query)
+    let res!: Response
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        res = await activeFetch(baseGraphql, {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'User-Agent': USER_AGENT
+          },
+          body: JSON.stringify({ query, variables })
+        })
+        if (canRetryGraphql && attempt < maxRetries && isTransientHttpStatus(res.status)) {
+          await res.body?.cancel().catch(() => {})
+          await sleepBackoff(attempt, res.headers.get('retry-after'))
+          continue
+        }
+        break
+      } catch (err) {
+        if (canRetryGraphql && attempt < maxRetries && isTransientNetError(err)) {
+          await sleepBackoff(attempt)
+          continue
+        }
+        const msg = err instanceof Error ? err.message : String(err)
+        throw new CliError(`GitHub GraphQL request failed: ${msg}`)
+      }
     }
 
     const text = await readBoundedResponseText(res)

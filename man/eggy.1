@@ -87,7 +87,10 @@ Run interactively with \fBeggy task\fR (prompting to pick \fBfeat\fR, \fBfix\fR,
 Sync \fBorigin/dev\fR (or local base branch when offline), run fast uncommitted syntax/governance verifiers (\fB\-\-check\fR), stage and scan files against secret/BiDi/symlink leaks, and commit locally with an Eggy Conventional Commit header (\fB<type>[(<scope>)]: <summary>\fR, inheriting task scope when relevant or omitting unrelated scope) plus an auto-generated code-change description without pushing.
 .TP
 .B push \fR[\fIoptions\fR]
-Run \fBeggy commit\fR first, push, open/update a Draft PR linked to a matching Issue using standardized \fBBREAKING CHANGE\fR (top) + \fBissues:\fR + \fBcommits:\fR sections, wait for CI & Codecov on Draft, promote to Ready for Review, wait for CodeRabbit review, squash-merge into the target base branch, and safely prune merged remote & local branches.
+Run \fBeggy commit\fR first, push, open/update a Draft PR linked to a matching Issue using standardized \fBBREAKING CHANGE\fR (top) + \fBissues:\fR + \fBcommits:\fR sections, wait for CI & Codecov on Draft, promote to Ready for Review, wait for CodeRabbit / multi-reviewer review, squash-merge into the target base branch, and safely prune merged remote & local branches.
+.TP
+.B watch \fI<pr-number>\fR [\fB\-\-reviewer\fR \fI<csv>\fR] [\fB\-\-auto\-trigger\fR] [\fB\-\-json\fR]
+Stream zero-token Pull Request CI checks and 3-signal Universal Multi-Reviewer gates (CodeRabbit, Greptile, Cursor Bugbot, Copilot, Gemini, Claude) until merged, ready, or blocked, enforcing Anti-Flip-Flop memory and the Hard 2-Round Circuit Breaker.
 .TP
 .B stash \fR[\fBlist\fR|\fBshow\fR|\fBclean\fR|\fBapply\fR|\fBpop\fR|\fBdrop\fR|\fBbranch\fR] [\fIoptions\fR]
 Inspect, prove 3-parent (\fBS\fR, \fBS^2\fR, \fBS^3\fR) mathematical redundancy against \fBorigin/dev\fR and \fBorigin/main\fR, safely drop redundant stashes with TOCTOU OID verification (\fBclean\fR), apply/pop/drop individual stashes, or promote a stash into a governed 1:1 Issue and linked remote task branch (\fBbranch\fR).
