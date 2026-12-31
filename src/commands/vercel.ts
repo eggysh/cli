@@ -1852,26 +1852,65 @@ export async function runVercelWorkflow(
         )
       ]
       runtimeEnv.set('BACKOFFICE_SUPERADMIN_EMAILS', mergedSuperadmins.join(','))
+      const decodeBackofficeEnvScalar = (raw: string | undefined): string => {
+        const t = String(raw ?? '').trim()
+        if (!t) return ''
+        if (t.startsWith("'")) {
+          const s = t.replace(/'\\''/g, "'")
+          const close = s.lastIndexOf("'")
+          return (close > 0 ? s.slice(1, close) : s.slice(1)).trim().replace(/\\\$/g, '$')
+        }
+        if (t.startsWith('"')) {
+          let end = -1
+          for (let i = 1; i < t.length; i += 1) {
+            if (t[i] === '\\') { i += 1; continue }
+            if (t[i] === '"') { end = i; break }
+          }
+          return (end > 0 ? t.slice(1, end) : t.slice(1)).trim().replace(/\\\$/g, '$')
+        }
+        for (let i = 1; i < t.length; i += 1) {
+          if (t[i] === '#' && /\s/.test(t[i - 1]!)) return t.slice(0, i - 1).trim().replace(/\\\$/g, '$')
+        }
+        return t.replace(/\\\$/g, '$')
+      }
       const ownerEnvPath = join(cwd, '.env.backoffice-owner.local')
       assertSafeWorkspaceSecretFile(cwd, ownerEnvPath)
-      const rawEnvHash = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim().replace(/^'|'$/g, '')
-      if (rawEnvHash && !VALID_SCRYPT_HASH_RE.test(rawEnvHash)) {
-        throw new CliError(
-          "Invalid BACKOFFICE_OWNER_PASSWORD_HASH format. Expected 'scrypt$N$r$p$<hex-salt>$<hex-hash>' (wrap in single quotes in .env files so '$' is not expanded)."
-        )
+      const rawEnvInput = (env.BACKOFFICE_OWNER_PASSWORD_HASH || '').trim()
+      const rawEnvHash = decodeBackofficeEnvScalar(rawEnvInput)
+      if (rawEnvInput && !VALID_SCRYPT_HASH_RE.test(rawEnvHash)) {
+        throw new CliError("Invalid BACKOFFICE_OWNER_PASSWORD_HASH format. Expected 'scrypt$N$r$p$<hex-salt>$<hex-hash>' (wrap in single quotes in .env files so '$' is not expanded).")
       }
       let existingHash = rawEnvHash
-      let existingTotpHex = (env.BACKOFFICE_OWNER_TOTP_SECRET_HEX || '').trim()
+      let existingTotpHex = decodeBackofficeEnvScalar(env.BACKOFFICE_OWNER_TOTP_SECRET_HEX)
       if (!existingHash && existsSync(ownerEnvPath)) {
-        try {
-          const prev = readFileSync(ownerEnvPath, 'utf8')
-          const hm = /^BACKOFFICE_OWNER_PASSWORD_HASH=(.+)$/m.exec(prev)
-          const tm = /^BACKOFFICE_OWNER_TOTP_SECRET_HEX=(.+)$/m.exec(prev)
-          const candidateHash = hm?.[1]?.trim().replace(/^'|'$/g, '') || ''
-          if (VALID_SCRYPT_HASH_RE.test(candidateHash)) existingHash = candidateHash
-          if (tm?.[1]?.trim()) existingTotpHex = tm[1].trim().replace(/^'|'$/g, '')
-        } catch {
-          // Best-effort read of existing bootstrap file
+        let prev = ''
+        try { prev = readFileSync(ownerEnvPath, 'utf8') } catch {
+          throw new CliError("Existing '.env.backoffice-owner.local' is unreadable. Repair or remove it before provisioning.")
+        }
+        const hashValues: string[] = []
+        const totpValues: string[] = []
+        for (const line of prev.split(/\r?\n/)) {
+          const trimmed = line.trim()
+          if (!trimmed || trimmed.startsWith('#')) continue
+          const eq = trimmed.indexOf('=')
+          if (eq <= 0) continue
+          const key = trimmed.slice(0, eq).trim().replace(/^export\s+/, '')
+          const val = trimmed.slice(eq + 1)
+          if (key === 'BACKOFFICE_OWNER_PASSWORD_HASH') hashValues.push(val)
+          else if (key === 'BACKOFFICE_OWNER_TOTP_SECRET_HEX') totpValues.push(val)
+        }
+        if (hashValues.length > 1 || totpValues.length > 1) {
+          throw new CliError("Duplicate credential assignment in '.env.backoffice-owner.local'. Keep a single valid assignment per key before provisioning.")
+        }
+        if (hashValues.length === 1) {
+          const candidateHash = decodeBackofficeEnvScalar(hashValues[0])
+          if (!VALID_SCRYPT_HASH_RE.test(candidateHash)) {
+            throw new CliError("Invalid stored BACKOFFICE_OWNER_PASSWORD_HASH in '.env.backoffice-owner.local'. Refusing to overwrite existing Backoffice owner credentials.")
+          }
+          existingHash = candidateHash
+        }
+        if (totpValues.length === 1 && decodeBackofficeEnvScalar(totpValues[0])) {
+          existingTotpHex = decodeBackofficeEnvScalar(totpValues[0])
         }
       }
 

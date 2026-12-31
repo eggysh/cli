@@ -7,7 +7,12 @@ import { existsSync, readFileSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { join, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
-import { CODERABBIT_GITHUB_APP_SLUG } from '../features-preset.js'
+import {
+  CODERABBIT_GITHUB_APP_SLUG,
+  resolveConfiguredActiveReviewers,
+  type ActiveReviewerProvider
+} from '../features-preset.js'
+import { getReviewerTriggerCommand } from '../scaffolding/reviewer-adapter.js'
 import {
   projectHasBackend,
   projectHasWebFrontend,
@@ -64,6 +69,7 @@ import {
   detectInProgressGitOperation,
   detectLocalConflicts,
   EXCLUDED_TRIGGER_BOT_LOGINS,
+  fetchUniversalPrGateSnapshot,
   isNonBlockingCodeRabbitThread,
   isVerifiedCodeRabbitBotUser,
   loadRepoEggyPushConfig,
@@ -4329,7 +4335,12 @@ export async function runReleaseWorkflow(
     }
   }
 
-  if (repoCfg.reviewer.provider === 'coderabbit') {
+  function buildPostReadyChecksFailedReleaseResult(failedChecks: PushCheckFailure[]): ReleaseWorkflowResult {
+    return { ...buildChangesRequestedReleaseResult([]), status: 'checks-failed', failedChecks }
+  }
+
+  const activeReleaseReviewers = resolveConfiguredActiveReviewers(repoCfg.reviewer)
+  if (activeReleaseReviewers.length === 1 && activeReleaseReviewers[0] === 'coderabbit') {
     const triggerMarker = `<!-- eggy-release-review:${releaseHeadSha} -->`
     const existingCommentsRes = await fetchPaginatedArray<{
       body?: unknown
@@ -4391,40 +4402,7 @@ export async function runReleaseWorkflow(
       }
 
       if (checkSnap.failures.length > 0) {
-        return {
-          status: 'checks-failed',
-          repository: fullRepo,
-          sourceBranch,
-          releaseBranch,
-          mainBranch,
-          devBranch,
-          stagingUrl: envUrls.stagingUrl,
-          productionUrl: envUrls.productionUrl,
-          hasWebDeployment: envUrls.hasWebDeployment,
-          versionPlan,
-          confirmationMatched,
-          resumedExistingReleasePr: Boolean(existingStagedPr),
-          commits: releaseCommits.map((c) => ({ sha: c.sha, subject: c.subject })),
-          issue: releaseIssue,
-          issueReused,
-          pullRequest: {
-            number: prNumber,
-            nodeId: prNodeId,
-            title: releaseTitle,
-            body: prBody,
-            htmlUrl: prHtmlUrl,
-            draft: false,
-            merged: false,
-            mergedSha: null
-          },
-          verification: null,
-          devSyncStatus: 'skipped',
-          failedChecks: checkSnap.failures,
-          reviewFindings: [],
-          deletedLocalBranches: [],
-          warnings,
-          actor: identity
-        }
+        return buildPostReadyChecksFailedReleaseResult(checkSnap.failures)
       }
 
       const findings: PushReviewFinding[] = []
@@ -4589,6 +4567,64 @@ export async function runReleaseWorkflow(
         throw new CliError(
           `Timed out waiting for CodeRabbit review on Release Pull Request #${prNumber}.`
         )
+      }
+      await sleep(pollIntervalMs)
+    }
+  } else if (activeReleaseReviewers.length > 0) {
+    const triggerMarker = `<!-- eggy-release-review:${releaseHeadSha} -->`
+    const existingCommentsRes = await fetchPaginatedArray<{ body?: unknown; author_association?: unknown; user?: { login?: unknown; type?: unknown } | null }>(`${repoPath}/issues/${prNumber}/comments?per_page=100`)
+    const alreadyRequested = existingCommentsRes.ok && existingCommentsRes.items.some((c) => typeof c?.body === 'string' && c.body.includes(triggerMarker) && isTrustedReleaseTriggerAuthor(c))
+    if (!alreadyRequested) {
+      if (activeReleaseReviewers.includes('copilot')) {
+        await client.request(`${repoPath}/pulls/${prNumber}/requested_reviewers`, { method: 'POST', body: { reviewers: ['copilot-pull-request-reviewer[bot]'] } }).catch(() => undefined)
+      }
+      const triggers = activeReleaseReviewers.map((prov: ActiveReviewerProvider) => getReviewerTriggerCommand(prov)).filter(Boolean)
+      if (triggers.length > 0) {
+        log(`Requesting ${activeReleaseReviewers.join(', ')} review on Release Pull Request #${prNumber}...`)
+        await client.request(`${repoPath}/issues/${prNumber}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n${triggerMarker}` } }).catch(() => undefined)
+      }
+    }
+    const releaseReadyIso = releaseReadyTransitionAtMs ? new Date(releaseReadyTransitionAtMs).toISOString() : null
+    const maxMultiReleaseGracePolls = pollIntervalMs >= 1_000 ? 18 : 3
+    const reviewStart = Date.now()
+    let multiReleasePolls = 0
+    let providerActivitySeen = false
+    const includeCrInChecks = activeReleaseReviewers.includes('coderabbit')
+    while (true) {
+      const [checkSnap, snap] = await Promise.all([
+        inspectHeadChecks(includeCrInChecks),
+        fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber, headSha: releaseHeadSha, providers: activeReleaseReviewers, readyAfterIso: releaseReadyIso, trustedActorLogin: identity.login })
+      ])
+      if (checkSnap.failures.length > 0) return buildPostReadyChecksFailedReleaseResult(checkSnap.failures)
+      if (snap.apiError) {
+        if (Date.now() - reviewStart >= waitTimeoutMs) {
+          throw new CliError(`GitHub API error while checking Release Pull Request #${prNumber} reviews (${snap.apiErrorMessage || 'review snapshot unavailable'}).`)
+        }
+        await sleep(pollIntervalMs)
+        continue
+      }
+      hasPeerHumanApproval = snap.reviews.some((rev) => {
+        const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
+        const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
+        const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : ''
+        const assoc = typeof rev.author_association === 'string' ? rev.author_association.trim().toUpperCase() : ''
+        const isBot = login.toLowerCase().endsWith('[bot]') || (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
+        return state === 'APPROVED' && !isBot && commitId === releaseHeadSha && login.toLowerCase() !== identity.login.toLowerCase() && (!assoc || TRUSTED_TRIGGER_ASSOCIATIONS.has(assoc))
+      })
+      if (snap.providerActivitySeen) providerActivitySeen = true
+      if (snap.evalGate.outcome === 'changes_requested' || snap.hasMoreThreads) {
+        const mapped: PushReviewFinding[] = snap.evalGate.blockingFindings.map((bf) => ({ author: bf.authorLogin, ...(bf.path ? { path: bf.path } : {}), ...(bf.line !== null ? { line: bf.line } : {}), body: bf.summary }))
+        if (mapped.length === 0) mapped.push({ author: snap.evalGate.changesRequestedBy[0] ?? 'reviewer', body: 'Changes requested or unresolved blocking review threads on Release Pull Request.' })
+        return buildChangesRequestedReleaseResult(mapped)
+      }
+      if (checkSnap.pending.length === 0 && snap.evalGate.outcome === 'passed') break
+      multiReleasePolls += 1
+      if (!providerActivitySeen && checkSnap.pending.length === 0 && multiReleasePolls >= maxMultiReleaseGracePolls) {
+        warnings.push(`Configured reviewer(s) [${activeReleaseReviewers.join(', ')}] did not report a review check on '${fullRepo}'. Proceeding with release merge.`)
+        break
+      }
+      if (Date.now() - reviewStart >= waitTimeoutMs) {
+        throw new CliError(`Timed out waiting for [${snap.evalGate.pendingProviders.join(', ')}] review on Release Pull Request #${prNumber}.`)
       }
       await sleep(pollIntervalMs)
     }

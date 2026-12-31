@@ -97,6 +97,26 @@ test('Wave 5 STEP-031: doctor CodeRabbit probe, walkthrough noise trimmer, Bot _
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         )
       }
+      if (u.includes('/issues/42/comments')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }
+      if (u.endsWith('/graphql')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] }
+                }
+              }
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
       return new Response('{}', { status: 404 })
     }) as typeof fetch
   })

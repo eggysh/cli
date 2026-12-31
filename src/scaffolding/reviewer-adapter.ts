@@ -30,7 +30,14 @@ export type NormalizedReviewFindingSeverity = 'critical' | 'major' | 'minor' | '
 export interface ReviewerActorIdentity { login?: string | null; type?: string | null; typename?: string | null }
 export interface UniversalPrCheckRunInput { id?: number | string | null; name: string; appSlug?: string | null; headSha?: string | null; status?: string | null; conclusion?: string | null; startedAt?: string | null; completedAt?: string | null }
 export interface UniversalPrReviewInput { author: ReviewerActorIdentity; state: string; body?: string | null; submittedAt?: string | null; commitId?: string | null }
-export interface UniversalPrCommentInput { author: ReviewerActorIdentity; body?: string | null; createdAt?: string | null; updatedAt?: string | null }
+export interface UniversalPrCommentInput {
+  author: ReviewerActorIdentity
+  authorAssociation?: string | null
+  isTrustedTrigger?: boolean | null
+  body?: string | null
+  createdAt?: string | null
+  updatedAt?: string | null
+}
 export interface UniversalPrReviewThreadInput { id: string; path?: string | null; line?: number | null; isResolved: boolean; isOutdated?: boolean; author: ReviewerActorIdentity; body: string }
 export interface UniversalBlockingReviewFinding { threadId: string; provider: ActiveReviewerProvider | 'human'; authorLogin: string; severity: 'critical' | 'major'; path: string | null; line: number | null; summary: string }
 export interface UniversalResolvedThreadMemory { threadId: string; path: string; line: number | null; summary: string }
@@ -124,16 +131,32 @@ export function classifyReviewerFindingSeverity(
   body: string
 ): { severity: NormalizedReviewFindingSeverity; blocking: boolean } {
   const text = String(body ?? '').slice(0, 8192)
-  if (/🔴\s*Critical|!\[(?:security-)?critical\]|\b(?:severity|priority)\s*[:=]\s*critical\b|\[(?:P0|CRITICAL)\]/i.test(text)) {
+  if (
+    /cr-review-severities:v1:critical|review-comment-icons-v1\/critical-|<img\b[^>]*\balt=["'](?:security-)?critical["']|🔴\s*Critical|!\[(?:security-)?critical\]|\b(?:severity|priority)\s*[:=]\s*critical\b|\[(?:P0|CRITICAL)\]/i.test(
+      text
+    )
+  ) {
     return { severity: 'critical', blocking: true }
   }
-  if (/🟠\s*Major|!\[(?:security-)?high\]|\b(?:severity|priority)\s*[:=]\s*(?:major|high)\b|\[(?:P1|HIGH|MAJOR|SECURITY)\]/i.test(text)) {
+  if (
+    /cr-review-severities:v1:major|review-comment-icons-v1\/major-|<img\b[^>]*\balt=["'](?:security-)?(?:major|high)["']|🟠\s*Major|!\[(?:security-)?high\]|\b(?:severity|priority)\s*[:=]\s*(?:major|high)\b|\[(?:P1|HIGH|MAJOR|SECURITY)\]/i.test(
+      text
+    )
+  ) {
     return { severity: 'major', blocking: true }
   }
-  if (/🔵\s*Trivial|🧹\s*Nitpick|!\[low\]|\b(?:severity|priority)\s*[:=]\s*(?:trivial|low|nitpick|style|info)\b|\[(?:P3|LOW|TRIVIAL|NIT|NITPICK|STYLE)\]/i.test(text)) {
+  if (
+    /cr-review-severities:v1:(?:trivial|nitpick)|review-comment-icons-v1\/(?:trivial|nitpick)-|<img\b[^>]*\balt=["'](?:trivial|nitpick|low)["']|🔵\s*Trivial|🧹\s*Nitpick|!\[low\]|\b(?:severity|priority)\s*[:=]\s*(?:trivial|low|nitpick|style|info)\b|\[(?:P3|LOW|TRIVIAL|NIT|NITPICK|STYLE)\]/i.test(
+      text
+    )
+  ) {
     return { severity: 'trivial', blocking: false }
   }
-  if (/🟡\s*Minor|!\[medium\]|\b(?:severity|priority)\s*[:=]\s*(?:minor|medium)\b|\[(?:P2|MEDIUM|MINOR)\]/i.test(text)) {
+  if (
+    /cr-review-severities:v1:minor|review-comment-icons-v1\/minor-|<img\b[^>]*\balt=["'](?:minor|medium)["']|🟡\s*Minor|!\[medium\]|\b(?:severity|priority)\s*[:=]\s*(?:minor|medium)\b|\[(?:P2|MEDIUM|MINOR)\]/i.test(
+      text
+    )
+  ) {
     return { severity: 'minor', blocking: false }
   }
   if (provider === 'cursor' || provider === 'human') return { severity: 'major', blocking: true }
@@ -164,8 +187,8 @@ function isCompletedBotCommentBody(body: string | null | undefined): boolean {
 
 function detectExplicitBodyBlockingSeverity(body: string | null | undefined): 'critical' | 'major' | null {
   const raw = String(body ?? '').slice(0, 8192)
-  if (/cr-review-severities:v1:critical|review-comment-icons-v1\/critical-/i.test(raw)) return 'critical'
-  if (/cr-review-severities:v1:major|review-comment-icons-v1\/major-/i.test(raw)) return 'major'
+  if (/cr-review-severities:v1:critical|review-comment-icons-v1\/critical-|<img\b[^>]*\balt=["'](?:security-)?critical["']/i.test(raw)) return 'critical'
+  if (/cr-review-severities:v1:major|review-comment-icons-v1\/major-|<img\b[^>]*\balt=["'](?:security-)?(?:major|high)["']/i.test(raw)) return 'major'
   const visible = stripLinearDelimiters(raw, '<!--', '-->')
   if (/🔴\s*Critical|!\[(?:security-)?critical\]|\b(?:severity|priority)\s*[:=]\s*critical\b|\[(?:P0|CRITICAL)\]/i.test(visible)) {
     return 'critical'
@@ -174,6 +197,43 @@ function detectExplicitBodyBlockingSeverity(body: string | null | undefined): 'c
     return 'major'
   }
   return null
+}
+
+function doesCommentReferenceHeadSha(body: string | null | undefined, headSha: string): boolean {
+  const target = headSha.trim().toLowerCase()
+  if (target.length < 5) return false
+  const text = String(body ?? '').slice(0, 16_384).toLowerCase()
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  if (new RegExp(`(?:^|[^0-9a-z])${escaped}(?:$|[^0-9a-z])`).test(text)) return true
+  if (/^[0-9a-f]{12,40}$/.test(target)) {
+    const prefix = target.slice(0, 7)
+    const re = new RegExp(`(?:^|[^0-9a-f])(${prefix}[0-9a-f]{0,33})(?:$|[^0-9a-f])`, 'g')
+    let match: RegExpExecArray | null
+    while ((match = re.exec(text)) !== null) {
+      if (target.startsWith(match[1]!)) return true
+    }
+  }
+  return false
+}
+
+function findLatestTrustedHeadTriggerIndex(
+  comments: readonly UniversalPrCommentInput[],
+  headSha: string | null
+): number {
+  if (!headSha) return -1
+  const markerSuffix = `:${headSha} -->`
+  for (let i = comments.length - 1; i >= 0; i -= 1) {
+    const cm = comments[i]
+    if (!cm || cm.isTrustedTrigger === false || isVerifiedReviewerBotActor(cm.author)) continue
+    if (!String(cm.body ?? '').includes(markerSuffix)) continue
+    if (cm.isTrustedTrigger === true) return i
+    const login = String(cm.author?.login ?? '').trim()
+    if (!login) continue
+    const assoc = String(cm.authorAssociation ?? '').trim().toUpperCase()
+    const isBot = String(cm.author?.type ?? cm.author?.typename ?? '').trim().toLowerCase() === 'bot'
+    if (isBot || !assoc || assoc === 'OWNER' || assoc === 'MEMBER' || assoc === 'COLLABORATOR') return i
+  }
+  return -1
 }
 
 function isAfterThreshold(iso: string | null | undefined, thresholdMs: number | null): boolean {
@@ -188,7 +248,7 @@ function checkRunConservativeRank(chk: UniversalPrCheckRunInput): number {
   const conc = String(chk.conclusion ?? '').toLowerCase()
   if (st && st !== 'completed') return 3
   if (conc === 'failure' || conc === 'action_required' || conc === 'timed_out') return 2
-  if (conc === 'success' || conc === 'neutral' || conc === 'skipped') return 1
+  if (conc === 'success' || conc === 'neutral') return 1
   return 0
 }
 
@@ -256,6 +316,7 @@ export function evaluateUniversalPrReviewGate(input: UniversalPrReviewGateInput)
 
   const completedProviders: ActiveReviewerProvider[] = []
   const pendingProviders: ActiveReviewerProvider[] = []
+  const latestHeadTriggerIdx = findLatestTrustedHeadTriggerIndex(input.comments ?? [], headSha)
   let hasFailedCheckRun = false
 
   for (const provider of activeProviders) {
@@ -265,6 +326,9 @@ export function evaluateUniversalPrReviewGate(input: UniversalPrReviewGateInput)
     for (const chk of input.checkRuns ?? []) {
       if (headSha && chk.headSha && chk.headSha.trim() !== headSha) continue
       if (!matchesProviderCheckRun(provider, chk)) continue
+      const chkStatus = String(chk.status ?? '').toLowerCase()
+      const isCompletedCheck = !chkStatus || chkStatus === 'completed'
+      if (isCompletedCheck && !isAfterThreshold(chk.completedAt ?? chk.startedAt, thresholdMs)) continue
       const key = `${String(chk.appSlug ?? '').trim().toLowerCase()}::${String(chk.name ?? '').trim().toLowerCase()}`
       const prevChk = dedupedChecks.get(key)
       if (!prevChk || shouldReplaceDedupedCheckRun(prevChk, chk)) dedupedChecks.set(key, chk)
@@ -276,7 +340,7 @@ export function evaluateUniversalPrReviewGate(input: UniversalPrReviewGateInput)
       else if (conclusion === 'failure' || conclusion === 'action_required' || conclusion === 'timed_out') {
         hasFailedCheckRun = true
         checkCompleted = true
-      } else if (conclusion === 'success' || conclusion === 'neutral' || conclusion === 'skipped') {
+      } else if (conclusion === 'success' || conclusion === 'neutral') {
         checkCompleted = true
       }
     }
@@ -298,6 +362,14 @@ export function evaluateUniversalPrReviewGate(input: UniversalPrReviewGateInput)
     for (const [idx, c] of (input.comments ?? []).entries()) {
       if (matchVerifiedReviewerBotProvider(c.author, [provider]) !== provider) continue
       if (!isAfterThreshold(c.updatedAt ?? c.createdAt, thresholdMs)) continue
+      if (headSha) {
+        const boundToHead =
+          (latestHeadTriggerIdx >= 0 && idx > latestHeadTriggerIdx) ||
+          doesCommentReferenceHeadSha(c.body, headSha)
+        if (!boundToHead) continue
+      } else if (thresholdMs === null) {
+        continue
+      }
       if (!isCompletedBotCommentBody(c.body)) continue
       hasFreshComment = true
       const bodySev = detectExplicitBodyBlockingSeverity(c.body)

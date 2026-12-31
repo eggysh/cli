@@ -315,6 +315,12 @@ test('UniversalReviewerAdapter 3-signal evaluation covers COMMENTED bots, anti-s
     ],
     comments: [
       {
+        author: { login: 'maintainer', type: 'User' },
+        authorAssociation: 'OWNER',
+        createdAt: '2026-12-31T00:05:30Z',
+        body: '@coderabbitai review\n<!-- eggy-push-review:head2 -->'
+      },
+      {
         author: { login: 'coderabbitai[bot]', type: 'Bot' },
         createdAt: '2026-12-31T00:06:00Z',
         body: 'Review summary: 🟠 Major issue outside diff'
@@ -323,7 +329,7 @@ test('UniversalReviewerAdapter 3-signal evaluation covers COMMENTED bots, anti-s
   })
   assert.equal(bodyMajorBlocked.outcome, 'changes_requested')
   assert.equal(bodyMajorBlocked.blockingFindings[0]?.severity, 'critical')
-  assert.equal(bodyMajorBlocked.blockingFindings[1]?.threadId, 'comment-body:coderabbit:0')
+  assert.equal(bodyMajorBlocked.blockingFindings[1]?.threadId, 'comment-body:coderabbit:1')
 
   const failedCheckAndCrit = evaluateUniversalPrReviewGate({
     providers: ['coderabbit'],
