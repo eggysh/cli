@@ -734,10 +734,9 @@ export function deriveRegistrableRootDomain(rawHost: string): string {
   const clean = normalizeHostToAscii(rawHost)
   if (!clean) return ''
   const parts = clean.split('.').filter(Boolean)
-  if (parts.length <= 2) return parts.join('.')
   const suffixLabels = getPublicSuffixLabelCount(parts)
-  const rootLabels = suffixLabels + 1
-  return parts.length >= rootLabels ? parts.slice(-rootLabels).join('.') : clean
+  if (parts.length <= suffixLabels) return ''
+  return parts.slice(-(suffixLabels + 1)).join('.')
 }
 
 function normalizeServiceSubdomainLabel(raw: string): string {

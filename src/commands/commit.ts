@@ -24,6 +24,8 @@ import {
 } from '../backend-preset.js'
 import { readStoredEggyCloudCredentials } from './login.js'
 import {
+  DEFAULT_COMMIT_AI_MODELS,
+  resolveReviewerProviderFromInput,
   validateMergerFeatureConfiguration,
   validateReviewerFeatureConfiguration,
   validateTesterFeatureConfiguration,
@@ -31,6 +33,7 @@ import {
   type ReviewerFeatureConfiguration,
   type TesterFeatureConfiguration
 } from '../features-preset.js'
+import { parseReviewerProvidersInput } from '../scaffolding/reviewer-adapter.js'
 import {
   checkRequiredCommands,
   defaultExecRunner,
@@ -1164,14 +1167,26 @@ export function loadRepoEggyPushConfig(
       ? [...new Set(validAllowedTypes)]
       : [...DEFAULT_PUSH_ALLOWED_TYPES]
 
-  const botReviewerRaw =
-    typeof rawObj.botReviewer === 'string' ? rawObj.botReviewer.trim().toLowerCase() : undefined
+  const rawReviewerInput = rawObj.reviewerProvider ?? rawObj.botReviewer
   const reviewer = validateReviewerFeatureConfiguration(
     rawObj.reviewer && typeof rawObj.reviewer === 'object'
       ? (rawObj.reviewer as Partial<ReviewerFeatureConfiguration>)
-      : botReviewerRaw !== undefined
-        ? { provider: !botReviewerRaw || botReviewerRaw === 'none' ? 'none' : 'coderabbit' }
-        : undefined
+      : Array.isArray(rawReviewerInput)
+        ? (() => {
+            const parsedList = parseReviewerProvidersInput(rawReviewerInput.map(String))
+            return { provider: parsedList[0] ?? 'coderabbit', providers: parsedList }
+          })()
+        : typeof rawReviewerInput === 'string'
+          ? (() => {
+              const trimmed = rawReviewerInput.trim()
+              if (!trimmed) return { provider: 'none' }
+              if (trimmed.includes(',')) {
+                const parsedList = parseReviewerProvidersInput(trimmed)
+                return { provider: parsedList[0] ?? 'coderabbit', providers: parsedList }
+              }
+              return { provider: resolveReviewerProviderFromInput(trimmed) }
+            })()
+          : undefined
   )
   const tester = validateTesterFeatureConfiguration(
     rawObj.tester && typeof rawObj.tester === 'object'
@@ -1844,6 +1859,62 @@ export function assertSafeStagedFilesBeforeCommit(options: {
   }
 }
 
+function assertSafeCandidateFilesBeforeAiPreview(options: {
+  repoRoot: string; candidatePaths: readonly string[]; scopedPaths?: readonly string[]
+  stagedOnly: boolean; exec: ExecRunner; env: NodeJS.ProcessEnv; commandName: 'eggy commit' | 'eggy push'
+}): string {
+  const { repoRoot, candidatePaths, scopedPaths, stagedOnly, exec, env, commandName } = options
+  let staffRelPaths: string[] = []
+  try {
+    staffRelPaths = collectConfiguredStaffStoreRelPaths(repoRoot, env)
+  } catch (err) {
+    throw new CliError(`Invalid BACKOFFICE_STAFF_STORE_PATH configuration: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  let cachedPaths: string[] = []
+  try {
+    cachedPaths = exec('git', ['diff', '--cached', '-z', '--name-only', '--diff-filter=ACMRT', ...(scopedPaths?.length ? ['--', ...scopedPaths] : [])], { cwd: repoRoot, env }).split('\0').filter(Boolean)
+  } catch { /* ignore */ }
+  const allPaths = [...new Set([...candidatePaths, ...cachedPaths])]
+  const violations: string[] = []
+  const rootReal = realpathSync(repoRoot)
+  for (const relPath of allPaths) {
+    const norm = relPath.replace(/\\/g, '/').trim()
+    if (FORBIDDEN_NODE_MODULES_RE.test(norm) || FORBIDDEN_DEEPSEC_RE.test(norm) || isForbiddenSecretFilePath(norm) || isConfiguredStaffStoreOrSidecarPath(norm, staffRelPaths)) {
+      violations.push(`${relPath} (sensitive credential/private-key or forbidden artifact)`)
+      continue
+    }
+    const absPath = join(repoRoot, relPath)
+    try {
+      const lst = lstatSync(absPath)
+      if (lst.isSymbolicLink()) {
+        const linkTarget = readlinkSync(absPath).replace(/\\/g, '/')
+        const lexRel = relative(rootReal, resolve(dirname(absPath), linkTarget))
+        const targetReal = existsSync(absPath) ? realpathSync(absPath) : ''
+        const relReal = targetReal ? relative(rootReal, targetReal) : ''
+        if (isAbsolute(linkTarget) || linkTarget.trim().startsWith('/') || lexRel.startsWith('..') || isAbsolute(lexRel) || isForbiddenSecretFilePath(linkTarget) || FORBIDDEN_DEEPSEC_RE.test(linkTarget) || (targetReal && (relReal.startsWith('..') || isAbsolute(relReal) || isForbiddenSecretFilePath(targetReal.replace(/\\/g, '/')) || isConfiguredStaffStoreOrSidecarPath(relReal.replace(/\\/g, '/'), staffRelPaths)))) {
+          violations.push(`${relPath} (unsafe symlink target)`)
+        }
+      } else if (lst.isFile() && lst.size > MAX_STAGED_FILE_BYTES) {
+        violations.push(`${relPath} (exceeds 50 MiB safe Git file limit)`)
+      }
+    } catch { /* ignore stat race */ }
+  }
+  if (violations.length > 0) {
+    throw new CliError(`Refusing to send unsafe or secret-bearing candidate files to AI commit preview:\n${violations.map((v) => `  - ${v}`).join('\n')}\nRemove secrets or add unintended paths to '.gitignore', then run '${commandName}' again.`)
+  }
+  if (allPaths.length === 0) return ''
+  let diffSnippet = ''
+  try {
+    diffSnippet = exec('git', ['diff', ...(stagedOnly ? ['--cached'] : ['HEAD']), '--no-ext-diff', '--no-color', '-U2', '--', ...allPaths], { cwd: repoRoot, env })
+  } catch { diffSnippet = '' }
+  for (const line of diffSnippet.split(/\r?\n/)) {
+    if (line.startsWith('+') && !line.startsWith('+++ ') && (STAGED_SECRET_CONTENT_RE.test(line.slice(1)) || TROJAN_SOURCE_BIDI_RE.test(line.slice(1)))) {
+      throw new CliError(`Refusing to invoke AI commit preview: potential secret or bidirectional Unicode detected in uncommitted diff. Clean the diff and run '${commandName}' again.`)
+    }
+  }
+  return diffSnippet
+}
+
 export function collectStagedDiffEntries(options: {
   repoRoot: string
   exec: ExecRunner
@@ -2153,34 +2224,47 @@ async function tryGenerateAiCommitTitleAndDescription(options: {
     try {
       let rawJsonText = ''
       if (provider === 'gemini') {
-        const model = sanitizeAiModelOverride(modelOverride, 'gemini-2.5-flash')
-        const res = await fetchFn(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-          {
-            method: 'POST',
-            redirect: 'error',
-            signal: AbortSignal.timeout(12_000),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': geminiKey
-            },
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: systemInstruction }] },
-              contents: [{ role: 'user', parts: [{ text: userPayload }] }],
-              generationConfig: { responseMimeType: 'application/json', temperature: 0.2 }
-            })
+        const primaryModel = sanitizeAiModelOverride(modelOverride, DEFAULT_COMMIT_AI_MODELS.gemini)
+        const geminiCandidates =
+          !modelOverride && DEFAULT_COMMIT_AI_MODELS.geminiFallback !== primaryModel
+            ? [primaryModel, DEFAULT_COMMIT_AI_MODELS.geminiFallback]
+            : [primaryModel]
+        let geminiOk = false
+        for (const model of geminiCandidates) {
+          const res = await fetchFn(
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+            {
+              method: 'POST',
+              redirect: 'error',
+              signal: AbortSignal.timeout(12_000),
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': geminiKey
+              },
+              body: JSON.stringify({
+                systemInstruction: { parts: [{ text: systemInstruction }] },
+                contents: [{ role: 'user', parts: [{ text: userPayload }] }],
+                generationConfig: { responseMimeType: 'application/json', temperature: 0.2 }
+              })
+            }
+          )
+          if (!res.ok) {
+            if ((res.status === 404 || res.status === 400) && model !== geminiCandidates.at(-1)) {
+              continue
+            }
+            providerErrors.push(`gemini HTTP ${res.status}`)
+            break
           }
-        )
-        if (!res.ok) {
-          providerErrors.push(`gemini HTTP ${res.status}`)
-          continue
+          const data = (await res.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+          }
+          rawJsonText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? ''
+          geminiOk = true
+          break
         }
-        const data = (await res.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
-        }
-        rawJsonText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? ''
+        if (!geminiOk) continue
       } else if (provider === 'anthropic') {
-        const model = sanitizeAiModelOverride(modelOverride, 'claude-3-5-haiku-latest')
+        const model = sanitizeAiModelOverride(modelOverride, DEFAULT_COMMIT_AI_MODELS.claude)
         const res = await fetchFn('https://api.anthropic.com/v1/messages', {
           method: 'POST',
           redirect: 'error',
@@ -2204,7 +2288,7 @@ async function tryGenerateAiCommitTitleAndDescription(options: {
         const data = (await res.json()) as { content?: Array<{ text?: string }> }
         rawJsonText = data.content?.[0]?.text ?? ''
       } else {
-        const model = sanitizeAiModelOverride(modelOverride, 'gpt-4o-mini')
+        const model = sanitizeAiModelOverride(modelOverride, DEFAULT_COMMIT_AI_MODELS.openai)
         const res = await fetchFn('https://api.openai.com/v1/chat/completions', {
           method: 'POST',
           redirect: 'error',
@@ -2711,22 +2795,27 @@ function resolveSafePackageManagerRunner(
 function selectWorkspaceTestScripts(scripts: Record<string, string>): string[] {
   const granularOrder = ['test:unit', 'test:integration', 'test:component', 'test:e2e'] as const
   const selected: string[] = []
+  const seenCommands = new Set<string>()
   const rawMainTest = scripts.test?.trim() ?? ''
   const hasRealMainTest = Boolean(rawMainTest && !DEFAULT_NPM_NO_TEST_SPECIFIED_RE.test(rawMainTest))
 
   if (scripts['test:unit']) {
     selected.push('test:unit')
+    seenCommands.add(scripts['test:unit'].trim())
   } else if (hasRealMainTest) {
     selected.push('test')
+    seenCommands.add(rawMainTest)
   }
 
   for (const suiteKey of granularOrder) {
     if (suiteKey === 'test:unit') continue
-    if (!scripts[suiteKey]) continue
+    const rawCmd = scripts[suiteKey]?.trim()
+    if (!rawCmd || seenCommands.has(rawCmd)) continue
     if (selected.includes('test') && rawMainTest.includes(suiteKey)) {
       continue
     }
     selected.push(suiteKey)
+    seenCommands.add(rawCmd)
   }
   return selected
 }
@@ -4019,7 +4108,17 @@ export async function runCommitWorkflow(
       additions: 0,
       deletions: 0
     }))
+    let dryDiffSnippet = ''
     if (options.ai) {
+      dryDiffSnippet = assertSafeCandidateFilesBeforeAiPreview({
+        repoRoot,
+        candidatePaths,
+        ...(validatedTargetPaths.length > 0 ? { scopedPaths: validatedTargetPaths } : {}),
+        stagedOnly: Boolean(options.stagedOnly),
+        exec,
+        env: gitLocalEnv,
+        commandName
+      })
       log('Generating Conventional Commit title & description via AI...')
     }
     const msgPlan = await resolveAutoCommitTitleAndDescription({
@@ -4034,13 +4133,15 @@ export async function runCommitWorkflow(
       noScope: options.noScope,
       explicitBreaking: options.breaking,
       forgivePlainExplicitTitle: true,
-      ai: false,
+      ai: Boolean(options.ai),
       entries: previewEntries,
+      diffSnippet: dryDiffSnippet,
       allowedTypes: repoCfg.allowedTypes,
       enforceBranchPrefixOnExplicitTitle,
       requireExplicitTaskTitleBranchMatch: options.requireExplicitTaskTitleBranchMatch,
       preserveCanonicalTaskScope: commandName === 'eggy push',
       env,
+      fetchImpl: options.fetchImpl,
       warnings
     })
     assertNoBreakingChangeOnStagingTarget(msgPlan.commitTitle, msgPlan.commitDescription)
@@ -4192,22 +4293,49 @@ export async function runCommitWorkflow(
 
   if (!options.noSync) {
     if (hasOriginRemote) {
-      log(`Fetching latest refs from 'origin' and checking 'origin/${syncUpstreamBranch}'...`)
-      let fetchedRemoteOk = false
-      try {
-        exec('git', [...credArgs, 'fetch', '--prune', 'origin'], {
-          cwd: repoRoot,
-          env: gitNetEnv,
-          timeoutMs: gitNetworkTimeoutMs
-        })
-        fetchedRemoteOk = true
-      } catch (err) {
-        if (requireRemoteBaseSync) {
-          throw new CliError(`Failed to fetch from 'origin': ${formatGitExecError(err)}`)
+      const isRemoteNetOrigin =
+        /^(?:https?:\/\/|ssh:\/\/|git@)/i.test(safeOriginUrl) &&
+        !/^(?:https?:\/\/)(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(safeOriginUrl)
+      const rawTtl = env.EGGY_COMMIT_FETCH_TTL_MS
+      const fetchTtlMs =
+        rawTtl !== undefined && rawTtl.trim() !== ''
+          ? Math.max(0, Number(rawTtl) || 0)
+          : isRemoteNetOrigin
+            ? 5 * 60_000
+            : 0
+      let useFreshCachedFetch = false
+      if (!requireRemoteBaseSync && fetchTtlMs > 0 && refExistsLocally(`refs/remotes/origin/${syncUpstreamBranch}`)) {
+        try {
+          const fhRel = exec('git', ['rev-parse', '--git-path', 'FETCH_HEAD'], {
+            cwd: repoRoot,
+            env: gitLocalEnv
+          }).trim()
+          const fhAbs = isAbsolute(fhRel) ? fhRel : join(repoRoot, fhRel)
+          if (existsSync(fhAbs) && Date.now() - statSync(fhAbs).mtimeMs < fetchTtlMs) {
+            useFreshCachedFetch = true
+          }
+        } catch {
+          useFreshCachedFetch = false
         }
-        warnings.push(
-          `Could not fetch remote 'origin' (${formatGitExecError(err)}); falling back to local base branch ref.`
-        )
+      }
+      let fetchedRemoteOk = useFreshCachedFetch
+      if (!useFreshCachedFetch) {
+        log(`Fetching latest refs from 'origin' and checking 'origin/${syncUpstreamBranch}'...`)
+        try {
+          exec('git', [...credArgs, 'fetch', '--prune', 'origin'], {
+            cwd: repoRoot,
+            env: gitNetEnv,
+            timeoutMs: gitNetworkTimeoutMs
+          })
+          fetchedRemoteOk = true
+        } catch (err) {
+          if (requireRemoteBaseSync) {
+            throw new CliError(`Failed to fetch from 'origin': ${formatGitExecError(err)}`)
+          }
+          warnings.push(
+            `Could not fetch remote 'origin' (${formatGitExecError(err)}); falling back to local base branch ref.`
+          )
+        }
       }
 
       const hasRemoteBaseRef = refExistsLocally(`refs/remotes/origin/${syncUpstreamBranch}`)

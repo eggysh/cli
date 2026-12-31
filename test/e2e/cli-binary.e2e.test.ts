@@ -97,7 +97,7 @@ test('E2E: Compiled dist/cli.js binary executes --version, --help, man, and crea
   const helpJson = runCompiledCli(distCliPath, ['help', '--json'])
   assert.equal(helpJson.status, 0)
   const parsedCatalog = JSON.parse(helpJson.stdout) as { commands: unknown[] }
-  assert.equal(parsedCatalog.commands.length, 39)
+  assert.equal(parsedCatalog.commands.length, 40)
 
   // 3. man --plain & man --json
   const manPlain = runCompiledCli(distCliPath, ['man', '--plain'])
@@ -256,8 +256,8 @@ test('E2E: Compiled dist/cli.js binary executes task --dry-run and commit --dry-
     assert.match(taskHuman.stdout, /Task Dry-Run/)
     assert.match(taskHuman.stdout, /feat\/add-strict-coverage-gate/)
     assert.match(taskHuman.stdout, /Strict Rules :/)
-    assert.match(taskHuman.stdout, /Zero-Untested-Code Automated Tests Added\/Updated/)
-    assert.match(taskHuman.stdout, /Code Lint Check Executed \(ESLint Default, Zero Warnings\)/)
+    assert.match(taskHuman.stdout, /Real Behavioral Automated Tests Added\/Updated/)
+    assert.match(taskHuman.stdout, /Code Lint & Strict Unused-Vars Executed \(ESLint Default, Zero Warnings\)/)
     assert.match(taskHuman.stdout, /Zero-Risk Security Check Executed/)
 
     // 2. Check out work branch & test `eggy commit --dry-run` via compiled binary

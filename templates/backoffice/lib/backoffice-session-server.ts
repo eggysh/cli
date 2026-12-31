@@ -58,7 +58,9 @@ import {
   type PhoneOtpChannel,
   type StaffRole,
 } from './backoffice-types'
-import { resolveBackofficeOrigin, SITE_NAME } from './site-config'
+import { resolveBackofficeOrigin, sanitizeRelativeCallbackPath, SITE_NAME } from './site-config'
+
+export { sanitizeRelativeCallbackPath }
 
 export const BACKOFFICE_SESSION_COOKIE = 'bo_session'
 export const BACKOFFICE_MFA_COOKIE = 'bo_mfa_pending'
@@ -178,8 +180,84 @@ const STAFF_STORE_PATH = resolve(
 )
 const TELEMETRY_STORE_PATH = join(WORKSPACE_ROOT, '.eggy-platform-telemetry.json')
 
-export function resolveWebAuthnPublicUrl(requestUrl: string): { origin: string; rpId: string } {
-  const reqParsed = new URL(requestUrl)
+function readRequestHeaderFirstToken(
+  headers: Headers | Record<string, string | string[] | undefined> | undefined,
+  name: string
+): string {
+  if (!headers) return ''
+  let raw = ''
+  if (typeof (headers as Headers).get === 'function') {
+    raw = (headers as Headers).get(name) ?? ''
+  } else {
+    const rec = headers as Record<string, string | string[] | undefined>
+    for (const [k, v] of Object.entries(rec)) {
+      if (k.toLowerCase() !== name.toLowerCase()) continue
+      raw = Array.isArray(v) ? v[0] ?? '' : v ?? ''
+      break
+    }
+  }
+  return raw.split(',')[0]?.trim() ?? ''
+}
+
+function isTrustedReverseProxyEnv(): boolean {
+  return (
+    process.env.TRUST_PROXY === '1' ||
+    process.env.VERCEL === '1' ||
+    process.env.TRUST_CLOUDFLARE_PROXY === '1' ||
+    process.env.TRUST_FLY_PROXY === '1' ||
+    Boolean(process.env.FLY_APP_NAME)
+  )
+}
+
+export function resolveTrustedBackofficeRequestOrigin(
+  requestOrUrl:
+    | Request
+    | { url: string; headers?: Headers | Record<string, string | string[] | undefined> }
+    | string
+): string {
+  const canonicalOrigin = new URL(resolveBackofficeOrigin()).origin
+  if (process.env.NODE_ENV === 'production') {
+    return canonicalOrigin
+  }
+  const rawUrl = typeof requestOrUrl === 'string' ? requestOrUrl : requestOrUrl.url
+  try {
+    const parsed = new URL(rawUrl)
+    const h = parsed.hostname.toLowerCase()
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') {
+      return parsed.origin
+    }
+  } catch {
+    // Fall back to configured canonical Backoffice origin
+  }
+  return canonicalOrigin
+}
+
+export function resolveWebAuthnPublicUrl(
+  requestOrUrl:
+    | Request
+    | { url: string; headers?: Headers | Record<string, string | string[] | undefined> }
+    | string
+): { origin: string; rpId: string } {
+  const rawUrl = typeof requestOrUrl === 'string' ? requestOrUrl : requestOrUrl.url
+  const headers = typeof requestOrUrl === 'string' ? undefined : requestOrUrl.headers
+  let reqParsed = new URL(rawUrl)
+  if (headers && isTrustedReverseProxyEnv()) {
+    const fwdProto = readRequestHeaderFirstToken(headers, 'x-forwarded-proto').toLowerCase()
+    const fwdHost =
+      readRequestHeaderFirstToken(headers, 'x-forwarded-host') ||
+      readRequestHeaderFirstToken(headers, 'host')
+    if (
+      (fwdProto === 'https' || fwdProto === 'http') &&
+      fwdHost &&
+      /^[A-Za-z0-9._:[\]-]+$/.test(fwdHost)
+    ) {
+      try {
+        reqParsed = new URL(`${fwdProto}://${fwdHost}`)
+      } catch {
+        // Keep parsed request URL on malformed forwarded header
+      }
+    }
+  }
   const reqHost = reqParsed.hostname.toLowerCase()
   const isLocalHost =
     reqHost === 'localhost' ||
@@ -191,10 +269,7 @@ export function resolveWebAuthnPublicUrl(requestUrl: string): { origin: string; 
   }
   const canonicalParsed = new URL(resolveBackofficeOrigin())
   const canonicalHost = canonicalParsed.hostname.toLowerCase()
-  if (
-    reqParsed.protocol !== 'https:' ||
-    (reqHost !== canonicalHost && !reqHost.endsWith(`.${canonicalHost}`))
-  ) {
+  if (reqParsed.protocol !== 'https:' || reqHost !== canonicalHost) {
     throw new Error('WebAuthn origin does not match configured Backoffice RP domain.')
   }
   return { origin: reqParsed.origin, rpId: canonicalHost }
@@ -412,25 +487,21 @@ function loadOrInitStaffAccounts(): StaffAccountRecord[] {
       // Fallback to isolated in-memory bootstrap account when file is unreadable
     }
   }
-  const envOwnerEmail = (
-    process.env.BACKOFFICE_OWNER_EMAIL ||
-    String(process.env.BACKOFFICE_SUPERADMIN_EMAILS ?? '').split(',')[0] ||
-    ''
-  )
-    .trim()
-    .toLowerCase()
-  const envPasswordHash = String(process.env.BACKOFFICE_OWNER_PASSWORD_HASH ?? '').trim()
-  const envTotpSecret = String(process.env.BACKOFFICE_OWNER_TOTP_SECRET_HEX ?? '').trim()
-  if (envOwnerEmail || envPasswordHash.startsWith('scrypt$')) {
-    return [
-      normalizeStaffRecord({
-        email: envOwnerEmail || 'ops@acme.example',
-        ...(envPasswordHash.startsWith('scrypt$') ? { passwordHash: envPasswordHash } : {}),
-        ...(envTotpSecret ? { totpSecretHex: envTotpSecret } : {}),
-      }),
-    ]
-  }
+  const envBootstrapOwner = resolveConfiguredEnvBootstrapOwner()
+  if (envBootstrapOwner) return [envBootstrapOwner]
   return [normalizeStaffRecord({})]
+}
+
+function resolveConfiguredEnvBootstrapOwner(): StaffAccountRecord | null {
+  const envOwnerEmail = (process.env.BACKOFFICE_OWNER_EMAIL || String(process.env.BACKOFFICE_SUPERADMIN_EMAILS ?? '').split(',')[0] || '').trim().toLowerCase()
+  const envPasswordHash = String(process.env.BACKOFFICE_OWNER_PASSWORD_HASH ?? '').trim().replace(/\\\$/g, '$')
+  const envTotpSecret = String(process.env.BACKOFFICE_OWNER_TOTP_SECRET_HEX ?? '').trim()
+  if (!envOwnerEmail && !envPasswordHash.startsWith('scrypt$')) return null
+  return normalizeStaffRecord({
+    email: envOwnerEmail || 'ops@acme.example',
+    ...(envPasswordHash.startsWith('scrypt$') ? { passwordHash: envPasswordHash } : {}),
+    ...(envTotpSecret ? { totpSecretHex: envTotpSecret } : {}),
+  })
 }
 
 const revokedStaffBeforeMs = new Map<string, number>()
@@ -621,7 +692,17 @@ function hasUpstashStaffStore(): boolean {
   return Boolean(resolveValidatedUpstashRestUrl())
 }
 
+export function isEphemeralVercelProductionStaffStore(): boolean {
+  return (
+    process.env.NODE_ENV === 'production' &&
+    process.env.VERCEL === '1' &&
+    !hasUpstashStaffStore() &&
+    process.env.BACKOFFICE_ALLOW_EPHEMERAL_VERCEL_STORE !== '1'
+  )
+}
+
 function hasDurableStaffStore(): boolean {
+  if (isEphemeralVercelProductionStaffStore()) return false
   return hasUpstashStaffStore() || staffStoreWritable || existsSync(STAFF_STORE_PATH)
 }
 
@@ -757,6 +838,25 @@ local payload = ARGV[3]
 local cutoffMs = ARGV[4]
 local emailCheck = ARGV[5]
 
+local function isBootstrapOwnerTombstoned(bootId, bootEmailOrJson)
+  if not bootId or bootId == '' or redis.call('SISMEMBER', removedKey, bootId) == 1 then return true end
+  local bootEmail = bootEmailOrJson or ''
+  if string.sub(bootEmail, 1, 1) == '{' then
+    local okB, bRec = pcall(cjson.decode, bootEmail)
+    bootEmail = (okB and type(bRec) == 'table' and type(bRec['email']) == 'string') and bRec['email'] or ''
+  end
+  if bootEmail ~= '' and redis.call('SISMEMBER', removedKey, 'email:' .. string.lower(bootEmail)) == 1 then return true end
+  local members, attributed = redis.call('SMEMBERS', removedKey), {}
+  for _, m in ipairs(members) do
+    local slot = string.match(m, '^id_email:(bo_owner_%d+):')
+    if slot then attributed[slot] = true end
+  end
+  for _, m in ipairs(members) do
+    if string.match(m, '^bo_owner_%d+$') and not attributed[m] then return true end
+  end
+  return false
+end
+
 local function verifyActorAndResolveRole(fallbackRole, actorId, actorHash, actorStoredRole, actorAllowSuper, actorSid, actorIssuedRaw, bootstrapOwnerId, bootstrapBaselineRaw)
   if not actorId or actorId == '' then
     return true, (fallbackRole ~= '' and fallbackRole or 'superadmin')
@@ -791,7 +891,7 @@ local function verifyActorAndResolveRole(fallbackRole, actorId, actorHash, actor
   elseif bootstrapOwnerId ~= '' and actorId == bootstrapOwnerId then
     if bootstrapBaselineRaw and bootstrapBaselineRaw ~= '' then
       local okBase, baseRec = pcall(cjson.decode, bootstrapBaselineRaw)
-      if not okBase or type(baseRec) ~= 'table' then
+      if not okBase or type(baseRec) ~= 'table' or isBootstrapOwnerTombstoned(bootstrapOwnerId, type(baseRec['email']) == 'string' and baseRec['email'] or '') then
         return false, 'ERR_AUTH_STALE'
       end
       if actorHash ~= '' and baseRec['passwordHash'] ~= actorHash then
@@ -851,6 +951,7 @@ if op == 'invite' then
   end
   redis.call('HSET', accountsKey, staffId, payload)
   redis.call('SREM', removedKey, staffId)
+  if emailCheck and emailCheck ~= '' then redis.call('SREM', removedKey, 'email:' .. string.lower(emailCheck)) end
 elseif op == 'upsert_account' then
   if redis.call('SISMEMBER', removedKey, staffId) == 1 then
     return redis.error_reply('ERR_STAFF_NOT_FOUND')
@@ -874,7 +975,7 @@ elseif op == 'upsert_account' then
       return redis.error_reply('ERR_STAFF_RECORD_CORRUPT')
     end
     liveRec = parsedLive
-  elseif bootstrapId ~= '' and staffId == bootstrapId and bootstrapBaselineJson ~= '' then
+  elseif bootstrapId ~= '' and staffId == bootstrapId and bootstrapBaselineJson ~= '' and not isBootstrapOwnerTombstoned(bootstrapId, bootstrapBaselineJson) then
     local okBase, parsedBase = pcall(cjson.decode, bootstrapBaselineJson)
     if not okBase or type(parsedBase) ~= 'table' then
       return redis.error_reply('ERR_STAFF_RECORD_CORRUPT')
@@ -935,7 +1036,7 @@ elseif op == 'upsert_account' then
           end
         end
       end
-      if bootstrapId ~= '' and not bootstrapInHash and bootstrapId ~= staffId and redis.call('SISMEMBER', removedKey, bootstrapId) == 0 then
+      if bootstrapId ~= '' and not bootstrapInHash and bootstrapId ~= staffId and not isBootstrapOwnerTombstoned(bootstrapId, bootstrapBaselineJson) then
         remainingAdmins = remainingAdmins + 1
       end
       if remainingAdmins < 1 then
@@ -1060,6 +1161,65 @@ elseif op == 'append_passkey' then
   table.insert(liveWebauthn, newEntry)
   local encodedWa = encodeCleanArray(liveWebauthn, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
   redis.call('HSET', webauthnKey, staffId, encodedWa)
+  return encodedWa
+elseif op == 'remove_passkey' then
+  if redis.call('SISMEMBER', removedKey, staffId) == 1 then
+    return redis.error_reply('ERR_STAFF_NOT_FOUND')
+  end
+  local webauthnKey = KEYS[5]
+  if not webauthnKey or webauthnKey == '' or not checkType(webauthnKey, 'hash') then
+    return redis.error_reply('ERR_STAFF_STORE_KEY_TYPE_MISMATCH')
+  end
+  local targetId = ARGV[5] or ''
+  local rawWa = redis.call('HGET', webauthnKey, staffId)
+  local nextList = {}
+  if rawWa and rawWa ~= '' then
+    local okWa, list = pcall(cjson.decode, rawWa)
+    if okWa and type(list) == 'table' then
+      for _, pk in ipairs(list) do
+        if type(pk) == 'table' and pk['id'] ~= targetId and pk['credentialId'] ~= targetId then
+          table.insert(nextList, pk)
+        end
+      end
+    end
+  end
+  local encodedWa = encodeCleanArray(nextList, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__')
+  redis.call('HSET', webauthnKey, staffId, encodedWa)
+  local rawAcc = redis.call('HGET', accountsKey, staffId)
+  local liveRec = nil
+  if rawAcc and rawAcc ~= '' then
+    local okAcc, parsedAcc = pcall(cjson.decode, rawAcc)
+    if not okAcc or type(parsedAcc) ~= 'table' then
+      return redis.error_reply('ERR_STAFF_RECORD_CORRUPT')
+    end
+    liveRec = parsedAcc
+  else
+    local bootId = ARGV[6] or ''
+    local bootEmail = ARGV[7] or ''
+    if bootId == '' or staffId ~= bootId or not payload or payload == '' or isBootstrapOwnerTombstoned(bootId, bootEmail) then
+      return redis.error_reply('ERR_STAFF_NOT_FOUND')
+    end
+    local okBoot, parsedBoot = pcall(cjson.decode, payload)
+    if not okBoot or type(parsedBoot) ~= 'table' or parsedBoot['id'] ~= bootId or type(parsedBoot['email']) ~= 'string' or string.lower(parsedBoot['email']) ~= bootEmail or type(parsedBoot['passwordHash']) ~= 'string' or parsedBoot['passwordHash'] == '' then
+      return redis.error_reply('ERR_STAFF_NOT_FOUND')
+    end
+    liveRec = parsedBoot
+  end
+  if type(liveRec['passkeys']) == 'table' then
+    local nextLegacy = {}
+    local removedLegacy = false
+    for _, pk in ipairs(liveRec['passkeys']) do
+      if type(pk) == 'table' and (pk['id'] == targetId or pk['credentialId'] == targetId) then
+        removedLegacy = true
+      else
+        table.insert(nextLegacy, pk)
+      end
+    end
+    if removedLegacy then
+      liveRec['passkeys'] = nextLegacy
+      redis.call('HSET', accountsKey, staffId, encodeCleanStaffRecord(liveRec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__'))
+    end
+  end
   return encodedWa
 elseif op == 'update_passkey_sign_count' then
   if redis.call('SISMEMBER', removedKey, staffId) == 1 then
@@ -1307,7 +1467,7 @@ elseif op == 'remove_account' then
   local targetInHash = targetRaw and targetRaw ~= ''
   local bootstrapActiveOutsideHash = false
   if bootstrapId and bootstrapId ~= '' then
-    if redis.call('HEXISTS', accountsKey, bootstrapId) == 0 and redis.call('SISMEMBER', removedKey, bootstrapId) == 0 then
+    if redis.call('HEXISTS', accountsKey, bootstrapId) == 0 and not isBootstrapOwnerTombstoned(bootstrapId, ARGV[13] or '') then
       bootstrapActiveOutsideHash = true
       activeCount = activeCount + 1
     end
@@ -1316,14 +1476,19 @@ elseif op == 'remove_account' then
   if not targetActive then
     return redis.error_reply('ERR_STAFF_NOT_FOUND')
   end
-  local targetRole = ''
+  local targetRole, targetEmail = '', ''
   if targetInHash then
     local okT, tRec = pcall(cjson.decode, targetRaw)
-    if okT and type(tRec) == 'table' and type(tRec['role']) == 'string' then
-      targetRole = tRec['role']
+    if okT and type(tRec) == 'table' then
+      if type(tRec['role']) == 'string' then targetRole = tRec['role'] end
+      if type(tRec['email']) == 'string' then targetEmail = string.lower(tRec['email']) end
     end
   elseif bootstrapActiveOutsideHash and staffId == bootstrapId then
     targetRole = 'superadmin'
+    if ARGV[13] and ARGV[13] ~= '' then
+      local okB, bRec = pcall(cjson.decode, ARGV[13])
+      if okB and type(bRec) == 'table' and type(bRec['email']) == 'string' then targetEmail = string.lower(bRec['email']) end
+    end
   end
   if effActorRole ~= 'superadmin' and targetRole == 'superadmin' then
     return redis.error_reply('ERR_SUPERADMIN_REQUIRED')
@@ -1354,6 +1519,7 @@ elseif op == 'remove_account' then
     redis.call('HDEL', KEYS[5], staffId)
   end
   redis.call('SADD', removedKey, staffId)
+  if targetEmail ~= '' then redis.call('SADD', removedKey, 'email:' .. targetEmail, 'id_email:' .. staffId .. ':' .. targetEmail) end
   if cutoffMs and cutoffMs ~= '' then
     redis.call('HSET', revokedBeforeKey, staffId, cutoffMs)
   end
@@ -1997,18 +2163,33 @@ export async function ensureStaffStateHydrated(): Promise<void> {
 
   for (const id of removedList) removedStaffIds.add(id)
 
+  const hydratedFromRedis: StaffAccountRecord[] = []
   for (const [id, rawJson] of Object.entries(accountsMap)) {
     if (removedStaffIds.has(id)) continue
     try {
       const parsed = JSON.parse(rawJson) as Partial<StaffAccountRecord>
       if (!parsed?.email || !parsed?.passwordHash) continue
-      const normalized = normalizeStaffRecord({ ...parsed, id })
-      const idx = staffAccounts.findIndex((s) => s.id === normalized.id)
-      if (idx >= 0) staffAccounts[idx] = normalized
-      else staffAccounts.push(normalized)
+      const normalized = normalizeStaffRecord({ ...parsed, id }, id)
+      const existingIdx = hydratedFromRedis.findIndex((s) => s.id === normalized.id)
+      if (existingIdx >= 0) hydratedFromRedis[existingIdx] = normalized
+      else hydratedFromRedis.push(normalized)
     } catch {
       // Ignore malformed Redis staff entry
     }
+  }
+  // Fail closed when env-owner ID/email was removed or an unattributed legacy bo_owner_* tombstone exists;
+  // operator recovery: run `pnpm backoffice:bootstrap --email <owner-email>` to provision a durable Redis owner record.
+  if (hydratedFromRedis.length > 0) {
+    const envOwner = resolveConfiguredEnvBootstrapOwner()
+    let ownerTombstoned = envOwner !== null && (removedStaffIds.has(envOwner.id) || removedStaffIds.has(`email:${envOwner.email}`))
+    if (envOwner && !ownerTombstoned) {
+      const attributedSlots = new Set<string>()
+      for (const entry of removedStaffIds) { const m = /^id_email:(bo_owner_\d+):/.exec(entry); if (m?.[1]) attributedSlots.add(m[1]) }
+      for (const entry of removedStaffIds) { if (/^bo_owner_\d+$/.test(entry) && !attributedSlots.has(entry)) { ownerTombstoned = true; break } }
+    }
+    const shouldPreserveEnvOwner = envOwner !== null && !ownerTombstoned && !hydratedFromRedis.some((s) => s.id === envOwner.id || s.email === envOwner.email)
+    const preservedEnvOwner = shouldPreserveEnvOwner ? (staffAccounts.find((s) => s.id === envOwner.id && s.email === envOwner.email) ?? envOwner) : null
+    staffAccounts.splice(0, staffAccounts.length, ...(preservedEnvOwner ? [preservedEnvOwner, ...hydratedFromRedis] : hydratedFromRedis))
   }
   if (removedStaffIds.size > 0 && staffAccounts.length > 1) {
     const filtered = staffAccounts.filter((s) => !removedStaffIds.has(s.id))
@@ -2970,6 +3151,7 @@ export async function inviteStaffMember(
           if (existingIdx >= 0) staffAccounts[existingIdx] = nextRecord
           else staffAccounts.push(nextRecord)
           removedStaffIds.delete(nextRecord.id)
+          removedStaffIds.delete(`email:${cleanEmail}`)
           didMutateInvite = true
         },
         { strict: true }
@@ -3048,8 +3230,13 @@ export async function updateStaffMemberRole(
       throw new Error('ERR_SUPERADMIN_REQUIRED')
     }
     let prevRole: StaffRole = target.role
+    let prevSessionVersion: number = target.sessionVersion ?? 1
     let didMutateRole = false
-    const nextRecord: StaffAccountRecord = { ...target, role }
+    const nextRecord: StaffAccountRecord = {
+      ...target,
+      role,
+      sessionVersion: (target.sessionVersion ?? 1) + 1,
+    }
     try {
       await commitDurableStaffMutation(
         [
@@ -3099,7 +3286,12 @@ export async function updateStaffMemberRole(
             }
           }
           prevRole = current.role
-          staffAccounts[liveIdx] = { ...current, role }
+          prevSessionVersion = current.sessionVersion ?? 1
+          staffAccounts[liveIdx] = {
+            ...current,
+            role,
+            sessionVersion: (current.sessionVersion ?? 1) + 1,
+          }
           didMutateRole = true
         },
         { strict: true }
@@ -3107,7 +3299,10 @@ export async function updateStaffMemberRole(
     } catch (err) {
       if (!hasUpstashStaffStore() && didMutateRole) {
         const live = staffAccounts.find((s) => s.id === staffId)
-        if (live) live.role = prevRole
+        if (live) {
+          live.role = prevRole
+          live.sessionVersion = prevSessionVersion
+        }
       }
       throw err
     }
@@ -3297,9 +3492,11 @@ export async function removeStaffMember(
           prevTarget = current
           prevWebauthn = staffWebauthnPasskeys.get(staffId)
           prevCutoff = revokedStaffBeforeMs.get(staffId)
+          const cleanRemEmail = current.email.trim().toLowerCase()
           staffAccounts.splice(liveIdx, 1)
           staffWebauthnPasskeys.delete(staffId)
           removedStaffIds.add(staffId)
+          if (cleanRemEmail) { removedStaffIds.add(`email:${cleanRemEmail}`); removedStaffIds.add(`id_email:${staffId}:${cleanRemEmail}`) }
           revokedStaffBeforeMs.set(staffId, cutoffMs)
           for (const [sid] of revokedLocal) {
             activeSessions.delete(sid)
@@ -3324,6 +3521,8 @@ export async function removeStaffMember(
         }
         if (prevWebauthn) staffWebauthnPasskeys.set(staffId, prevWebauthn)
         removedStaffIds.delete(staffId)
+        const rollbackEmail = prevTarget.email.trim().toLowerCase()
+        if (rollbackEmail) { removedStaffIds.delete(`email:${rollbackEmail}`); removedStaffIds.delete(`id_email:${staffId}:${rollbackEmail}`) }
         if (prevCutoff === undefined) revokedStaffBeforeMs.delete(staffId)
         else revokedStaffBeforeMs.set(staffId, prevCutoff)
         for (const [sid, meta] of revokedLocal) {
@@ -3492,7 +3691,7 @@ export function getBackofficeSnapshot(): BackofficeSnapshot {
       const owner = staffAccounts.find((st) => st.id === s.staffId)
       if (!owner) return []
       return [{
-        id: s.sid,
+        id: `bo_sess_${createHash('sha256').update(s.sid).digest('hex').slice(0, 16)}`,
         cookieName: 'bo_session' as const,
         realm: 'backoffice' as const,
         actorName: owner.name,
@@ -3562,8 +3761,177 @@ export function getStaffAccountByEmail(email: string): StaffAccountRecord | null
   )
 }
 
+const DUMMY_STAFF_PASSWORD_HASH = hashPasswordScrypt(EPHEMERAL_SECRET)
+const LOGIN_BRUTE_FORCE_LIMIT = 8
+const LOGIN_BRUTE_FORCE_WINDOW_MS = 15 * 60 * 1000
+const localLoginFailures = new Map<string, { count: number; expiresAtMs: number }>()
+
 export function verifyStaffPassword(password: string, account = staffAccounts[0]!): boolean {
   return verifyPasswordScrypt(password, account.passwordHash)
+}
+
+export function verifyStaffPasswordConstantTime(
+  password: string,
+  account: StaffAccountRecord | null | undefined
+): boolean {
+  if (!account) {
+    verifyPasswordScrypt(password, DUMMY_STAFF_PASSWORD_HASH)
+    return false
+  }
+  return verifyPasswordScrypt(password, account.passwordHash)
+}
+
+function normalizeLoginThrottleKey(identifier: string, clientIp?: string | null): string {
+  const raw = `${identifier.trim().toLowerCase()}|${(clientIp ?? '').trim().toLowerCase()}`
+  return createHash('sha256').update(raw).digest('hex').slice(0, 32)
+}
+
+export async function isBackofficePasswordLoginLocked(
+  identifier: string,
+  clientIp?: string | null
+): Promise<boolean> {
+  const key = normalizeLoginThrottleKey(identifier, clientIp)
+  if (hasUpstashStaffStore()) {
+    const pipe = await runUpstashPipeline([['GET', `bo:staff:pw_login_fail:${key}`]])
+    if (pipe.ok) {
+      const cnt = Number(pipe.results[0]?.result ?? 0)
+      return Number.isFinite(cnt) && cnt >= LOGIN_BRUTE_FORCE_LIMIT
+    }
+  }
+  const nowMs = Date.now()
+  const entry = localLoginFailures.get(key)
+  if (!entry) return false
+  if (entry.expiresAtMs <= nowMs) {
+    localLoginFailures.delete(key)
+    return false
+  }
+  return entry.count >= LOGIN_BRUTE_FORCE_LIMIT
+}
+
+export async function recordBackofficePasswordLoginOutcome(
+  identifier: string,
+  succeeded: boolean,
+  clientIp?: string | null
+): Promise<boolean> {
+  const key = normalizeLoginThrottleKey(identifier, clientIp)
+  if (succeeded) {
+    localLoginFailures.delete(key)
+    if (hasUpstashStaffStore()) {
+      await runUpstashPipeline([['DEL', `bo:staff:pw_login_fail:${key}`]]).catch(() => null)
+    }
+    return false
+  }
+  if (hasUpstashStaffStore()) {
+    const ttlSec = Math.floor(LOGIN_BRUTE_FORCE_WINDOW_MS / 1000)
+    const pipe = await runUpstashPipeline([
+      ['INCR', `bo:staff:pw_login_fail:${key}`],
+      ['EXPIRE', `bo:staff:pw_login_fail:${key}`, String(ttlSec), 'NX'],
+    ]).catch(() => null)
+    if (pipe?.ok) {
+      const cnt = Number(pipe.results[0]?.result ?? 0)
+      return Number.isFinite(cnt) && cnt >= LOGIN_BRUTE_FORCE_LIMIT
+    }
+  }
+  const nowMs = Date.now()
+  if (localLoginFailures.size > 2048) {
+    for (const [k, v] of localLoginFailures.entries()) {
+      if (v.expiresAtMs <= nowMs) localLoginFailures.delete(k)
+    }
+  }
+  const existing = localLoginFailures.get(key)
+  const nextCount = existing && existing.expiresAtMs > nowMs ? existing.count + 1 : 1
+  localLoginFailures.set(key, {
+    count: nextCount,
+    expiresAtMs:
+      existing && existing.expiresAtMs > nowMs
+        ? existing.expiresAtMs
+        : nowMs + LOGIN_BRUTE_FORCE_WINDOW_MS,
+  })
+  return nextCount >= LOGIN_BRUTE_FORCE_LIMIT
+}
+
+const PHONE_STEP_UP_FRESH_SESSION_WINDOW_MS = 5 * 60 * 1000
+
+export async function authorizeStaffPhoneFactorMutation(params: {
+  account: StaffAccountRecord
+  sessionIssuedAtMs: number
+  currentPassword?: unknown
+  stepUpCode?: unknown
+  clientIp?: string | null
+  nowMs?: number
+}): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  const nowMs = params.nowMs ?? Date.now()
+  if (
+    Number.isFinite(params.sessionIssuedAtMs) &&
+    params.sessionIssuedAtMs > 0 &&
+    nowMs - params.sessionIssuedAtMs <= PHONE_STEP_UP_FRESH_SESSION_WINDOW_MS
+  ) {
+    return { ok: true }
+  }
+  const rawPassword = typeof params.currentPassword === 'string' ? params.currentPassword : ''
+  if (rawPassword.length > 0) {
+    if (await isBackofficePasswordLoginLocked(params.account.email, params.clientIp)) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'Too many failed password attempts. Temporarily locked for 15 minutes.',
+      }
+    }
+    const ok = verifyStaffPassword(rawPassword, params.account)
+    const nowLocked = await recordBackofficePasswordLoginOutcome(
+      params.account.email,
+      ok,
+      params.clientIp
+    )
+    if (ok) return { ok: true }
+    return {
+      ok: false,
+      status: nowLocked ? 429 : 401,
+      error: nowLocked
+        ? 'Too many failed password attempts. Temporarily locked for 15 minutes.'
+        : 'Invalid current password for step-up verification.',
+    }
+  }
+  const rawCode = typeof params.stepUpCode === 'string' ? params.stepUpCode.trim() : ''
+  if (rawCode.length > 0 && params.account.totpEnabled) {
+    let base32Secret: string
+    try {
+      base32Secret = deriveStaffTotpBase32Secret(params.account.totpSecretHex)
+    } catch {
+      return { ok: false, status: 400, error: 'Backoffice authenticator secret is invalid.' }
+    }
+    const reservation = await runMfaAttemptOp('reserve', params.account.id)
+    if (reservation === 'LOCKED') {
+      return {
+        ok: false,
+        status: 429,
+        error: 'Too many failed MFA attempts. Temporarily locked for 15 minutes.',
+      }
+    }
+    const totpCheck = verifyTotpCode({
+      secret: base32Secret,
+      code: rawCode,
+      lastUsedStep: params.account.lastUsedTotpStep ?? null,
+    })
+    if (!totpCheck.valid) {
+      return {
+        ok: false,
+        status: reservation === 'RESERVED_LAST' ? 429 : 401,
+        error:
+          reservation === 'RESERVED_LAST'
+            ? 'Too many failed MFA attempts. Temporarily locked for 15 minutes.'
+            : 'Invalid 6-digit authenticator code for step-up verification.',
+      }
+    }
+    await runMfaAttemptOp('release', params.account.id).catch(() => undefined)
+    return { ok: true }
+  }
+  return {
+    ok: false,
+    status: 403,
+    error:
+      'Step-up verification required: sign in again within 5 minutes or provide your current password or 6-digit authenticator code to modify phone/Telegram MFA factors.',
+  }
 }
 
 export async function updateStaffPassword(
@@ -3582,6 +3950,7 @@ export async function updateStaffPassword(
     assertLocalAuthGuardValid(liveAccount, authGuard)
     let prevHash = liveAccount.passwordHash
     let prevMustChange = liveAccount.mustChangePassword
+    let prevSessionVersion = liveAccount.sessionVersion ?? 1
     let prevCutoff = revokedStaffBeforeMs.get(liveAccount.id)
     let didMutatePassword = false
     const nextHash = hashPasswordScrypt(nextPassword)
@@ -3647,6 +4016,7 @@ export async function updateStaffPassword(
         if (live) {
           live.passwordHash = prevHash
           live.mustChangePassword = prevMustChange
+          live.sessionVersion = prevSessionVersion
         }
         if (prevCutoff === undefined) revokedStaffBeforeMs.delete(liveAccount.id)
         else revokedStaffBeforeMs.set(liveAccount.id, prevCutoff)
@@ -4347,6 +4717,7 @@ export async function resetStaffPasswordWithToken(
 
     let prevHash = liveAccount.passwordHash
     let prevMustChange = liveAccount.mustChangePassword
+    let prevSessionVersion = liveAccount.sessionVersion ?? 1
     let prevCutoff = revokedStaffBeforeMs.get(liveAccount.id)
     let didMutateReset = false
     const nextHash = hashPasswordScrypt(nextPassword)
@@ -4398,14 +4769,17 @@ export async function resetStaffPasswordWithToken(
             }
             prevHash = current.passwordHash
             prevMustChange = current.mustChangePassword
+            prevSessionVersion = current.sessionVersion ?? 1
             prevCutoff = revokedStaffBeforeMs.get(current.id)
             didMutateReset = true
           }
           if (liveIdx >= 0) {
+            const cur = staffAccounts[liveIdx]!
             staffAccounts[liveIdx] = {
-              ...staffAccounts[liveIdx]!,
+              ...cur,
               passwordHash: nextHash,
               mustChangePassword: false,
+              sessionVersion: (cur.sessionVersion ?? 1) + 1,
             }
           }
           revokedStaffBeforeMs.set(liveAccount.id, cutoffMs)
@@ -4424,6 +4798,7 @@ export async function resetStaffPasswordWithToken(
         if (live) {
           live.passwordHash = prevHash
           live.mustChangePassword = prevMustChange
+          live.sessionVersion = prevSessionVersion
         }
         if (prevCutoff === undefined) revokedStaffBeforeMs.delete(liveAccount.id)
         else revokedStaffBeforeMs.set(liveAccount.id, prevCutoff)
@@ -5888,6 +6263,47 @@ function coseMapToSpkiDerBase64Url(coseMap: Map<number | string, MinimalCborValu
     }
   }
   throw new Error('Unsupported WebAuthn COSE algorithm.')
+}
+
+export async function removeStaffPasskey(params: {
+  staffId: string
+  passkeyId: string
+}): Promise<Array<{ id: string; label: string; createdAt: string; credentialId: string }> | null> {
+  const targetId = params.passkeyId.trim()
+  if (!targetId) return null
+  return runSerializedStaffMutation(async () => {
+    await ensureStaffStateHydrated()
+    const liveAccount = staffAccounts.find((s) => s.id === params.staffId)
+    if (!liveAccount || removedStaffIds.has(liveAccount.id)) return null
+    const prevList = [...(staffWebauthnPasskeys.get(liveAccount.id) ?? [])]
+    const prevLegacyPasskeys = [...liveAccount.passkeys]
+    const envBoot = resolveConfiguredEnvBootstrapOwner()
+    let redisWebauthn: StaffWebAuthnPasskeyRecord[] | null = null
+    try {
+      await commitDurableStaffMutation(
+        ['remove_passkey', liveAccount.id, JSON.stringify(liveAccount), '', targetId, envBoot?.id ?? '', envBoot?.email ?? ''],
+        () => {
+          const nextWa = redisWebauthn ?? (staffWebauthnPasskeys.get(liveAccount.id) ?? []).filter((pk) => pk.id !== targetId && pk.credentialId !== targetId)
+          staffWebauthnPasskeys.set(liveAccount.id, nextWa)
+          const currentStaff = staffAccounts.find((s) => s.id === liveAccount.id)
+          if (currentStaff) currentStaff.passkeys = currentStaff.passkeys.filter((pk) => pk.id !== targetId && pk.credentialId !== targetId)
+        },
+        {
+          strict: true, extraKeys: ['bo:staff:webauthn_passkeys'], localStore: 'webauthn',
+          onRedisResult: (raw) => { if (typeof raw === 'string') { try { redisWebauthn = normalizeWebauthnPasskeyList(JSON.parse(raw)) } catch { /* keep filtered */ } } },
+        }
+      )
+    } catch (err) {
+      staffWebauthnPasskeys.set(liveAccount.id, prevList)
+      const rollbackStaff = staffAccounts.find((s) => s.id === liveAccount.id)
+      if (rollbackStaff) rollbackStaff.passkeys = prevLegacyPasskeys
+      throw err
+    }
+    const updatedAccount = staffAccounts.find((s) => s.id === liveAccount.id) ?? liveAccount
+    return listVerifiedStaffWebAuthnPasskeys(updatedAccount).map((pk) => ({
+      id: pk.id, label: pk.label, createdAt: pk.createdAt, credentialId: pk.credentialId,
+    }))
+  })
 }
 
 export async function registerStaffPasskey(params: {

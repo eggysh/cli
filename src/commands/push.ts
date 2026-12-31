@@ -7,8 +7,23 @@ import { resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
   CODERABBIT_BOT_LOGIN,
-  CODERABBIT_GITHUB_APP_SLUG
+  CODERABBIT_GITHUB_APP_SLUG,
+  REVIEWER_BOT_LOGINS,
+  REVIEWER_GITHUB_APP_SLUGS,
+  type ActiveReviewerProvider,
+  type ReviewerProvider
 } from '../features-preset.js'
+import {
+  EXCLUDED_NON_REVIEWER_BOT_LOGINS,
+  evaluateUniversalPrReviewGate,
+  getReviewerTriggerCommand,
+  hasReviewerConfigPathInChangedFiles,
+  isVerifiedReviewerBotActor,
+  parseReviewerProvidersInput,
+  resolveConfiguredActiveReviewers,
+  type UniversalBlockingReviewFinding,
+  type UniversalResolvedThreadMemory
+} from '../scaffolding/reviewer-adapter.js'
 import {
   defaultExecRunner,
   type ExecRunner
@@ -197,10 +212,8 @@ function encodeRefPath(ref: string): string {
  * blocking human accounts with usernames starting with `coderabbit...` from spoofing review approval.
  */
 export const EXCLUDED_TRIGGER_BOT_LOGINS = new Set<string>([
-  'coderabbitai',
-  'coderabbitai[bot]',
-  'coderabbit',
-  'coderabbit[bot]'
+  'coderabbitai', 'coderabbitai[bot]', 'coderabbit', 'coderabbit[bot]',
+  ...[...Object.values(REVIEWER_BOT_LOGINS), ...EXCLUDED_NON_REVIEWER_BOT_LOGINS].flatMap((l) => [l.toLowerCase(), l.toLowerCase().replace(/\[bot\]$/, '')])
 ])
 
 export type CodeRabbitThreadSeverity = 'critical' | 'major' | 'minor' | 'trivial' | 'unknown'
@@ -556,6 +569,26 @@ export function cleanGitHubMarkdownForTerminal(raw: unknown, maxLen = 500): stri
     text = `${text.slice(0, Math.max(0, maxLen - 3)).trimEnd()}...`
   }
   return text
+}
+
+export function extractActionableReviewBodyForTerminal(
+  raw: unknown,
+  options?: { compact?: boolean; maxLen?: number }
+): string {
+  const maxLen = options?.maxLen ?? (options?.compact ? 260 : 500)
+  if (options?.compact) {
+    return cleanGitHubMarkdownForTerminal(raw, maxLen)
+  }
+  const stripped = stripNoiseDetailsBlocks(String(raw ?? '').replace(/<!--[\s\S]*?-->/g, ' '))
+  const lines = stripped
+    .split(/\r?\n/)
+    .map((line) => cleanGitHubMarkdownForTerminal(line, 220))
+    .filter(Boolean)
+  if (lines.length <= 1) {
+    return cleanGitHubMarkdownForTerminal(raw, maxLen)
+  }
+  const joined = lines.slice(0, 3).join('\n      ')
+  return joined.length > maxLen ? `${joined.slice(0, Math.max(0, maxLen - 3)).trimEnd()}...` : joined
 }
 
 function compareHotfixBranchSemver(a: string, b: string, hotfixPrefix: string): number {
@@ -982,11 +1015,44 @@ export async function runPushWorkflow(
 
   if (options.coderabbitCli && !options.skipVerify && !options.dryRun) {
     log(`Running opt-in local CodeRabbit CLI gate ('--coderabbit-cli') against 'origin/${targetBaseBranch}'...`)
-    exec(
-      'coderabbit',
-      ['review', '--agent', '--committed', '--base', `origin/${targetBaseBranch}`],
-      { cwd: repoRoot, env: gitLocalEnv, timeoutMs: 300_000 }
+    try {
+      exec(
+        'coderabbit',
+        ['review', '--agent', '--gate', 'major', '--committed', '--base', `origin/${targetBaseBranch}`],
+        { cwd: repoRoot, env: gitLocalEnv, timeoutMs: 900_000 }
+      )
+    } catch (err) {
+      throw new CliError(
+        `Local CodeRabbit CLI gate ('--coderabbit-cli --gate major') reported blocking findings or failed:\n${formatGitExecError(err)}`
+      )
+    }
+  }
+
+  try {
+    const changedOnBranch = exec(
+      'git',
+      ['diff', '--name-only', `origin/${targetBaseBranch}..HEAD`],
+      { cwd: repoRoot, env: gitLocalEnv }
     )
+      .split(/\r?\n/)
+      .map((p) => p.trim())
+      .filter(Boolean)
+    if (
+      hasReviewerConfigPathInChangedFiles(changedOnBranch) &&
+      changedOnBranch.some(
+        (p) =>
+          !hasReviewerConfigPathInChangedFiles([p]) &&
+          !p.startsWith('.github/') &&
+          !p.startsWith('eggy/') &&
+          !p.endsWith('.md')
+      )
+    ) {
+      warnings.push(
+        'Reviewer configuration file modified alongside source code in this PR; some AI review apps pause auto-approvals until config changes land on the default branch.'
+      )
+    }
+  } catch {
+    // Non-fatal diff inspection
   }
 
   const isStagingOrHotfixPushTarget =
@@ -2430,7 +2496,8 @@ export async function runPushWorkflow(
     | { outcome: 'changes-requested'; findings: PushReviewFinding[] }
   > {
     startWaitBudget()
-    if (repoCfg.reviewer.provider !== 'coderabbit') {
+    const activeReviewers = resolveConfiguredActiveReviewers(repoCfg.reviewer)
+    if (activeReviewers.length === 0) {
       const postReadyCi = await waitForCiChecksGate('Open')
       if (postReadyCi.outcome === 'already-merged') {
         return { outcome: 'already-merged', mergedSha: postReadyCi.mergedSha }
@@ -2458,10 +2525,109 @@ export async function runPushWorkflow(
         )
       }
       hasPeerHumanApproval = snap.hasHumanApproval
-      if (snap.changesRequested || snap.findings.length > 0) {
-        return { outcome: 'changes-requested', findings: snap.findings }
+      if (snap.changesRequested || snap.findings.length > 0 || snap.hasMoreThreads) {
+        return {
+          outcome: 'changes-requested',
+          findings:
+            snap.findings.length > 0
+              ? snap.findings
+              : [{ author: 'github', body: 'Unresolved review threads or changes requested on Pull Request.' }]
+        }
       }
       return { outcome: 'passed' }
+    }
+
+    if (!(activeReviewers.length === 1 && activeReviewers[0] === 'coderabbit')) {
+      const postReadyCi = await waitForCiChecksGate('Open')
+      if (postReadyCi.outcome === 'already-merged') {
+        return { outcome: 'already-merged', mergedSha: postReadyCi.mergedSha }
+      }
+      if (postReadyCi.outcome === 'failed') {
+        return { outcome: 'checks-failed', failures: postReadyCi.failures, findings: [] }
+      }
+      const marker = `<!-- eggy-push-review:${headSha} -->`
+      const commentsInit = await fetchPaginatedArray<{
+        body?: unknown
+        author_association?: unknown
+        user?: { login?: unknown; type?: unknown } | null
+      }>(`${repoPath}/issues/${prNumber}/comments?per_page=100`)
+      const alreadyTriggered =
+        commentsInit.ok &&
+        commentsInit.items.some(
+          (c) => typeof c?.body === 'string' && c.body.includes(marker) && isTrustedTriggerCommentAuthor(c)
+        )
+      if (!alreadyTriggered) {
+        if (activeReviewers.includes('copilot')) {
+          await client
+            .request(`${repoPath}/pulls/${prNumber}/requested_reviewers`, {
+              method: 'POST',
+              body: { reviewers: ['copilot-pull-request-reviewer[bot]'] }
+            })
+            .catch(() => undefined)
+        }
+        const triggers = activeReviewers
+          .map((prov: ActiveReviewerProvider) => getReviewerTriggerCommand(prov))
+          .filter(Boolean)
+        if (triggers.length > 0) {
+          log(`Requesting ${activeReviewers.join(', ')} review on Pull Request #${prNumber}...`)
+          await client
+            .request(`${repoPath}/issues/${prNumber}/comments`, {
+              method: 'POST',
+              body: { body: `${triggers.join('\n')}\n${marker}` }
+            })
+            .catch(() => undefined)
+        }
+      }
+      const readyIso = readyTransitionAtMs ? new Date(readyTransitionAtMs).toISOString() : null
+      const maxMultiGracePolls = pollIntervalMs >= 1_000 ? 18 : 3
+      let multiPolls = 0
+      let providerActivitySeen = false
+      for (;;) {
+        const [lifecycle, snap, humanSnap] = await Promise.all([
+          inspectPullRequestLifecycle(),
+          fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber, headSha, providers: activeReviewers, readyAfterIso: readyIso, trustedActorLogin: identity.login }),
+          inspectPullRequestReviewsAndThreads()
+        ])
+        if (lifecycle.merged) return { outcome: 'already-merged', mergedSha: lifecycle.mergedSha }
+        if (lifecycle.state === 'closed') {
+          throw new CliError(`Pull Request #${prNumber} was closed before review completed (${prHtmlUrl}).`)
+        }
+        if (snap.apiError || humanSnap.apiError) {
+          if (Date.now() >= workflowDeadlineAt) {
+            throw new CliError(`GitHub API error while checking Pull Request #${prNumber} reviews (${snap.apiErrorMessage || 'review snapshot unavailable'}). Retry 'eggy push' shortly.`)
+          }
+          await sleep(pollIntervalMs)
+          continue
+        }
+        hasPeerHumanApproval = humanSnap.hasHumanApproval
+        if (snap.providerActivitySeen) providerActivitySeen = true
+        if (snap.evalGate.outcome === 'changes_requested' || humanSnap.changesRequested || snap.hasMoreThreads || humanSnap.hasMoreThreads) {
+          const mappedFindings: PushReviewFinding[] = snap.evalGate.blockingFindings.map((bf) => ({
+            author: bf.authorLogin,
+            ...(bf.path ? { path: bf.path } : {}),
+            ...(bf.line !== null ? { line: bf.line } : {}),
+            body: bf.summary
+          }))
+          if (mappedFindings.length === 0) {
+            mappedFindings.push(
+              ...(humanSnap.findings.length > 0
+                ? humanSnap.findings
+                : [{ author: snap.evalGate.changesRequestedBy[0] ?? 'reviewer', body: 'Changes requested or unresolved blocking review threads on Pull Request.' }])
+            )
+          }
+          return { outcome: 'changes-requested', findings: mappedFindings }
+        }
+        if (snap.evalGate.outcome === 'passed') return { outcome: 'passed' }
+        multiPolls += 1
+        if (!providerActivitySeen && multiPolls >= maxMultiGracePolls) {
+          warnings.push(`Configured reviewer(s) [${activeReviewers.join(', ')}] did not report a review check on '${fullRepo}'. Proceeding with merge.`)
+          return { outcome: 'passed' }
+        }
+        if (Date.now() >= workflowDeadlineAt) {
+          throw new CliError(`Timed out waiting for [${snap.evalGate.pendingProviders.join(', ')}] review on Pull Request #${prNumber} (${prHtmlUrl}).`)
+        }
+        await sleep(pollIntervalMs)
+      }
     }
 
     const preReviewLifecycle = await inspectPullRequestLifecycle()
@@ -2585,8 +2751,14 @@ export async function runPushWorkflow(
       }
 
       if (reviewSnap.codeRabbitSkippedReason) {
-        if (reviewSnap.findings.length > 0) {
-          return { outcome: 'changes-requested', findings: reviewSnap.findings }
+        if (reviewSnap.changesRequested || reviewSnap.findings.length > 0 || reviewSnap.hasMoreThreads) {
+          return {
+            outcome: 'changes-requested',
+            findings:
+              reviewSnap.findings.length > 0
+                ? reviewSnap.findings
+                : [{ author: 'github', body: 'Unresolved review threads or changes requested on Pull Request.' }]
+          }
         }
         const nonCrPending = checkSnap.pending.filter(
           (name) => !name.toLowerCase().includes('coderabbit')
@@ -2643,6 +2815,15 @@ export async function runPushWorkflow(
         checkSnap.pending.length === 0 &&
         reviewPolls >= maxReviewGracePolls
       ) {
+        if (reviewSnap.changesRequested || reviewSnap.findings.length > 0 || reviewSnap.hasMoreThreads) {
+          return {
+            outcome: 'changes-requested',
+            findings:
+              reviewSnap.findings.length > 0
+                ? reviewSnap.findings
+                : [{ author: 'github', body: 'Unresolved review threads or changes requested on Pull Request.' }]
+          }
+        }
         if (lastCodeRabbitAppSeenAny) {
           throw new CliError(
             `CodeRabbit ('${CODERABBIT_GITHUB_APP_SLUG}') is installed on '${fullRepo}', but its post-Ready review did not register within ${maxReviewGracePolls} polls (${prHtmlUrl}). Refusing to merge unreviewed — check ${prHtmlUrl} and re-run 'eggy push'.`
@@ -4071,21 +4252,116 @@ export async function runPushWorkflow(
 }
 
 export interface WatchPrReviewOptions {
-  cwd?: string; repo?: string; prNumber: number; intervalSec?: number; timeoutSec?: number; autoTrigger?: boolean
-  env?: NodeJS.ProcessEnv; exec?: ExecRunner; fetchImpl?: typeof fetch
-  readGhCliToken?: (hostname: string) => string | null; sleep?: (ms: number) => Promise<void>
+  cwd?: string; repo?: string; prNumber: number; reviewers?: string | readonly ReviewerProvider[]
+  intervalSec?: number; timeoutSec?: number; autoTrigger?: boolean; env?: NodeJS.ProcessEnv
+  exec?: ExecRunner; fetchImpl?: typeof fetch; readGhCliToken?: (hostname: string) => string | null
+  sleep?: (ms: number) => Promise<void>
 }
 export interface WatchPrReviewResult {
   status: 'MERGED' | 'CLOSED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'TIMEOUT'
   repository: string; pr: number; headSha: string; elapsedSec: number; failedCi?: string[]
+  activeReviewers?: ActiveReviewerProvider[]; blockingFindings?: UniversalBlockingReviewFinding[]
+  resolvedFileMemory?: UniversalResolvedThreadMemory[]; reviewFixRounds?: number; circuitBreakerTriggered?: boolean
+}
+
+export async function fetchUniversalPrGateSnapshot(params: {
+  client: ReturnType<typeof createGitHubClient>; owner: string; repo: string; prNumber: number
+  headSha: string; providers: readonly ReviewerProvider[]; readyAfterIso?: string | null
+  trustedActorLogin?: string | null; trustedTriggerCommentIds?: ReadonlySet<number | string>
+}) {
+  const { client, owner, repo, prNumber, headSha, providers, readyAfterIso, trustedActorLogin, trustedTriggerCommentIds } = params
+  const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+  const activeReviewers = providers.filter((p): p is ActiveReviewerProvider => p !== 'none')
+  const actorLower = String(trustedActorLogin ?? '').trim().toLowerCase()
+  const fetchAllPages = async <T>(baseEndpoint: string, unwrap?: (d: unknown) => T[] | null): Promise<{ ok: boolean; items: T[]; errorMessage: string }> => {
+    const items: T[] = []
+    for (let page = 1; page <= 20; page += 1) {
+      const url = page === 1 ? `${baseEndpoint}?per_page=100` : `${baseEndpoint}?per_page=100&page=${page}`
+      const res = await client.request<unknown>(url)
+      const arr = res.ok ? (unwrap ? unwrap(res.data) : (Array.isArray(res.data) ? (res.data as T[]) : null)) : null
+      if (!res.ok || !arr) return { ok: false, items: [], errorMessage: res.errorMessage || `invalid ${baseEndpoint} response` }
+      items.push(...arr)
+      if (arr.length < 100) return { ok: true, items, errorMessage: '' }
+    }
+    return { ok: false, items: [], errorMessage: `paginated ${baseEndpoint} exceeded 2000 entries` }
+  }
+  const [checksRes, reviewsRes, commentsRes, threadsRes] = await Promise.all([
+    fetchAllPages<{ id?: number; name?: string; status?: string; conclusion?: string | null; started_at?: string | null; completed_at?: string | null; app?: { slug?: string } | null }>(
+      `${repoPath}/commits/${encodeURIComponent(headSha)}/check-runs`,
+      (d) => (d && typeof d === 'object' && Array.isArray((d as { check_runs?: unknown }).check_runs) ? ((d as { check_runs: Array<{ id?: number; name?: string; status?: string; conclusion?: string | null; started_at?: string | null; completed_at?: string | null; app?: { slug?: string } | null }> }).check_runs) : null)
+    ),
+    fetchAllPages<{ state?: string; commit_id?: string; submitted_at?: string; body?: string; author_association?: string; user?: { login?: string; type?: string } | null }>(`${repoPath}/pulls/${prNumber}/reviews`),
+    fetchAllPages<{ id?: number | string; body?: string; created_at?: string; updated_at?: string; author_association?: string; user?: { login?: string; type?: string } | null }>(`${repoPath}/issues/${prNumber}/comments`),
+    client.graphql
+      ? client.graphql<{ repository?: { pullRequest?: { reviewThreads?: { pageInfo?: { hasNextPage?: boolean }; nodes?: Array<{ id?: string; isResolved?: boolean; isOutdated?: boolean; comments?: { nodes?: Array<{ body?: string; path?: string; line?: number | null; author?: { __typename?: string; login?: string } | null }> } }> } } } }>(
+          `query($owner: String!, $name: String!, $pr: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) { reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated comments(first: 5) { nodes { body path line author { __typename login } } } } } } } }`,
+          { owner, name: repo, pr: prNumber }
+        )
+      : Promise.resolve({ status: 200, ok: true, data: null, errorMessage: '' })
+  ])
+  const rawThreadNodes = threadsRes.data?.repository?.pullRequest?.reviewThreads?.nodes
+  const threadsValid = client.graphql
+    ? threadsRes.ok &&
+      Array.isArray(rawThreadNodes) &&
+      rawThreadNodes.every((t) => Boolean(t && typeof t === 'object' && (t.isResolved === true || Array.isArray(t.comments?.nodes))))
+    : true
+  const apiError = !checksRes.ok || !reviewsRes.ok || !commentsRes.ok || !threadsValid
+  const apiErrorMessage =
+    (!checksRes.ok && checksRes.errorMessage) ||
+    (!reviewsRes.ok && reviewsRes.errorMessage) ||
+    (!commentsRes.ok && commentsRes.errorMessage) ||
+    (!threadsValid && (threadsRes.errorMessage || 'invalid GraphQL reviewThreads response')) ||
+    ''
+  const runs = checksRes.items
+  const reviews = reviewsRes.items
+  const comments = commentsRes.items
+  const threadNodes = threadsValid && Array.isArray(rawThreadNodes) ? rawThreadNodes : []
+  const hasMoreThreads = Boolean(threadsRes.data?.repository?.pullRequest?.reviewThreads?.pageInfo?.hasNextPage)
+  const evalGate = evaluateUniversalPrReviewGate({
+    providers, headSha, readyAfterIso: readyAfterIso ?? null,
+    checkRuns: runs.map((r) => ({ id: r.id ?? null, name: String(r.name ?? ''), appSlug: r.app?.slug ?? null, headSha, status: r.status ?? null, conclusion: r.conclusion ?? null, startedAt: r.started_at ?? null, completedAt: r.completed_at ?? null })),
+    reviews: reviews.map((rv) => ({ author: { login: rv.user?.login ?? null, type: rv.user?.type ?? null }, state: String(rv.state ?? ''), body: rv.body ?? null, submittedAt: rv.submitted_at ?? null, commitId: rv.commit_id ?? null })),
+    comments: comments.map((cm) => {
+      const ownWatcherTrigger = cm.id !== undefined && cm.id !== null && Boolean(trustedTriggerCommentIds?.has(cm.id))
+      const login = String(cm.user?.login ?? '').trim().toLowerCase()
+      const userType = String(cm.user?.type ?? '').trim().toLowerCase()
+      const assoc = String(cm.author_association ?? '').trim().toUpperCase()
+      const isTrusted =
+        ownWatcherTrigger ||
+        (Boolean(login) &&
+          !isVerifiedReviewerBotActor(cm.user) &&
+          !EXCLUDED_TRIGGER_BOT_LOGINS.has(login) &&
+          ((actorLower && login === actorLower) ||
+            userType === 'bot' ||
+            TRUSTED_TRIGGER_ASSOCIATIONS.has(assoc)))
+      return { author: { login: cm.user?.login ?? null, type: cm.user?.type ?? null }, authorAssociation: cm.author_association ?? null, isTrustedTrigger: ownWatcherTrigger ? true : cm.author_association || actorLower || EXCLUDED_TRIGGER_BOT_LOGINS.has(login) ? isTrusted : undefined, body: cm.body ?? null, createdAt: cm.created_at ?? null, updatedAt: cm.updated_at ?? null }
+    }),
+    threads: threadNodes.map((t, idx) => {
+      const fc = t.comments?.nodes?.[0]
+      return { id: String(t.id ?? `thread_${idx}`), path: fc?.path ?? null, line: fc?.line ?? null, isResolved: Boolean(t.isResolved), isOutdated: Boolean(t.isOutdated), author: { login: fc?.author?.login ?? null, typename: fc?.author?.__typename ?? null }, body: String(fc?.body ?? '') }
+    })
+  })
+  const providerActivitySeen =
+    evalGate.completedProviders.length > 0 ||
+    runs.some((r) => activeReviewers.some((prov) => {
+      const slug = String(r.app?.slug ?? '').toLowerCase()
+      return slug ? slug === REVIEWER_GITHUB_APP_SLUGS[prov].toLowerCase() : String(r.name ?? '').toLowerCase().includes(prov === 'cursor' ? 'bugbot' : prov)
+    })) ||
+    reviews.some((rv) => isVerifiedReviewerBotActor(rv.user, activeReviewers)) ||
+    comments.some((cm) => isVerifiedReviewerBotActor(cm.user, activeReviewers))
+  return { runs, reviews, comments, hasMoreThreads, evalGate, providerActivitySeen, apiError, apiErrorMessage }
 }
 
 export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): Promise<WatchPrReviewResult> {
   const env = options.env ?? process.env
   const exec = options.exec ?? defaultExecRunner
   const sleep = options.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
-  const intervalMs = Math.max(3, options.intervalSec ?? 5) * 1_000
-  const timeoutMs = Math.max(10, options.timeoutSec ?? 1_800) * 1_000
+  const intervalRaw = Number(options.intervalSec ?? 5)
+  const timeoutRaw = Number(options.timeoutSec ?? 1_800)
+  if (!Number.isFinite(intervalRaw) || intervalRaw <= 0) throw new CliError(`Invalid --interval-sec value '${String(options.intervalSec)}'.`)
+  if (!Number.isFinite(timeoutRaw) || timeoutRaw <= 0) throw new CliError(`Invalid --timeout-sec value '${String(options.timeoutSec)}'.`)
+  const intervalMs = Math.max(3, Math.floor(intervalRaw)) * 1_000
+  const timeoutMs = Math.max(10, Math.floor(timeoutRaw)) * 1_000
   const cwd = resolve(options.cwd ?? process.cwd())
   let fullRepo = (options.repo ?? '').trim()
   if (!fullRepo) {
@@ -4097,42 +4373,62 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
   if (!owner || !repo || !Number.isInteger(options.prNumber) || options.prNumber <= 0) {
     throw new CliError('Expected a valid repository (owner/repo) and positive Pull Request number.')
   }
+  const configuredProviders = options.reviewers !== undefined
+    ? parseReviewerProvidersInput(options.reviewers)
+    : (() => { const cfg = loadRepoEggyPushConfig(cwd); return cfg.reviewer.providers?.length ? cfg.reviewer.providers : [cfg.reviewer.provider] })()
+  const activeReviewers = configuredProviders.filter((prov): prov is ActiveReviewerProvider => prov !== 'none')
   const auth = resolveGitHubToken({ env, readGhCliToken: options.readGhCliToken })
   const client = createGitHubClient({ token: auth.token, apiUrl: env.GITHUB_API_URL, graphqlUrl: env.GITHUB_GRAPHQL_URL, fetch: options.fetchImpl })
   const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
-  const isCrRun = (r: { name?: string; app?: { slug?: string } | null }): boolean =>
-    /coderabbit/i.test(String(r.name ?? '')) || /coderabbit/i.test(String(r.app?.slug ?? ''))
+  const isReviewerRun = (r: { name?: string; app?: { slug?: string } | null }): boolean =>
+    activeReviewers.some((prov) => String(r.app?.slug ?? '').toLowerCase() === REVIEWER_GITHUB_APP_SLUGS[prov].toLowerCase() || String(r.name ?? '').toLowerCase().includes(prov === 'cursor' ? 'bugbot' : prov))
   const startedAt = Date.now()
+  const trustedTriggerCommentIds = new Set<number | string>()
   let triggeredForSha = ''
   for (;;) {
     const prRes = await client.request<{ state?: string; merged?: boolean; head?: { sha?: string } }>(`${repoPath}/pulls/${options.prNumber}`)
     if (!prRes.ok) throw new CliError(`Failed to inspect PR #${options.prNumber} on '${fullRepo}' (${prRes.errorMessage}).`)
     const headSha = String(prRes.data?.head?.sha ?? '')
     const elapsedSec = Math.round((Date.now() - startedAt) / 1_000)
-    if (prRes.data?.merged) return { status: 'MERGED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec }
-    if (prRes.data?.state === 'closed') return { status: 'CLOSED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec }
-    const [checksRes, reviewsRes] = await Promise.all([
-      client.request<{ check_runs?: Array<{ name?: string; status?: string; conclusion?: string | null; app?: { slug?: string } | null }> }>(`${repoPath}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=100`),
-      client.request<Array<{ state?: string; commit_id?: string; submitted_at?: string; body?: string; user?: { login?: string; type?: string } | null }>>(`${repoPath}/pulls/${options.prNumber}/reviews?per_page=100`)
-    ])
-    const runs = Array.isArray(checksRes.data?.check_runs) ? checksRes.data!.check_runs! : []
-    const crPending = runs.some((r) => isCrRun(r) && r.status !== 'completed')
-    const failedCi = runs.filter((r) => r.status === 'completed' && !isCrRun(r) && isFailingConclusion(r.conclusion ?? null)).map((r) => `${r.name ?? 'check'}:${r.conclusion ?? 'failed'}`)
-    const reviews = Array.isArray(reviewsRes.data) ? reviewsRes.data : []
-    const verdict = [...reviews.filter((rv) => isVerifiedCodeRabbitBotUser(rv.user) && rv.commit_id === headSha)].reverse().find((rv) => rv.state === 'APPROVED' || rv.state === 'CHANGES_REQUESTED')
-    if (verdict && !crPending && runs.every((r) => r.status === 'completed')) {
-      return { status: verdict.state as 'APPROVED' | 'CHANGES_REQUESTED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, failedCi }
+    if (prRes.data?.merged) return { status: 'MERGED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, activeReviewers }
+    if (prRes.data?.state === 'closed') return { status: 'CLOSED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, activeReviewers }
+    const { runs, reviews, evalGate, apiError, apiErrorMessage, hasMoreThreads } = await fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber: options.prNumber, headSha, providers: configuredProviders, trustedTriggerCommentIds })
+    if (apiError) {
+      if (Date.now() - startedAt >= timeoutMs) throw new CliError(`GitHub API error while inspecting PR #${options.prNumber} review gate on '${fullRepo}' (${apiErrorMessage}).`)
+      await sleep(intervalMs)
+      continue
     }
-    if (options.autoTrigger && !crPending && !verdict && triggeredForSha !== headSha) {
-      const lastCr = [...reviews].reverse().find((rv) => isVerifiedCodeRabbitBotUser(rv.user) && rv.submitted_at)
-      const lastMs = lastCr?.submitted_at ? Date.parse(lastCr.submitted_at) : 0
-      const waitMs = Math.max(0, lastMs + (lastCr?.body && /\b0 remain after this review\b/i.test(lastCr.body) ? 61 * 60_000 : 90_000) - Date.now())
-      if (waitMs === 0) {
-        await client.request(`${repoPath}/issues/${options.prNumber}/comments`, { method: 'POST', body: { body: `@coderabbitai review\n<!-- eggy-watch-review:${headSha} -->` } })
-        triggeredForSha = headSha
+    const failedCi = runs.filter((r) => r.status === 'completed' && !isReviewerRun(r) && isFailingConclusion(r.conclusion ?? null)).map((r) => `${r.name ?? 'check'}:${r.conclusion ?? 'failed'}`)
+    const reviewFixRounds = reviews.filter((rv) => rv.state === 'CHANGES_REQUESTED' && isVerifiedReviewerBotActor(rv.user, activeReviewers)).length
+    if (runs.every((r) => r.status === 'completed') && evalGate.outcome !== 'pending') {
+      const status = evalGate.outcome === 'passed' && !hasMoreThreads ? 'APPROVED' : 'CHANGES_REQUESTED'
+      return {
+        status, repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, failedCi, activeReviewers,
+        blockingFindings: evalGate.blockingFindings, resolvedFileMemory: evalGate.resolvedFileMemory,
+        reviewFixRounds, circuitBreakerTriggered: status === 'CHANGES_REQUESTED' && reviewFixRounds >= 3
       }
     }
-    if (Date.now() - startedAt >= timeoutMs) return { status: 'TIMEOUT', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec }
+    if (options.autoTrigger && evalGate.outcome === 'pending' && !runs.some((r) => isReviewerRun(r) && r.status !== 'completed') && triggeredForSha !== headSha) {
+      const lastBotRev = [...reviews].reverse().find((rv) => isVerifiedReviewerBotActor(rv.user, activeReviewers) && rv.submitted_at)
+      const lastMs = lastBotRev?.submitted_at ? Date.parse(lastBotRev.submitted_at) : 0
+      const waitMs = Math.max(0, lastMs + (lastBotRev?.body && /\b0 remain after this review\b/i.test(lastBotRev.body) ? 61 * 60_000 : 90_000) - Date.now())
+      if (waitMs === 0) {
+        if (activeReviewers.includes('copilot')) {
+          await client.request(`${repoPath}/pulls/${options.prNumber}/requested_reviewers`, { method: 'POST', body: { reviewers: ['copilot-pull-request-reviewer[bot]'] } }).catch(() => undefined)
+        }
+        const triggers = activeReviewers.map((prov) => getReviewerTriggerCommand(prov)).filter(Boolean)
+        let triggerOk = triggers.length === 0
+        if (triggers.length > 0) {
+          const postTrig = await client.request<{ id?: number | string }>(`${repoPath}/issues/${options.prNumber}/comments`, { method: 'POST', body: { body: `${triggers.join('\n')}\n<!-- eggy-watch-review:${headSha} -->` } })
+          triggerOk = postTrig.ok
+          if (postTrig.ok && (typeof postTrig.data?.id === 'number' || typeof postTrig.data?.id === 'string')) {
+            trustedTriggerCommentIds.add(postTrig.data.id)
+          }
+        }
+        if (triggerOk) triggeredForSha = headSha
+      }
+    }
+    if (Date.now() - startedAt >= timeoutMs) return { status: 'TIMEOUT', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, activeReviewers, reviewFixRounds }
     await sleep(intervalMs)
   }
 }

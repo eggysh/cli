@@ -11,9 +11,9 @@ import {
   createStaffSessionId,
   ensureStaffStateHydrated,
   getStaffAccountByEmail,
-  getStaffAccountRecord,
   isStaffMfaAccountLocked,
   resolveBackofficeSecret,
+  resolveTrustedBackofficeRequestOrigin,
   setBackofficeMfaChallengeCookie,
   setBackofficeSessionCookie,
 } from '@/lib/backoffice-session-server'
@@ -38,9 +38,10 @@ function clearPkceCookie(res: NextResponse): void {
 
 export async function GET(request: Request) {
   const url = new URL(request.url)
+  const trustedOrigin = resolveTrustedBackofficeRequestOrigin(request)
   const vpn = await evaluateBackofficeVpnAccessAsync({ url: request.url, headers: request.headers })
   if (!vpn.allowed) {
-    return NextResponse.redirect(new URL('/vpn-required', url.origin), 302)
+    return NextResponse.redirect(new URL('/vpn-required', trustedOrigin), 302)
   }
   await ensureStaffStateHydrated()
 
@@ -50,7 +51,7 @@ export async function GET(request: Request) {
 
   const redirectError = (errorCode: string) => {
     const res = NextResponse.redirect(
-      new URL(`/login?error=${encodeURIComponent(errorCode)}`, url.origin),
+      new URL(`/login?error=${encodeURIComponent(errorCode)}`, trustedOrigin),
       302
     )
     clearPkceCookie(res)
@@ -152,14 +153,14 @@ export async function GET(request: Request) {
     } catch {
       return redirectError('mfa_unavailable')
     }
-    const mfaRes = NextResponse.redirect(new URL('/login?mfa=1', url.origin), 302)
+    const mfaRes = NextResponse.redirect(new URL('/login?mfa=1', trustedOrigin), 302)
     clearPkceCookie(mfaRes)
     setBackofficeMfaChallengeCookie(mfaRes, staff)
     return mfaRes
   }
 
   const sid = createStaffSessionId(staff.id)
-  const res = NextResponse.redirect(new URL('/', url.origin), 302)
+  const res = NextResponse.redirect(new URL('/', trustedOrigin), 302)
   clearPkceCookie(res)
   setBackofficeSessionCookie(res, sid)
   return res

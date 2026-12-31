@@ -44,6 +44,7 @@ Daily Governed Delivery:
   task [type] ["<title>"]    Create & assign Issue '<type>(<scope>): <title>', create '<type>/<slug>' from dev (or hotfix/release for fix), sync, & check out
   commit [options]           Sync remote/local base branch, verify uncommitted changes, stage, & commit with Eggy convention + diff description
   push [options]             Run 'eggy commit', push, open Draft PR, gate Codecov & CodeRabbit (or --async cloud handoff), & squash-merge
+  watch <pr> [options]       Stream zero-token PR CI & Universal Multi-Reviewer checks until ready, blocked, or merged
   status [options]           Show current branch, linked Issue, dev queue lock state, ahead/behind counts, & next calculated SemVer tag
   sync [options]             Fetch & prune remotes/tags, fast-forward main & dev, prune merged local branches, & carry uncommitted work
   stash [action] [options]   Inspect, clean 100%-redundant stashes, apply/pop/drop, or promote a stash to a governed Issue+branch
@@ -515,8 +516,10 @@ Options:
       --release [vX.Y.Z]       ('eggy task fix' only) Create 'fix/*' branch from active 'release/v*' branch instead of <dev-branch>
       --release-branch <name>  ('eggy task fix' only) Explicit 'release/v<semver>' branch target
       --cherry-pick <shas>     [NOT RECOMMENDED] ('eggy task fix --release|--hotfix' only) Backport specific non-breaking 'fix' commit SHA(s) via governed 'fix/*' PR
-      --carry                  Automatically re-apply stashed local changes onto the newly checked-out branch ('git stash pop')
+      --carry                  Automatically re-apply stashed local changes onto the newly checked-out branch (default: true)
+      --no-carry               Keep uncommitted changes stashed without re-applying
       --pop-stash              Alias for --carry
+      --offline                Create governed local '<type>/<slug>' branch offline and defer 1:1 Issue creation until first online 'eggy push'
   -d, --desc <text|file|@file> Optional Issue description text or path to an external Markdown/text file
       --description <value>    Alias for --desc
       --desc-file <path>       Explicitly read Issue description from an external file path
@@ -1060,6 +1063,10 @@ Examples:
   eggy init --account-type organization --overwrite
 `
 
+export const WATCH_HELP = `Usage: eggy watch <pr-number> [--pr <n>] [--repo <owner/repo>] [--reviewer <csv>] [--interval-sec 5] [--timeout-sec 1800] [--auto-trigger] [--json]
+Stream zero-token PR CI checks & 3-signal Universal Multi-Reviewer gates (CodeRabbit, Greptile, Cursor Bugbot, Copilot, Gemini, Claude) until merged, ready, or blocked (with Anti-Flip-Flop memory & Hard 2-Round Circuit Breaker).
+`
+
 export const STATUS_HELP = `Usage:
   eggy status [options]
 
@@ -1130,7 +1137,7 @@ Options:
   --carry                Auto-stash and re-apply uncommitted changes (default: true)
   --no-carry             Keep uncommitted changes stashed without re-applying
   --clean                Also prune never-pushed local branches with 0 unmerged changes and 100% redundant manual stashes
-  --resolve              Check out active Tier-3 chore/sync-<main>-* branch and linearly cherry-pick remaining dev commits (--empty=drop)
+  --resolve [mode]       Check out active Tier-3 chore/sync-<main>-* branch and linearly cherry-pick remaining dev commits (mode: auto, ours, theirs)
   --prune-remote         Prune stale merged/orphan remote branches on origin (default: true when online)
   --no-prune-remote      Skip remote garbage-branch pruning on origin
   --dry-run              Preview local branch & uncommitted stash plan without fetching or mutating refs
@@ -1446,6 +1453,13 @@ export const CLI_COMMAND_CATALOG: readonly CliCommandCatalogEntry[] = [
     aliases: ['st', 'info']
   },
   {
+    command: 'watch',
+    category: 'delivery',
+    usage: 'eggy watch <pr> [--reviewer <csv>] [--auto-trigger] [--json]',
+    summary: 'Stream zero-token PR CI & Universal Multi-Reviewer checks until ready, blocked, or merged',
+    aliases: ['watch-pr', 'wait-pr']
+  },
+  {
     command: 'sync',
     category: 'delivery',
     usage: 'eggy sync [options]',
@@ -1748,6 +1762,8 @@ export function renderTopicHelpByCanonicalName(canonical: string): string {
       return COMMIT_HELP.trimEnd()
     case 'push':
       return PUSH_HELP.trimEnd()
+    case 'watch':
+      return WATCH_HELP.trimEnd()
     case 'release':
       return RELEASE_HELP.trimEnd()
     case 'production':

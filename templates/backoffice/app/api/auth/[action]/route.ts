@@ -8,6 +8,7 @@ import { NextResponse } from 'next/server'
 import { buildLiveOAuthPkceRedirect, generateNumericOtpCode, verifyHmacSessionToken } from '@workspace/core'
 import {
   assertSameOriginMutation,
+  authorizeStaffPhoneFactorMutation,
   BACKOFFICE_MFA_COOKIE,
   BACKOFFICE_OAUTH_PKCE_COOKIE,
   BACKOFFICE_PASSKEY_CHALLENGE_COOKIE,
@@ -30,15 +31,20 @@ import {
   getStaffAccountByEmail,
   getStaffAccountRecord,
   invalidatePendingMfaChallenge,
+  isBackofficePasswordLoginLocked,
+  isEphemeralVercelProductionStaffStore,
   isStaffMfaAccountLocked,
   issueBackofficePasskeyChallengeCookie,
   listPasskeyAllowCredentials,
+  recordBackofficePasswordLoginOutcome,
   registerStaffPasskey,
   removeBackofficePhoneChannel,
+  removeStaffPasskey,
   reserveBackofficePasswordResetSend,
   resetStaffPasswordWithToken,
   resolveBackofficeSecret,
   resolvePendingMfaChallenge,
+  resolveTrustedBackofficeRequestOrigin,
   revokeStaffSessionId,
   resolveWebAuthnPublicUrl,
   sendBackofficePhoneEnrollmentOtp,
@@ -49,6 +55,7 @@ import {
   verifyAndCompleteStaffMfaChallenge,
   verifyStaffPasskeyAssertion,
   verifyStaffPassword,
+  verifyStaffPasswordConstantTime,
 } from '@/lib/backoffice-session-server'
 import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
 
@@ -58,10 +65,10 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ action: string }> }
 ) {
-  const reqUrl = new URL(request.url)
+  const trustedOrigin = resolveTrustedBackofficeRequestOrigin(request)
   const vpn = await evaluateBackofficeVpnAccessAsync({ url: request.url, headers: request.headers })
   if (!vpn.allowed) {
-    return NextResponse.redirect(new URL('/vpn-required', reqUrl.origin), 302)
+    return NextResponse.redirect(new URL('/vpn-required', trustedOrigin), 302)
   }
   const { action } = await context.params
   await ensureStaffStateHydrated()
@@ -74,7 +81,7 @@ export async function GET(
   const livePkce = hasRealGoogleSecret
     ? buildLiveOAuthPkceRedirect({
         provider: 'google',
-        origin: reqUrl.origin,
+        origin: trustedOrigin,
         secret: resolveBackofficeSecret(),
       })
     : null
@@ -90,7 +97,7 @@ export async function GET(
     return redirectRes
   }
   return NextResponse.redirect(
-    new URL('/login?error=google_oauth_not_configured', reqUrl.origin),
+    new URL('/login?error=google_oauth_not_configured', trustedOrigin),
     302
   )
 }
@@ -112,7 +119,7 @@ export async function POST(
   if (action === 'passkey-options') {
     let rpId: string
     try {
-      rpId = resolveWebAuthnPublicUrl(request.url).rpId
+      rpId = resolveWebAuthnPublicUrl(request).rpId
     } catch (err) {
       return NextResponse.json(
         { ok: false, error: err instanceof Error ? err.message : 'Invalid WebAuthn origin.' },
@@ -156,7 +163,7 @@ export async function POST(
     }
     let rpId: string
     try {
-      rpId = resolveWebAuthnPublicUrl(request.url).rpId
+      rpId = resolveWebAuthnPublicUrl(request).rpId
     } catch (err) {
       return NextResponse.json(
         { ok: false, error: err instanceof Error ? err.message : 'Invalid WebAuthn origin.' },
@@ -202,7 +209,7 @@ export async function POST(
     }
     let webauthnUrl: { origin: string; rpId: string }
     try {
-      webauthnUrl = resolveWebAuthnPublicUrl(request.url)
+      webauthnUrl = resolveWebAuthnPublicUrl(request)
     } catch (err) {
       return NextResponse.json(
         { ok: false, error: err instanceof Error ? err.message : 'Invalid WebAuthn origin.' },
@@ -274,10 +281,35 @@ export async function POST(
     }
   }
 
+  if (action === 'passkey-delete') {
+    const viewer = await getServerBackofficeViewer()
+    if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
+      return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+    }
+    const targetStaff = getStaffAccountRecord(viewer.user.id)
+    const authSession = await getServerAuthorizingSessionMeta()
+    if (!targetStaff || !authSession) {
+      return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+    }
+    const verifyStepUp = await authorizeStaffPhoneFactorMutation({
+      account: targetStaff,
+      sessionIssuedAtMs: authSession.issuedAtMs,
+      currentPassword: body.currentPassword,
+      stepUpCode: body.totpCode ?? body.stepUpCode,
+      clientIp: vpn.clientIp,
+    })
+    if (!verifyStepUp.ok) {
+      return NextResponse.json({ ok: false, error: verifyStepUp.error }, { status: verifyStepUp.status })
+    }
+    const remaining = await removeStaffPasskey({ staffId: targetStaff.id, passkeyId: String(body.passkeyId ?? '') })
+    if (!remaining) return NextResponse.json({ ok: false, error: 'Passkey not found.' }, { status: 404 })
+    return NextResponse.json({ ok: true, passkeys: remaining })
+  }
+
   if (action === 'passkey') {
     let webauthnUrl: { origin: string; rpId: string }
     try {
-      webauthnUrl = resolveWebAuthnPublicUrl(request.url)
+      webauthnUrl = resolveWebAuthnPublicUrl(request)
     } catch (err) {
       return NextResponse.json(
         { ok: false, error: err instanceof Error ? err.message : 'Invalid WebAuthn origin.' },
@@ -373,15 +405,45 @@ export async function POST(
   }
 
   if (action === 'login') {
+    if (isEphemeralVercelProductionStaffStore()) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            'Durable Upstash Redis staff storage (UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN) is required on Vercel production.',
+        },
+        { status: 503 }
+      )
+    }
     const identifier = String(body.identifier ?? '').trim().toLowerCase()
     const password = String(body.password ?? '')
+    if (await isBackofficePasswordLoginLocked(identifier, vpn.clientIp)) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: 'Too many failed password sign-in attempts. Temporarily locked for 15 minutes.',
+        },
+        { status: 429 }
+      )
+    }
     const staff = getStaffAccountRecord(identifier)
     const matchesUser =
       Boolean(staff) &&
       (identifier === staff!.email.toLowerCase() || identifier === staff!.username.toLowerCase())
-    if (!staff || !matchesUser || !verifyStaffPassword(password, staff)) {
-      return NextResponse.json({ ok: false, error: 'Invalid staff credentials.' }, { status: 401 })
+    const passwordOk = verifyStaffPasswordConstantTime(password, matchesUser ? staff : null)
+    if (!staff || !matchesUser || !passwordOk) {
+      const nowLocked = await recordBackofficePasswordLoginOutcome(identifier, false, vpn.clientIp)
+      return NextResponse.json(
+        {
+          ok: false,
+          error: nowLocked
+            ? 'Too many failed password sign-in attempts. Temporarily locked for 15 minutes.'
+            : 'Invalid staff credentials.',
+        },
+        { status: nowLocked ? 429 : 401 }
+      )
     }
+    await recordBackofficePasswordLoginOutcome(identifier, true, vpn.clientIp)
     if (staff.totpEnabled) {
       try {
         if (await isStaffMfaAccountLocked(staff.id)) {
@@ -534,8 +596,8 @@ export async function POST(
       return NextResponse.json({ ok: true })
     }
     const resetToken = createBackofficePasswordResetToken(staff)
-    const reqUrl = new URL(request.url)
-    const resetUrl = new URL(`/reset?token=${encodeURIComponent(resetToken)}`, reqUrl.origin).toString()
+    const resetOrigin = resolveTrustedBackofficeRequestOrigin(request)
+    const resetUrl = new URL(`/reset?token=${encodeURIComponent(resetToken)}`, resetOrigin).toString()
     const resendKey = process.env.RESEND_API_KEY?.trim() || ''
     const resendFrom =
       process.env.RESEND_FROM_EMAIL?.trim() || `${staff.totpIssuer} <onboarding@resend.dev>`
@@ -653,6 +715,16 @@ export async function POST(
     if (!targetStaff || !authSession) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
+    const verifyStepUp = await authorizeStaffPhoneFactorMutation({
+      account: targetStaff,
+      sessionIssuedAtMs: authSession.issuedAtMs,
+      currentPassword: body.currentPassword,
+      stepUpCode: body.totpCode ?? body.stepUpCode,
+      clientIp: vpn.clientIp,
+    })
+    if (!verifyStepUp.ok) {
+      return NextResponse.json({ ok: false, error: verifyStepUp.error }, { status: verifyStepUp.status })
+    }
     const code = String(body.code ?? '').trim()
     if (!code) {
       return NextResponse.json(
@@ -714,6 +786,16 @@ export async function POST(
     if (!targetStaff || !authSession) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
+    const verifyStepUp = await authorizeStaffPhoneFactorMutation({
+      account: targetStaff,
+      sessionIssuedAtMs: authSession.issuedAtMs,
+      currentPassword: body.currentPassword,
+      stepUpCode: body.totpCode ?? body.stepUpCode,
+      clientIp: vpn.clientIp,
+    })
+    if (!verifyStepUp.ok) {
+      return NextResponse.json({ ok: false, error: verifyStepUp.error }, { status: verifyStepUp.status })
+    }
     const code = String(body.code ?? '').trim()
     if (!code) {
       return NextResponse.json(
@@ -771,8 +853,19 @@ export async function POST(
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
     const targetStaff = getStaffAccountRecord(viewer.user.id)
-    if (!targetStaff) {
-      return NextResponse.json({ ok: false, error: 'Staff account not found.' }, { status: 404 })
+    const authSession = await getServerAuthorizingSessionMeta()
+    if (!targetStaff || !authSession) {
+      return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+    }
+    const stepUp = await authorizeStaffPhoneFactorMutation({
+      account: targetStaff,
+      sessionIssuedAtMs: authSession.issuedAtMs,
+      currentPassword: body.currentPassword,
+      stepUpCode: body.totpCode ?? body.stepUpCode,
+      clientIp: vpn.clientIp,
+    })
+    if (!stepUp.ok) {
+      return NextResponse.json({ ok: false, error: stepUp.error }, { status: stepUp.status })
     }
     const rawChannel = String(body.channel ?? '').trim().toLowerCase()
     const channel =
@@ -828,6 +921,16 @@ export async function POST(
     const authSession = await getServerAuthorizingSessionMeta()
     if (!targetStaff || !authSession) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+    }
+    const verifyStepUp = await authorizeStaffPhoneFactorMutation({
+      account: targetStaff,
+      sessionIssuedAtMs: authSession.issuedAtMs,
+      currentPassword: body.currentPassword,
+      stepUpCode: body.totpCode ?? body.stepUpCode,
+      clientIp: vpn.clientIp,
+    })
+    if (!verifyStepUp.ok) {
+      return NextResponse.json({ ok: false, error: verifyStepUp.error }, { status: verifyStepUp.status })
     }
     const code = String(body.code ?? '').trim()
     if (!code) {
@@ -886,6 +989,16 @@ export async function POST(
     const authSession = await getServerAuthorizingSessionMeta()
     if (!targetStaff || !authSession) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+    }
+    const removeStepUp = await authorizeStaffPhoneFactorMutation({
+      account: targetStaff,
+      sessionIssuedAtMs: authSession.issuedAtMs,
+      currentPassword: body.currentPassword,
+      stepUpCode: body.totpCode ?? body.stepUpCode,
+      clientIp: vpn.clientIp,
+    })
+    if (!removeStepUp.ok) {
+      return NextResponse.json({ ok: false, error: removeStepUp.error }, { status: removeStepUp.status })
     }
     const rawChannel = String(body.channel ?? '').trim().toLowerCase()
     const channel =

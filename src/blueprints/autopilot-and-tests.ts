@@ -39,37 +39,37 @@ export const EGGY_MANDATORY_TASK_RULES: readonly EggyMandatoryTaskRule[] = [
   {
     id: 'unit-and-layered-tests-authored',
     number: 1,
-    title: 'Zero-Untested-Code Automated Tests Added/Updated',
+    title: 'Real Behavioral Automated Tests Added/Updated',
     requirement:
-      'Always add or update unit tests so 100% of code modules have unit tests (zero untested code), plus integration tests, E2E tests, and component tests for every UI component on every new task started via `eggy task` or Eggy Studio.',
+      'Add or update real behavioral unit tests (plus integration tests, component tests, and E2E tests as applicable) executing actual runtime logic — zero fake import-scanner tests.',
   },
   {
     id: 'readme-synchronized',
     number: 2,
-    title: 'README.md Synchronized',
+    title: 'Public-Contract README.md Synchronized',
     requirement:
-      'Always update `README.md` whenever this task relates to anything documented in `README.md` or affects repository users or readers (commands, flags, APIs, features, configuration, setup, or behavior).',
+      'Update `README.md` only when public commands, flags, environment variables, or external API contracts change (skip `README.md` churn on internal refactors/bugfixes).',
   },
   {
     id: 'all-test-suites-executed',
     number: 3,
-    title: 'All Test Suites Executed (100% Pass)',
+    title: 'Two-Speed Test Suites Executed (100% Pass)',
     requirement:
-      'Always run unit tests, integration tests, component tests, and E2E tests at the end of task execution and verify 100% pass before finishing.',
+      'Run fast targeted checks (`verify:fast`) for iterative local commits, and execute full unit tests, integration tests, component tests, and E2E tests with 100% pass before push or release.',
   },
   {
     id: 'code-lint-executed',
     number: 4,
-    title: 'Code Lint Check Executed (ESLint Default, Zero Warnings)',
+    title: 'Code Lint & Strict Unused-Vars Executed (ESLint Default, Zero Warnings)',
     requirement:
-      'Always run code lint verification (`eslint --max-warnings=0` by default, zero errors and zero warnings) across all modified and repository code before finishing.',
+      'Run code lint verification (`eslint --max-warnings=0` by default, zero errors/warnings) and strict unused-locals/parameters checks before finishing.',
   },
   {
     id: 'security-check-executed',
     number: 5,
     title: 'Zero-Risk Security Check Executed',
     requirement:
-      'Always run security checks (`pnpm check:security` / `node scripts/verify-security.mjs` + `node scripts/verify-production-readiness.mjs`, secret/credential & Trojan-Source CVE-2021-42574 scan, zero unsafe code execution) and verify zero security risks before finishing.',
+      'Run security checks (`pnpm check:security` / `node scripts/verify-security.mjs` + `node scripts/verify-production-readiness.mjs`, secret/credential & Trojan-Source CVE-2021-42574 scan) with zero security risks.',
   },
 ] as const
 
@@ -687,7 +687,7 @@ This \`eggy/\` directory centralizes **100% of the AI instructions, architecture
 1. **100% Deterministic Non-AI CLI Mode (Zero AI Required):**
    - The \`eggy\` CLI itself contains **zero AI/LLM runtime dependencies** and requires **zero AI API keys**.
    - Developers coding manually without AI run deterministic commands directly:
-     - \`eggy task feat "<task-title>" --scope <scope> --desc "<description>"\` — creates linked GitHub Issue (embedded with Eggy's **5 Strict Mandatory Task Rules** Definition of Done checklist) + branch from \`${params.devBranch}\` and checks it out locally (or run \`eggy task\` interactively or from Eggy Studio).
+     - \`eggy task feat "<task-title>" --scope <scope> --desc "<description>"\` — creates linked GitHub Issue (embedded with Eggy's **5 Smart Engineering & Security Rules** Definition of Done checklist) + branch from \`${params.devBranch}\` and checks it out locally (or add \`--offline\` when working without internet).
      - \`eggy commit\` — syncs latest \`origin/<baseBranch>\` (e.g. \`origin/${params.devBranch}\`; or local \`<baseBranch>\` when offline), runs fast uncommitted & workspace checks (\`--check\`: unit/integration/component/E2E tests, code lint with \`eslint\` by default, and security checks), guards staged secrets/BiDi/symlinks, and commits locally with Eggy's commit convention + diff description without pushing.
      - \`eggy push\` — runs \`eggy commit\`, pushes, opens Draft PR, gates CI/Codecov & CodeRabbit, squash-merges into \`${params.devBranch}\`, and prunes merged branches.
      - \`eggy hotfix <slug>\` — cuts a GitHub-signed production hotfix via \`fix/<slug> -> ${params.hotfixBranch ?? 'hotfix'} -> ${params.mainBranch}\`.
@@ -697,7 +697,7 @@ This \`eggy/\` directory centralizes **100% of the AI instructions, architecture
      - \`eggy slack\` — 1-command Zero-PII, Zero-OTP 24-channel Slack Operations Hub provisioner (\`SLACK_BOT_TOKEN=xoxb-... eggy slack --test-ping\`) with clean unprefixed channels, 3-Tier Smart Collision Guard, 9 auto-mounted inbound webhook bridges, and Always-Private \`type: "sensitive"\` secret sync.
 2. **Prompt-Only AI Feature Mode (Zero Git/Setup Overhead — \`1 Prompt Completed = 1 Local Commit\`):**
    - Root pointer files (\`AGENTS.md\`, \`CLAUDE.md\`, \`GEMINI.md\`, \`.github/copilot-instructions.md\`) automatically load the specifications in \`eggy/\`.
-   - You simply type your feature idea or follow-up prompt — the AI agent reads \`eggy/*\` and handles branch creation (\`eggy task\`), architecture compliance, 3rd-party wiring from \`eggy/scaffolding/*\`, and enforces **Eggy's 5 Strict Mandatory Task Rules**: (1) adding unit tests (+ integration, component, & E2E tests as needed), (2) updating \`README.md\` whenever documented or user-facing behavior is affected, (3) executing unit, integration, component, & E2E test suites at the end of every task, (4) running code lint checks (\`eslint\` by default), and (5) running security checks — followed by remote-first base-branch sync, conflict resolution, and **automatic local task-branch commits at the end of every completed prompt that modifies any file (\`1 completed prompt = 1 new local commit\` via \`eggy commit --check\`, or \`npx --yes @eggysh/cli@latest commit --check\` when \`eggy\` is not globally installed)** — only running \`eggy push\` / \`eggy release\` / \`eggy production\` when you explicitly ask to push or release.
+   - You simply type your feature idea or follow-up prompt — the AI agent loads \`eggy/*\` on demand, handles branch creation (\`eggy task\`), and enforces **Eggy's 5 Smart Engineering & Security Rules**: (1) authoring real behavioral unit, integration, component, & E2E tests (zero fake import-scanner tests), (2) updating \`README.md\` only when public commands, flags, env vars, or API contracts change, (3) Two-Speed Verification (\`verify:fast\` locally; full unit, integration, component, & E2E suites before push/release), (4) \`eslint --max-warnings=0\` & strict unused-vars, and (5) zero-risk security checks — followed by Smart TTL base-branch sync and **automatic local commits (\`1 completed prompt = 1 new local commit\` via \`eggy commit --check\` or \`npx --yes @eggysh/cli@latest commit --check\`)** without pushing unless requested.
 
 ---
 
@@ -813,12 +813,12 @@ This specification defines the **immutable, zero-exception Eggy GitFlow, Branch 
      - If **zero** files changed (pure read-only Q&A, audit, or explanation), no commit is created.
      - **Whenever 1 or more files were added, modified, renamed, or deleted (\`1 completed prompt = 1 new local commit if files changed\`)**:
        0. **Ensure an Active Governed Work Branch (\`${releaseProtected}\`${hotfixPattern ? ` & \`${hotfixPattern}\`` : ''} Are Strictly \`fix/*\`-ONLY; Auto-\`eggy task <non-fix>\` From \`${params.devBranch}\`):** Confirm work is on a governed task branch (\`<type>/<slug>\` or \`<type>/<scope>/<slug>\`, branched from ${taskBaseBranches}). Manual \`git checkout -b\` / \`git switch -c\` is strictly forbidden. **Every \`${releaseProtected}\` (\`${releasePattern}\`)${hotfixPattern ? ` and \`${hotfixPattern}\`` : ''} branch strictly accepts ONLY non-breaking \`fix/*\` (\`fix: <summary>\`) changes.** Whenever the user requests ANY non-\`fix\` task (\`feat\`, \`docs\`, \`refactor\`, \`perf\`, \`test\`, \`chore\`, \`ci\`, \`build\`, \`style\`, \`revert\`, or any breaking \`!\` change) — even while checked out on \`${releaseProtected}\`${hotfixPattern ? `, \`${hotfixPattern}\`` : ''}, \`${params.mainBranch}\`, \`${params.devBranch}\`, or an active \`fix/*\` staging${hotfixPattern ? '/hotfix' : ''} branch — immediately run \`eggy task <non-fix-type> "<short-task-title>"\` (add \`--carry\` only if dirty edits already exist) to create the 1:1 GitHub Issue and automatically create-or-checkout \`<type>/<slug>\` from \`origin/${params.devBranch}\`. Never commit directly on protected branches (\`${params.mainBranch}\`, \`${params.devBranch}\`, \`${releaseProtected}\`${hotfixProtected ? `, \`${hotfixProtected}\`` : ''}).
-       1. **Enforce Eggy's 5 Strict Mandatory Task Rules & Pass 100% Verification Gates:** Every task started via \`eggy task\` or Eggy Studio **MUST** satisfy all 5 non-negotiable rules before committing/finishing (zero exceptions):
-          - **Rule 1 — Zero-Untested-Code Automated Tests:** Add or update **unit tests** so **100% of code modules have unit tests** (zero untested code), plus **integration tests**, **E2E tests**, and **component tests for every UI component** on every task.
-          - **Rule 2 — Always Update \`README.md\` When Relevant:** Update \`README.md\` whenever the task relates to anything already written in \`README.md\` or affects repository users/readers (commands, flags, APIs, features, configuration, setup, or behavior).
-          - **Rule 3 — Always Run Full Test Suites at Task Completion:** Execute **unit tests** (\`test:unit\`), **integration tests** (\`test:integration\`), **component tests** (\`test:component\`), and **E2E tests** (\`test:e2e\`) at the end of every task with **100% pass**.
-          - **Rule 4 — Always Run Code Lint Check (\`eslint\` Default, Zero Warnings):** Execute code lint verification (**ESLint** \`--max-warnings=0\` by default, zero errors and zero warnings) across all code.
-          - **Rule 5 — Always Run Zero-Risk Security Check:** Execute security checks (\`pnpm check:security\` / \`node scripts/verify-security.mjs\` + \`node scripts/verify-production-readiness.mjs\`, staged secret/credential & Trojan-Source \`CVE-2021-42574\` scan) with **zero security risks**.
+       1. **Enforce Eggy's 5 Smart Engineering & Security Rules & Pass 100% Verification Gates:** Every task started via \`eggy task\` (or \`--offline\`) **MUST** satisfy all 5 rules before finishing:
+          - **Rule 1 — Real Behavioral Automated Tests:** Add or update real behavioral **unit tests**, **integration tests**, **component tests**, and **E2E tests** (as applicable) executing runtime logic — zero fake import-scanner tests.
+          - **Rule 2 — Public-Contract \`README.md\` Update:** Update \`README.md\` only when public commands, flags, environment variables, or external API contracts change.
+          - **Rule 3 — Two-Speed Test Suites:** Run fast targeted checks (\`verify:fast\`) for iterative local commits, and execute full **unit tests**, **integration tests**, **component tests**, and **E2E tests** with **100% pass** before push/release.
+          - **Rule 4 — Code Lint & Strict Unused-Vars (\`eslint\` Default, Zero Warnings):** Pass **ESLint** \`--max-warnings=0\` and strict unused-locals/parameters checks.
+          - **Rule 5 — Zero-Risk Security Check:** Pass \`pnpm check:security\` (\`node scripts/verify-security.mjs\` + \`node scripts/verify-production-readiness.mjs\`, staged secret/credential & Trojan-Source \`CVE-2021-42574\` scan) with **zero security risks**.
        2. **Always Sync from Base Branch First (Remote-First Priority):** Fetch and sync/pull from the remote base branch first (\`origin/<baseBranch>\`, e.g. \`origin/${params.devBranch}\`), falling back to local \`<baseBranch>\` only when offline (handled automatically inside \`eggy commit\`).
        3. **Immediate Semantic Conflict Resolution:** If syncing from \`<baseBranch>\` encounters any conflict markers (\`<<<<<<< / ======= / >>>>>>>\`), immediately resolve every conflict semantically (preserving **both** upstream \`<baseBranch>\` changes and the task branch's intent — never blindly drop changes with \`--ours\`/\`--theirs\`).
        4. **Fast Incremental Re-Check of Uncommitted Changes (100% Pass Required):** After base-branch sync (and after any conflict resolution), re-run **non-committing** checks scoped strictly to **only the uncommitted / newly affected changes** (targeted unit tests, security checks, lint, typecheck, and governance verifiers) so verification stays fast while guaranteeing **100% pass** across all checks. Do **not** use \`eggy commit --check\` as a check-only step: it stages and commits the changes once its checks pass.
@@ -914,13 +914,13 @@ export function buildEggyAiAutopilotMarkdown(params: EggyDirectoryBlueprintParam
    - Security, supply chain, headers, & zero-PII scrubbing: \`eggy/PRODUCTION_READINESS.md\`
    - Universal private/Sensitive secret & env storage across Vercel and all 3rd-party providers: \`eggy/SECRET_ENV_POLICY.md\`
    - 3rd-party Free-Tier & tokenless OIDC package/Marketplace setup (\`eggy npm trust\` for npm packages — never ask users to open \`npmjs.com/.../access\` manually): \`eggy/THIRD_PARTY_STACK.md\` & \`eggy/FEATURES_SETUP.md\`${params.hasShadcn ? '\n   - UI Design System (`shadcn/ui` locked preset): `eggy/DESIGN_SYSTEM.md`' : ''}${params.hasNextJs ? '\n   - Next.js App Router, Server Components, URL state, & SEO: `eggy/NEXTJS_BEST_PRACTICES.md`' : ''}${params.hasBackend ? '\n   - NestJS 11, `pnpm`, Prisma/Supabase transactions, & Serverless safety: `eggy/BACKEND_ARCHITECTURE.md`' : ''}
-4. **Enforce Eggy's 5 Strict Mandatory Task Rules (Zero-Exception Task Definition of Done — Must Run Before Completing Every Task):**
-   Whenever Eggy starts a new task (\`eggy task\`, \`eggy hotfix\`, or Eggy Studio), you **MUST** complete all 5 rules before ending the task:
-   1. **Zero-Untested-Code Automated Tests:** Ensure **100% of code modules have unit tests** (zero untested code files), plus **integration tests**, **E2E tests**, and **component tests for every UI component**.
-   2. **Always Update \`README.md\` When Relevant:** Update \`README.md\` whenever the task relates to documented behavior or affects repository users/readers.
-   3. **Always Run Unit, Integration, Component, & E2E Tests at Task Completion:** Execute every configured **unit**, **integration**, **component**, and **E2E** test suite with **100% pass**.
-   4. **Always Run Code Lint Check (\`eslint\` Default, Zero Warnings):** Execute code lint verification (**ESLint** \`--max-warnings=0\` by default, zero errors and zero warnings).
-   5. **Always Run Zero-Risk Security Check:** Execute security checks (\`node scripts/verify-security.mjs\`, \`node scripts/verify-production-readiness.mjs\`, secret/Trojan-Source scan) with **zero security risks**.
+4. **Enforce Eggy's 5 Smart Engineering & Security Rules:**
+   Whenever working on a task (\`eggy task\`, \`eggy task --offline\`, \`eggy hotfix\`, or Eggy Studio), satisfy all 5 rules:
+   1. **Real Behavioral Automated Tests:** Author real behavioral **unit**, **integration**, **component**, and **E2E** tests for runtime logic (zero fake import-scanner tests).
+   2. **Public-Contract \`README.md\` Update:** Update \`README.md\` only when public commands, flags, env vars, or external API contracts change.
+   3. **Two-Speed Verification:** Use \`verify:fast\` for iterative local commits and execute full **unit**, **integration**, **component**, and **E2E** test suites (**100% pass**) before push or release.
+   4. **Code Lint & Strict Unused-Vars (\`eslint\` Default, Zero Warnings):** Pass **ESLint** \`--max-warnings=0\` and strict unused-vars checks.
+   5. **Zero-Risk Security Check:** Pass \`node scripts/verify-security.mjs\` + \`node scripts/verify-production-readiness.mjs\` with **zero security risks**.
    \`\`\`sh
 ${verifyCommands.split('\n').map((c) => `   ${c}`).join('\n')}
    \`\`\`
@@ -952,8 +952,8 @@ export function buildEggyCodeReviewZeroPingPongMarkdown(params: {
 
 1. **Small Single-Concern Micro-PRs (\`<= 350\` Net Source LOC) & Compact Releases:**
    - Keep each task branch focused on one bounded concern (\`<= 350\` net non-test/non-migration lines of code) and cut incremental releases (\`< 40\` changed files per \`release/v* -> ${params.mainBranch}\` PR) so GitHub and automated reviewers always see 100% of the diff without truncation.
-2. **Never Edit \`.coderabbit.yaml\` Inside a Code PR:**
-   - Land reviewer configuration changes in a dedicated single-file PR to \`${params.mainBranch}\` first (and sync \`${params.mainBranch} -> ${params.devBranch}\`) so \`auto_approvals\` (\`profile: "quiet"\`, \`min_blocking_severity: "major"\`) remain active on all code PRs.
+2. **Never Edit Reviewer Config Files Inside a Code PR:**
+   - Land reviewer configuration changes (\`.coderabbit.yaml\`, \`greptile.json\`, \`.cursor/BUGBOT.md\`, \`.gemini/config.yaml\`) in a dedicated single-purpose PR first so automated review gates remain consistent on all code PRs.
 3. **Zero Over-Engineering (\`Authority(HEAD) <= Authority(merge-base)\`):**
    - Implement only what the task or blocking review thread requires using the smallest direct fix. Prefer a \`5–15\` line fail-closed preflight guard or a single atomic SQL/Redis primitive over inventing multi-step rollback state machines, sidecar files, or background retry queues.
 4. **Resolve Only Active \`Critical\` & \`Major\` Findings in One Verified Batch:**
@@ -1145,6 +1145,7 @@ import {
   extractCookieConsentFromCookieHeader,
   generateTotpCode,
   hashPhoneOtpHmac,
+  isGlobalPrivacyControlEnabled,
   isPrivateOrLoopbackWebhookHost,
   maskPhoneE164Compact,
   parseCookieConsentValue,
@@ -1255,6 +1256,18 @@ test("Unit Test: Optional bottom-right Cookie Confirmation compact serializer (<
     parseCookieConsentValue(JSON.stringify({ version: 1, confirmed: false, preferences: true, analytics: true })),
     null
   )
+
+  const defaultPlanet49 = createCookieConsentPreferences()
+  assert.equal(defaultPlanet49.preferences, false)
+  assert.equal(defaultPlanet49.analytics, false)
+  assert.equal(isGlobalPrivacyControlEnabled({ "sec-gpc": "1" }), true)
+  const gpcConsent = createCookieConsentPreferences({
+    preferences: true,
+    analytics: true,
+    headers: { "sec-gpc": "1" },
+  })
+  assert.equal(gpcConsent.preferences, true)
+  assert.equal(gpcConsent.analytics, false)
 
   const accepted = createCookieConsentPreferences({
     preferences: true,

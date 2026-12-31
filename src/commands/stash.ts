@@ -239,6 +239,13 @@ export async function runStashWorkflow(
         `Stash '${target.selector}' changed concurrently while preparing to ${action}. Re-run 'eggy stash list' and try again.`
       )
     }
+    if (options.dryRun) {
+      return {
+        action, repositoryRoot: repoRoot, currentBranch,
+        summary: summarizeRepositoryStashes(stashes), stashes, selected: target,
+        applied: false, dropped: false, warnings
+      }
+    }
     try {
       try {
         exec('git', ['stash', 'apply', '--index', target.selector], {
@@ -297,6 +304,13 @@ export async function runStashWorkflow(
         )
       }
     }
+    if (options.dryRun) {
+      return {
+        action, repositoryRoot: repoRoot, currentBranch,
+        summary: summarizeRepositoryStashes(stashes), stashes, selected: target,
+        dropped: false, warnings
+      }
+    }
     const dropped = dropStashVerifiedByOid({
       repoRoot,
       selector: target.selector,
@@ -336,11 +350,19 @@ export async function runStashWorkflow(
     scope: options.scope,
     breaking: Boolean(options.breaking),
     carryChanges: false,
+    dryRun: Boolean(options.dryRun),
     env,
     exec,
     readGhCliToken: options.readGhCliToken,
     log
   })
+  if (options.dryRun) {
+    return {
+      action, repositoryRoot: repoRoot, currentBranch: taskResult.branchName,
+      summary: summarizeRepositoryStashes(stashes), stashes, selected: target,
+      applied: false, dropped: false, taskResult, warnings
+    }
+  }
   const restoreRes = await restoreManagedEggyStash({
     repoRoot,
     oid: target.oid,

@@ -648,7 +648,7 @@ export function buildBackendVercelJsonContent(
 ): string {
   const cfg = validateBackendConfiguration(rawCfg)
   const buildCommand = cfg.monorepo
-    ? 'cd ../.. && pnpm turbo run build --filter=api'
+    ? 'pnpm --dir ../.. --filter api build'
     : 'pnpm run build'
 
   return `${JSON.stringify(
@@ -684,10 +684,10 @@ export function buildBackendCoolifyDockerfile(rawCfg: BackendConfiguration): str
       ? '\nRUN pnpm --filter api db:generate 2>/dev/null || npx prisma generate 2>/dev/null || true'
       : ''
   const copyBlock = cfg.monorepo
-    ? 'COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* ./\nCOPY apps ./apps\nCOPY packages ./packages'
+    ? 'COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* ./\nCOPY . .'
     : 'COPY package.json pnpm-lock.yaml* ./\nCOPY . .'
   const startCmd = cfg.monorepo
-    ? '["pnpm", "start"]'
+    ? '["pnpm", "--filter", "api", "start"]'
     : '["node", "dist/main.js"]'
 
   return `# syntax=docker/dockerfile:1.7
@@ -1402,6 +1402,12 @@ jobs:
                 throw new Error(label + " failed (" + lastErr + ")");
               };
               const marker = \`<!-- eggy-vercel-preview:pr-\${pr} -->\`;
+              const isTrustedBot = (c) =>
+                c?.user?.type === "Bot" &&
+                typeof c?.user?.login === "string" &&
+                c.user.login.toLowerCase() === "github-actions[bot]" &&
+                typeof c?.body === "string" &&
+                c.body.trimStart().startsWith(marker);
               let found = null;
               for (let page = 1; page <= 20; page += 1) {
                 const res = await ghFetch(\`\${api}/repos/\${repo}/issues/\${pr}/comments?per_page=100&page=\${page}\`, {
@@ -1409,11 +1415,16 @@ jobs:
                 }, "PR preview comment lookup");
                 const list = await res.json();
                 if (!Array.isArray(list) || list.length === 0) break;
-                found = list.find((c) => typeof c?.body === "string" && c.body.includes(marker)) || null;
+                found = list.find(isTrustedBot) || null;
                 if (found || list.length < 100) break;
               }
               const m = found?.body?.match(/<!-- eggy-vercel-preview-url:(https:\\/\\/[a-z0-9-]+\\.vercel\\.app) -->/);
-              if (m?.[1]) process.stdout.write(m[1]);
+              if (m?.[1]) {
+                const u = new URL(m[1]);
+                if (u.protocol === "https:" && u.origin === m[1] && /^[a-z0-9-]+\\.vercel\\.app$/.test(u.hostname)) {
+                  process.stdout.write(u.origin);
+                }
+              }
             })().catch((err) => {
               console.error("eggy: " + (err?.message || err) + "; refusing to treat the PR preview as absent so the recorded preview URL is neither replaced nor orphaned. Re-run this workflow.");
               process.exit(1);
@@ -1611,6 +1622,13 @@ jobs:
                   throw new Error(label + " failed (" + lastErr + ")");
                 };
                 const marker = \`<!-- eggy-vercel-preview:pr-\${pr} -->\`;
+                const isTrustedBot = (c) =>
+                  typeof c?.id === "number" &&
+                  c?.user?.type === "Bot" &&
+                  typeof c?.user?.login === "string" &&
+                  c.user.login.toLowerCase() === "github-actions[bot]" &&
+                  typeof c?.body === "string" &&
+                  c.body.trimStart().startsWith(marker);
                 let found = null;
                 for (let page = 1; page <= 20; page += 1) {
                   const res = await ghFetch(\`\${api}/repos/\${repo}/issues/\${pr}/comments?per_page=100&page=\${page}\`, {
@@ -1618,7 +1636,7 @@ jobs:
                   }, "PR preview comment lookup");
                   const list = await res.json();
                   if (!Array.isArray(list) || list.length === 0) break;
-                  found = list.find((c) => typeof c?.id === "number" && typeof c?.body === "string" && c.body.includes(marker)) || null;
+                  found = list.find(isTrustedBot) || null;
                   if (found || list.length < 100) break;
                 }
                 if (!found) return;
@@ -1686,7 +1704,15 @@ jobs:
                   }, "PR preview comment lookup");
                   const list = await listRes.json();
                   if (!Array.isArray(list) || list.length === 0) return null;
-                  const match = list.find((c) => typeof c?.id === "number" && typeof c?.body === "string" && c.body.includes(marker));
+                  const match = list.find(
+                    (c) =>
+                      typeof c?.id === "number" &&
+                      c?.user?.type === "Bot" &&
+                      typeof c?.user?.login === "string" &&
+                      c.user.login.toLowerCase() === "github-actions[bot]" &&
+                      typeof c?.body === "string" &&
+                      c.body.trimStart().startsWith(marker)
+                  );
                   if (match) return match;
                   if (list.length < 100) return null;
                 }
@@ -2343,8 +2369,8 @@ if (existsSync(apiSrcFull)) {
 
 for (const [docPath, marker] of [
   ["AGENTS.md", "eggy/BACKEND_ARCHITECTURE.md"],
-  ["CLAUDE.md", "@eggy/BACKEND_ARCHITECTURE.md"],
-  ["GEMINI.md", "@eggy/BACKEND_ARCHITECTURE.md"],
+  ["CLAUDE.md", "eggy/BACKEND_ARCHITECTURE.md"],
+  ["GEMINI.md", "eggy/BACKEND_ARCHITECTURE.md"],
   [".github/copilot-instructions.md", "eggy/BACKEND_ARCHITECTURE.md"],
 ]) {
   const full = join(ROOT_DIR, docPath);

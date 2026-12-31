@@ -836,6 +836,9 @@ test('eggy vercel automates Backoffice $0 Serverless Tailscale OAuth verificatio
       if (url === 'https://api.vercel.com/v2/user') {
         return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
       }
+      if (url.startsWith('https://api.vercel.com/v9/projects/') && url.includes('/env')) {
+        return new Response(JSON.stringify({ envs: [] }), { status: 200 })
+      }
       if (url.startsWith('https://api.vercel.com/v9/projects/')) {
         return new Response(JSON.stringify({ id: 'prj_bo_1', accountId: 'team_bo_1' }), { status: 200 })
       }
@@ -969,6 +972,9 @@ test('eggy vercel validates .eggy-backoffice-staff.json before writing owner env
       const method = (init?.method ?? 'GET').toUpperCase()
       if (url === 'https://api.vercel.com/v2/user') {
         return new Response(JSON.stringify({ user: { username: 'acme' } }), { status: 200 })
+      }
+      if (url.startsWith('https://api.vercel.com/v9/projects/') && url.includes('/env')) {
+        return new Response(JSON.stringify({ envs: [] }), { status: 200 })
       }
       if (url.startsWith('https://api.vercel.com/v9/projects/')) {
         return new Response(JSON.stringify({ id: 'prj_bo_2', accountId: 'team_bo_2' }), { status: 200 })

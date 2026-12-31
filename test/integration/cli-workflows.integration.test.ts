@@ -437,7 +437,7 @@ test('Integration: init -> hotfix -> stash -> commit --check -> status across re
     assert.equal(initRes.ecosystem, 'node')
     assert.equal(initRes.devBranchCreated, true)
     assert.ok(existsSync(join(workRepo, '.github/eggy.json')))
-    assert.match(readFileSync(join(workRepo, 'AGENTS.md'), 'utf8'), /zero untested code/i)
+    assert.match(readFileSync(join(workRepo, 'AGENTS.md'), 'utf8'), /zero fake import-scanner tests/i)
     assert.match(readFileSync(join(workRepo, 'eggy/AI_AUTOPILOT.md'), 'utf8'), /eslint --max-warnings=0/)
 
     // Commit the initialized governance files on a governed chore branch and simulate remote PR merge into origin/main & origin/dev
@@ -476,7 +476,7 @@ test('Integration: init -> hotfix -> stash -> commit --check -> status across re
     const hotfixIssue = createdIssues.find((i) => i.title === 'fix: urgent auth bug')
     assert.ok(hotfixIssue)
     assert.match(hotfixIssue.body, /<!-- eggy-task-dod: v1 -->/)
-    assert.match(hotfixIssue.body, /zero untested code/i)
+    assert.match(hotfixIssue.body, /zero fake import-scanner tests/i)
 
     // 3. `eggy stash` lists, shows, and pops WIP changes cleanly
     writeFileSync(

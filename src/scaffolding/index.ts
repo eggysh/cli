@@ -6,3 +6,4 @@
 export * from './action-pins-and-config.js'
 export * from './workflows-and-hooks.js'
 export * from './governance-artifacts.js'
+export * from './reviewer-adapter.js'

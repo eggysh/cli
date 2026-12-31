@@ -85,6 +85,7 @@ import {
   type EggyPrimaryProjectType,
   type EggyProjectType,
   type MarketplaceIconMimeType,
+  type ReviewerProvider,
   type ShadcnBaseColor,
   type ShadcnChartColor,
   type ShadcnTemplate,
@@ -1859,6 +1860,7 @@ export const CREATE_PAYMENT_GATEWAY_CATALOG: readonly PaymentGatewayCatalogMeta[
 
 export interface EggyCreateThirdPartySelection {
   coderabbit: boolean
+  reviewerProvider?: ReviewerProvider
   codecov: boolean
   merger: (typeof CREATE_MERGER_PROVIDERS)[number]
   resend: boolean

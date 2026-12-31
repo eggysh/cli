@@ -9,7 +9,7 @@ import * as React from 'react'
 import Link from 'next/link'
 import { Badge } from '@workspace/ui/components/badge'
 import { Button } from '@workspace/ui/components/button'
-import { Dialog, DialogContent } from '@workspace/ui/components/dialog'
+import { Dialog, DialogContent, DialogTitle } from '@workspace/ui/components/dialog'
 import { Label } from '@workspace/ui/components/label'
 import { Switch } from '@workspace/ui/components/switch'
 import { cn } from '@workspace/ui/lib/utils'
@@ -129,13 +129,13 @@ export function SiteLegalFooter({
           </a>
         </nav>
       </div>
-      <Dialog open={cookieOpen} onOpenChange={setCookieOpen} modal={false} showOverlay={false}>
+      <Dialog open={cookieOpen} onOpenChange={setCookieOpen} modal={false}>
         <DialogContent
           className="fixed top-auto right-4 bottom-4 left-auto z-40 w-full max-w-sm translate-x-0 translate-y-0 rounded-2xl border border-border bg-popover p-4 text-xs text-popover-foreground shadow-lg sm:right-6 sm:bottom-6"
         >
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-foreground">Cookie Confirmation</span>
+              <DialogTitle className="text-xs font-medium text-foreground">Cookie Confirmation</DialogTitle>
               <Badge variant="secondary">{gpcHonored ? 'Sec-GPC Honored' : 'Privacy First'}</Badge>
             </div>
             <p className="text-muted-foreground">
