@@ -614,29 +614,30 @@ async function assertChecksAndReviewsReadyForMerge(options: {
           const snapPending = activeReviewers.filter((prov) => snap.runs.some((r) => matchesConfiguredReviewerCheckInDeps(prov, String(r.app?.slug ?? '').toLowerCase(), String(r.name ?? '')) && String(r.status ?? '').toLowerCase() !== 'completed'))
           const botSkippedProviders = options.isBotAuthoredPr
             ? activeReviewers.filter((prov) => {
-                const latestByName = new Map<string, { id: number; status: string; conclusion: string }>()
+                const latestByName = new Map<string, { id: number; ok: boolean }>()
                 snap.runs.forEach((r, idx) => {
-                  const slug = String(r.app?.slug ?? '').toLowerCase()
-                  const name = String(r.name ?? '').trim()
+                  const slug = (r.app?.slug || '').toLowerCase()
+                  const name = (r.name || '').trim()
                   if (!matchesConfiguredReviewerCheckInDeps(prov, slug, name)) return
-                  const id = typeof r.id === 'number' && Number.isFinite(r.id) ? r.id : idx + 1
+                  const id = typeof r.id === 'number' ? r.id : idx + 1
                   const key = `${slug}:${name.toLowerCase()}`
                   const prev = latestByName.get(key)
                   if (!prev || id >= prev.id) {
-                    latestByName.set(key, { id, status: String(r.status ?? '').toLowerCase(), conclusion: String(r.conclusion ?? '').toLowerCase() })
+                    latestByName.set(key, { id, ok: String(r.status).toLowerCase() === 'completed' && String(r.conclusion).toLowerCase() === 'skipped' })
                   }
                 })
-                if (latestByName.size === 0 || ![...latestByName.values()].every((r) => r.status === 'completed' && r.conclusion === 'skipped')) return false
-                const provComments = snap.comments.filter((cm) => isVerifiedReviewerBotActor(cm.user, [prov]))
-                if (provComments.length === 0) return false
-                const latestComment = provComments.reduce((acc, cur) => {
-                  const accTs = Date.parse(String(acc.updated_at ?? acc.created_at ?? ''))
-                  const curTs = Date.parse(String(cur.updated_at ?? cur.created_at ?? ''))
-                  if (Number.isFinite(accTs) && Number.isFinite(curTs)) return curTs >= accTs ? cur : acc
-                  return cur
-                })
-                const latestBody = String(latestComment.body ?? '')
-                return /authored by a bot without an assigned|skipped due to path filters/i.test(latestBody) && !/draft detected/i.test(latestBody)
+                let latestTs = -Infinity
+                let latestBody = ''
+                for (const cm of snap.comments) {
+                  if (!isVerifiedReviewerBotActor(cm.user, [prov])) continue
+                  const ts = Date.parse(cm.updated_at || cm.created_at || '')
+                  const rank = Number.isFinite(ts) ? ts : latestTs
+                  if (rank >= latestTs) {
+                    latestTs = rank
+                    latestBody = cm.body || ''
+                  }
+                }
+                return latestByName.size > 0 && [...latestByName.values()].every((r) => r.ok) && /authored by a bot without an assigned|skipped due to path filters/i.test(latestBody) && !/draft detected/i.test(latestBody)
               })
             : []
           const combinedDone = new Set([...[...checks.completedReviewerProviders].filter((p) => !snapChecks.includes(p)), ...snap.evalGate.completedProviders, ...botSkippedProviders])
