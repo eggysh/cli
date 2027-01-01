@@ -2995,7 +2995,10 @@ export function maskIntegrationFieldValue(value: string, isSecret: boolean): str
   const trimmed = String(value ?? '').trim()
   if (!trimmed) return ''
   if (!isSecret) return trimmed
-  if (trimmed.length <= 8) {
+  if (trimmed.length <= 4) {
+    return '••••••••'
+  }
+  if (trimmed.length <= 12) {
     return `${trimmed.slice(0, 2)}••••••`
   }
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
@@ -3044,6 +3047,9 @@ export function maskIntegrationFieldValue(value: string, isSecret: boolean): str
       }
       return `${trimmed.slice(0, authorityStart)}${authority}${maskedRest}`
     }
+  }
+  if (trimmed.length < 16) {
+    return `${trimmed.slice(0, 3)}••••••••${trimmed.slice(-2)}`
   }
   return `${trimmed.slice(0, 4)}••••••••${trimmed.slice(-4)}`
 }

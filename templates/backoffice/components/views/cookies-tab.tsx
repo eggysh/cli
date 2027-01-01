@@ -152,7 +152,7 @@ export function CookiesTab({
               id="bo-cookies-search"
               placeholder="Filter by name, email, cookie name, surface, or browser..."
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setQuery(e.target.value)}
             />
           </div>
 

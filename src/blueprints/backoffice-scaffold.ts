@@ -4,6 +4,7 @@
  * @license MIT
  */
 import type { ShadcnUiConfiguration } from '../shadcn-preset.js'
+import { classifyEnvVariable } from './secret-env-policy.js'
 
 /**
  * Default authentication methods that MUST always be enabled on every Backoffice:
@@ -58,15 +59,12 @@ export const BACKOFFICE_PLAIN_ENV_KEYS: ReadonlySet<string> = new Set([
   'WEBAUTHN_RP_ID',
 ])
 
-const BACKOFFICE_SENSITIVE_KEY_RE =
-  /(?:SECRET|TOKEN|API_KEY|PASSWORD|PASSWORD_HASH|TOTP_SECRET|PRIVATE_KEY|CREDENTIAL)/i
-
 export function isBackofficeSensitiveEnvKey(key: string): boolean {
   const clean = String(key ?? '').trim()
   if (!clean) return false
-  if (clean.startsWith('NEXT_PUBLIC_')) return false
-  if (BACKOFFICE_PLAIN_ENV_KEYS.has(clean)) return false
-  return BACKOFFICE_SENSITIVE_KEY_RE.test(clean)
+  return classifyEnvVariable(clean, {
+    explicitPlainKeys: BACKOFFICE_PLAIN_ENV_KEYS,
+  }).isSecret
 }
 
 const TAILSCALE_CLIENT_ID_FROM_SECRET_RE = /^tskey-client-([A-Za-z0-9]+)-/
@@ -625,7 +623,7 @@ Even if you have never used a VPN before, connecting and automating Backoffice t
   - Root \`apps/backoffice/app/layout.tsx\` applies \`has-data-[variant=inset]:bg-sidebar\` to **both** \`<html>\` and \`<body>\`.
   - Left \`<Sidebar variant="inset">\` contains **zero redundant \`Surfaces\` / \`Ecosystem\` groups** and **does not duplicate \`Account Security\` in the main navigation**; clicking the top-left Brand Mark navigates directly to the main Landing Page; bottom \`<SidebarFooter>\` holds the full-circle staff avatar + account dropdown (\`Account Security\`, Theme Toggle, Sign out) and \`v<version>\` + lowercase stage (hidden on \`PROD\`).
   - Top sticky \`<header className="... md:rounded-t-xl">\` inside \`<SidebarInset className="min-w-0">\` contains **zero environment/stage badges** and **zero Backoffice double naming** in the breadcrumb.
-  - Default-collapsed (\`defaultOpen={false}\`) **Right Activity Sidebar** renders **Notifications** at the top and **AI Chat** (\`Soon\`) at the bottom, paired with \`<MobileRightActivityTrigger />\` in the header.
+  - Default-collapsed (\`defaultOpen={false}\`) **Right Activity Sidebar** renders **Notifications** (and an optional custom slot when configured), paired with \`<MobileRightActivityTrigger />\` in the header.
   - Standardized \`<SiteLegalFooter />\` renders across every page and error boundary (\`not-found.tsx\`, \`error.tsx\`, \`global-error.tsx\`) with \`Docs\`, \`Support\`, \`Status\`, \`Terms of Service\`, \`Privacy Policy\`, interactive \`Feedback\` modal (\`/api/feedback\`), and \`Cookie\` preferences (no \`Studio\` link).
   - Every data \`<Table>\` is wrapped in \`w-full min-w-0 max-w-full overflow-hidden rounded-xl border\` inside \`grid min-w-0 grid-cols-1\` parents so horizontal scrolling works cleanly without clipping.
 - **Left-Sidebar Operations Views + Profile Menu \`Account Security\` (Zero Dummy Data & Strict Non-Primary Focus Hierarchy):**
@@ -1112,7 +1110,7 @@ export function buildRunnableBackofficeAppFiles(
 
 1. **Mandatory Default Login Hierarchy:** Always keep **Passkey** (\`variant="default"\`, primary #1), **Google** (\`variant="outline"\`, non-primary #2), and **Email + Password** (\`variant="secondary"\`, non-primary #3 submit button) active by default on \`/login\`, plus 4-method MFA (Passkey, 2FA TOTP, WhatsApp/Telegram/SMS Phone OTP, Recovery Codes) and Forgot/Reset Password (\`/forgot\`, \`/reset\`).
 2. **Zero-Trust VPN-Only Gate:** Preserve \`proxy.ts\` and \`evaluateBackofficeVpnAccess\` fail-closed HTTP \`403\` enforcement for public non-VPN traffic in hosted/production environments.
-3. **Standardized Eggy Shell & Universal Scrollability:** Preserve \`has-data-[variant=inset]:bg-sidebar\` on \`<html>\` and \`<body>\`, zero env/stage badges and zero double naming in \`<header>\`, zero \`Surfaces\` group in Left \`<Sidebar>\`, top-left Brand -> Landing Page, default-collapsed Right Activity Sidebar (\`Notifications\` + \`AI Chat\`), standardized \`<SiteLegalFooter />\`, and anti-clipping \`<Table>\` wrappers.
+3. **Standardized Eggy Shell & Universal Scrollability:** Preserve \`has-data-[variant=inset]:bg-sidebar\` on \`<html>\` and \`<body>\`, zero env/stage badges and zero double naming in \`<header>\`, zero \`Surfaces\` group in Left \`<Sidebar>\`, top-left Brand -> Landing Page, default-collapsed Right Activity Sidebar (\`Notifications\`), standardized \`<SiteLegalFooter />\`, and anti-clipping \`<Table>\` wrappers.
 4. **Verification & Local Auto-Commit:** Pass \`node scripts/verify-design-system.mjs\`, \`node scripts/verify-nextjs-best-practices.mjs\`, \`node scripts/verify-production-readiness.mjs\`, and \`pnpm test\`, then run \`eggy commit --check\` without pushing.
 `,
     ],

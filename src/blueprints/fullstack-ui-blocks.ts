@@ -23,7 +23,7 @@ export function buildFullstackUiBlocksTsx(params: EggyDirectoryBlueprintParams):
  *  - Zero raw HTML controls (<Button>, <Input>, <Card>, <Badge>, <Separator> exclusively)
  *  - Semantic CSS tokens only (zero hardcoded Tailwind color palettes)
  *  - Sticky Header on every page (zero env badge, zero breadcrumb double naming)
- *  - Default-collapsed Right Activity Sidebar (Notifications + Chatbox even when Soon)
+ *  - Default-collapsed Right Activity Sidebar (Notifications + optional chatboxSlot)
  *  - Standardized SiteLegalFooter (variant="dashboard"|"standalone") + Smart HistoryBackButton
  *  - Dual-Surface Root UX (clicking full-circle BrandMark returns to Landing Page)
  *  - Default Google + Apple + Microsoft OAuth + Passkey + 6-Digit Auto-Verify MFA
@@ -274,8 +274,8 @@ export function MobileRightActivityTrigger({
   const formattedUnread = unreadCount > 99 ? "99+" : String(unreadCount)
   const label =
     unreadCount > 0
-      ? \`Notifications & AI Chat (\${formattedUnread} unread)\`
-      : "Notifications & AI Chat"
+      ? \`Notifications (\${formattedUnread} unread)\`
+      : "Notifications"
 
   return (
     <Tooltip>
@@ -435,45 +435,11 @@ function RightActivitySidebarInner({
           </ScrollArea>
         )}
 
-        {isExpanded && activePanel === "ai-chat" && (
+        {isExpanded && activePanel === "ai-chat" && chatboxSlot ? (
           <ScrollArea className="min-h-0 flex-1 p-3 group-data-[collapsible=icon]:hidden">
-            {chatboxSlot ?? (
-              <Card size="sm" className="bg-background">
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-sm">
-                    <BotIcon className="size-4 shrink-0 text-primary" />
-                    <span className="truncate">{brandName} AI Chat</span>
-                  </CardTitle>
-                  <CardDescription className="text-xs">
-                    Workspace AI Assistant chatbox is reserved here and ready to connect to your LLM provider.
-                  </CardDescription>
-                  <CardAction>
-                    <Badge variant="secondary">Soon</Badge>
-                  </CardAction>
-                </CardHeader>
-                <CardContent className="flex flex-col gap-3">
-                  <Textarea
-                    rows={3}
-                    readOnly
-                    value="Ask the assistant to summarize recent activity or inspect workspace status..."
-                    aria-label="AI Chat Prompt Preview"
-                    className="text-xs"
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    className="self-start"
-                    onClick={() => setActivePanel("notifications")}
-                  >
-                    <ArrowLeftIcon data-icon="inline-start" />
-                    Back to Notifications
-                  </Button>
-                </CardContent>
-              </Card>
-            )}
+            {chatboxSlot}
           </ScrollArea>
-        )}
+        ) : null}
       </SidebarContent>
 
       {chatboxSlot ? (

@@ -100,10 +100,11 @@ export async function captureSentryException(
   const env = context.env ?? process.env
   const rawDsn = (env.SENTRY_DSN || '').trim()
   if (!rawDsn) return false
-  const parsed = new URL(rawDsn)
+  const parsed = validateSafeOutboundHttpsUrl(rawDsn, { allowCredentials: true })
+  if (!parsed) return false
   const publicKey = parsed.username
   const projectId = parsed.pathname.split('/').filter(Boolean).pop()
-  if (!publicKey || !projectId) return false
+  if (!publicKey || !projectId || !/^[A-Za-z0-9_-]{1,64}$/.test(projectId)) return false
 
   const trace = resolveW3CTraceparent(context.traceparent)
   const eventId = randomBytes(16).toString('hex')
@@ -173,7 +174,9 @@ export async function trackPostHogZeroPiiEvent(
 ): Promise<boolean> {
   const apiKey = (env.POSTHOG_PROJECT_API_KEY || '').trim()
   if (!apiKey) return false
-  const host = (env.POSTHOG_HOST || 'https://us.i.posthog.com').replace(/\\/+$/, '')
+  const parsedHost = validateSafeOutboundHttpsUrl(env.POSTHOG_HOST || 'https://us.i.posthog.com')
+  if (!parsedHost) return false
+  const host = \`\${parsedHost.origin}\${parsedHost.pathname.replace(/\\/+$/, '')}\`
   const hashedActor = createHash('sha256').update(distinctId).digest('hex').slice(0, 32)
   const res = await fetch(\`\${host}/capture/\`, {
     method: 'POST',
@@ -304,13 +307,15 @@ export async function checkUpstashSlidingWindowRateLimit(params: {
   const env = params.env ?? process.env
   const baseUrl = (env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\\/+$/, '')
   const token = (env.UPSTASH_REDIS_REST_TOKEN || '').trim()
-  if (!baseUrl || !token || !baseUrl.startsWith('https://')) {
+  const parsedBase = validateSafeOutboundHttpsUrl(baseUrl)
+  if (!parsedBase || !token) {
     return checkInMemorySlidingWindowFallback(params)
   }
+  const safeBaseUrl = \`\${parsedBase.origin}\${parsedBase.pathname.replace(/\\/+$/, '')}\`
   const bucket = Math.floor(Date.now() / 1000 / Math.max(1, params.windowSeconds))
   const redisKey = \`rl:\${params.key}:\${bucket}\`
   try {
-    const res = await fetch(\`\${baseUrl}/pipeline\`, {
+    const res = await fetch(\`\${safeBaseUrl}/pipeline\`, {
       method: 'POST',
       headers: {
         Authorization: \`Bearer \${token}\`,
@@ -378,6 +383,8 @@ export async function reportNestJsObserveDiagnosticSpan(params: {
   const trace = resolveW3CTraceparent(params.traceparent)
   const otlpEndpoint = (env.OTEL_EXPORTER_OTLP_ENDPOINT || '').trim()
   if (!otlpEndpoint) return true
+  const parsedOtlp = validateSafeOutboundHttpsUrl(otlpEndpoint)
+  if (!parsedOtlp) return false
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     traceparent: trace.traceparent,
@@ -386,7 +393,7 @@ export async function reportNestJsObserveDiagnosticSpan(params: {
   if (apiKey) {
     headers['X-NestJS-Devtools-Token'] = apiKey
   }
-  const res = await fetch(otlpEndpoint, {
+  const res = await fetch(parsedOtlp.toString(), {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -551,9 +558,9 @@ export async function sendSlackNotification(
   text: string,
   env: NodeJS.ProcessEnv = process.env
 ): Promise<boolean> {
-  const webhookUrl = (env.SLACK_WEBHOOK_URL || '').trim()
-  if (!webhookUrl) return false
-  const res = await fetch(webhookUrl, {
+  const parsedWebhook = validateSafeOutboundHttpsUrl(env.SLACK_WEBHOOK_URL || '')
+  if (!parsedWebhook) return false
+  const res = await fetch(parsedWebhook.toString(), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text: scrubSecretsAndPii(text, 2000) }),
@@ -567,9 +574,9 @@ export async function sendDiscordNotification(
   content: string,
   env: NodeJS.ProcessEnv = process.env
 ): Promise<boolean> {
-  const webhookUrl = (env.DISCORD_WEBHOOK_URL || '').trim()
-  if (!webhookUrl) return false
-  const res = await fetch(webhookUrl, {
+  const parsedWebhook = validateSafeOutboundHttpsUrl(env.DISCORD_WEBHOOK_URL || '')
+  if (!parsedWebhook) return false
+  const res = await fetch(parsedWebhook.toString(), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ content: scrubSecretsAndPii(content, 1900) }),
@@ -903,7 +910,16 @@ export async function autoProvisionSocialOAuthProviderLive(params: {
       message: \`Missing Client ID or Secret — open \${consoleUrl}\`,
     }
   }
-  const tenant = encodeURIComponent((params.microsoftTenantId || 'common').trim())
+  const rawTenant = (params.microsoftTenantId || 'common').trim()
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(rawTenant) || rawTenant === '.' || rawTenant === '..') {
+    return {
+      ok: false,
+      callbackUrl,
+      consoleUrl,
+      message: 'Invalid Microsoft tenant ID format.',
+    }
+  }
+  const tenant = encodeURIComponent(rawTenant)
   const tokenEndpoints: Record<BlueprintSocialProviderId, [string, 'json' | 'basic' | 'body']> = {
     github: ['https://github.com/login/oauth/access_token', 'json'],
     google: ['https://oauth2.googleapis.com/token', 'body'],
@@ -953,7 +969,23 @@ export async function autoProvisionSocialOAuthProviderLive(params: {
     redirect: 'error',
     signal: AbortSignal.timeout(8_000),
   }).catch(() => null)
-  if (res) {
+  if (!res) {
+    return {
+      ok: false,
+      callbackUrl,
+      consoleUrl,
+      message: \`Unable to reach \${params.provider} OAuth token endpoint to verify credentials. Check network connectivity and retry.\`,
+    }
+  }
+  if (res.status >= 500 || res.status === 403 || res.status === 404 || res.status === 429) {
+    return {
+      ok: false,
+      callbackUrl,
+      consoleUrl,
+      message: \`Provider token endpoint returned HTTP \${res.status}; unable to verify \${params.provider} OAuth credentials.\`,
+    }
+  }
+  {
     const json = (await res.json().catch(() => ({}))) as {
       error?: string | { message?: string; code?: number }
     }
@@ -1030,7 +1062,11 @@ export function buildDefaultOAuthAuthorizeUrl(params: {
     return \`https://appleid.apple.com/auth/authorize?\${qs.toString()}\`
   }
   if (provider === 'microsoft') {
-    const tenant = (params.microsoftTenantId || 'common').trim()
+    const rawTenant = (params.microsoftTenantId || 'common').trim()
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(rawTenant) || rawTenant === '.' || rawTenant === '..') {
+      throw new Error('Invalid Microsoft tenant ID format.')
+    }
+    const tenant = encodeURIComponent(rawTenant)
     const qs = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
@@ -1508,10 +1544,46 @@ function isPrivateIpv4Octets(a: number, b: number, c: number): boolean {
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 88 && c === 99) ||
     (a === 192 && b === 168) ||
     (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     a >= 224
   )
+}
+
+function parseIpv6Hextets(addr: string): number[] | null {
+  let base = addr
+  let tail: number[] = []
+  if (base.includes('.')) {
+    const lastColon = base.lastIndexOf(':')
+    if (lastColon < 0) return null
+    const v4 = base.slice(lastColon + 1)
+    if (isIP(v4) !== 4) return null
+    const [a = 0, b = 0, c = 0, d = 0] = v4.split('.').map(Number)
+    tail = [(a << 8) | b, (c << 8) | d]
+    base = base.slice(0, lastColon)
+    if (base.endsWith(':')) base += ':'
+  }
+  const target = 8 - tail.length
+  const halves = base.split('::')
+  if (halves.length > 2) return null
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return []
+    const nums: number[] = []
+    for (const g of part.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/i.test(g)) return null
+      nums.push(Number.parseInt(g, 16))
+    }
+    return nums
+  }
+  const left = parsePart(halves[0] ?? '')
+  const right = halves.length === 2 ? parsePart(halves[1] ?? '') : []
+  if (!left || !right) return null
+  if (halves.length === 1) return left.length === target ? [...left, ...tail] : null
+  const missing = target - left.length - right.length
+  return missing >= 1 ? [...left, ...new Array<number>(missing).fill(0), ...right, ...tail] : null
 }
 
 export function isPrivateOrLoopbackWebhookHost(hostname: string): boolean {
@@ -1541,30 +1613,50 @@ export function isPrivateOrLoopbackWebhookHost(hostname: string): boolean {
     return isPrivateIpv4Octets(a, b, c)
   }
   if (v === 6) {
-    if (lower === '::1' || lower === '::') return true
-    const mappedV4 = /^::ffff:(\\d+\\.\\d+\\.\\d+\\.\\d+)$/.exec(lower)
-    if (mappedV4?.[1] && isIP(mappedV4[1]) === 4) {
-      const [a = 0, b = 0, c = 0] = mappedV4[1].split('.').map(Number)
-      return isPrivateIpv4Octets(a, b, c)
+    const h = parseIpv6Hextets(lower)
+    if (!h) return true
+    const zero5 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0
+    if (zero5 && h[5] === 0) return true
+    if ((zero5 && h[5] === 0xffff) || (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0)) {
+      return isPrivateIpv4Octets((h[6]! >> 8) & 0xff, h[6]! & 0xff, (h[7]! >> 8) & 0xff)
     }
-    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower)
-    if (mappedHex?.[1] && mappedHex[2]) {
-      const hi = Number.parseInt(mappedHex[1], 16)
-      const lo = Number.parseInt(mappedHex[2], 16)
-      return isPrivateIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff)
+    return (
+      (h[0]! & 0xfe00) === 0xfc00 ||
+      (h[0]! & 0xffc0) === 0xfe80 ||
+      (h[0]! & 0xffc0) === 0xfec0 ||
+      (h[0]! & 0xff00) === 0xff00 ||
+      (h[0] === 0x0064 && h[1] === 0xff9b && ((h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) || h[2] === 0x0001)) ||
+      (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) ||
+      h[0] === 0x2002 ||
+      (h[0] === 0x2001 && (h[1] === 0x0000 || h[1] === 0x0db8))
+    )
+  }
+  try {
+    const norm = new URL(\`https://\${lower}\`).hostname.replace(/^\\[|\\]$/g, '')
+    if (norm && norm !== lower && isIP(norm) !== 0) {
+      return isPrivateOrLoopbackWebhookHost(norm)
     }
-    if (
-      lower.startsWith('fc') ||
-      lower.startsWith('fd') ||
-      lower.startsWith('fe80') ||
-      lower.startsWith('fec') ||
-      lower.startsWith('ff') ||
-      lower.startsWith('64:ff9b:')
-    ) {
-      return true
-    }
+  } catch {
+    return true
   }
   return false
+}
+
+export function validateSafeOutboundHttpsUrl(
+  rawUrl: string,
+  options: { allowCredentials?: boolean } = {}
+): URL | null {
+  const trimmed = String(rawUrl || '').trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:') return null
+    if (!options.allowCredentials && (parsed.username || parsed.password)) return null
+    if (isPrivateOrLoopbackWebhookHost(parsed.hostname)) return null
+    return parsed
+  } catch {
+    return null
+  }
 }
 
 export function hashPhoneOtpHmac(code: string, scope: string, secret: string): string {
