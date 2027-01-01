@@ -1993,7 +1993,6 @@ export async function runPushWorkflow(
     startWaitBudget()
     let lastHeartbeatAt = waitStart
     let lastPendingSig = ''
-    let pollCount = 0
     let emptyCheckPolls = 0
     let missingRequiredPolls = 0
     let cancelledGracePolls = 0
@@ -2003,7 +2002,6 @@ export async function runPushWorkflow(
     const maxCancelledGracePolls = pollIntervalMs >= 1_000 ? 6 : 2
 
     while (true) {
-      pollCount += 1
       const [snap, lifecycle] = await Promise.all([
         inspectCommitChecks(false),
         inspectPullRequestLifecycle()
