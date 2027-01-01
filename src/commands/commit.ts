@@ -15,7 +15,6 @@ import {
   realpathSync,
   statSync
 } from 'node:fs'
-import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {

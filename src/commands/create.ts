@@ -41,7 +41,6 @@ import {
   DEPENDABOT_POOL_RULESET_NAME,
   ensureDependabotPoolLabels,
   formatUnprotectedRepositoryWarning,
-  formatUnsupportedPrivateRepoRulesetsMessage,
   isGitHubDraftPrPlanRestrictionError,
   GITHUB_ACTIONS_INTEGRATION_ID,
   resolveEnvironmentBypassAppIds,
@@ -82,10 +81,7 @@ import {
   type WorldClassStackConfiguration
 } from '../features-preset.js'
 import {
-  BACKEND_DATABASE_PROVIDERS,
   BACKEND_DATABASES,
-  BACKEND_DEPLOYMENT_PROVIDERS,
-  BACKEND_ORMS,
   buildNestJsInitCommand,
   validateBackendConfiguration,
   type BackendConfiguration
@@ -104,7 +100,6 @@ import {
   DEFAULT_SHADCN_PRESET_CODE,
   decodeShadcnPresetToken,
   EGGY_PRIMARY_PROJECT_TYPES,
-  EGGY_PROJECT_TYPES,
   projectHasBackend,
   projectHasWebFrontend,
   projectPublishesDockerImage,
@@ -152,7 +147,6 @@ import {
   createDefaultPhoneProviderSelection,
   createDefaultSurfaceSelection,
   createDefaultThirdPartySelection,
-  decodeEggyCreatePresetToken,
   DESKTOP_ONLY_CLI_WARNING_TEXT,
   encodeEggyCreatePresetToken,
   getRegisteredEggyPresetTokenPayload,

@@ -1793,3 +1793,206 @@ test('H-22 hardening: assertSafeRepoWriteTarget blocks intermediate directory sy
     rmSync(sandbox, { recursive: true, force: true })
   }
 })
+
+test('PR-L2 hardening: readLiveDaemonState preserves live busy daemon.json, reviewThreads paginates >100 threads, multi-bot reviewFixRounds counts distinct commits per bot, and hooks/templates enforce OIDC & delete guards', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const { createServer: createHttpServer } = await import('node:http')
+  const { readLiveDaemonState, resolveDaemonStatePath } = await import('../src/commands/daemon.js')
+  const { fetchUniversalPrGateSnapshot, runWatchPrReviewWorkflow } = await import(
+    '../src/commands/push.js'
+  )
+  const { createGitHubClient } = await import('../src/github.js')
+  const { renderPrePushHook, renderStandaloneGitopsActionWorkflows } = await import(
+    '../src/templates.js'
+  )
+
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-pr-l2-'))
+  try {
+    // 1. Live busy daemon (fetch timeout) keeps daemon.json intact; dead PID cleans it up
+    const stateFile = resolveDaemonStatePath(process.env, sandbox)
+    mkdirSync(join(sandbox, '.config', 'eggy'), { recursive: true })
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        pid: process.pid,
+        port: 54321,
+        token: 'eggy_daemon_1234567890123456789012345678',
+        protocolVersion: '1.0',
+        startedAt: '2026-12-31T00:00:00.000Z'
+      }),
+      { mode: 0o600 }
+    )
+    const busyRes = await readLiveDaemonState({
+      homeDirectory: sandbox,
+      isPidAlive: () => true,
+      fetchImpl: async () => {
+        throw new Error('TimeoutError: The operation was aborted due to timeout')
+      }
+    })
+    assert.equal(busyRes, null)
+    assert.equal(existsSync(stateFile), true, 'Live busy daemon PID must never have daemon.json deleted')
+
+    const deadRes = await readLiveDaemonState({
+      homeDirectory: sandbox,
+      isPidAlive: () => false,
+      fetchImpl: async () => {
+        throw new Error('ECONNREFUSED')
+      }
+    })
+    assert.equal(deadRes, null)
+    assert.equal(existsSync(stateFile), false, 'Dead daemon PID must clean up stale daemon.json')
+
+    // 2. Paginated reviewThreads (>100 threads across 2 pages) + multi-bot distinct-commit reviewFixRounds
+    const fakeTok = ['ghp', 'unit', 'prl2', '1234567890abcdef'].join('_')
+    const srv = createHttpServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      const chunks: Buffer[] = []
+      req.on('data', (c) => chunks.push(Buffer.from(c)))
+      req.on('end', () => {
+        const body = chunks.length > 0 ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { variables?: { after?: string | null } }) : {}
+        const send = (code: number, payload: unknown) => {
+          res.writeHead(code, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(payload))
+        }
+        if (reqUrl.pathname === '/graphql') {
+          const after = body.variables?.after ?? null
+          if (!after) {
+            return send(200, {
+              data: {
+                repository: {
+                  pullRequest: {
+                    reviewThreads: {
+                      pageInfo: { hasNextPage: true, endCursor: 'cursor_p1' },
+                      nodes: Array.from({ length: 100 }, (_, i) => ({
+                        id: `t_${i}`,
+                        isResolved: true,
+                        isOutdated: false,
+                        comments: { nodes: [] }
+                      }))
+                    }
+                  }
+                }
+              }
+            })
+          }
+          return send(200, {
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: 't_101',
+                        isResolved: false,
+                        isOutdated: false,
+                        comments: {
+                          nodes: [
+                            {
+                              body: '_⚠️ Potential issue_ | _🔴 Critical_\nFix auth bypass',
+                              path: 'src/guard.ts',
+                              line: 44,
+                              author: { __typename: 'Bot', login: 'coderabbitai' }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          })
+        }
+        if (reqUrl.pathname === '/repos/acme/demo/pulls/88') {
+          return send(200, { state: 'open', merged: false, head: { sha: 'sha_round_1' } })
+        }
+        if (reqUrl.pathname.includes('/check-runs')) {
+          return send(200, {
+            check_runs: [
+              { id: 1, name: 'ci', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+              { id: 2, name: 'CodeRabbit', status: 'completed', conclusion: 'success', app: { slug: 'coderabbitai' } },
+              { id: 3, name: 'gemini-review', status: 'completed', conclusion: 'success', app: { slug: 'gemini-code-assist' } }
+            ]
+          })
+        }
+        if (reqUrl.pathname === '/repos/acme/demo/pulls/88/reviews') {
+          return send(200, [
+            { state: 'CHANGES_REQUESTED', commit_id: 'sha_round_0', submitted_at: '2026-12-31T01:00:00Z', user: { login: 'coderabbitai[bot]', type: 'Bot' } },
+            { state: 'CHANGES_REQUESTED', commit_id: 'sha_round_0', submitted_at: '2026-12-31T01:01:00Z', user: { login: 'gemini-code-assist[bot]', type: 'Bot' } },
+            { state: 'CHANGES_REQUESTED', commit_id: 'sha_round_1', submitted_at: '2026-12-31T01:10:00Z', user: { login: 'coderabbitai[bot]', type: 'Bot' } },
+            { state: 'CHANGES_REQUESTED', commit_id: 'sha_round_1', submitted_at: '2026-12-31T01:11:00Z', user: { login: 'gemini-code-assist[bot]', type: 'Bot' } }
+          ])
+        }
+        return send(200, [])
+      })
+    })
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+    const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`
+    try {
+      const ghClient = createGitHubClient({
+        token: fakeTok,
+        apiUrl: origin,
+        graphqlUrl: `${origin}/graphql`
+      })
+      const snap = await fetchUniversalPrGateSnapshot({
+        client: ghClient,
+        owner: 'acme',
+        repo: 'demo',
+        prNumber: 88,
+        headSha: 'sha_round_1',
+        providers: ['coderabbit', 'gemini']
+      })
+      assert.equal(snap.hasMoreThreads, false)
+      assert.equal(snap.evalGate.blockingFindings[0]?.path, 'src/guard.ts')
+
+      const watchOut = await runWatchPrReviewWorkflow({
+        repo: 'acme/demo',
+        prNumber: 88,
+        reviewers: 'coderabbit,gemini',
+        env: { GH_TOKEN: fakeTok, GITHUB_API_URL: origin, GITHUB_GRAPHQL_URL: `${origin}/graphql` }
+      })
+      assert.equal(watchOut.status, 'CHANGES_REQUESTED')
+      assert.equal(watchOut.reviewFixRounds, 2, '2 bots across 2 commits = 2 rounds, not 4')
+      assert.equal(watchOut.circuitBreakerTriggered, false)
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()))
+    }
+
+    // 3. renderStandaloneGitopsActionWorkflows quotes branch inputs & enables OIDC pr-merge; pre-push blocks --delete main
+    const wfs = renderStandaloneGitopsActionWorkflows({
+      mainBranch: 'trunk',
+      devBranch: 'develop'
+    })
+    assert.match(wfs.prYml, /main-branch: "trunk"/)
+    assert.match(wfs.prYml, /dev-branch: "develop"/)
+    assert.match(wfs.prYml, /mode: pr-merge\n\s+use-oidc: "true"/)
+    assert.match(wfs.prYml, /id-token: write/)
+    assert.match(wfs.prYml, /statuses: read/)
+    assert.throws(
+      () => renderStandaloneGitopsActionWorkflows({ mainBranch: 'main\nfoo: bar', devBranch: 'dev' }),
+      /Invalid main-branch/
+    )
+
+    const zeroSha = '0'.repeat(40)
+    const liveSha = 'a'.repeat(40)
+    const renderedHook = renderPrePushHook(['main', 'dev', 'hotfix', 'release'])
+    const hookResDeleteMain = spawnSync('sh', ['-c', renderedHook], {
+      input: `(delete) ${zeroSha} refs/heads/main ${liveSha}\n`,
+      encoding: 'utf8'
+    })
+    assert.notEqual(hookResDeleteMain.status, 0)
+    const hookResDeleteRelease = spawnSync('sh', ['-c', renderedHook], {
+      input: `(delete) ${zeroSha} refs/heads/release/v0.1.0 ${liveSha}\n`,
+      encoding: 'utf8'
+    })
+    assert.equal(hookResDeleteRelease.status, 0)
+
+    const repoPreCommit = readFileSync(join(process.cwd(), '.githooks', 'pre-commit'), 'utf8')
+    const patLine = repoPreCommit.split(/\r?\n/).find((l) => l.startsWith("secret_pattern='"))
+    assert.ok(patLine)
+    assert.equal(patLine.includes('(?:'), false, 'pre-commit secret_pattern must be pure POSIX ERE')
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})

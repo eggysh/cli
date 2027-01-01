@@ -5,8 +5,8 @@
  * @license MIT
  */
 
-import { existsSync, fstatSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, fstatSync, realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { CliError } from './auth.js'
@@ -83,21 +83,7 @@ import {
   type RepoVisibility
 } from './commands/create.js'
 import {
-  AUDIT_HELP,
-  BILLING_HELP,
-  CHAT_HELP,
-  CONFIG_HELP,
-  DEVICE_HELP,
-  GRAPH_HELP,
-  INTEGRATIONS_HELP,
-  MONITORING_HELP,
-  NOTIFICATIONS_HELP,
-  ORG_HELP,
-  PROFILE_HELP,
-  REPO_HELP,
-  runCloudParityCommand,
-  SPACES_HELP,
-  TEAM_HELP
+  runCloudParityCommand
 } from './commands/cloud.js'
 import {
   CREATE_AI_MODELS,
@@ -129,7 +115,6 @@ import {
   createDefaultGovernanceSelection,
   createDefaultNotificationSelection,
   createDefaultSurfaceSelection,
-  decodeEggyCreatePresetToken,
   DESKTOP_ONLY_CLI_WARNING_TEXT,
   encodeEggyCreatePresetToken,
   getRegisteredEggyPresetTokenPayload,
@@ -213,7 +198,6 @@ import {
   runVercelWorkflow
 } from './commands/vercel.js'
 import {
-  clearEggyCloudCredentials,
   maskEggyAccessToken,
   runEggyLoginWorkflow,
   runEggyLogoutWorkflow,
@@ -251,7 +235,6 @@ import {
 } from './commands/release.js'
 import {
   buildInteractiveTaskChoices,
-  DEFAULT_TASK_TYPES,
   isSupportedTaskType,
   parseInteractiveTaskChoice,
   parseTaskHeaderShorthand,
@@ -263,8 +246,7 @@ import {
 import { defaultExecRunner, validateHashAlgorithm, type ExecRunner } from './git.js'
 import {
   createGitHubClient,
-  inspectRemoteRepositoryProtection,
-  type GovernanceAccountMode
+  inspectRemoteRepositoryProtection
 } from './github.js'
 import { parseGitHubRepoFromRemoteUrl } from './commands/commit.js'
 import { displayManPage } from './man.js'
@@ -297,13 +279,9 @@ import {
   COMMIT_HELP,
   COOLIFY_HELP,
   CREATE_HELP,
-  DAEMON_HELP,
   getTopicHelp,
   HELP_HELP,
   HOTFIX_HELP,
-  INIT_HELP,
-  LOGIN_HELP,
-  LOGOUT_HELP,
   MAN_HELP,
   PRODUCTION_HELP,
   PUSH_HELP,
@@ -312,18 +290,13 @@ import {
   renderAllCommandsHelpReference,
   renderTopicHelpByCanonicalName,
   resolveCanonicalHelpTopic,
-  ROLLBACK_HELP,
   ROOT_HELP,
   SLACK_HELP,
-  STATUS_HELP,
   stripControlChars,
   suggestClosestCliCommand,
-  SYNC_HELP,
   TASK_HELP,
   validateAccountTypeFlag,
-  VERCEL_HELP,
-  VERSION_HELP,
-  WHOAMI_HELP
+  VERSION_HELP
 } from './cli-help-catalog.js'
 
 export { readPackageVersion }

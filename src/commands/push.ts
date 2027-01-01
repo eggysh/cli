@@ -4285,6 +4285,86 @@ export async function fetchUniversalPrGateSnapshot(params: {
     }
     return { ok: false, items: [], errorMessage: `paginated ${baseEndpoint} exceeded 2000 entries` }
   }
+  type ThreadNode = {
+    id?: string
+    isResolved?: boolean
+    isOutdated?: boolean
+    comments?: {
+      nodes?: Array<{
+        body?: string
+        path?: string
+        line?: number | null
+        author?: { __typename?: string; login?: string } | null
+      }>
+    }
+  }
+  const fetchAllReviewThreads = async (): Promise<{
+    ok: boolean
+    nodes: ThreadNode[]
+    hasMore: boolean
+    errorMessage: string
+  }> => {
+    if (!client.graphql) {
+      return { ok: true, nodes: [], hasMore: false, errorMessage: '' }
+    }
+    const collected: ThreadNode[] = []
+    let cursor: string | null = null
+    for (let page = 1; page <= 20; page += 1) {
+      const gqlRes: Awaited<ReturnType<NonNullable<typeof client.graphql>>> = await client.graphql<{
+        repository?: {
+          pullRequest?: {
+            reviewThreads?: {
+              pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }
+              nodes?: ThreadNode[]
+            }
+          }
+        }
+      }>(
+        `query($owner: String!, $name: String!, $pr: Int!, $after: String) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated comments(first: 5) { nodes { body path line author { __typename login } } } } } } } }`,
+        { owner, name: repo, pr: prNumber, after: cursor }
+      )
+      const conn = (
+        gqlRes.data as
+          | {
+              repository?: {
+                pullRequest?: {
+                  reviewThreads?: {
+                    pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }
+                    nodes?: ThreadNode[]
+                  }
+                }
+              }
+            }
+          | null
+          | undefined
+      )?.repository?.pullRequest?.reviewThreads
+      const pageNodes = conn?.nodes
+      const pageValid =
+        gqlRes.ok &&
+        Array.isArray(pageNodes) &&
+        pageNodes.every((t) =>
+          Boolean(t && typeof t === 'object' && (t.isResolved === true || Array.isArray(t.comments?.nodes)))
+        )
+      if (!pageValid) {
+        return {
+          ok: false,
+          nodes: [],
+          hasMore: false,
+          errorMessage: gqlRes.errorMessage || 'invalid GraphQL reviewThreads response'
+        }
+      }
+      collected.push(...pageNodes)
+      if (!conn?.pageInfo?.hasNextPage) {
+        return { ok: true, nodes: collected, hasMore: false, errorMessage: '' }
+      }
+      const nextCursor = typeof conn?.pageInfo?.endCursor === 'string' ? conn.pageInfo.endCursor : ''
+      if (!nextCursor) {
+        return { ok: true, nodes: collected, hasMore: true, errorMessage: '' }
+      }
+      cursor = nextCursor
+    }
+    return { ok: true, nodes: collected, hasMore: true, errorMessage: '' }
+  }
   const [checksRes, reviewsRes, commentsRes, threadsRes] = await Promise.all([
     fetchAllPages<{ id?: number; name?: string; status?: string; conclusion?: string | null; started_at?: string | null; completed_at?: string | null; app?: { slug?: string } | null }>(
       `${repoPath}/commits/${encodeURIComponent(headSha)}/check-runs`,
@@ -4292,31 +4372,20 @@ export async function fetchUniversalPrGateSnapshot(params: {
     ),
     fetchAllPages<{ state?: string; commit_id?: string; submitted_at?: string; body?: string; author_association?: string; user?: { login?: string; type?: string } | null }>(`${repoPath}/pulls/${prNumber}/reviews`),
     fetchAllPages<{ id?: number | string; body?: string; created_at?: string; updated_at?: string; author_association?: string; user?: { login?: string; type?: string } | null }>(`${repoPath}/issues/${prNumber}/comments`),
-    client.graphql
-      ? client.graphql<{ repository?: { pullRequest?: { reviewThreads?: { pageInfo?: { hasNextPage?: boolean }; nodes?: Array<{ id?: string; isResolved?: boolean; isOutdated?: boolean; comments?: { nodes?: Array<{ body?: string; path?: string; line?: number | null; author?: { __typename?: string; login?: string } | null }> } }> } } } }>(
-          `query($owner: String!, $name: String!, $pr: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) { reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated comments(first: 5) { nodes { body path line author { __typename login } } } } } } } }`,
-          { owner, name: repo, pr: prNumber }
-        )
-      : Promise.resolve({ status: 200, ok: true, data: null, errorMessage: '' })
+    fetchAllReviewThreads()
   ])
-  const rawThreadNodes = threadsRes.data?.repository?.pullRequest?.reviewThreads?.nodes
-  const threadsValid = client.graphql
-    ? threadsRes.ok &&
-      Array.isArray(rawThreadNodes) &&
-      rawThreadNodes.every((t) => Boolean(t && typeof t === 'object' && (t.isResolved === true || Array.isArray(t.comments?.nodes))))
-    : true
-  const apiError = !checksRes.ok || !reviewsRes.ok || !commentsRes.ok || !threadsValid
+  const apiError = !checksRes.ok || !reviewsRes.ok || !commentsRes.ok || !threadsRes.ok
   const apiErrorMessage =
     (!checksRes.ok && checksRes.errorMessage) ||
     (!reviewsRes.ok && reviewsRes.errorMessage) ||
     (!commentsRes.ok && commentsRes.errorMessage) ||
-    (!threadsValid && (threadsRes.errorMessage || 'invalid GraphQL reviewThreads response')) ||
+    (!threadsRes.ok && threadsRes.errorMessage) ||
     ''
   const runs = checksRes.items
   const reviews = reviewsRes.items
   const comments = commentsRes.items
-  const threadNodes = threadsValid && Array.isArray(rawThreadNodes) ? rawThreadNodes : []
-  const hasMoreThreads = Boolean(threadsRes.data?.repository?.pullRequest?.reviewThreads?.pageInfo?.hasNextPage)
+  const threadNodes = threadsRes.nodes
+  const hasMoreThreads = threadsRes.hasMore
   const evalGate = evaluateUniversalPrReviewGate({
     providers, headSha, readyAfterIso: readyAfterIso ?? null,
     checkRuns: runs.map((r) => ({ id: r.id ?? null, name: String(r.name ?? ''), appSlug: r.app?.slug ?? null, headSha, status: r.status ?? null, conclusion: r.conclusion ?? null, startedAt: r.started_at ?? null, completedAt: r.completed_at ?? null })),
@@ -4399,8 +4468,18 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
       continue
     }
     const failedCi = runs.filter((r) => r.status === 'completed' && !isReviewerRun(r) && isFailingConclusion(r.conclusion ?? null)).map((r) => `${r.name ?? 'check'}:${r.conclusion ?? 'failed'}`)
-    const reviewFixRounds = reviews.filter((rv) => rv.state === 'CHANGES_REQUESTED' && isVerifiedReviewerBotActor(rv.user, activeReviewers)).length
-    if (runs.every((r) => r.status === 'completed') && evalGate.outcome !== 'pending') {
+    const roundsByBot = new Map<string, Set<string>>()
+    reviews.forEach((rv, idx) => {
+      if (rv.state !== 'CHANGES_REQUESTED' || !isVerifiedReviewerBotActor(rv.user, activeReviewers)) return
+      const botKey = String(rv.user?.login ?? '').trim().toLowerCase()
+      const commitKey = typeof rv.commit_id === 'string' && rv.commit_id.trim() ? rv.commit_id.trim() : `rev_${idx}`
+      const seen = roundsByBot.get(botKey) ?? new Set<string>()
+      seen.add(commitKey)
+      roundsByBot.set(botKey, seen)
+    })
+    const reviewFixRounds = Math.max(0, ...[...roundsByBot.values()].map((s) => s.size))
+    const hasVerificationSignal = runs.length > 0 || activeReviewers.length > 0 || reviews.length > 0
+    if (hasVerificationSignal && runs.every((r) => r.status === 'completed') && evalGate.outcome !== 'pending') {
       const status = evalGate.outcome === 'passed' && !hasMoreThreads ? 'APPROVED' : 'CHANGES_REQUESTED'
       return {
         status, repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, failedCi, activeReviewers,
