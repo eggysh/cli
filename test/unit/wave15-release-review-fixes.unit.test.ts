@@ -1102,3 +1102,211 @@ test('CI-driven deps promote preserves github-actions[bot] trigger comment ID ac
     rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('Release v0.9.1 fix: direct bot-authored Dependabot PR promotion accepts verified bot-seat/path-filter skip while rejecting Draft skip', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'eggy-deps-botskip-'))
+  execFileSync('git', ['init', '-b', 'dev'], { cwd: tmpDir, stdio: 'ignore' })
+  mkdirSync(join(tmpDir, '.github'), { recursive: true })
+  writeFileSync(
+    join(tmpDir, '.github/eggy.json'),
+    JSON.stringify({ mainBranch: 'main', devBranch: 'dev', dependabotMode: 'draft-pool', reviewerProvider: 'coderabbit' }),
+    'utf8'
+  )
+  const headSha = '3'.repeat(40)
+  let skipReasonBody = '## Review skipped\n\nReview skipped: Draft detected.'
+  let botPrMerged = false
+
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1')
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const send = (code: number, payload: unknown) => {
+        res.writeHead(code, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      }
+      if (u.pathname === '/graphql') {
+        return send(200, {
+          data: {
+            repository: {
+              pullRequest: {
+                reviewDecision: null,
+                reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] }
+              }
+            }
+          }
+        })
+      }
+      if (u.pathname === '/user') {
+        return send(200, { login: 'acme-admin', type: 'User' })
+      }
+      if (u.pathname === '/repos/acme/botskip') {
+        return send(200, { default_branch: 'main', full_name: 'acme/botskip' })
+      }
+      if (u.pathname === '/repos/acme/botskip/pulls' && req.method === 'GET') {
+        return send(
+          200,
+          botPrMerged
+            ? []
+            : [
+                {
+                  number: 227,
+                  node_id: 'PR_227',
+                  title: 'chore(deps): bump minimatch from 11.0.21 to 11.0.31',
+                  html_url: 'https://github.com/acme/botskip/pull/227',
+                  draft: false,
+                  state: 'open',
+                  mergeable: true,
+                  mergeable_state: 'clean',
+                  user: { login: 'dependabot[bot]', type: 'Bot' },
+                  head: {
+                    ref: 'dependabot/npm_and_yarn/minimatch-11.0.31',
+                    sha: headSha,
+                    repo: { full_name: 'acme/botskip' }
+                  },
+                  base: { ref: 'dev' }
+                }
+              ]
+        )
+      }
+      if (u.pathname === '/repos/acme/botskip/pulls/227' && req.method === 'GET') {
+        return send(200, {
+          number: 227,
+          node_id: 'PR_227',
+          title: 'chore(deps): bump minimatch from 11.0.21 to 11.0.31',
+          html_url: 'https://github.com/acme/botskip/pull/227',
+          draft: false,
+          merged: botPrMerged,
+          state: botPrMerged ? 'closed' : 'open',
+          mergeable: true,
+          mergeable_state: 'clean',
+          user: { login: 'dependabot[bot]', type: 'Bot' },
+          head: {
+            ref: 'dependabot/npm_and_yarn/minimatch-11.0.31',
+            sha: headSha,
+            repo: { full_name: 'acme/botskip' }
+          },
+          base: { ref: 'dev' }
+        })
+      }
+      if (u.pathname === '/repos/acme/botskip/pulls/227/files') {
+        return send(200, [{ filename: 'pnpm-lock.yaml', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' }])
+      }
+      if (u.pathname === '/repos/acme/botskip/pulls/227/reviews') {
+        return send(200, [])
+      }
+      if (u.pathname === '/repos/acme/botskip/issues/227/comments') {
+        if (req.method === 'POST') return send(201, { id: 501 })
+        return send(200, [
+          {
+            id: 398,
+            body: 'human note',
+            created_at: '2027-01-01T11:40:00Z',
+            author_association: 'MEMBER',
+            user: { login: 'acme-admin', type: 'User' }
+          },
+          {
+            id: 399,
+            body: '',
+            created_at: '',
+            author_association: 'NONE',
+            user: { login: 'coderabbitai[bot]', type: 'Bot' }
+          },
+          {
+            id: 400,
+            body: skipReasonBody,
+            created_at: '2027-01-01T11:55:00Z',
+            updated_at: '2027-01-01T12:00:00Z',
+            author_association: 'NONE',
+            user: { login: 'coderabbitai[bot]', type: 'Bot' }
+          }
+        ])
+      }
+      if (u.pathname.includes('/check-runs')) {
+        return send(200, {
+          check_runs: [
+            {
+              name: '',
+              status: 'completed',
+              conclusion: 'skipped'
+            },
+            {
+              id: 11,
+              name: 'CodeRabbit',
+              status: 'completed',
+              conclusion: 'skipped',
+              app: { slug: 'coderabbitai' }
+            },
+            {
+              id: 9,
+              name: 'CodeRabbit',
+              status: 'completed',
+              conclusion: 'skipped',
+              app: { slug: 'coderabbitai' }
+            },
+            {
+              id: 10,
+              name: 'validate',
+              status: 'completed',
+              conclusion: 'success',
+              app: { slug: 'github-actions' }
+            }
+          ]
+        })
+      }
+      if (u.pathname.includes('/status')) {
+        return send(200, { statuses: [] })
+      }
+      if (u.pathname === '/repos/acme/botskip/pulls/227/merge' && req.method === 'PUT') {
+        botPrMerged = true
+        return send(200, { merged: true, sha: headSha })
+      }
+      return send(200, {})
+    })
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()))
+  const addr = srv.address() as { port: number }
+  const origin = `http://127.0.0.1:${addr.port}`
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GH_TOKEN: FAKE_GH_TOK,
+    GITHUB_API_URL: origin,
+    GITHUB_GRAPHQL_URL: `${origin}/graphql`
+  }
+
+  try {
+    // 1) Draft-skip comment STILL fails closed (never treated as completed review)
+    await assert.rejects(
+      () =>
+        runDepsWorkflow({
+          action: 'promote',
+          prNumbers: [227],
+          cwd: tmpDir,
+          repo: 'acme/botskip',
+          timeoutMs: 3_000,
+          pollTimeoutMs: 1_000,
+          env
+        }),
+      /pending \[coderabbit\] review/
+    )
+    assert.equal(botPrMerged, false)
+
+    // 2) Verified bot-seat / path-filter skip comment on trusted bot PR completes cleanly using pollTimeoutMs
+    skipReasonBody =
+      '## Review skipped\n\nThis PR was authored by a bot without an assigned CodeRabbit review seat.'
+    const promoted = await runDepsWorkflow({
+      action: 'promote',
+      prNumbers: [227],
+      cwd: tmpDir,
+      repo: 'acme/botskip',
+      timeoutMs: 3_000,
+      pollTimeoutMs: 5_000,
+      env
+    })
+    assert.equal(promoted.processed[0]?.action, 'merged')
+    assert.equal(botPrMerged, true)
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()))
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

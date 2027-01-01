@@ -230,8 +230,7 @@ function findLatestTrustedHeadTriggerIndex(
     const login = String(cm.author?.login ?? '').trim()
     if (!login) continue
     const assoc = String(cm.authorAssociation ?? '').trim().toUpperCase()
-    const isBot = String(cm.author?.type ?? cm.author?.typename ?? '').trim().toLowerCase() === 'bot'
-    if (isBot || !assoc || assoc === 'OWNER' || assoc === 'MEMBER' || assoc === 'COLLABORATOR') return i
+    if (assoc === 'OWNER' || assoc === 'MEMBER' || assoc === 'COLLABORATOR') return i
   }
   return -1
 }
