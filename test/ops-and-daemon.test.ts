@@ -1760,3 +1760,36 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
     rmSync(sandbox, { recursive: true, force: true })
   }
 })
+
+test('H-22 hardening: assertSafeRepoWriteTarget blocks intermediate directory symlinks BEFORE mkdirSync', async () => {
+  const { assertSafeRepoWriteTarget } = await import('../src/commands/ops.js')
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-ops-symlink-'))
+  const repoDir = join(sandbox, 'repo')
+  const outsideDir = join(sandbox, 'outside')
+  mkdirSync(repoDir, { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+  try {
+    symlinkSync(outsideDir, join(repoDir, 'linked'))
+    const targetAbs = join(repoDir, 'linked', 'deep', 'nested', 'ci.yml')
+    assert.throws(
+      () => assertSafeRepoWriteTarget(repoDir, targetAbs, 'linked/deep/nested/ci.yml'),
+      /symbolic link|outside repository root/i
+    )
+    assert.equal(existsSync(join(outsideDir, 'deep')), false)
+
+    const danglingOutside = join(sandbox, 'dangling-outside')
+    symlinkSync(danglingOutside, join(repoDir, 'dangling'))
+    assert.throws(
+      () =>
+        assertSafeRepoWriteTarget(
+          repoDir,
+          join(repoDir, 'dangling', 'deep', 'ci.yml'),
+          'dangling/deep/ci.yml'
+        ),
+      /symbolic link|outside repository root/i
+    )
+    assert.equal(existsSync(danglingOutside), false)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})

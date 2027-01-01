@@ -944,3 +944,31 @@ test('syncDependabotPoolWithDev fast-forwards non-destructively when ahead=0, re
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
   }
 })
+
+test('H-21 hardening: resolveEggyAppPoolClient rejects insecure or private GITHUB_API_URL before signing RS256 App JWT', async () => {
+  const { generateKeyPairSync } = await import('node:crypto')
+  const { resolveEggyAppPoolClient } = await import('../src/commands/deps.js')
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+
+  for (const badUrl of [
+    'http://attacker.example',
+    'https://169.254.169.254',
+    'https://7f000001.nip.io',
+    'https://user:pass@api.github.com'
+  ]) {
+    await assert.rejects(
+      () =>
+        resolveEggyAppPoolClient({
+          env: {
+            GITHUB_APP_ID: '12345',
+            GITHUB_APP_PRIVATE_KEY: pem,
+            GITHUB_API_URL: badUrl
+          },
+          owner: 'eggysh',
+          repo: 'demo'
+        }),
+      /GITHUB_API_URL/
+    )
+  }
+})
