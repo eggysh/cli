@@ -1199,16 +1199,24 @@ test('Release v0.9.1 fix: direct bot-authored Dependabot PR promotion accepts ve
         if (req.method === 'POST') return send(201, { id: 501 })
         return send(200, [
           {
+            id: 398,
+            body: 'human note',
+            created_at: '2027-01-01T11:40:00Z',
+            author_association: 'MEMBER',
+            user: { login: 'acme-admin', type: 'User' }
+          },
+          {
             id: 399,
-            body: '## Review skipped\n\nAuto reviews are disabled on base/target branches other than the default branch.',
-            created_at: '2027-01-01T11:50:00Z',
+            body: '',
+            created_at: '',
             author_association: 'NONE',
             user: { login: 'coderabbitai[bot]', type: 'Bot' }
           },
           {
             id: 400,
             body: skipReasonBody,
-            created_at: '2027-01-01T12:00:00Z',
+            created_at: '2027-01-01T11:55:00Z',
+            updated_at: '2027-01-01T12:00:00Z',
             author_association: 'NONE',
             user: { login: 'coderabbitai[bot]', type: 'Bot' }
           }
@@ -1217,6 +1225,18 @@ test('Release v0.9.1 fix: direct bot-authored Dependabot PR promotion accepts ve
       if (u.pathname.includes('/check-runs')) {
         return send(200, {
           check_runs: [
+            {
+              name: '',
+              status: 'completed',
+              conclusion: 'skipped'
+            },
+            {
+              id: 11,
+              name: 'CodeRabbit',
+              status: 'completed',
+              conclusion: 'skipped',
+              app: { slug: 'coderabbitai' }
+            },
             {
               id: 9,
               name: 'CodeRabbit',
@@ -1230,13 +1250,6 @@ test('Release v0.9.1 fix: direct bot-authored Dependabot PR promotion accepts ve
               status: 'completed',
               conclusion: 'success',
               app: { slug: 'github-actions' }
-            },
-            {
-              id: 11,
-              name: 'CodeRabbit',
-              status: 'completed',
-              conclusion: 'skipped',
-              app: { slug: 'coderabbitai' }
             }
           ]
         })
