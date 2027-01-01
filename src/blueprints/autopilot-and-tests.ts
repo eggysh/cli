@@ -1155,7 +1155,7 @@ import {
   verifyPhoneOtpHmac,
   verifyTotpCode,
   verifyTurnstileChallenge,
-} from "./integrations-blueprint.js"
+} from "./integrations-blueprint.ts"
 
 test("Unit Test: Global + Regional 3-channel (WhatsApp + Telegram + SMS) E.164 smart validation, compact masking, anti-AIT fraud prefix blocklist, SSRF IPv4-mapped IPv6 guard, and HMAC-SHA256 OTP", () => {
   const us = validateInternationalPhoneE164("+1 (415) 555-2671")

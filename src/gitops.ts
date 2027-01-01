@@ -1303,10 +1303,54 @@ export function isSafeDependabotAutoMergeFilePath(filename: string): boolean {
 
 const PURE_LOCKFILE_PATH_RE =
   /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lock|bun\.lockb|npm-shrinkwrap\.json|Cargo\.lock|go\.sum|poetry\.lock|uv\.lock|Gemfile\.lock|composer\.lock)$/
+const WORKFLOW_FILE_PATH_RE = /^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/
+const PACKAGE_JSON_PATH_RE = /(?:^|\/)package\.json$/
 const SECURITY_ALERT_RE =
   /\b(?:CVE-\d{4}-\d{4,}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|security\s+update|vulnerability)\b/i
 const LIFECYCLE_SCRIPT_RE =
   /^\+\s*"(?:preinstall|install|postinstall|preuninstall|uninstall|postuninstall|preprepare|prepare|postprepare|prepublish|prepublishOnly|prepack|postpack)"\s*:/
+const ALLOWED_DEPENDABOT_DEP_BLOCK_KEY_RE =
+  /^\s*"(?:dependencies|devDependencies|peerDependencies|optionalDependencies|overrides|resolutions)"\s*:\s*\{\s*$/
+const SEMVER_COMPARATOR_TOKEN_RE =
+  /^(?:\*|[xX]|(?:\^|~|>=?|<=?|=)?v?\d+(?:\.(?:\d+|[xX*])){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/
+
+function isAllowedDependabotPackageJsonValue(key: string, rawVal: string): boolean {
+  const val = String(rawVal ?? '').trim()
+  if (!val || /[\r\n\0]/.test(val) || /(?:^|\s)\.\.?\//.test(val)) return false
+  if (key === 'packageManager') {
+    return /^(?:npm|pnpm|yarn|bun)@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+sha(?:256|512)\.[0-9a-fA-F]+)?$/.test(
+      val
+    )
+  }
+  let rest = val
+  if (/^workspace:/i.test(rest)) {
+    rest = rest.slice('workspace:'.length).trim()
+    if (rest === '*' || rest === '^' || rest === '~') return true
+  } else if (/^catalog:/i.test(rest)) {
+    rest = rest.slice('catalog:'.length).trim()
+    return rest === '' || /^[A-Za-z0-9._-]+$/.test(rest)
+  } else if (/^(?:npm|jsr):/i.test(rest)) {
+    const protoMatch = rest.match(/^(?:npm|jsr):(@?[a-z0-9._/-]+)@(.+)$/i)
+    if (!protoMatch?.[2]) return false
+    rest = protoMatch[2].trim()
+  }
+  const orBranches = rest.split(/\s*\|\|\s*/)
+  if (orBranches.length === 0) return false
+  for (const branch of orBranches) {
+    const trimmed = branch.trim()
+    if (!trimmed) return false
+    const hyphenParts = trimmed.split(/\s+-\s+/)
+    if (hyphenParts.length === 2) {
+      if (!hyphenParts.every((p) => SEMVER_COMPARATOR_TOKEN_RE.test(p.trim()))) return false
+      continue
+    }
+    const tokens = trimmed.split(/\s+/)
+    if (tokens.length > 3 || !tokens.every((tok) => SEMVER_COMPARATOR_TOKEN_RE.test(tok))) {
+      return false
+    }
+  }
+  return true
+}
 
 function isDependabotCommitMessageSafeMinorOrPatch(message: string): boolean {
   const newlineIdx = message.indexOf('\n')
@@ -1341,6 +1385,17 @@ function hasMajorVersionBumpMessage(message: string): boolean {
   return false
 }
 
+export type DependabotCommitAuthorInput =
+  | string
+  | {
+      login?: string | null
+      type?: string | null
+      verified?: boolean | null
+      committerLogin?: string | null
+      committerType?: string | null
+      committer?: { login?: string | null; type?: string | null } | null
+    }
+
 export function evaluateDependabotPromoteSafetyGuard(input: {
   changedFiles: ReadonlyArray<{
     filename: string
@@ -1349,6 +1404,8 @@ export function evaluateDependabotPromoteSafetyGuard(input: {
     status?: string
   }>
   commitMessages: ReadonlyArray<string>
+  commitAuthors?: ReadonlyArray<DependabotCommitAuthorInput>
+  allowedBotLogins?: ReadonlyArray<string | { actor?: string | null; login?: string | null }>
   latestPoolCommitAt?: string | null
   latestHumanDevCommitAt?: string | null
   labels?: ReadonlyArray<string>
@@ -1363,6 +1420,49 @@ export function evaluateDependabotPromoteSafetyGuard(input: {
 } {
   const nowUtc = input.nowUtc ?? new Date()
   const reasons: string[] = []
+  const strField = (obj: Record<string, unknown>, key: string): string =>
+    typeof obj[key] === 'string' ? (obj[key] as string).trim() : ''
+  const rawAllowedBots = Array.isArray(input.allowedBotLogins)
+    ? input.allowedBotLogins
+    : DEFAULT_DEV_ALLOWED_BOTS
+  const allowedBotLoginSet = new Set(
+    rawAllowedBots
+      .map((entry) => {
+        if (typeof entry === 'object' && entry !== null) {
+          return (strField(entry as Record<string, unknown>, 'actor') || strField(entry as Record<string, unknown>, 'login')).toLowerCase()
+        }
+        const s = String(entry ?? '').trim().toLowerCase()
+        const idx = s.indexOf(':')
+        return idx === -1 ? s : s.slice(0, idx).trim()
+      })
+      .filter((login) => login.length > 0 && !login.endsWith('/'))
+  )
+  if (input.commitAuthors !== undefined && (!Array.isArray(input.commitAuthors) || input.commitAuthors.length === 0)) {
+    reasons.push('no-commit-authors')
+  }
+  for (const authorEntry of Array.isArray(input.commitAuthors) ? input.commitAuthors : []) {
+    const obj = typeof authorEntry === 'object' && authorEntry !== null ? (authorEntry as Record<string, unknown>) : null
+    const login = typeof authorEntry === 'string' ? authorEntry.trim() : obj ? strField(obj, 'login') : ''
+    const lowerLogin = login.toLowerCase()
+    const explicitType = obj ? strField(obj, 'type') : ''
+    const committerObj = obj && typeof obj.committer === 'object' && obj.committer !== null ? (obj.committer as Record<string, unknown>) : null
+    const hasCommitterField = Boolean(obj && ('committerLogin' in obj || 'committer' in obj))
+    const committerLogin = obj ? strField(obj, 'committerLogin') || (committerObj ? strField(committerObj, 'login') : '') : ''
+    const committerType = obj ? strField(obj, 'committerType') || (committerObj ? strField(committerObj, 'type') : '') : ''
+    const lowerCommitter = committerLogin.toLowerCase()
+    if (!lowerLogin || !allowedBotLoginSet.has(lowerLogin) || (explicitType && explicitType.toLowerCase() !== 'bot')) {
+      reasons.push(`untrusted-commit-author:${login || 'unknown'}`)
+    } else if (obj && obj.verified !== true) {
+      reasons.push(`unverified-commit-author:${login}`)
+    } else if (
+      hasCommitterField &&
+      lowerCommitter !== 'web-flow' &&
+      (!lowerCommitter || !allowedBotLoginSet.has(lowerCommitter) || (committerType && committerType.toLowerCase() !== 'bot'))
+    ) {
+      reasons.push(`untrusted-commit-committer:${committerLogin || 'unknown'}`)
+    }
+  }
+
   const labelsLower = new Set(
     (input.labels ?? []).map((l) => String(l ?? '').trim().toLowerCase()).filter(Boolean)
   )
@@ -1401,30 +1501,85 @@ export function evaluateDependabotPromoteSafetyGuard(input: {
           }
           continue
         }
-        const addedLines = file.patch!
-          .split(/\r?\n/)
-          .filter((line) => line.startsWith('+') && !line.startsWith('+++'))
-        if (/^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/.test(filename)) {
+        const rawLines = file.patch!.split(/\r?\n/)
+        const addedLines = rawLines.filter(
+          (line) => line.startsWith('+') && !line.startsWith('+++')
+        )
+        if (WORKFLOW_FILE_PATH_RE.test(filename)) {
           for (const line of addedLines) {
-            if (/^\+\s*(?:-\s*)?run\s*:/.test(line)) {
-              reasons.push(`workflow-script-added:${filename}`)
+            if (/^\+\s*(?:#|$)/.test(line)) continue
+            if (
+              /\bpull_request_target\b/.test(line) ||
+              /^\+\s*(?:permissions\s*:\s*['"]?write-all['"]?|(?:contents|actions|id-token|packages|deployments|security-events|statuses|checks|pull-requests|issues)\s*:\s*['"]?write['"]?)/.test(
+                line
+              )
+            ) {
+              reasons.push(`workflow-privilege-escalation:${filename}`)
               break
             }
             const usesMatch = line.match(/^\+\s*(?:-\s*)?uses:\s*([^\s#]+)/)
-            const refSpec = usesMatch?.[1]?.replace(/^['"]|['"]$/g, '') || ''
-            if (
-              refSpec &&
-              !refSpec.startsWith('./') &&
-              !refSpec.startsWith('docker://') &&
-              (!/@[0-9a-f]{40}$/i.test(refSpec) || /@0{40}$/.test(refSpec))
-            ) {
-              reasons.push(`unpinned-workflow-action:${filename}`)
+            if (!usesMatch) {
+              reasons.push(`workflow-script-added:${filename}`)
               break
             }
+            const refSpec = usesMatch[1]?.replace(/^['"]|['"]$/g, '') || ''
+            if (refSpec && !refSpec.startsWith('./')) {
+              const validPinned = refSpec.startsWith('docker://')
+                ? /@sha256:[0-9a-f]{64}$/i.test(refSpec) && !/@sha256:0{64}$/i.test(refSpec)
+                : /@[0-9a-f]{40}$/i.test(refSpec) && !/@0{40}$/.test(refSpec)
+              if (!validPinned) {
+                reasons.push(`unpinned-workflow-action:${filename}`)
+                break
+              }
+            }
           }
-        } else if (/(?:^|\/)package\.json$/.test(filename)) {
+        } else if (PACKAGE_JSON_PATH_RE.test(filename)) {
           if (addedLines.some((line) => LIFECYCLE_SCRIPT_RE.test(line))) {
             reasons.push(`package-lifecycle-script-modified:${filename}`)
+          } else {
+            let inScriptsOrBinBlock = false
+            let scriptModified = false
+            for (const rawLine of rawLines) {
+              if (rawLine.startsWith('@@')) {
+                inScriptsOrBinBlock = /"(?:scripts|bin)"\s*:\s*\{/.test(rawLine)
+                continue
+              }
+              if (rawLine.startsWith('+++') || rawLine.startsWith('---')) continue
+              const contentLine = rawLine.slice(1)
+              if (/^\s*"(?:scripts|bin)"\s*:/.test(contentLine)) {
+                if (rawLine.startsWith('+')) {
+                  scriptModified = true
+                  break
+                }
+                inScriptsOrBinBlock = /\{\s*$/.test(contentLine) || !/\}/.test(contentLine)
+                continue
+              }
+              if (inScriptsOrBinBlock) {
+                if (rawLine.startsWith('+') && /\S/.test(contentLine)) {
+                  scriptModified = true
+                  break
+                }
+                if (/^\s*\}/.test(contentLine)) {
+                  inScriptsOrBinBlock = false
+                }
+              }
+              if (rawLine.startsWith('+') && /\S/.test(contentLine)) {
+                if (
+                  /^\s*\},?\s*$/.test(contentLine) ||
+                  ALLOWED_DEPENDABOT_DEP_BLOCK_KEY_RE.test(contentLine)
+                ) {
+                  continue
+                }
+                const kv = contentLine.match(/^\s*"([^"\\]+)"\s*:\s*"((?:\\.|[^"\\])*)"\s*,?\s*$/)
+                if (!kv || !isAllowedDependabotPackageJsonValue(kv[1]!, kv[2]!)) {
+                  scriptModified = true
+                  break
+                }
+              }
+            }
+            if (scriptModified) {
+              reasons.push(`package-script-modified:${filename}`)
+            }
           }
         }
       }
@@ -2205,6 +2360,9 @@ function singleLine(text: unknown): string {
     .trim()
 }
 
+const PRESERVED_EGGY_HTML_MARKERS_RE =
+  /<!--\s*(?:eggy-sync-meta\s*:[^\n>]*?|eggy-tier3-parked-alert)\s*-->/gi
+
 export function buildPrDescription(options: {
   issue: { number: number; title: string } | null
   commits?: ReadonlyArray<{ sha: string; message: string }>
@@ -2212,6 +2370,11 @@ export function buildPrDescription(options: {
   isRelease?: boolean
 }): string {
   const { issue, commits = [], existingBody = '' } = options
+  const preservedMarkers: string[] = []
+  for (const match of boundedBody(existingBody).matchAll(PRESERVED_EGGY_HTML_MARKERS_RE)) {
+    const marker = match[0].trim()
+    if (marker && !preservedMarkers.includes(marker)) preservedMarkers.push(marker)
+  }
   const breakingSet: string[] = []
   for (const note of extractBreakingNotes(existingBody)) {
     const cleanNote = singleLine(note)
@@ -2265,7 +2428,7 @@ export function buildPrDescription(options: {
     metaSections.push(`commits:\n${commitLines.join('\n')}`)
   }
 
-  return [...topSections, ...metaSections].filter(Boolean).join('\n\n')
+  return [...topSections, ...metaSections, ...preservedMarkers].filter(Boolean).join('\n\n')
 }
 
 function matchesAnyPrefix(branchName: string, prefixes: readonly string[]): boolean {
