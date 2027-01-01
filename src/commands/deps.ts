@@ -575,6 +575,7 @@ async function assertChecksAndReviewsReadyForMerge(options: {
   headSha: string
   requiredChecks: string[]
   expectReviewer: boolean
+  isBotAuthoredPr?: boolean
   reviewerProviders?: readonly ActiveReviewerProvider[]
   trustedTriggerCommentIds?: Set<number | string>
   triggerRecoveryComplete?: boolean
@@ -611,7 +612,34 @@ async function assertChecksAndReviewsReadyForMerge(options: {
           }
           const snapChecks = activeReviewers.filter((prov) => snap.runs.some((r) => matchesConfiguredReviewerCheckInDeps(prov, String(r.app?.slug ?? '').toLowerCase(), String(r.name ?? ''))))
           const snapPending = activeReviewers.filter((prov) => snap.runs.some((r) => matchesConfiguredReviewerCheckInDeps(prov, String(r.app?.slug ?? '').toLowerCase(), String(r.name ?? '')) && String(r.status ?? '').toLowerCase() !== 'completed'))
-          const combinedDone = new Set([...[...checks.completedReviewerProviders].filter((p) => !snapChecks.includes(p)), ...snap.evalGate.completedProviders])
+          const botSkippedProviders = options.isBotAuthoredPr
+            ? activeReviewers.filter((prov) => {
+                const latestByName = new Map<string, { id: number; status: string; conclusion: string }>()
+                snap.runs.forEach((r, idx) => {
+                  const slug = String(r.app?.slug ?? '').toLowerCase()
+                  const name = String(r.name ?? '').trim()
+                  if (!matchesConfiguredReviewerCheckInDeps(prov, slug, name)) return
+                  const id = typeof r.id === 'number' && Number.isFinite(r.id) ? r.id : idx + 1
+                  const key = `${slug}:${name.toLowerCase()}`
+                  const prev = latestByName.get(key)
+                  if (!prev || id >= prev.id) {
+                    latestByName.set(key, { id, status: String(r.status ?? '').toLowerCase(), conclusion: String(r.conclusion ?? '').toLowerCase() })
+                  }
+                })
+                if (latestByName.size === 0 || ![...latestByName.values()].every((r) => r.status === 'completed' && r.conclusion === 'skipped')) return false
+                const provComments = snap.comments.filter((cm) => isVerifiedReviewerBotActor(cm.user, [prov]))
+                if (provComments.length === 0) return false
+                const latestComment = provComments.reduce((acc, cur) => {
+                  const accTs = Date.parse(String(acc.updated_at ?? acc.created_at ?? ''))
+                  const curTs = Date.parse(String(cur.updated_at ?? cur.created_at ?? ''))
+                  if (Number.isFinite(accTs) && Number.isFinite(curTs)) return curTs >= accTs ? cur : acc
+                  return cur
+                })
+                const latestBody = String(latestComment.body ?? '')
+                return /authored by a bot without an assigned|skipped due to path filters/i.test(latestBody) && !/draft detected/i.test(latestBody)
+              })
+            : []
+          const combinedDone = new Set([...[...checks.completedReviewerProviders].filter((p) => !snapChecks.includes(p)), ...snap.evalGate.completedProviders, ...botSkippedProviders])
           reviewerDone = snapPending.length === 0 && activeReviewers.every((prov) => combinedDone.has(prov))
         }
       }
@@ -2507,7 +2535,7 @@ export async function runDepsWorkflow(
     }
 
     const directTrig = await requestConfiguredDepsReviewersIfNeeded(client, repoPath, target.number, headSha, activeDirectReviewers, directActorState, directTrustedTriggerIds)
-    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: target.number, headSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activeDirectReviewers.length > 0, reviewerProviders: activeDirectReviewers, trustedTriggerCommentIds: directTrustedTriggerIds, triggerRecoveryComplete: directTrig.complete, actorState: directActorState, timeoutMs, log })
+    await assertChecksAndReviewsReadyForMerge({ client, repoPath, owner, repo, prNumber: target.number, headSha, requiredChecks: cfg.expectedRequiredChecks, expectReviewer: activeDirectReviewers.length > 0, isBotAuthoredPr: true, reviewerProviders: activeDirectReviewers, trustedTriggerCommentIds: directTrustedTriggerIds, triggerRecoveryComplete: directTrig.complete, actorState: directActorState, timeoutMs: pollTimeoutMs, log })
 
     log(`Squash-merging PR #${target.number} (${headSha.slice(0, 7)}) into '${cfg.devBranch}'...`)
     const mergeRes = await client.request<{ sha?: unknown; merged?: unknown }>(
