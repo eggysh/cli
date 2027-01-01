@@ -783,16 +783,6 @@ export async function cascadeReplayOpenWorkBranchesOntoBase(options: {
   return cascaded
 }
 
-function formatGitExecError(err: unknown): string {
-  if (err && typeof err === 'object' && 'stderr' in err) {
-    const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim()
-    if (stderr) {
-      return stderr.replace(/[\r\n]+/g, ' ').slice(0, 320)
-    }
-  }
-  return err instanceof Error ? err.message : String(err)
-}
-
 export function parseReleaseSemver(raw: unknown): ParsedReleaseSemver | null {
   const text = String(raw ?? '').trim()
   if (!text || text.length > 64) return null

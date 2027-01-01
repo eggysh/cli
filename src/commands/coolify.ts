@@ -24,8 +24,6 @@ import {
   buildCloudProvisioningScript,
   buildCoolifyCloudInitYaml,
   COOLIFY_AUTO_PROVISION_PROVIDERS,
-  COOLIFY_CLOUD_PROVIDER_CATALOG,
-  COOLIFY_CLOUD_PROVIDERS,
   getCoolifyCloudProviderPreset,
   isValidTailscaleAuthKey,
   normalizeCoolifyCloudProvider,

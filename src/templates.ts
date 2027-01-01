@@ -436,6 +436,12 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       exit 1
       ;;
   esac
+  for protected in ${safeBranches.join(' ')}; do
+    if [ "$remote_ref" = "refs/heads/$protected" ]; then
+      echo "eggy: direct push to protected branch '$protected' is blocked. Push a work branch (<type>/<slug>) via 'eggy push' or cut releases via 'eggy release'." >&2
+      exit 1
+    fi
+  done
   # Allow remote ref cleanup (all-zero local_sha) for ephemeral release/work branches; guard non-delete pushes to protected branches
   case "$local_sha" in
     *[!0]*) ;;
@@ -443,7 +449,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   esac
   for protected in ${safeBranches.join(' ')}; do
     case "$remote_ref" in
-      "refs/heads/$protected"|"refs/heads/$protected"/*)
+      "refs/heads/$protected"/*)
         echo "eggy: direct push to protected branch '\${remote_ref#refs/heads/}' is blocked. Push a work branch (<type>/<slug>) via 'eggy push' or cut releases via 'eggy release'." >&2
         exit 1
         ;;
@@ -1251,13 +1257,10 @@ export function renderStandaloneGitopsActionWorkflows(options: {
   mainBranch: string
   devBranch: string
 }): { issueYml: string; prYml: string; releaseYml: string } {
-  const mainBranch = options.mainBranch.trim() || 'main'
-  const devBranch = options.devBranch.trim() || 'dev'
+  const mainBranch = validateSafeGitopsBranchRef(options.mainBranch.trim() || 'main', 'main-branch')
+  const devBranch = validateSafeGitopsBranchRef(options.devBranch.trim() || 'dev', 'dev-branch')
   const branchInputsTen = renderGitopsBranchInputs(mainBranch, devBranch, '          ')
   const branchInputsWithHeader = branchInputsTen ? `\n${branchInputsTen}` : ''
-  const validateStepBlock = branchInputsTen
-    ? `      - uses: ${GITOPS_REF}\n        with:\n${branchInputsTen}`
-    : `      - uses: ${GITOPS_REF}`
 
   const issueYml = `name: Issue
 
@@ -1280,6 +1283,8 @@ jobs:
     steps:
       - uses: ${GITOPS_REF}
         with:
+          mode: issue
+          use-oidc: "false"
           github-token: \${{ github.token }}${branchInputsWithHeader}
 `
 
@@ -1306,10 +1311,15 @@ jobs:
       cancel-in-progress: true
     permissions:
       contents: read
+      checks: write
       issues: write
       pull-requests: write
     steps:
-${validateStepBlock}
+      - uses: ${GITOPS_REF}
+        with:
+          mode: pr-validate
+          use-oidc: "false"
+          github-token: \${{ github.token }}${branchInputsWithHeader}
 
   merge-release:
     if: >-
@@ -1324,17 +1334,20 @@ ${validateStepBlock}
       group: pr-merge-\${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
+      checks: read
       contents: write
       issues: write
       pull-requests: write
+      statuses: read
+      id-token: write
     steps:
       - uses: ${GITOPS_REF}
         with:
           mode: pr-merge
-          github-token: \${{ github.token }}${branchInputsWithHeader}
+          use-oidc: "true"${branchInputsWithHeader}
 
   close-linked-issue:
-    if: github.event_name == 'pull_request_target' && github.event.action == 'closed'
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
@@ -1346,7 +1359,11 @@ ${validateStepBlock}
       issues: write
       pull-requests: write
     steps:
-${validateStepBlock}
+      - uses: ${GITOPS_REF}
+        with:
+          mode: pr-close
+          use-oidc: "false"
+          github-token: \${{ github.token }}${branchInputsWithHeader}
 `
 
   const releaseYml = `name: Release
@@ -1385,10 +1402,30 @@ jobs:
   return { issueYml, prYml, releaseYml }
 }
 
+function validateSafeGitopsBranchRef(raw: string, label: string): string {
+  const clean = raw.trim()
+  if (
+    !clean ||
+    clean.length > 128 ||
+    clean.startsWith('-') ||
+    clean.startsWith('/') ||
+    clean.endsWith('/') ||
+    clean.includes('..') ||
+    clean.includes('//') ||
+    clean.includes('@{') ||
+    !/^[A-Za-z0-9._/-]+$/.test(clean)
+  ) {
+    throw new CliError(`Invalid ${label} '${raw}'.`)
+  }
+  return clean
+}
+
 function renderGitopsBranchInputs(mainBranch: string, devBranch: string, indent = '          '): string {
+  const safeMain = validateSafeGitopsBranchRef(mainBranch, 'main-branch')
+  const safeDev = validateSafeGitopsBranchRef(devBranch, 'dev-branch')
   const extras: string[] = []
-  if (mainBranch !== 'main') extras.push(`${indent}main-branch: ${mainBranch}`)
-  if (devBranch !== 'dev') extras.push(`${indent}dev-branch: ${devBranch}`)
+  if (safeMain !== 'main') extras.push(`${indent}main-branch: ${JSON.stringify(safeMain)}`)
+  if (safeDev !== 'dev') extras.push(`${indent}dev-branch: ${JSON.stringify(safeDev)}`)
   return extras.join('\n')
 }
 

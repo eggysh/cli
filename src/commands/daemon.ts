@@ -293,9 +293,24 @@ export async function inspectWorkspaceTelemetryAsync(
     ])
     const parsedOrigin = originOut.trim() ? parseGitHubRepoFromRemoteUrl(originOut.trim()) : null
     const counts = countsOut.trim().split(/\s+/)
-    const stashSummary = stashRaw.trim()
-      ? summarizeRepositoryStashes(inspectRepositoryStashes({ repoRoot, mainBranch: cfg.mainBranch, devBranch: cfg.devBranch, exec, env: localGitEnv }))
-      : { stashCount: 0, eggyAutoStashCount: 0, conflictAutoStashCount: 0, redundantStashCount: 0 }
+    const stashLines = stashRaw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+    let eggyAutoStashCount = 0
+    let conflictAutoStashCount = 0
+    for (const line of stashLines) {
+      if (/\beggy:\s*auto-stash\b/i.test(line)) {
+        eggyAutoStashCount += 1
+        if (/\[conflict\]/i.test(line)) conflictAutoStashCount += 1
+      }
+    }
+    const stashSummary = {
+      stashCount: stashLines.length,
+      eggyAutoStashCount,
+      conflictAutoStashCount,
+      redundantStashCount: 0
+    }
     return {
       path: repoRoot,
       repository: parsedOrigin ? `${parsedOrigin.owner}/${parsedOrigin.repo}` : null,
@@ -923,13 +938,25 @@ export async function startInProcessDaemonServer(options: {
   }
 }
 
+export function isDaemonProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
 export async function readLiveDaemonState(options: {
   homeDirectory?: string
   env?: NodeJS.ProcessEnv
   fetchImpl?: typeof fetch
+  isPidAlive?: (pid: number) => boolean
 } = {}): Promise<{ state: StoredDaemonState; health: DaemonHealthSnapshot } | null> {
   const env = options.env ?? process.env
   const fetchFn = options.fetchImpl ?? globalThis.fetch
+  const checkPidAlive = options.isPidAlive ?? isDaemonProcessAlive
   const state = readStoredDaemonState(env, options.homeDirectory)
   if (!state) {
     return null
@@ -950,7 +977,9 @@ export async function readLiveDaemonState(options: {
     const health = (await res.json()) as DaemonHealthSnapshot
     return { state, health }
   } catch {
-    removeFileIfNotSymlink(resolveDaemonStatePath(env, options.homeDirectory))
+    if (!checkPidAlive(state.pid)) {
+      removeFileIfNotSymlink(resolveDaemonStatePath(env, options.homeDirectory))
+    }
     return null
   }
 }
