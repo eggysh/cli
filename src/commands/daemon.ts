@@ -19,7 +19,7 @@ import {
 } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CliError } from '../auth.js'
 import {
@@ -134,17 +134,13 @@ function isDaemonPathSymlink(p: string): boolean {
 function writeSecureJson(filePath: string, data: unknown): void {
   const absFile = resolve(filePath)
   const dir = dirname(absFile)
-  if (isDaemonPathSymlink(absFile) || isDaemonPathSymlink(dir)) {
-    throw new CliError(`Refusing to write daemon state through symbolic link '${filePath}'.`)
-  }
-  let dirProbe = dir
-  while (!existsSync(dirProbe) || isDaemonPathSymlink(dirProbe)) {
-    if (isDaemonPathSymlink(dirProbe)) {
-      throw new CliError(`Refusing to write daemon state inside symlinked directory '${dirProbe}'.`)
+  const fsRoot = parse(absFile).root
+  let probe = absFile
+  while (dirname(probe) !== fsRoot && dirname(probe) !== probe) {
+    if (isDaemonPathSymlink(probe)) {
+      throw new CliError(`Refusing to write daemon state through symbolic link '${probe}'.`)
     }
-    const parent = dirname(dirProbe)
-    if (parent === dirProbe) break
-    dirProbe = parent
+    probe = dirname(probe)
   }
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   if (isDaemonPathSymlink(dir)) {
@@ -985,6 +981,12 @@ export async function readLiveDaemonState(options: {
   if (!state) {
     return null
   }
+  const removeStaleMatchingDaemonState = (): void => {
+    const current = readStoredDaemonState(env, options.homeDirectory)
+    if (current?.pid === state.pid && current?.token === state.token) {
+      removeFileIfNotSymlink(resolveDaemonStatePath(env, options.homeDirectory))
+    }
+  }
   try {
     const res = await fetchFn(`http://127.0.0.1:${state.port}/health`, {
       method: 'GET',
@@ -997,21 +999,21 @@ export async function readLiveDaemonState(options: {
     })
     if (!res.ok) {
       if (!checkPidAlive(state.pid) || res.status === 401 || res.status === 404) {
-        removeFileIfNotSymlink(resolveDaemonStatePath(env, options.homeDirectory))
+        removeStaleMatchingDaemonState()
       }
       return null
     }
     const health = (await res.json()) as DaemonHealthSnapshot
     if (!health || typeof health !== 'object' || typeof health.port !== 'number') {
       if (!checkPidAlive(state.pid)) {
-        removeFileIfNotSymlink(resolveDaemonStatePath(env, options.homeDirectory))
+        removeStaleMatchingDaemonState()
       }
       return null
     }
     return { state, health }
   } catch {
     if (!checkPidAlive(state.pid)) {
-      removeFileIfNotSymlink(resolveDaemonStatePath(env, options.homeDirectory))
+      removeStaleMatchingDaemonState()
     }
     return null
   }

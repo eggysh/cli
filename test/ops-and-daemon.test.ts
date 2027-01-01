@@ -2040,6 +2040,17 @@ test('PR-L3 forensic probes 5-10: dangling symlinks, watch CI_FAILED/status/head
     )
     assert.equal(existsSync(outsideSecret), false)
 
+    // Attack 3: existing real directory inside a symlinked ancestor (ws/symdir -> outside, outside/nested exists) without workspaceRoot
+    const outsideNested = join(outsideDir, 'nested')
+    mkdirSync(outsideNested, { recursive: true })
+    const symdir = join(ws, 'symdir')
+    symlinkSync(outsideDir, symdir)
+    assert.throws(
+      () => writeAtomicSecretFile0600(join(symdir, 'nested', 'new.env'), 'SECRET=1\n'),
+      /symbolic link/i
+    )
+    assert.equal(existsSync(join(outsideNested, 'new.env')), false)
+
     const outsideGitignore = join(outsideDir, 'pwned-gitignore.txt')
     symlinkSync(outsideGitignore, join(ws, '.gitignore'))
     await assert.rejects(
@@ -2076,7 +2087,7 @@ test('PR-L3 forensic probes 5-10: dangling symlinks, watch CI_FAILED/status/head
     assert.throws(
       () =>
         upsertKnownHostsEntry(
-          join(symlinkParent, 'known_hosts'),
+          join(symlinkParent, 'nested', 'known_hosts'),
           '203.0.113.10',
           22,
           '203.0.113.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'
@@ -2090,6 +2101,7 @@ test('PR-L3 forensic probes 5-10: dangling symlinks, watch CI_FAILED/status/head
       sshPort: 22
     })
     assert.match(coolifyScript, /EGGY_COOLIFY_REQUIRE_SHA256:-0/)
+    assert.doesNotMatch(coolifyScript, /install\.sh\.sha256/)
     assert.match(
       coolifyScript,
       /raw\.githubusercontent\.com\/coollabsio\/coolify\/v4\.x\/scripts\/install\.sh/
@@ -2260,6 +2272,43 @@ test('PR-L3 forensic probes 5-10: dangling symlinks, watch CI_FAILED/status/head
       })
       assert.equal(reusedLive, null)
       assert.equal(existsSync(stateFile), false, 'stale daemon.json must be removed on port-reuse 404')
+
+      // Stale-reader race guard: if daemon.json was replaced by a newer daemon mid-fetch, stale 401 reader must NOT delete the new daemon.json
+      const staleTok = ['eggy_daemon', 'stale0123456789abcdef0123456'].join('_')
+      const freshTok = ['eggy_daemon', 'fresh0123456789abcdef0123456'].join('_')
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          pid: 111_111,
+          port: reusedPort,
+          token: staleTok,
+          startedAt: new Date().toISOString(),
+          protocolVersion: '1.0'
+        }),
+        'utf8'
+      )
+      const raceLive = await readLiveDaemonState({
+        homeDirectory: fakeHome,
+        env: {},
+        isPidAlive: () => true,
+        fetchImpl: (async () => {
+          writeFileSync(
+            stateFile,
+            JSON.stringify({
+              pid: 222_222,
+              port: reusedPort,
+              token: freshTok,
+              startedAt: new Date().toISOString(),
+              protocolVersion: '1.0'
+            }),
+            'utf8'
+          )
+          return new Response('Unauthorized', { status: 401 })
+        }) as typeof fetch
+      })
+      assert.equal(raceLive, null)
+      assert.equal(existsSync(stateFile), true, 'freshly replaced daemon.json must not be unlinked by stale reader')
+      assert.equal((JSON.parse(readFileSync(stateFile, 'utf8')) as { pid: number }).pid, 222_222)
     } finally {
       await new Promise<void>((r) => portReuseSrv.close(() => r()))
     }

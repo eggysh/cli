@@ -17,7 +17,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { isIP } from 'node:net'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
   BACKOFFICE_PLAIN_ENV_KEYS,
@@ -418,17 +418,13 @@ export function writeAtomicSecretFile0600(
   if (workspaceRoot) {
     assertSafeWorkspaceSecretFile(workspaceRoot, absTarget)
   } else {
-    if (isPathSymbolicLink(absTarget) || isPathSymbolicLink(dirname(absTarget))) {
-      throw new CliError(`Refusing to write secret file through symbolic link '${targetPath}'.`)
-    }
+    const fsRoot = parse(absTarget).root
     let probe = absTarget
-    while (!existsSync(probe) || isPathSymbolicLink(probe)) {
+    while (dirname(probe) !== fsRoot && dirname(probe) !== probe) {
       if (isPathSymbolicLink(probe)) {
         throw new CliError(`Refusing to write secret file through symbolic link '${probe}'.`)
       }
-      const parent = dirname(probe)
-      if (parent === probe) break
-      probe = parent
+      probe = dirname(probe)
     }
   }
   mkdirSync(dirname(absTarget), { recursive: true })

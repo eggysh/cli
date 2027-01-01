@@ -17,7 +17,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, join, parse, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { collectConfiguredStaffStoreRelPaths } from '../backend-preset.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
@@ -120,17 +120,13 @@ function assertNotSymlinkTarget(filePath: string, rootDir?: string): void {
   if (!rootDir) return
 
   const resolvedRoot = resolve(rootDir)
-  if (isCoolifyPathSymlink(resolvedRoot)) {
-    throw new CliError(`Refusing to write inside symlinked root directory '${resolvedRoot}'.`)
-  }
+  const fsRoot = parse(resolvedRoot).root
   let rootProbe = resolvedRoot
-  while (!existsSync(rootProbe) || isCoolifyPathSymlink(rootProbe)) {
+  while (dirname(rootProbe) !== fsRoot && dirname(rootProbe) !== rootProbe) {
     if (isCoolifyPathSymlink(rootProbe)) {
       throw new CliError(`Refusing to write inside symlinked root directory '${rootProbe}'.`)
     }
-    const parent = dirname(rootProbe)
-    if (parent === rootProbe) break
-    rootProbe = parent
+    rootProbe = dirname(rootProbe)
   }
   mkdirSync(resolvedRoot, { recursive: true })
   if (isCoolifyPathSymlink(resolvedRoot)) {
@@ -1350,17 +1346,16 @@ if [ ! -d /data/coolify/source ]; then
     echo "ERROR: EGGY_COOLIFY_INSTALL_SHA256 is required when EGGY_COOLIFY_REQUIRE_SHA256=1." >&2
     exit 1
   else
-    VERIFIED_COOLIFY_SHA=""
-    REMOTE_COOLIFY_SHA=$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 10 https://cdn.coollabs.io/coolify/install.sh.sha256 2>/dev/null | awk '{print $1}' | head -n 1 || true)
-    if printf '%s' "$REMOTE_COOLIFY_SHA" | grep -Eq '^[0-9a-fA-F]{64}$'; then
-      VERIFIED_COOLIFY_SHA="$REMOTE_COOLIFY_SHA"
-    else
-      UPSTREAM_GH_SHA=$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 15 https://raw.githubusercontent.com/coollabsio/coolify/v4.x/scripts/install.sh 2>/dev/null | sha256sum | awk '{print $1}' | head -n 1 || true)
-      if printf '%s' "$UPSTREAM_GH_SHA" | grep -Eq '^[0-9a-fA-F]{64}$'; then
-        VERIFIED_COOLIFY_SHA="$UPSTREAM_GH_SHA"
-      fi
+    COOLIFY_MIRROR_TMP=$(mktemp)
+    chmod 600 "$COOLIFY_MIRROR_TMP"
+    if ! curl --proto '=https' --tlsv1.2 -fsSL --max-time 15 https://raw.githubusercontent.com/coollabsio/coolify/v4.x/scripts/install.sh -o "$COOLIFY_MIRROR_TMP" || [ ! -s "$COOLIFY_MIRROR_TMP" ]; then
+      rm -f "$COOLIFY_MIRROR_TMP" "$COOLIFY_INSTALL_TMP"
+      echo "ERROR: Failed to download Coolify installer verification mirror from GitHub; refusing unverified execution." >&2
+      exit 1
     fi
-    if [ -z "$VERIFIED_COOLIFY_SHA" ] || ! printf '%s  %s\\n' "$VERIFIED_COOLIFY_SHA" "$COOLIFY_INSTALL_TMP" | sha256sum -c - >/dev/null 2>&1; then
+    UPSTREAM_GH_SHA=$(sha256sum "$COOLIFY_MIRROR_TMP" | awk '{print $1}' | head -n 1 || true)
+    rm -f "$COOLIFY_MIRROR_TMP"
+    if ! printf '%s' "$UPSTREAM_GH_SHA" | grep -Eq '^[0-9a-fA-F]{64}$' || ! printf '%s  %s\\n' "$UPSTREAM_GH_SHA" "$COOLIFY_INSTALL_TMP" | sha256sum -c - >/dev/null 2>&1; then
       rm -f "$COOLIFY_INSTALL_TMP"
       echo "ERROR: Failed to verify Coolify installer SHA-256 against pinned digest or upstream GitHub release mirror; refusing unverified execution." >&2
       exit 1
