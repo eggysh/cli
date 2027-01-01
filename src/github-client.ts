@@ -246,6 +246,27 @@ export function createGitopsGitHubClient(options: {
   )
   const [owner, repo] = options.repository.split('/')
 
+  const MAX_TRANSIENT_RETRIES = 2
+  const retryBaseDelayMs = Math.min(200, Math.max(10, Math.floor(timeoutMs / 100)))
+
+  function isRetryableStatus(status: number, method: string): boolean {
+    const upper = String(method || 'GET').toUpperCase()
+    if (upper === 'POST') return status === 429 || status === 503
+    if (status === 429 || status === 502 || status === 503 || status === 504) return true
+    return status === 500 && (upper === 'GET' || upper === 'HEAD')
+  }
+
+  function computeRetryDelayMs(res: Response | null, attempt: number): number {
+    const retryAfter = res?.headers?.get?.('retry-after')
+    if (retryAfter) {
+      const secs = Number.parseInt(retryAfter, 10)
+      if (Number.isFinite(secs) && secs >= 0) {
+        return Math.min(2000, Math.max(10, secs * 1000))
+      }
+    }
+    return Math.min(2000, retryBaseDelayMs * 2 ** attempt)
+  }
+
   async function rest<T = unknown>(
     path: string,
     init: { method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; body?: unknown } = {}
@@ -254,25 +275,37 @@ export function createGitopsGitHubClient(options: {
     if (!path.startsWith('/') || path.startsWith('//')) {
       throw new GitopsRuntimeError(`Invalid GitHub API path: '${path}'.`)
     }
-    let res: Response
-    try {
-      res = await fetch(`${baseApi}${path}`, {
-        method,
-        redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: {
-          Authorization: `Bearer ${options.token}`,
-          Accept: 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': GITOPS_USER_AGENT,
-          ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {})
-        },
-        body: init.body !== undefined ? JSON.stringify(init.body) : undefined
-      })
-    } catch (err) {
-      throw new GitopsRuntimeError(
-        `GitHub API request failed (${method} ${path}): ${err instanceof Error ? err.message : String(err)}`
-      )
+    let res!: Response
+    for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
+      try {
+        res = await fetch(`${baseApi}${path}`, {
+          method,
+          redirect: 'error',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            Authorization: `Bearer ${options.token}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': GITOPS_USER_AGENT,
+            ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {})
+          },
+          body: init.body !== undefined ? JSON.stringify(init.body) : undefined
+        })
+      } catch (err) {
+        if (attempt < MAX_TRANSIENT_RETRIES && method === 'GET') {
+          await new Promise((r) => setTimeout(r, computeRetryDelayMs(null, attempt)))
+          continue
+        }
+        throw new GitopsRuntimeError(
+          `GitHub API request failed (${method} ${path}): ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+      if (attempt < MAX_TRANSIENT_RETRIES && isRetryableStatus(res.status, method)) {
+        await res.body?.cancel?.().catch(() => undefined)
+        await new Promise((r) => setTimeout(r, computeRetryDelayMs(res, attempt)))
+        continue
+      }
+      break
     }
 
     const text = await readBoundedResponseText(res)
@@ -289,27 +322,43 @@ export function createGitopsGitHubClient(options: {
     query: string,
     variables: Record<string, unknown> = {}
   ): Promise<{ status: number; ok: boolean; data: T | null; errors?: unknown[] }> {
-    let res: Response
-    try {
-      res = await fetch(baseGraphql, {
-        method: 'POST',
-        redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: {
-          Authorization: `Bearer ${options.token}`,
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-          'User-Agent': GITOPS_USER_AGENT
-        },
-        body: JSON.stringify({ query, variables })
-      })
-    } catch (err) {
-      return {
-        status: 0,
-        ok: false,
-        data: null,
-        errors: [{ message: err instanceof Error ? err.message : String(err) }]
+    const isMutation = /^\s*mutation\b/i.test(query)
+    let res!: Response
+    for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
+      try {
+        res = await fetch(baseGraphql, {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            Authorization: `Bearer ${options.token}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'User-Agent': GITOPS_USER_AGENT
+          },
+          body: JSON.stringify({ query, variables })
+        })
+      } catch (err) {
+        if (attempt < MAX_TRANSIENT_RETRIES && !isMutation) {
+          await new Promise((r) => setTimeout(r, computeRetryDelayMs(null, attempt)))
+          continue
+        }
+        return {
+          status: 0,
+          ok: false,
+          data: null,
+          errors: [{ message: err instanceof Error ? err.message : String(err) }]
+        }
       }
+      const retryable = isMutation
+        ? res.status === 429 || res.status === 503
+        : isRetryableStatus(res.status, 'GET')
+      if (attempt < MAX_TRANSIENT_RETRIES && retryable) {
+        await res.body?.cancel?.().catch(() => undefined)
+        await new Promise((r) => setTimeout(r, computeRetryDelayMs(res, attempt)))
+        continue
+      }
+      break
     }
     let text: string
     try {
@@ -366,24 +415,25 @@ export function createGitopsGitHubClient(options: {
     marker: string,
     findOptions?: FindCommentWithMarkerOptions
   ): Promise<{ id: number; body: string } | null> {
+    let latestMatch: { id: number; body: string } | null = null
     for (let page = 1; page <= MAX_COMMENT_PAGES; page += 1) {
       const pageSuffix = page === 1 ? '' : `&page=${page}`
       const res = await rest<
         Array<{ id?: unknown; body?: unknown; user?: { type?: unknown; login?: unknown } | null }>
       >(`/repos/${options.repository}/issues/${issueNumber}/comments?per_page=100${pageSuffix}`)
-      if (!res.ok || !Array.isArray(res.data)) return null
-      const found = res.data.find(
-        (c) =>
+      if (!res.ok || !Array.isArray(res.data)) return latestMatch
+      for (const c of res.data) {
+        if (
           typeof c?.id === 'number' &&
           typeof c?.body === 'string' &&
           isTrustedBotComment(c, marker, findOptions)
-      )
-      if (found && typeof found.id === 'number' && typeof found.body === 'string') {
-        return { id: found.id, body: found.body }
+        ) {
+          latestMatch = { id: c.id, body: c.body }
+        }
       }
       if (res.data.length < 100) break
     }
-    return null
+    return latestMatch
   }
 
   async function upsertBotComment(
@@ -398,7 +448,13 @@ export function createGitopsGitHubClient(options: {
         method: 'PATCH',
         body: { body: fullBody }
       })
-      return patchRes.ok ? patchRes.data : null
+      if (patchRes.ok) {
+        return patchRes.data
+      }
+      if (patchRes.status !== 403) {
+        return null
+      }
+      // Cross-bot comment ownership (HTTP 403 on PATCH): fall through to POST a fresh bot comment
     }
     const createRes = await rest(`/repos/${options.repository}/issues/${issueNumber}/comments`, {
       method: 'POST',

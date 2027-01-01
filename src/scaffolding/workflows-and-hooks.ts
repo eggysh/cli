@@ -509,9 +509,14 @@ jobs:
   issue:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+      id-token: write
     steps:
       - uses: ${appAction}
         with:
+          mode: issue
           use-oidc: \${{ contains(fromJSON('${assocJson}'), github.event.issue.author_association) && 'true' || 'false' }}${brokerLine}${branchBlock}
 `
     })
@@ -542,12 +547,14 @@ jobs:
       group: pr-validate-\${{ github.event.pull_request.number }}
       cancel-in-progress: true
     permissions:
+      checks: write
       contents: read
       issues: write
       pull-requests: write
     steps:
       - uses: ${appAction}
         with:
+          mode: pr-validate
           use-oidc: "false"${branchBlock}
 
   merge-release:
@@ -563,7 +570,11 @@ jobs:
       group: pr-merge-\${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
-      contents: read
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: read
       id-token: write
     steps:
       - uses: ${appAction}
@@ -586,6 +597,7 @@ jobs:
     steps:
       - uses: ${appAction}
         with:
+          mode: pr-close
           use-oidc: "false"${branchBlock}
 `
     })
@@ -769,7 +781,7 @@ ${extraVerifyBlock}      - run: pnpm test
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write
       id-token: write
     outputs:
       version: \${{ steps.gitops.outputs.version }}
@@ -778,6 +790,7 @@ ${extraVerifyBlock}      - run: pnpm test
       - id: gitops
         uses: ${appAction}
         with:
+          mode: release
           use-oidc: "true"${brokerLine}${branchBlock}
 ${npmJsPkgJob}${pkgJob}`
     })
@@ -792,9 +805,6 @@ ${npmJsPkgJob}${pkgJob}`
     brokerUrl: cfg.brokerUrl.trim() || 'https://api.eggy.sh'
   }
   const tokenWith = renderTokenSetupWithBlock(effectiveSplitCfg, '')
-  const validateStep = branchInputs
-    ? `      - uses: ${PUBLISHED_ACTION_REFS.gitops}\n        with:\n${branchInputs}`
-    : `      - uses: ${PUBLISHED_ACTION_REFS.gitops}`
 
   files.push({
     path: '.github/workflows/issue.yml',
@@ -825,6 +835,7 @@ jobs:
         uses: ${PUBLISHED_ACTION_REFS.tokenSetup}${tokenWith}
       - uses: ${PUBLISHED_ACTION_REFS.gitops}
         with:
+          mode: issue
           github-token: \${{ steps.token.outputs.token || github.token }}${branchBlock}
 `
   })
@@ -855,11 +866,14 @@ jobs:
       group: pr-validate-\${{ github.event.pull_request.number }}
       cancel-in-progress: true
     permissions:
+      checks: write
       contents: read
       issues: write
       pull-requests: write
     steps:
-${validateStep}
+      - uses: ${PUBLISHED_ACTION_REFS.gitops}
+        with:
+          mode: pr-validate${branchBlock}
 
   merge-release:
     if: >-
@@ -897,7 +911,9 @@ ${validateStep}
       issues: write
       pull-requests: write
     steps:
-${validateStep}
+      - uses: ${PUBLISHED_ACTION_REFS.gitops}
+        with:
+          mode: pr-close${branchBlock}
 `
   })
 
@@ -1089,6 +1105,7 @@ ${extraVerifyBlock}      - run: pnpm test
       - id: gitops
         uses: ${PUBLISHED_ACTION_REFS.gitops}
         with:
+          mode: release
           github-token: \${{ steps.token.outputs.token }}${branchBlock}
 ${splitNpmJsJob}${splitPkgJob}`
   })
@@ -1142,7 +1159,7 @@ esac
 
 added_lines=$(git -c core.quotePath=false diff --cached --no-ext-diff --no-color -U0 --diff-filter=ACMRT | awk '/^@@ /{h=1;next} /^diff --git /{h=0} h && /^\\+/{print substr($0,2)}' || true)
 
-secret_pattern='(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|"private_key"[[:space:]]*:[[:space:]]*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https://hooks\\.slack\\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{16,}|(sk|rk)_live_[A-Za-z0-9]{20,}|(^|[^[:alnum:]_])re_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}|sbp_[a-f0-9]{40}|_authToken[[:space:]]*=[[:space:]]*[^$<{[:space:]][^[:space:]]*)'
+secret_pattern='(-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----|"private_key"[[:space:]]*:[[:space:]]*"-----BEGIN|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|eggy_cli_[A-Za-z0-9_-]{20,}|tskey-(auth|client)-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|https://hooks\\.slack\\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{16,}|(sk|rk)_live_[A-Za-z0-9]{20,}|(^|[^[:alnum:]_])re_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-(proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}|sbp_[a-f0-9]{40}|_authToken[[:space:]]*=[[:space:]]*[^$<{[:space:]][^[:space:]]*)'
 if [ -n "$added_lines" ] && printf '%s\\n' "$added_lines" | grep -Eq "$secret_pattern"; then
   echo "eggy: potential secret or credential detected in staged changes. Remove it before committing." >&2
   exit 1
