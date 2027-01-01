@@ -83,6 +83,12 @@ const tsAstPlugin = {
                 typeof init.argument.value === "number"
               ) {
                 key = `number:${String(-init.argument.value)}`;
+              } else if (
+                init.type === "TemplateLiteral" &&
+                init.expressions?.length === 0 &&
+                init.quasis?.length === 1
+              ) {
+                key = `string:${String(init.quasis[0].value?.cooked ?? init.quasis[0].value?.raw ?? "")}`;
               }
               if (key !== undefined) {
                 if (seen.has(key)) context.report({ node: member, message: "Duplicate enum member value." });
