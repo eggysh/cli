@@ -25,6 +25,7 @@ import {
   normalizeSlackConflictPolicy,
   normalizeSlackPrefix,
   renderSlackAppManifest,
+  resolveSafeApiBase,
   runSlackWorkflow
 } from '../src/commands/slack.js'
 import { runFullCreateWorkflow } from '../src/commands/create.js'
@@ -707,6 +708,57 @@ test('eggy create keeps Slack integration opt-in (off by default, executed only 
     assert.equal(existsSync(join(optInRes.localPath, 'slack', 'with-slack-app-ops-app-manifest.json')), true)
   } finally {
     await new Promise<void>((r) => mockGh.close(() => r()))
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('H-21 hardening: resolveSafeApiBase & runSlackWorkflow refuse untrusted SLACK_API_BASE and RESEND_API_BASE origins before sending bearer tokens', async () => {
+  assert.equal(resolveSafeApiBase(undefined, 'https://slack.com/api'), 'https://slack.com/api')
+  assert.equal(
+    resolveSafeApiBase('http://127.0.0.1:45123/api/', 'https://slack.com/api'),
+    'http://127.0.0.1:45123/api'
+  )
+  assert.throws(
+    () => resolveSafeApiBase('https://evil.example/api', 'https://slack.com/api'),
+    /Refusing untrusted API base URL/
+  )
+  assert.throws(
+    () => resolveSafeApiBase('https://user:pass@slack.com/api', 'https://slack.com/api'),
+    /embedded credentials/
+  )
+  assert.throws(
+    () => resolveSafeApiBase('https://api.resend.com?leak=1', 'https://api.resend.com'),
+    /query parameters or fragments/
+  )
+
+  const workDir = mkdtempSync(join(tmpdir(), 'eggy-slack-url-guard-'))
+  let fetchCalled = false
+  try {
+    writeFileSync(join(workDir, '.gitignore'), '.env*\n', 'utf8')
+    await assert.rejects(
+      () =>
+        runSlackWorkflow({
+          cwd: workDir,
+          repo: 'acme/app',
+          appDomain: 'app.acme.dev',
+          yes: true,
+          noBrowser: true,
+          noSyncSecrets: true,
+          noSyncVercel: true,
+          fetchImpl: async () => {
+            fetchCalled = true
+            return new Response('{}', { status: 200 })
+          },
+          exec: (() => '') as ExecRunner,
+          env: {
+            SLACK_BOT_TOKEN: FAKE_SLACK_BOT_TOKEN,
+            SLACK_API_BASE: 'https://attacker.example/api'
+          }
+        }),
+      /Refusing untrusted API base URL/
+    )
+    assert.equal(fetchCalled, false)
+  } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
 })

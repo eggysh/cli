@@ -21,7 +21,6 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
   BACKOFFICE_PLAIN_ENV_KEYS,
-  buildBackofficeOwnerSetupLoginUrl,
   generateBackofficeBootstrapPassword,
   resolveTailscaleOAuthCredentialsFromEnv,
   verifyTailscaleControlPlaneAccess
@@ -307,30 +306,47 @@ function assertSafeVercelDbProvider(raw: string | undefined): VercelDatabaseProv
   )
 }
 
-function writeSafeWorkspaceFile(rootDir: string, relPath: string, content: string): string {
+function isPathSymbolicLink(p: string): boolean {
+  try {
+    return lstatSync(p).isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
+export function writeSafeWorkspaceFile(rootDir: string, relPath: string, content: string): string {
   const resolvedRoot = resolve(rootDir)
   const fullPath = resolve(resolvedRoot, relPath)
-  const relCheck = fullPath.slice(resolvedRoot.length)
-  if (
-    (fullPath !== resolvedRoot &&
-      !fullPath.startsWith(`${resolvedRoot}/`) &&
-      !fullPath.startsWith(`${resolvedRoot}\\`)) ||
-    relCheck.includes('..')
-  ) {
+  if (isPathSymbolicLink(resolvedRoot)) {
+    throw new CliError(`Refusing to write inside symlinked workspace root: '${rootDir}'.`)
+  }
+  const lexRel = relative(resolvedRoot, fullPath)
+  if (lexRel.startsWith('..') || isAbsolute(lexRel)) {
     throw new CliError(`Refusing to write outside workspace root: '${relPath}'.`)
   }
-  let existingLst: ReturnType<typeof lstatSync> | null = null
-  try {
-    existingLst = lstatSync(fullPath)
-  } catch {
-    existingLst = null
+  const realRoot = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot
+  let cur = fullPath
+  while (cur !== resolvedRoot) {
+    if (isPathSymbolicLink(cur)) {
+      throw new CliError(`Refusing to write '${relPath}' through a symlink outside workspace root.`)
+    }
+    const next = dirname(cur)
+    if (next === cur) break
+    cur = next
   }
-  if (existingLst?.isSymbolicLink()) {
-    throw new CliError(`Refusing to overwrite symlink at '${relPath}'.`)
+  let probe = fullPath
+  while (!existsSync(probe)) {
+    const next = dirname(probe)
+    if (next === probe) break
+    probe = next
+  }
+  const existingReal = existsSync(probe) ? realpathSync(probe) : probe
+  const existingRel = relative(realRoot, existingReal)
+  if (existingRel.startsWith('..') || isAbsolute(existingRel)) {
+    throw new CliError(`Refusing to write '${relPath}' through a symlink outside workspace root.`)
   }
   const parent = dirname(fullPath)
   mkdirSync(parent, { recursive: true })
-  const realRoot = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot
   const realParent = realpathSync(parent)
   if (
     realParent !== realRoot &&
@@ -2048,11 +2064,6 @@ export async function runVercelWorkflow(
           runtimeEnv.get('RESEND_FROM_EMAIL') ||
           ''
         if (resendApiKeyForOwner && resendFromForOwner && !ownerEmail.endsWith('.example')) {
-          const setupUrl = buildBackofficeOwnerSetupLoginUrl(
-            backofficeUrl,
-            ownerEmail,
-            tempPassword
-          )
           const emailRes = await fetchJsonSafe(
             fetchFn,
             'https://api.resend.com/emails',
@@ -2077,9 +2088,8 @@ export async function runVercelWorkflow(
                 text: [
                   `${totpIssuer} — First-Time Owner Access`,
                   `Login URL (VPN Required): ${stripTrailingSlashes(backofficeUrl)}/login`,
-                  `1-Click Auto-Fill Login : ${setupUrl}`,
                   `Owner Email             : ${ownerEmail}`,
-                  `Temporary Password      : ${tempPassword}`,
+                  'One-Time Bootstrap Pass : Stored locally in .env.backoffice-owner.local (chmod 0600 on your provisioning workstation; never transmitted via email).',
                   'Connect Tailscale before signing in, then complete the 4-step security setup (Change Password -> 3-Channel Phone OTP -> 2FA TOTP -> Passkey).'
                 ].join('\n')
               })

@@ -1445,18 +1445,32 @@ function detectMainBranch(cwd: string, override?: string): string {
   return 'main'
 }
 
-function resolveSafeApiBase(rawEnv: string | undefined, defaultUrl: string): string {
+export function resolveSafeApiBase(rawEnv: string | undefined, defaultUrl: string): string {
   const raw = stripTrailingSlashes((rawEnv || '').trim())
   if (!raw) return defaultUrl
-  if (/^http:\/\/127\.0\.0\.1:\d+(?:\/api)?$/.test(raw)) return raw
   let parsed: URL
   try {
     parsed = new URL(raw)
   } catch {
     throw new CliError(`Invalid API base URL '${raw}'.`)
   }
-  if (parsed.protocol !== 'https:') {
-    throw new CliError(`API base URL '${raw}' must use HTTPS (except 127.0.0.1 loopback in tests).`)
+  if (parsed.username || parsed.password) {
+    throw new CliError('Refusing API base URL with embedded credentials.')
+  }
+  if (parsed.search || parsed.hash) {
+    throw new CliError('Refusing API base URL with query parameters or fragments.')
+  }
+  const host = parsed.hostname.toLowerCase()
+  const isLoopback =
+    host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1'
+  if (isLoopback && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+    return raw
+  }
+  const expectedOrigin = new URL(defaultUrl).origin
+  if (parsed.origin !== expectedOrigin) {
+    throw new CliError(
+      `Refusing untrusted API base URL '${parsed.origin}'; expected '${expectedOrigin}'.`
+    )
   }
   return raw
 }
@@ -2487,6 +2501,7 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
           }
         }
       } catch (err) {
+        if (err instanceof CliError) throw err
         warnings.push(
           `Resend webhook registration skipped: ${err instanceof Error ? err.message : String(err)}`
         )

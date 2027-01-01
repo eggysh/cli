@@ -1425,3 +1425,139 @@ test('Wave 3A hardening: DOCKER-USER conntrack single-interface firewall, protot
   assert.equal(coolifySecret.is_literal, true)
   assert.equal(coolifySecret.is_preview, false)
 })
+
+test('H-20 hardening: tunnel token newline rejection, install.sh SHA-256 forwarding, known_hosts preservation + StrictHostKeyChecking=yes, least-privilege token, and exact repo/FQDN matching', async () => {
+  const {
+    buildHardenedSshArgs,
+    upsertKnownHostsEntry,
+    validateCloudflareTunnelToken,
+    validateCoolifyInstallSha256
+  } = await import('../src/commands/coolify.js')
+
+  // 1. Cloudflare Tunnel token rejects systemd EnvironmentFile newline/whitespace injection
+  assert.throws(
+    () => validateCloudflareTunnelToken('eyJhIjoiMTIzNDU2Nzg5MCJ9\nLD_PRELOAD=/tmp/evil.so'),
+    /Invalid CLOUDFLARE_TUNNEL_TOKEN/
+  )
+  assert.throws(
+    () =>
+      buildCoolifyServerBootstrapScript({
+        networkSecurity: 'tailscale',
+        ingress: 'cloudflare-tunnel',
+        sshPort: 22,
+        cloudflareTunnelToken: 'eyJhIjoiMTIzNDU2Nzg5MCJ9\r\nFOO=bar'
+      }),
+    /Invalid CLOUDFLARE_TUNNEL_TOKEN/
+  )
+
+  // 2. Coolify install.sh SHA-256 validation & forwarding into remote SSH bootstrap script
+  assert.throws(() => validateCoolifyInstallSha256('not-a-sha256'), /Invalid COOLIFY_INSTALL_SHA256/)
+  const validSha = 'a'.repeat(64)
+  const pinnedScript = buildCoolifyServerBootstrapScript({
+    networkSecurity: 'tailscale',
+    ingress: 'traefik',
+    sshPort: 22,
+    coolifyInstallSha256: validSha.toUpperCase()
+  })
+  assert.ok(pinnedScript.includes(`EGGY_COOLIFY_INSTALL_SHA256="${validSha}"`))
+
+  // 3. known_hosts preserves unrelated servers while updating target host & enabling StrictHostKeyChecking=yes
+  const tmpDir = mkdtempSync(join(tmpdir(), 'eggy-kh-test-'))
+  try {
+    const khFile = join(tmpDir, 'coolify_known_hosts')
+    writeFileSync(
+      khFile,
+      '[203.0.113.10]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherServerKey\n[198.51.100.77]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOldKey\n',
+      { mode: 0o600 }
+    )
+    upsertKnownHostsEntry(
+      khFile,
+      '198.51.100.77',
+      2222,
+      '[198.51.100.77]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINewPinnedKey\n'
+    )
+    const updatedKh = readFileSync(khFile, 'utf8')
+    assert.ok(updatedKh.includes('[203.0.113.10]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherServerKey'))
+    assert.ok(updatedKh.includes('[198.51.100.77]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINewPinnedKey'))
+    assert.equal(updatedKh.includes('AAAAC3NzaC1lZDI1NTE5AAAAIOldKey'), false)
+    assert.equal(statSync(khFile).mode & 0o777, 0o600)
+
+    const pinnedArgs = buildHardenedSshArgs({
+      sshKeyPath: '/tmp/id_ed25519',
+      port: 2222,
+      knownHostsPath: khFile,
+      strictHostKeyChecking: true
+    })
+    assert.ok(pinnedArgs.includes('StrictHostKeyChecking=yes'))
+    const tofuArgs = buildHardenedSshArgs({
+      sshKeyPath: '/tmp/id_ed25519',
+      port: 2222,
+      knownHostsPath: khFile
+    })
+    assert.ok(tofuArgs.includes('StrictHostKeyChecking=accept-new'))
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+
+  // 4. Turnkey config script uses least-privilege Sanctum token abilities & exact repo/FQDN jq matching
+  const turnkeyScript = buildCoolifyTurnkeyConfigScript({
+    coolifyUrl: 'https://coolify.acme.io',
+    appDomain: 'app.acme.io',
+    appOrigin: 'https://app.acme.io',
+    appPort: 3000,
+    projectName: 'api',
+    repository: 'acme/api',
+    mainBranch: 'main',
+    adminEmail: 'admin@acme.io',
+    adminPassword: 'StrongPassword!123',
+    existingApiToken: '',
+    existingAppUuid: '',
+    resendSmtp: {
+      enabled: false,
+      host: 'smtp.resend.com',
+      port: 465,
+      apiKey: '',
+      fromAddress: '',
+      fromName: ''
+    },
+    r2Backup: {
+      enabled: false,
+      accountId: '',
+      accessKeyId: '',
+      secretAccessKey: '',
+      bucket: ''
+    },
+    envs: []
+  })
+  const b64Php = turnkeyScript.match(/PHP_CODE=\$\(printf '%s' "([^"]+)" \| base64 -d\)/)?.[1]
+  assert.ok(b64Php)
+  const decodedPhp = Buffer.from(b64Php, 'base64').toString('utf8')
+  assert.ok(decodedPhp.includes("createToken('eggy-gitops-auto-deploy', ['read', 'write', 'deploy'])"))
+  assert.equal(decodedPhp.includes("['*']"), false)
+
+  const jqMatch = turnkeyScript.match(/jq -r --arg repo "\$REPO" --arg fqdn "\$APP_ORIGIN" '([^']+)'/)
+  assert.ok(jqMatch?.[1])
+  const sampleApps = JSON.stringify([
+    { uuid: 'uuid-partial-repo-1', git_repository: 'https://github.com/acme/api-admin.git', fqdn: 'https://admin.acme.io' },
+    { uuid: 'uuid-partial-repo-2', git_repository: 'git@github.com:evil-acme/api.git', fqdn: 'https://evil.acme.io' },
+    { uuid: 'uuid-partial-fqdn', git_repository: 'https://github.com/other/repo.git', fqdn: 'https://app.acme.io.evil.test' },
+    { uuid: 'uuid-exact-match', git_repository: 'git@github.com:acme/api.git', fqdn: 'https://other.acme.io' }
+  ])
+  const matchedUuid = execFileSync(
+    'jq',
+    ['-r', '--arg', 'repo', 'acme/api', '--arg', 'fqdn', 'https://app.acme.io', jqMatch[1]],
+    { input: sampleApps, encoding: 'utf8' }
+  ).trim()
+  assert.equal(matchedUuid, 'uuid-exact-match')
+
+  const emptyFqdnApps = JSON.stringify([
+    { uuid: 'uuid-trailing-comma', git_repository: 'https://github.com/other/repo.git', fqdn: 'https://other.acme.io,' },
+    { uuid: 'uuid-empty-fqdn', git_repository: '', fqdn: '' }
+  ])
+  const emptyMatchedUuid = execFileSync(
+    'jq',
+    ['-r', '--arg', 'repo', 'acme/unmatched', '--arg', 'fqdn', '', jqMatch[1]],
+    { input: emptyFqdnApps, encoding: 'utf8' }
+  ).trim()
+  assert.equal(emptyMatchedUuid, '')
+})
