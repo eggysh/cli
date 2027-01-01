@@ -331,6 +331,82 @@ test('UniversalReviewerAdapter 3-signal evaluation covers COMMENTED bots, anti-s
   assert.equal(bodyMajorBlocked.blockingFindings[0]?.severity, 'critical')
   assert.equal(bodyMajorBlocked.blockingFindings[1]?.threadId, 'comment-body:coderabbit:1')
 
+  // Fail-closed trigger trust (core v0.9.1 parity): third-party NONE bots or missing authorAssociation without isTrustedTrigger===true never count as triggers
+  assert.equal(
+    evaluateUniversalPrReviewGate({
+      providers: ['gemini'],
+      headSha: 'head2',
+      comments: [
+        {
+          author: { login: 'random-bot[bot]', type: 'Bot' },
+          authorAssociation: 'NONE',
+          createdAt: '2026-12-31T00:07:00Z',
+          body: '/gemini review\n<!-- eggy-push-review:head2 -->'
+        },
+        {
+          author: { login: 'gemini-code-assist[bot]', type: 'Bot' },
+          createdAt: '2026-12-31T00:08:00Z',
+          body: 'Review complete: no issues found.'
+        }
+      ]
+    }).outcome,
+    'pending'
+  )
+  assert.equal(
+    evaluateUniversalPrReviewGate({
+      providers: ['gemini'],
+      headSha: 'head2',
+      comments: [
+        {
+          author: { login: 'unknown-actor', type: 'User' },
+          createdAt: '2026-12-31T00:07:00Z',
+          body: '/gemini review\n<!-- eggy-push-review:head2 -->'
+        },
+        {
+          author: { login: 'gemini-code-assist[bot]', type: 'Bot' },
+          createdAt: '2026-12-31T00:08:00Z',
+          body: 'Review complete: no issues found.'
+        }
+      ]
+    }).outcome,
+    'pending'
+  )
+  assert.equal(
+    evaluateUniversalPrReviewGate({
+      providers: ['gemini'],
+      headSha: 'head2',
+      checkRuns: [
+        {
+          name: 'Gemini Code Assist',
+          appSlug: 'gemini-code-assist',
+          headSha: 'head2',
+          status: 'completed',
+          conclusion: 'success'
+        }
+      ],
+      comments: [
+        {
+          author: { login: 'maintainer', type: 'User' },
+          authorAssociation: 'OWNER',
+          createdAt: '2026-12-31T00:01:00Z',
+          body: '/gemini review\n<!-- eggy-push-review:head2 -->'
+        },
+        {
+          author: { login: 'gemini-code-assist[bot]', type: 'Bot' },
+          createdAt: '2026-12-31T00:02:00Z',
+          body: 'Review summary: 🟠 Major issue found'
+        },
+        {
+          author: { login: 'spoof-bot[bot]', type: 'Bot' },
+          authorAssociation: 'NONE',
+          createdAt: '2026-12-31T00:03:00Z',
+          body: '<!-- eggy-push-review:head2 -->'
+        }
+      ]
+    }).outcome,
+    'changes_requested'
+  )
+
   const failedCheckAndCrit = evaluateUniversalPrReviewGate({
     providers: ['coderabbit'],
     checkRuns: [{ name: 'CodeRabbit', status: 'completed', conclusion: 'failure' }],
