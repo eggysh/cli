@@ -509,9 +509,14 @@ jobs:
   issue:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+      id-token: write
     steps:
       - uses: ${appAction}
         with:
+          mode: issue
           use-oidc: \${{ contains(fromJSON('${assocJson}'), github.event.issue.author_association) && 'true' || 'false' }}${brokerLine}${branchBlock}
 `
     })
@@ -542,12 +547,14 @@ jobs:
       group: pr-validate-\${{ github.event.pull_request.number }}
       cancel-in-progress: true
     permissions:
+      checks: write
       contents: read
       issues: write
       pull-requests: write
     steps:
       - uses: ${appAction}
         with:
+          mode: pr-validate
           use-oidc: "false"${branchBlock}
 
   merge-release:
@@ -563,7 +570,11 @@ jobs:
       group: pr-merge-\${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
-      contents: read
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: read
       id-token: write
     steps:
       - uses: ${appAction}
@@ -586,6 +597,7 @@ jobs:
     steps:
       - uses: ${appAction}
         with:
+          mode: pr-close
           use-oidc: "false"${branchBlock}
 `
     })
@@ -769,7 +781,7 @@ ${extraVerifyBlock}      - run: pnpm test
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write
       id-token: write
     outputs:
       version: \${{ steps.gitops.outputs.version }}
@@ -793,9 +805,6 @@ ${npmJsPkgJob}${pkgJob}`
     brokerUrl: cfg.brokerUrl.trim() || 'https://api.eggy.sh'
   }
   const tokenWith = renderTokenSetupWithBlock(effectiveSplitCfg, '')
-  const validateStep = branchInputs
-    ? `      - uses: ${PUBLISHED_ACTION_REFS.gitops}\n        with:\n${branchInputs}`
-    : `      - uses: ${PUBLISHED_ACTION_REFS.gitops}`
 
   files.push({
     path: '.github/workflows/issue.yml',
@@ -826,6 +835,7 @@ jobs:
         uses: ${PUBLISHED_ACTION_REFS.tokenSetup}${tokenWith}
       - uses: ${PUBLISHED_ACTION_REFS.gitops}
         with:
+          mode: issue
           github-token: \${{ steps.token.outputs.token || github.token }}${branchBlock}
 `
   })
@@ -856,11 +866,14 @@ jobs:
       group: pr-validate-\${{ github.event.pull_request.number }}
       cancel-in-progress: true
     permissions:
+      checks: write
       contents: read
       issues: write
       pull-requests: write
     steps:
-${validateStep}
+      - uses: ${PUBLISHED_ACTION_REFS.gitops}
+        with:
+          mode: pr-validate${branchBlock}
 
   merge-release:
     if: >-
@@ -898,7 +911,9 @@ ${validateStep}
       issues: write
       pull-requests: write
     steps:
-${validateStep}
+      - uses: ${PUBLISHED_ACTION_REFS.gitops}
+        with:
+          mode: pr-close${branchBlock}
 `
   })
 

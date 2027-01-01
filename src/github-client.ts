@@ -250,8 +250,9 @@ export function createGitopsGitHubClient(options: {
   const retryBaseDelayMs = Math.min(200, Math.max(10, Math.floor(timeoutMs / 100)))
 
   function isRetryableStatus(status: number, method: string): boolean {
-    if (status === 429 || status === 502 || status === 503 || status === 504) return true
     const upper = String(method || 'GET').toUpperCase()
+    if (upper === 'POST') return status === 429 || status === 503
+    if (status === 429 || status === 502 || status === 503 || status === 504) return true
     return status === 500 && (upper === 'GET' || upper === 'HEAD')
   }
 
@@ -414,24 +415,25 @@ export function createGitopsGitHubClient(options: {
     marker: string,
     findOptions?: FindCommentWithMarkerOptions
   ): Promise<{ id: number; body: string } | null> {
+    let latestMatch: { id: number; body: string } | null = null
     for (let page = 1; page <= MAX_COMMENT_PAGES; page += 1) {
       const pageSuffix = page === 1 ? '' : `&page=${page}`
       const res = await rest<
         Array<{ id?: unknown; body?: unknown; user?: { type?: unknown; login?: unknown } | null }>
       >(`/repos/${options.repository}/issues/${issueNumber}/comments?per_page=100${pageSuffix}`)
-      if (!res.ok || !Array.isArray(res.data)) return null
-      const found = res.data.find(
-        (c) =>
+      if (!res.ok || !Array.isArray(res.data)) return latestMatch
+      for (const c of res.data) {
+        if (
           typeof c?.id === 'number' &&
           typeof c?.body === 'string' &&
           isTrustedBotComment(c, marker, findOptions)
-      )
-      if (found && typeof found.id === 'number' && typeof found.body === 'string') {
-        return { id: found.id, body: found.body }
+        ) {
+          latestMatch = { id: c.id, body: c.body }
+        }
       }
       if (res.data.length < 100) break
     }
-    return null
+    return latestMatch
   }
 
   async function upsertBotComment(

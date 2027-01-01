@@ -27,7 +27,17 @@ test('PR-C1 SSoT sync: C-06 emitted template keeps .ts import, github-client ret
 
   // H-17: createGitopsGitHubClient retries transient 429/503 and falls back PATCH 403 -> POST
   let getCount = 0
+  let post5Count = 0
+  let patch44Count = 0
+  let post502Count = 0
   let gqlCount = 0
+  const issue5Comments = [
+    {
+      id: 33,
+      user: { type: 'Bot', login: 'other-bot[bot]' },
+      body: '<!-- eggy-app:pr-guard -->\nstale',
+    },
+  ]
   const server = createServer((req, res) => {
     const method = req.method || 'GET'
     const url = req.url || '/'
@@ -53,15 +63,7 @@ test('PR-C1 SSoT sync: C-06 emitted template keeps .ts import, github-client ret
           return
         }
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(
-          JSON.stringify([
-            {
-              id: 33,
-              user: { type: 'Bot', login: 'other-bot[bot]' },
-              body: '<!-- eggy-app:pr-guard -->\nstale',
-            },
-          ])
-        )
+        res.end(JSON.stringify(issue5Comments))
         return
       }
       if (method === 'PATCH' && url.includes('/issues/comments/33')) {
@@ -69,9 +71,27 @@ test('PR-C1 SSoT sync: C-06 emitted template keeps .ts import, github-client ret
         res.end(JSON.stringify({ message: 'Forbidden' }))
         return
       }
+      if (method === 'PATCH' && url.includes('/issues/comments/44')) {
+        patch44Count += 1
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ id: 44 }))
+        return
+      }
       if (method === 'POST' && url.includes('/issues/5/comments')) {
+        post5Count += 1
+        issue5Comments.push({
+          id: 44,
+          user: { type: 'Bot', login: 'eggysh[bot]' },
+          body: '<!-- eggy-app:pr-guard -->\nupdated',
+        })
         res.writeHead(201, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ id: 44 }))
+        return
+      }
+      if (method === 'POST' && url.includes('/post-502')) {
+        post502Count += 1
+        res.writeHead(502, { 'Content-Type': 'application/json' })
+        res.end('{}')
         return
       }
       if (method === 'GET' && url.includes('/issues/6/comments')) {
@@ -113,7 +133,16 @@ test('PR-C1 SSoT sync: C-06 emitted template keeps .ts import, github-client ret
       id?: number
     } | null
     assert.equal(created?.id, 44)
+    assert.equal(post5Count, 1)
     assert.equal(getCount, 2)
+    assert.equal(
+      ((await gh.upsertBotComment(5, '<!-- eggy-app:pr-guard -->', 'again')) as { id?: number } | null)?.id,
+      44
+    )
+    assert.equal(patch44Count, 1)
+    assert.equal(post5Count, 1)
+    assert.equal((await gh.rest('/post-502', { method: 'POST', body: {} })).status, 502)
+    assert.equal(post502Count, 1)
     assert.equal((await gh.graphql('query { viewer { login } }')).ok, true)
     assert.equal(gqlCount, 2)
     assert.equal(await gh.upsertBotComment(6, '<!-- eggy-app:pr-guard -->', 'noop'), null)
