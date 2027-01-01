@@ -36,7 +36,7 @@ export function BroadcastsTab({
           </Alert>
         ) : null}
         <form
-          onSubmit={(e) => {
+          onSubmit={(e: React.FormEvent<HTMLFormElement>) => {
             e.preventDefault()
             if (!title.trim() || !body.trim()) return
             onSendBroadcast({ title: title.trim(), body: body.trim() })
@@ -55,7 +55,7 @@ export function BroadcastsTab({
               required
               placeholder="New release available"
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTitle(e.target.value)}
             />
           </div>
           <div className="grid min-w-0 content-start gap-1.5">
@@ -67,7 +67,7 @@ export function BroadcastsTab({
               required
               placeholder="Summarize key updates or scheduled maintenance..."
               value={body}
-              onChange={(e) => setBody(e.target.value)}
+              onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setBody(e.target.value)}
             />
           </div>
           <Button type="submit" className="w-fit">

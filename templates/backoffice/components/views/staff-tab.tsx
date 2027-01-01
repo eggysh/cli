@@ -174,14 +174,14 @@ export function StaffTab({
           </CardAction>
         </CardHeader>
         <CardContent>
-          <form onSubmit={(e) => void handleInvite(e)} className="grid min-w-0 grid-cols-1 gap-3 @xl/main:grid-cols-4">
+          <form onSubmit={(e: React.FormEvent<HTMLFormElement>) => void handleInvite(e)} className="grid min-w-0 grid-cols-1 gap-3 @xl/main:grid-cols-4">
             <div className="grid min-w-0 content-start gap-1.5">
               <Label htmlFor="staff-invite-name" className="min-h-5">Full Name</Label>
-              <Input id="staff-invite-name" required disabled={anyBusy} value={name} onChange={(e) => setName(e.target.value)} placeholder="Staff name" />
+              <Input id="staff-invite-name" required disabled={anyBusy} value={name} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setName(e.target.value)} placeholder="Staff name" />
             </div>
             <div className="grid min-w-0 content-start gap-1.5">
               <Label htmlFor="staff-invite-email" className="min-h-5">Email</Label>
-              <Input id="staff-invite-email" type="email" required disabled={anyBusy} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="staff@acme.example" />
+              <Input id="staff-invite-email" type="email" required disabled={anyBusy} value={email} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEmail(e.target.value)} placeholder="staff@acme.example" />
             </div>
             <div className="grid min-w-0 content-start gap-1.5">
               <Label htmlFor="staff-invite-role" className="min-h-5">Role</Label>
@@ -189,7 +189,7 @@ export function StaffTab({
                 id="staff-invite-role"
                 value={role}
                 disabled={anyBusy}
-                onValueChange={(v) => setRole(v as StaffRole)}
+                onValueChange={(v: string) => setRole(v as StaffRole)}
                 options={[
                   { value: 'support', label: 'Support' },
                   { value: 'admin', label: 'Admin' },
@@ -243,7 +243,7 @@ export function StaffTab({
                             id={`staff-role-${m.id}`}
                             value={m.role}
                             disabled={anyBusy || isSelf}
-                            onValueChange={(nextRole) =>
+                            onValueChange={(nextRole: string) =>
                               void runRowAction(`role:${m.id}`, {
                                 action: 'update-role',
                                 staffId: m.id,

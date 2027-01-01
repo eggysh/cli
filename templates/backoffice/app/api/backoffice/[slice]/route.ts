@@ -13,6 +13,7 @@ import {
   inviteStaffMember,
   isValidStaffRole,
   listStaffRoster,
+  readBoundedRequestText,
   removeStaffMember,
   revokeStaffMemberSessions,
   sendBackofficeResendEmail,
@@ -23,6 +24,13 @@ import type { StaffRole } from '@/lib/backoffice-types'
 import { evaluateBackofficeVpnAccessAsync } from '@/lib/vpn-access'
 
 export const runtime = 'nodejs'
+export const dynamic = 'force-dynamic'
+
+const MAX_MUTATION_BYTES = 65_536
+
+function jsonNoStore(data: unknown, status = 200): NextResponse {
+  return NextResponse.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
+}
 
 export async function GET(
   request: Request,
@@ -30,37 +38,37 @@ export async function GET(
 ) {
   const vpn = await evaluateBackofficeVpnAccessAsync({ url: request.url, headers: request.headers })
   if (!vpn.allowed) {
-    return NextResponse.json({ ok: false, error: 'vpn_required' }, { status: 403 })
+    return jsonNoStore({ ok: false, error: 'vpn_required' }, 403)
   }
   const viewer = await getServerBackofficeViewer()
   if (!viewer.authenticated || !viewer.authorized) {
-    return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
+    return jsonNoStore({ ok: false, error: 'forbidden' }, 403)
   }
   const { slice } = await context.params
   const snap = await getBackofficeSnapshotAsync()
-  if (slice === 'users') return NextResponse.json({ ok: true, users: snap.users })
-  if (slice === 'staff') return NextResponse.json({ ok: true, staff: snap.staff })
-  if (slice === 'workspaces') return NextResponse.json({ ok: true, workspaces: snap.workspaces })
+  if (slice === 'users') return jsonNoStore({ ok: true, users: snap.users })
+  if (slice === 'staff') return jsonNoStore({ ok: true, staff: snap.staff })
+  if (slice === 'workspaces') return jsonNoStore({ ok: true, workspaces: snap.workspaces })
   if (slice === 'cookies') {
-    return NextResponse.json({
+    return jsonNoStore({
       ok: true,
       cookies: snap.cookies,
       cookieSessions: snap.cookieSessions,
       cookieReceipts: snap.cookieReceipts,
     })
   }
-  if (slice === 'emails') return NextResponse.json({ ok: true, emails: snap.emails })
+  if (slice === 'emails') return jsonNoStore({ ok: true, emails: snap.emails })
   if (slice === 'alerts') {
-    return NextResponse.json({
+    return jsonNoStore({
       ok: true,
       alerts: snap.alerts,
       watchdogServices: snap.watchdogServices,
     })
   }
-  if (slice === 'tickets') return NextResponse.json({ ok: true, tickets: snap.tickets })
-  if (slice === 'incidents') return NextResponse.json({ ok: true, incidents: snap.incidents })
-  if (slice === 'audit') return NextResponse.json({ ok: true, audits: snap.audits })
-  return NextResponse.json({ ok: true, overview: snap })
+  if (slice === 'tickets') return jsonNoStore({ ok: true, tickets: snap.tickets })
+  if (slice === 'incidents') return jsonNoStore({ ok: true, incidents: snap.incidents })
+  if (slice === 'audit') return jsonNoStore({ ok: true, audits: snap.audits })
+  return jsonNoStore({ ok: true, overview: snap })
 }
 
 export async function POST(
@@ -71,24 +79,37 @@ export async function POST(
   if (csrfErr) return csrfErr
   const vpn = await evaluateBackofficeVpnAccessAsync({ url: request.url, headers: request.headers })
   if (!vpn.allowed) {
-    return NextResponse.json({ ok: false, error: 'vpn_required' }, { status: 403 })
+    return jsonNoStore({ ok: false, error: 'vpn_required' }, 403)
   }
   const viewer = await getServerBackofficeViewer()
   if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
-    return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
+    return jsonNoStore({ ok: false, error: 'forbidden' }, 403)
   }
   const { slice } = await context.params
-  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+  const rawBody = await readBoundedRequestText(request, MAX_MUTATION_BYTES)
+  if (rawBody === null) {
+    return jsonNoStore({ ok: false, error: 'Request payload exceeds 64 KB limit.' }, 413)
+  }
+  let body: Record<string, unknown>
+  try {
+    const parsed: unknown = rawBody ? JSON.parse(rawBody) : {}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid JSON object')
+    }
+    body = parsed as Record<string, unknown>
+  } catch {
+    return jsonNoStore({ ok: false, error: 'Invalid JSON payload.' }, 400)
+  }
 
   try {
     if (slice === 'staff') {
       if (viewer.role !== 'superadmin' && viewer.role !== 'admin') {
-        return NextResponse.json({ ok: false, error: 'Admin or superadmin role required.' }, { status: 403 })
+        return jsonNoStore({ ok: false, error: 'Admin or superadmin role required.' }, 403)
       }
       const actorStaff = getStaffAccountRecord(viewer.user.id)
       const authSession = await getServerAuthorizingSessionMeta()
       if (!actorStaff || !authSession) {
-        return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+        return jsonNoStore({ ok: false, error: 'Unauthorized.' }, 401)
       }
       const superadminAllowlist = String(process.env.BACKOFFICE_SUPERADMIN_EMAILS ?? '')
         .split(',')
@@ -107,10 +128,10 @@ export async function POST(
       if (action === 'invite') {
         const rawRole = String(body.role ?? 'support')
         if (!isValidStaffRole(rawRole)) {
-          return NextResponse.json({ ok: false, error: 'Invalid staff role.' }, { status: 400 })
+          return jsonNoStore({ ok: false, error: 'Invalid staff role.' }, 400)
         }
         if (rawRole === 'superadmin' && actorRole !== 'superadmin') {
-          return NextResponse.json({ ok: false, error: 'Only superadmin can invite superadmin accounts.' }, { status: 403 })
+          return jsonNoStore({ ok: false, error: 'Only superadmin can invite superadmin accounts.' }, 403)
         }
         try {
           const result = await inviteStaffMember(
@@ -123,7 +144,7 @@ export async function POST(
             actorRole,
             actorGuard
           )
-          return NextResponse.json(
+          return jsonNoStore(
             {
               ok: true,
               staff: listStaffRoster(),
@@ -131,47 +152,47 @@ export async function POST(
               setupLoginUrl: result.setupLoginUrl,
               emailSent: result.emailSent,
             },
-            { status: 201 }
+            201
           )
         } catch (invErr) {
           const msg = invErr instanceof Error ? invErr.message : 'Unable to invite staff member.'
           if (msg.includes('ERR_AUTH_STALE')) {
-            return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+            return jsonNoStore({ ok: false, error: 'Unauthorized.' }, 401)
           }
           if (msg.includes('ERR_SUPERADMIN_REQUIRED')) {
-            return NextResponse.json({ ok: false, error: 'Only superadmin can invite superadmin accounts.' }, { status: 403 })
+            return jsonNoStore({ ok: false, error: 'Only superadmin can invite superadmin accounts.' }, 403)
           }
           throw invErr
         }
       }
       const staffId = String(body.staffId ?? '').trim()
       if (!staffId) {
-        return NextResponse.json({ ok: false, error: 'staffId is required.' }, { status: 400 })
+        return jsonNoStore({ ok: false, error: 'staffId is required.' }, 400)
       }
       if (action === 'update-role') {
         const rawRole = String(body.role ?? '')
         if (!isValidStaffRole(rawRole)) {
-          return NextResponse.json({ ok: false, error: 'Invalid staff role.' }, { status: 400 })
+          return jsonNoStore({ ok: false, error: 'Invalid staff role.' }, 400)
         }
         if (staffId === viewer.user.id) {
-          return NextResponse.json({ ok: false, error: 'You cannot change your own Backoffice role.' }, { status: 400 })
+          return jsonNoStore({ ok: false, error: 'You cannot change your own Backoffice role.' }, 400)
         }
         try {
           await updateStaffMemberRole(staffId, rawRole, viewer.user.email, actorRole, actorGuard)
         } catch (roleErr) {
           const msg = roleErr instanceof Error ? roleErr.message : 'Unable to update staff role.'
           if (msg.includes('ERR_AUTH_STALE')) {
-            return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+            return jsonNoStore({ ok: false, error: 'Unauthorized.' }, 401)
           }
           if (msg.includes('ERR_SUPERADMIN_REQUIRED')) {
-            return NextResponse.json({ ok: false, error: 'Only superadmin can manage superadmin roles.' }, { status: 403 })
+            return jsonNoStore({ ok: false, error: 'Only superadmin can manage superadmin roles.' }, 403)
           }
           if (msg.includes('ERR_CANNOT_REMOVE_LAST_ADMIN')) {
-            return NextResponse.json({ ok: false, error: 'At least one active admin or superadmin must remain.' }, { status: 400 })
+            return jsonNoStore({ ok: false, error: 'At least one active admin or superadmin must remain.' }, 400)
           }
           throw roleErr
         }
-        return NextResponse.json({ ok: true, staff: listStaffRoster() })
+        return jsonNoStore({ ok: true, staff: listStaffRoster() })
       }
       if (action === 'revoke-sessions') {
         try {
@@ -179,44 +200,44 @@ export async function POST(
         } catch (revErr) {
           const msg = revErr instanceof Error ? revErr.message : 'Unable to revoke staff sessions.'
           if (msg.includes('ERR_AUTH_STALE')) {
-            return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+            return jsonNoStore({ ok: false, error: 'Unauthorized.' }, 401)
           }
           if (msg.includes('ERR_SUPERADMIN_REQUIRED')) {
-            return NextResponse.json({ ok: false, error: 'Only superadmin can revoke superadmin sessions.' }, { status: 403 })
+            return jsonNoStore({ ok: false, error: 'Only superadmin can revoke superadmin sessions.' }, 403)
           }
           throw revErr
         }
-        return NextResponse.json({ ok: true, staff: listStaffRoster() })
+        return jsonNoStore({ ok: true, staff: listStaffRoster() })
       }
       if (action === 'remove') {
         if (staffId === viewer.user.id) {
-          return NextResponse.json({ ok: false, error: 'You cannot remove your own Backoffice account.' }, { status: 400 })
+          return jsonNoStore({ ok: false, error: 'You cannot remove your own Backoffice account.' }, 400)
         }
         try {
           await removeStaffMember(staffId, viewer.user.email, actorRole, actorGuard)
         } catch (remErr) {
           const msg = remErr instanceof Error ? remErr.message : 'Unable to remove staff account.'
           if (msg.includes('ERR_AUTH_STALE')) {
-            return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+            return jsonNoStore({ ok: false, error: 'Unauthorized.' }, 401)
           }
           if (msg.includes('ERR_SUPERADMIN_REQUIRED')) {
-            return NextResponse.json({ ok: false, error: 'Only superadmin can remove a superadmin account.' }, { status: 403 })
+            return jsonNoStore({ ok: false, error: 'Only superadmin can remove a superadmin account.' }, 403)
           }
           if (msg.includes('ERR_CANNOT_REMOVE_LAST_ADMIN')) {
-            return NextResponse.json({ ok: false, error: 'At least one active admin or superadmin must remain.' }, { status: 400 })
+            return jsonNoStore({ ok: false, error: 'At least one active admin or superadmin must remain.' }, 400)
           }
           throw remErr
         }
-        return NextResponse.json({ ok: true, staff: listStaffRoster() })
+        return jsonNoStore({ ok: true, staff: listStaffRoster() })
       }
-      return NextResponse.json({ ok: false, error: 'Unknown staff action.' }, { status: 400 })
+      return jsonNoStore({ ok: false, error: 'Unknown staff action.' }, 400)
     }
 
     if (slice === 'emails') {
       if (viewer.role !== 'superadmin' && viewer.role !== 'admin') {
-        return NextResponse.json(
+        return jsonNoStore(
           { ok: false, error: 'Admin or superadmin role required to send outbound emails.' },
-          { status: 403 }
+          403
         )
       }
       const sent = await sendBackofficeResendEmail(
@@ -232,14 +253,14 @@ export async function POST(
         },
         viewer.user.email
       )
-      return NextResponse.json({ ok: true, ...sent }, { status: 201 })
+      return jsonNoStore({ ok: true, ...sent }, 201)
     }
 
-    return NextResponse.json({ ok: false, error: 'Unsupported Backoffice mutation.' }, { status: 404 })
+    return jsonNoStore({ ok: false, error: 'Unsupported Backoffice mutation.' }, 404)
   } catch (err) {
-    return NextResponse.json(
+    return jsonNoStore(
       { ok: false, error: err instanceof Error ? err.message : 'Backoffice mutation failed.' },
-      { status: 400 }
+      400
     )
   }
 }

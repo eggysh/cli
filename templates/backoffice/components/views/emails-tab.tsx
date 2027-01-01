@@ -184,7 +184,7 @@ export function EmailsTab({
             </Table>
           </div>
 
-          <form onSubmit={(e) => void handleSend(e)} className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-border p-4">
+          <form onSubmit={(e: React.FormEvent<HTMLFormElement>) => void handleSend(e)} className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-border p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-sm font-semibold">Resend Advanced Mode Composer</div>
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -202,20 +202,20 @@ export function EmailsTab({
             <div className="grid min-w-0 grid-cols-1 gap-3 @xl/main:grid-cols-3">
               <div className="grid min-w-0 content-start gap-1.5">
                 <Label htmlFor="bo-email-to" className="min-h-5">To</Label>
-                <Input id="bo-email-to" type="email" required disabled={sending} value={replyTo} onChange={(e) => setReplyTo(e.target.value)} placeholder="recipient@example.com" />
+                <Input id="bo-email-to" type="email" required disabled={sending} value={replyTo} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setReplyTo(e.target.value)} placeholder="recipient@example.com" />
               </div>
               <div className="grid min-w-0 content-start gap-1.5">
                 <Label htmlFor="bo-email-cc" className="min-h-5">CC (optional)</Label>
-                <Input id="bo-email-cc" disabled={sending} value={cc} onChange={(e) => setCc(e.target.value)} placeholder="team@example.com" />
+                <Input id="bo-email-cc" disabled={sending} value={cc} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCc(e.target.value)} placeholder="team@example.com" />
               </div>
               <div className="grid min-w-0 content-start gap-1.5">
                 <Label htmlFor="bo-email-subject" className="min-h-5">Subject</Label>
-                <Input id="bo-email-subject" required disabled={sending} value={replySubject} onChange={(e) => setReplySubject(e.target.value)} placeholder="Re: ..." />
+                <Input id="bo-email-subject" required disabled={sending} value={replySubject} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setReplySubject(e.target.value)} placeholder="Re: ..." />
               </div>
             </div>
             <div className="grid min-w-0 content-start gap-1.5">
               <Label htmlFor="bo-email-body" className="min-h-5">Message</Label>
-              <Textarea id="bo-email-body" required disabled={sending} rows={4} value={replyBody} onChange={(e) => setReplyBody(e.target.value)} placeholder="Write your reply..." />
+              <Textarea id="bo-email-body" required disabled={sending} rows={4} value={replyBody} onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setReplyBody(e.target.value)} placeholder="Write your reply..." />
             </div>
             <Button type="submit" disabled={sending} className="w-fit">
               {sending ? 'Sending...' : 'Send via Resend'}

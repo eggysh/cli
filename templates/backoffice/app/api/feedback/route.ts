@@ -5,7 +5,11 @@
  */
 import { randomUUID } from 'node:crypto'
 import { NextResponse } from 'next/server'
-import { assertSameOriginMutation } from '@/lib/backoffice-session-server'
+import { assertSameOriginMutation, readBoundedRequestText } from '@/lib/backoffice-session-server'
+import {
+  evaluateBackofficeVpnAccessAsync,
+  extractTrustedBackofficeClientIp,
+} from '@/lib/vpn-access'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -40,10 +44,15 @@ export async function POST(request: Request) {
   const csrfErr = assertSameOriginMutation(request)
   if (csrfErr) return csrfErr
 
-  const trustProxy = process.env.VERCEL === '1' || process.env.TRUST_PROXY === '1'
-  const clientIp = trustProxy
-    ? request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local'
-    : 'local'
+  const vpn = await evaluateBackofficeVpnAccessAsync({ url: request.url, headers: request.headers })
+  if (!vpn.allowed) {
+    return NextResponse.json(
+      { ok: false, error: 'vpn_required' },
+      { status: 403, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+
+  const clientIp = extractTrustedBackofficeClientIp(request.headers) || 'local'
   if (!checkFeedbackRateLimit(clientIp)) {
     return NextResponse.json(
       { ok: false, error: 'Too many feedback submissions. Please try again shortly.' },
@@ -51,8 +60,8 @@ export async function POST(request: Request) {
     )
   }
 
-  const rawBody = await request.text()
-  if (Buffer.byteLength(rawBody, 'utf8') > MAX_FEEDBACK_BYTES) {
+  const rawBody = await readBoundedRequestText(request, MAX_FEEDBACK_BYTES)
+  if (rawBody === null) {
     return NextResponse.json(
       { ok: false, error: 'Feedback payload exceeds 16 KB limit.' },
       { status: 413, headers: { 'Cache-Control': 'no-store' } }
@@ -61,7 +70,11 @@ export async function POST(request: Request) {
 
   let body: Record<string, unknown>
   try {
-    body = JSON.parse(rawBody || '{}') as Record<string, unknown>
+    const parsed: unknown = rawBody ? JSON.parse(rawBody) : {}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid JSON object')
+    }
+    body = parsed as Record<string, unknown>
   } catch {
     return NextResponse.json(
       { ok: false, error: 'Invalid JSON payload.' },

@@ -104,7 +104,7 @@ export function FeedbackActionLink({
     <>
       <a
         href="#feedback"
-        onClick={(event) => {
+        onClick={(event: React.MouseEvent<HTMLAnchorElement>) => {
           event.preventDefault()
           setErrorMsg(null)
           setSuccessMsg(null)
@@ -153,7 +153,7 @@ export function FeedbackActionLink({
               <Textarea
                 id={messageId}
                 value={message}
-                onChange={(event) => setMessage(event.target.value)}
+                onChange={(event: React.ChangeEvent<HTMLTextAreaElement>) => setMessage(event.target.value)}
                 placeholder="Share your idea, question, or experience..."
                 rows={4}
                 maxLength={2000}
@@ -169,7 +169,7 @@ export function FeedbackActionLink({
                 id={emailId}
                 type="email"
                 value={resolvedEmail}
-                onChange={(event) => {
+                onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
                   setEmailEdited(true)
                   setEmail(event.target.value)
                 }}

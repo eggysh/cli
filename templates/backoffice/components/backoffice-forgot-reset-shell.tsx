@@ -88,7 +88,7 @@ export function BackofficeForgotResetShell({
               </Alert>
             ) : null}
             <form
-              onSubmit={(e) => void handleSubmit(e)}
+              onSubmit={(e: React.FormEvent<HTMLFormElement>) => void handleSubmit(e)}
               className="grid min-w-0 grid-cols-1 gap-4"
             >
               {mode === 'forgot' ? (
@@ -102,7 +102,7 @@ export function BackofficeForgotResetShell({
                     required
                     placeholder="ops@acme.example"
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEmail(e.target.value)}
                   />
                 </div>
               ) : (
@@ -117,7 +117,7 @@ export function BackofficeForgotResetShell({
                     minLength={8}
                     placeholder="At least 8 characters"
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPassword(e.target.value)}
                   />
                 </div>
               )}
