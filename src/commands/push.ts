@@ -4258,7 +4258,7 @@ export interface WatchPrReviewOptions {
   sleep?: (ms: number) => Promise<void>
 }
 export interface WatchPrReviewResult {
-  status: 'MERGED' | 'CLOSED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'TIMEOUT'
+  status: 'MERGED' | 'CLOSED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'CI_FAILED' | 'TIMEOUT'
   repository: string; pr: number; headSha: string; elapsedSec: number; failedCi?: string[]
   activeReviewers?: ActiveReviewerProvider[]; blockingFindings?: UniversalBlockingReviewFinding[]
   resolvedFileMemory?: UniversalResolvedThreadMemory[]; reviewFixRounds?: number; circuitBreakerTriggered?: boolean
@@ -4461,13 +4461,37 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
     const elapsedSec = Math.round((Date.now() - startedAt) / 1_000)
     if (prRes.data?.merged) return { status: 'MERGED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, activeReviewers }
     if (prRes.data?.state === 'closed') return { status: 'CLOSED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, activeReviewers }
-    const { runs, reviews, evalGate, apiError, apiErrorMessage, hasMoreThreads } = await fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber: options.prNumber, headSha, providers: configuredProviders, trustedTriggerCommentIds })
-    if (apiError) {
-      if (Date.now() - startedAt >= timeoutMs) throw new CliError(`GitHub API error while inspecting PR #${options.prNumber} review gate on '${fullRepo}' (${apiErrorMessage}).`)
+    const [{ runs, reviews, evalGate, apiError, apiErrorMessage, hasMoreThreads }, commitStatusRes] = await Promise.all([
+      fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber: options.prNumber, headSha, providers: configuredProviders, trustedTriggerCommentIds }),
+      client.request<{ state?: string; statuses?: Array<{ context?: string; state?: string }> }>(`${repoPath}/commits/${encodeURIComponent(headSha)}/status`)
+    ])
+    const statusApiFailed = !commitStatusRes.ok && commitStatusRes.status !== 404
+    if (apiError || statusApiFailed) {
+      const errMsg = apiError ? apiErrorMessage : commitStatusRes.errorMessage
+      if (Date.now() - startedAt >= timeoutMs) throw new CliError(`GitHub API error while inspecting PR #${options.prNumber} review gate on '${fullRepo}' (${errMsg}).`)
       await sleep(intervalMs)
       continue
     }
-    const failedCi = runs.filter((r) => r.status === 'completed' && !isReviewerRun(r) && isFailingConclusion(r.conclusion ?? null)).map((r) => `${r.name ?? 'check'}:${r.conclusion ?? 'failed'}`)
+    const latestStatusByContext = new Map<string, string>()
+    if (commitStatusRes.ok && Array.isArray(commitStatusRes.data?.statuses)) {
+      for (const st of commitStatusRes.data.statuses) {
+        const ctx = String(st?.context ?? '').trim()
+        const stState = String(st?.state ?? '').trim().toLowerCase()
+        if (ctx && stState && !latestStatusByContext.has(ctx)) {
+          latestStatusByContext.set(ctx, stState)
+        }
+      }
+    }
+    const pendingCommitStatuses = [...latestStatusByContext.entries()]
+      .filter(([, stState]) => stState === 'pending')
+      .map(([ctx]) => ctx)
+    const failedCommitStatuses = [...latestStatusByContext.entries()]
+      .filter(([, stState]) => stState === 'failure' || stState === 'error')
+      .map(([ctx, stState]) => `${ctx}:${stState}`)
+    const failedCi = [
+      ...runs.filter((r) => r.status === 'completed' && !isReviewerRun(r) && isFailingConclusion(r.conclusion ?? null)).map((r) => `${r.name ?? 'check'}:${r.conclusion ?? 'failed'}`),
+      ...failedCommitStatuses
+    ]
     const roundsByBot = new Map<string, Set<string>>()
     reviews.forEach((rv, idx) => {
       if (rv.state !== 'CHANGES_REQUESTED' || !isVerifiedReviewerBotActor(rv.user, activeReviewers)) return
@@ -4478,9 +4502,26 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
       roundsByBot.set(botKey, seen)
     })
     const reviewFixRounds = Math.max(0, ...[...roundsByBot.values()].map((s) => s.size))
-    const hasVerificationSignal = runs.length > 0 || activeReviewers.length > 0 || reviews.length > 0
-    if (hasVerificationSignal && runs.every((r) => r.status === 'completed') && evalGate.outcome !== 'pending') {
-      const status = evalGate.outcome === 'passed' && !hasMoreThreads ? 'APPROVED' : 'CHANGES_REQUESTED'
+    const hasHeadDecisionReview = reviews.some(
+      (rv) =>
+        typeof rv.commit_id === 'string' &&
+        rv.commit_id.trim() === headSha &&
+        (rv.state === 'APPROVED' || rv.state === 'CHANGES_REQUESTED')
+    )
+    const hasVerificationSignal =
+      runs.length > 0 ||
+      latestStatusByContext.size > 0 ||
+      activeReviewers.length > 0 ||
+      hasHeadDecisionReview
+    const allCiCompleted =
+      runs.every((r) => r.status === 'completed') && pendingCommitStatuses.length === 0
+    if (hasVerificationSignal && allCiCompleted && evalGate.outcome !== 'pending') {
+      const status: WatchPrReviewResult['status'] =
+        evalGate.outcome !== 'passed' || hasMoreThreads
+          ? 'CHANGES_REQUESTED'
+          : failedCi.length > 0
+            ? 'CI_FAILED'
+            : 'APPROVED'
       return {
         status, repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, failedCi, activeReviewers,
         blockingFindings: evalGate.blockingFindings, resolvedFileMemory: evalGate.resolvedFileMemory,

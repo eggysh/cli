@@ -17,7 +17,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { isIP } from 'node:net'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import {
   BACKOFFICE_PLAIN_ENV_KEYS,
@@ -379,7 +379,7 @@ const VALID_SCRYPT_HASH_RE = /^scrypt\$\d+\$\d+\$\d+\$[0-9a-f]{16,}\$[0-9a-f]{64
 export function assertSafeWorkspaceSecretFile(workspaceRoot: string, targetPath: string): void {
   const absRoot = resolve(workspaceRoot)
   const absTarget = resolve(targetPath)
-  if (existsSync(absRoot) && lstatSync(absRoot).isSymbolicLink()) {
+  if (isPathSymbolicLink(absRoot)) {
     throw new CliError(`Refusing to write secret file inside symlinked workspace '${workspaceRoot}'.`)
   }
   const lexRel = relative(absRoot, absTarget)
@@ -387,20 +387,20 @@ export function assertSafeWorkspaceSecretFile(workspaceRoot: string, targetPath:
     throw new CliError(`Secret file '${targetPath}' escapes workspace root '${workspaceRoot}'.`)
   }
   const rootReal = existsSync(absRoot) ? realpathSync(absRoot) : absRoot
-  let probe = absTarget
-  while (!existsSync(probe)) {
-    const parent = dirname(probe)
-    if (parent === probe) break
-    probe = parent
-  }
   let cur = absTarget
   while (cur !== absRoot) {
-    if (existsSync(cur) && lstatSync(cur).isSymbolicLink()) {
+    if (isPathSymbolicLink(cur)) {
       throw new CliError(`Refusing to write secret file through symbolic link '${cur}'.`)
     }
     const parent = dirname(cur)
     if (parent === cur) break
     cur = parent
+  }
+  let probe = absTarget
+  while (!existsSync(probe)) {
+    const parent = dirname(probe)
+    if (parent === probe) break
+    probe = parent
   }
   const existingReal = existsSync(probe) ? realpathSync(probe) : probe
   const rel = relative(rootReal, existingReal)
@@ -414,16 +414,29 @@ export function writeAtomicSecretFile0600(
   content: string,
   workspaceRoot?: string
 ): void {
+  const absTarget = resolve(targetPath)
   if (workspaceRoot) {
-    assertSafeWorkspaceSecretFile(workspaceRoot, targetPath)
+    assertSafeWorkspaceSecretFile(workspaceRoot, absTarget)
+  } else {
+    const fsRoot = parse(absTarget).root
+    let probe = absTarget
+    while (dirname(probe) !== fsRoot && dirname(probe) !== probe) {
+      if (isPathSymbolicLink(probe)) {
+        throw new CliError(`Refusing to write secret file through symbolic link '${probe}'.`)
+      }
+      probe = dirname(probe)
+    }
   }
-  mkdirSync(dirname(targetPath), { recursive: true })
-  const tmpPath = `${targetPath}.eggy-tmp-${process.pid}-${randomUUID().slice(0, 8)}`
+  mkdirSync(dirname(absTarget), { recursive: true })
+  if (isPathSymbolicLink(absTarget) || isPathSymbolicLink(dirname(absTarget))) {
+    throw new CliError(`Refusing to write secret file through symbolic link '${targetPath}'.`)
+  }
+  const tmpPath = `${absTarget}.eggy-tmp-${process.pid}-${randomUUID().slice(0, 8)}`
   try {
     writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 })
     chmodSync(tmpPath, 0o600)
-    renameSync(tmpPath, targetPath)
-    chmodSync(targetPath, 0o600)
+    renameSync(tmpPath, absTarget)
+    chmodSync(absTarget, 0o600)
   } finally {
     try {
       if (existsSync(tmpPath)) unlinkSync(tmpPath)
@@ -3111,16 +3124,9 @@ export async function runVercelDeepsecWorkflow(
   }
 
   const gitignorePath = join(cwd, '.gitignore')
-  let gitignoreText = ''
-  let gitignoreIsSymlink = false
-  if (existsSync(gitignorePath)) {
-    const lst = lstatSync(gitignorePath)
-    if (lst.isSymbolicLink()) {
-      gitignoreIsSymlink = true
-    } else {
-      gitignoreText = readFileSync(gitignorePath, 'utf8')
-    }
-  }
+  const gitignoreIsSymlink = isPathSymbolicLink(cwd) || isPathSymbolicLink(gitignorePath)
+  const gitignoreText =
+    !gitignoreIsSymlink && existsSync(gitignorePath) ? readFileSync(gitignorePath, 'utf8') : ''
   const gitignoreHasDeepsec = DEEPSEC_GITIGNORE_LINE_RE.test(gitignoreText)
   let gitignoreUpdated = false
 
@@ -3128,9 +3134,20 @@ export async function runVercelDeepsecWorkflow(
     if (gitignoreIsSymlink) {
       throw new CliError(`Refusing to modify symlinked .gitignore at '${gitignorePath}'.`)
     }
+    assertSafeWorkspaceSecretFile(cwd, gitignorePath)
     const prefix = gitignoreText.length > 0 && !gitignoreText.endsWith('\n') ? '\n' : ''
     const addition = `${prefix}\n# Vercel Labs Deepsec local audit workspace & vulnerability findings\n${DEEPSEC_GITIGNORE_ENTRY}\n`
-    writeFileSync(gitignorePath, `${gitignoreText}${addition}`, 'utf8')
+    const tmpGitignore = `${gitignorePath}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+    try {
+      writeFileSync(tmpGitignore, `${gitignoreText}${addition}`, 'utf8')
+      renameSync(tmpGitignore, gitignorePath)
+    } finally {
+      try {
+        if (existsSync(tmpGitignore)) unlinkSync(tmpGitignore)
+      } catch {
+        // Best-effort cleanup of temp file
+      }
+    }
     gitignoreUpdated = true
   }
 

@@ -19,7 +19,7 @@ import {
 } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CliError } from '../auth.js'
 import {
@@ -123,10 +123,27 @@ function buildLocalGitSubprocessEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessE
   return clean
 }
 
+function isDaemonPathSymlink(p: string): boolean {
+  try {
+    return lstatSync(p).isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
 function writeSecureJson(filePath: string, data: unknown): void {
-  const dir = dirname(filePath)
+  const absFile = resolve(filePath)
+  const dir = dirname(absFile)
+  const fsRoot = parse(absFile).root
+  let probe = absFile
+  while (dirname(probe) !== fsRoot && dirname(probe) !== probe) {
+    if (isDaemonPathSymlink(probe)) {
+      throw new CliError(`Refusing to write daemon state through symbolic link '${probe}'.`)
+    }
+    probe = dirname(probe)
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  if (lstatSync(dir).isSymbolicLink()) {
+  if (isDaemonPathSymlink(dir)) {
     throw new CliError(`Refusing to write daemon state inside symlinked directory '${dir}'.`)
   }
   try {
@@ -134,10 +151,10 @@ function writeSecureJson(filePath: string, data: unknown): void {
   } catch {
     // Non-POSIX platform no-op
   }
-  if (existsSync(filePath) && lstatSync(filePath).isSymbolicLink()) {
+  if (isDaemonPathSymlink(absFile)) {
     throw new CliError(`Refusing to overwrite symlinked daemon file '${filePath}'.`)
   }
-  const tmpPath = `${filePath}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+  const tmpPath = `${absFile}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
   writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600
@@ -147,9 +164,9 @@ function writeSecureJson(filePath: string, data: unknown): void {
   } catch {
     // Non-POSIX platform no-op
   }
-  renameSync(tmpPath, filePath)
+  renameSync(tmpPath, absFile)
   try {
-    chmodSync(filePath, 0o600)
+    chmodSync(absFile, 0o600)
   } catch {
     // Non-POSIX platform no-op
   }
@@ -297,20 +314,23 @@ export async function inspectWorkspaceTelemetryAsync(
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean)
-    let eggyAutoStashCount = 0
-    let conflictAutoStashCount = 0
-    for (const line of stashLines) {
-      if (/\beggy:\s*auto-stash\b/i.test(line)) {
-        eggyAutoStashCount += 1
-        if (/\[conflict\]/i.test(line)) conflictAutoStashCount += 1
-      }
-    }
-    const stashSummary = {
-      stashCount: stashLines.length,
-      eggyAutoStashCount,
-      conflictAutoStashCount,
-      redundantStashCount: 0
-    }
+    const stashSummary =
+      stashLines.length === 0
+        ? {
+            stashCount: 0,
+            eggyAutoStashCount: 0,
+            conflictAutoStashCount: 0,
+            redundantStashCount: 0
+          }
+        : summarizeRepositoryStashes(
+            inspectRepositoryStashes({
+              repoRoot,
+              mainBranch: cfg.mainBranch,
+              devBranch: cfg.devBranch,
+              exec,
+              env: localGitEnv
+            })
+          )
     return {
       path: repoRoot,
       repository: parsedOrigin ? `${parsedOrigin.owner}/${parsedOrigin.repo}` : null,
@@ -961,6 +981,12 @@ export async function readLiveDaemonState(options: {
   if (!state) {
     return null
   }
+  const removeStaleMatchingDaemonState = (): void => {
+    const current = readStoredDaemonState(env, options.homeDirectory)
+    if (current?.pid === state.pid && current?.token === state.token) {
+      removeFileIfNotSymlink(resolveDaemonStatePath(env, options.homeDirectory))
+    }
+  }
   try {
     const res = await fetchFn(`http://127.0.0.1:${state.port}/health`, {
       method: 'GET',
@@ -972,13 +998,22 @@ export async function readLiveDaemonState(options: {
       signal: AbortSignal.timeout(2_500)
     })
     if (!res.ok) {
+      if (!checkPidAlive(state.pid) || res.status === 401 || res.status === 404) {
+        removeStaleMatchingDaemonState()
+      }
       return null
     }
     const health = (await res.json()) as DaemonHealthSnapshot
+    if (!health || typeof health !== 'object' || typeof health.port !== 'number') {
+      if (!checkPidAlive(state.pid)) {
+        removeStaleMatchingDaemonState()
+      }
+      return null
+    }
     return { state, health }
   } catch {
     if (!checkPidAlive(state.pid)) {
-      removeFileIfNotSymlink(resolveDaemonStatePath(env, options.homeDirectory))
+      removeStaleMatchingDaemonState()
     }
     return null
   }

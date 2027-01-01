@@ -11,11 +11,13 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, join, parse, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { collectConfiguredStaffStoreRelPaths } from '../backend-preset.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
@@ -100,15 +102,17 @@ function buildSanitizedLocalSubprocessEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.Pr
   return cleanEnv
 }
 
+function isCoolifyPathSymlink(p: string): boolean {
+  try {
+    return lstatSync(p).isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
 function assertNotSymlinkTarget(filePath: string, rootDir?: string): void {
   const absPath = resolve(filePath)
-  let lst: ReturnType<typeof lstatSync> | null = null
-  try {
-    lst = lstatSync(absPath)
-  } catch {
-    lst = null
-  }
-  if (lst?.isSymbolicLink()) {
+  if (isCoolifyPathSymlink(absPath)) {
     throw new CliError(
       `Refusing to overwrite symbolic link '${filePath}' for security.`
     )
@@ -116,8 +120,16 @@ function assertNotSymlinkTarget(filePath: string, rootDir?: string): void {
   if (!rootDir) return
 
   const resolvedRoot = resolve(rootDir)
+  const fsRoot = parse(resolvedRoot).root
+  let rootProbe = resolvedRoot
+  while (dirname(rootProbe) !== fsRoot && dirname(rootProbe) !== rootProbe) {
+    if (isCoolifyPathSymlink(rootProbe)) {
+      throw new CliError(`Refusing to write inside symlinked root directory '${rootProbe}'.`)
+    }
+    rootProbe = dirname(rootProbe)
+  }
   mkdirSync(resolvedRoot, { recursive: true })
-  if (lstatSync(resolvedRoot).isSymbolicLink()) {
+  if (isCoolifyPathSymlink(resolvedRoot)) {
     throw new CliError(`Refusing to write inside symlinked root directory '${resolvedRoot}'.`)
   }
   const realRoot = realpathSync(resolvedRoot)
@@ -131,19 +143,15 @@ function assertNotSymlinkTarget(filePath: string, rootDir?: string): void {
   }
 
   let cursor = dirname(absPath)
+  let checkedExistingAncestor = false
   while (cursor.length >= resolvedRoot.length) {
-    let curLst: ReturnType<typeof lstatSync> | null = null
-    try {
-      curLst = lstatSync(cursor)
-    } catch {
-      curLst = null
+    if (isCoolifyPathSymlink(cursor)) {
+      throw new CliError(
+        `Refusing to write '${filePath}' through symlinked ancestor directory '${cursor}'.`
+      )
     }
-    if (curLst) {
-      if (curLst.isSymbolicLink()) {
-        throw new CliError(
-          `Refusing to write '${filePath}' through symlinked ancestor directory '${cursor}'.`
-        )
-      }
+    if (!checkedExistingAncestor && existsSync(cursor)) {
+      checkedExistingAncestor = true
       const realAncestor = realpathSync(cursor)
       if (
         realAncestor !== realRoot &&
@@ -155,7 +163,6 @@ function assertNotSymlinkTarget(filePath: string, rootDir?: string): void {
           `Refusing to write '${filePath}' outside root directory '${resolvedRoot}'.`
         )
       }
-      break
     }
     const nextCursor = dirname(cursor)
     if (nextCursor === cursor) break
@@ -911,11 +918,13 @@ export function upsertKnownHostsEntry(
   port: number,
   scannedKey: string
 ): void {
+  const absKnownHosts = resolve(knownHostsPath)
+  assertNotSymlinkTarget(absKnownHosts, dirname(absKnownHosts))
   const cleanHost = host.trim().toLowerCase()
   const bareHost = cleanHost.replace(/^\[|\]$/g, '')
   const bracketedToken = `[${bareHost}]:${port}`
-  const existingLines = existsSync(knownHostsPath)
-    ? readFileSync(knownHostsPath, 'utf8').split(/\r?\n/)
+  const existingLines = existsSync(absKnownHosts)
+    ? readFileSync(absKnownHosts, 'utf8').split(/\r?\n/)
     : []
   const preserved = existingLines.filter((line) => {
     const trimmed = line.trim()
@@ -932,11 +941,29 @@ export function upsertKnownHostsEntry(
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith('#'))
   const merged = [...preserved, ...scannedLines].join('\n') + '\n'
-  writeFileSync(knownHostsPath, merged, { encoding: 'utf8', mode: 0o600 })
+  const tmpPath = `${absKnownHosts}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
   try {
-    chmodSync(knownHostsPath, 0o600)
-  } catch {
-    // Ignore on non-POSIX
+    writeFileSync(tmpPath, merged, { encoding: 'utf8', mode: 0o600 })
+    try {
+      chmodSync(tmpPath, 0o600)
+    } catch {
+      // Ignore on non-POSIX
+    }
+    if (isCoolifyPathSymlink(absKnownHosts)) {
+      throw new CliError(`Refusing to overwrite symbolic link '${knownHostsPath}' for security.`)
+    }
+    renameSync(tmpPath, absKnownHosts)
+    try {
+      chmodSync(absKnownHosts, 0o600)
+    } catch {
+      // Ignore on non-POSIX
+    }
+  } finally {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath)
+    } catch {
+      // Best-effort temp cleanup
+    }
   }
 }
 
@@ -1314,8 +1341,25 @@ if [ ! -d /data/coolify/source ]; then
   fi
   if [ -n "\${EGGY_COOLIFY_INSTALL_SHA256:-}" ]; then
     printf '%s  %s\\n' "$EGGY_COOLIFY_INSTALL_SHA256" "$COOLIFY_INSTALL_TMP" | sha256sum -c -
-  elif REMOTE_COOLIFY_SHA=$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 10 https://cdn.coollabs.io/coolify/install.sh.sha256 2>/dev/null | awk '{print $1}' | head -n 1) && printf '%s' "$REMOTE_COOLIFY_SHA" | grep -Eq '^[0-9a-fA-F]{64}$'; then
-    printf '%s  %s\\n' "$REMOTE_COOLIFY_SHA" "$COOLIFY_INSTALL_TMP" | sha256sum -c -
+  elif [ "\${EGGY_COOLIFY_REQUIRE_SHA256:-0}" = "1" ]; then
+    rm -f "$COOLIFY_INSTALL_TMP"
+    echo "ERROR: EGGY_COOLIFY_INSTALL_SHA256 is required when EGGY_COOLIFY_REQUIRE_SHA256=1." >&2
+    exit 1
+  else
+    COOLIFY_MIRROR_TMP=$(mktemp)
+    chmod 600 "$COOLIFY_MIRROR_TMP"
+    if ! curl --proto '=https' --tlsv1.2 -fsSL --max-time 15 https://raw.githubusercontent.com/coollabsio/coolify/v4.x/scripts/install.sh -o "$COOLIFY_MIRROR_TMP" || [ ! -s "$COOLIFY_MIRROR_TMP" ]; then
+      rm -f "$COOLIFY_MIRROR_TMP" "$COOLIFY_INSTALL_TMP"
+      echo "ERROR: Failed to download Coolify installer verification mirror from GitHub; refusing unverified execution." >&2
+      exit 1
+    fi
+    UPSTREAM_GH_SHA=$(sha256sum "$COOLIFY_MIRROR_TMP" | awk '{print $1}' | head -n 1 || true)
+    rm -f "$COOLIFY_MIRROR_TMP"
+    if ! printf '%s' "$UPSTREAM_GH_SHA" | grep -Eq '^[0-9a-fA-F]{64}$' || ! printf '%s  %s\\n' "$UPSTREAM_GH_SHA" "$COOLIFY_INSTALL_TMP" | sha256sum -c - >/dev/null 2>&1; then
+      rm -f "$COOLIFY_INSTALL_TMP"
+      echo "ERROR: Failed to verify Coolify installer SHA-256 against pinned digest or upstream GitHub release mirror; refusing unverified execution." >&2
+      exit 1
+    fi
   fi
   bash "$COOLIFY_INSTALL_TMP"
   rm -f "$COOLIFY_INSTALL_TMP"
@@ -3679,7 +3723,7 @@ export async function runCoolifyWorkflow(
     const remoteCmd = user === 'root' ? 'bash -s' : 'sudo -n bash -s'
     let bootstrapOut = ''
     try {
-      mkdirSync(knownHostsDir, { recursive: true, mode: 0o700 })
+      assertNotSymlinkTarget(knownHostsPath, knownHostsDir)
       try {
         chmodSync(knownHostsDir, 0o700)
       } catch {

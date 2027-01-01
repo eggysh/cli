@@ -5039,7 +5039,7 @@ export async function runCli(rawArgv: string[], rawIo?: Partial<CliIo>): Promise
       })
       const ciFailed = (result.failedCi?.length ?? 0) > 0
       stdout(parsed.values.json ? JSON.stringify(result, null, 2) : `PR #${result.pr} (${stripControlChars(result.repository)} @ ${result.headSha.slice(0, 7)}) -> ${result.status}${ciFailed ? ` [CI FAILED: ${stripControlChars(result.failedCi!.join(', '))}]` : ''}${result.circuitBreakerTriggered ? ' [2-ROUND CIRCUIT BREAKER]' : ''} (${result.elapsedSec}s)`)
-      return result.status === 'CHANGES_REQUESTED' || result.status === 'TIMEOUT' || ciFailed ? 1 : 0
+      return result.status === 'CHANGES_REQUESTED' || result.status === 'CI_FAILED' || result.status === 'TIMEOUT' || ciFailed ? 1 : 0
     }
 
     if (argv[0] === 'init') {

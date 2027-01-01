@@ -1996,3 +1996,384 @@ test('PR-L2 hardening: readLiveDaemonState preserves live busy daemon.json, revi
     rmSync(sandbox, { recursive: true, force: true })
   }
 })
+
+test('PR-L3 forensic probes 5-10: dangling symlinks, watch CI_FAILED/status/headSha guards, Coolify fail-closed SHA-256, daemon port-reuse/stash, and deps GraphQL URL', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { createServer: createHttpServer } = await import('node:http')
+  const { symlinkSync } = await import('node:fs')
+  const {
+    assertSafeWorkspaceSecretFile,
+    runVercelDeepsecWorkflow,
+    writeAtomicSecretFile0600
+  } = await import('../src/commands/vercel.js')
+  const { buildCoolifyServerBootstrapScript, upsertKnownHostsEntry } = await import(
+    '../src/commands/coolify.js'
+  )
+  const { runWatchPrReviewWorkflow } = await import('../src/commands/push.js')
+  const {
+    inspectWorkspaceTelemetryAsync,
+    readLiveDaemonState,
+    registerWorkspacePath,
+    resolveDaemonStatePath,
+    resolveDaemonWorkspacesPath
+  } = await import('../src/commands/daemon.js')
+  const { resolveEggyAppPoolClient } = await import('../src/commands/deps.js')
+
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-pr-l3-'))
+  try {
+    // Probe 5: dangling symlinks blocked in assertSafeWorkspaceSecretFile, writeAtomicSecretFile0600 (with & without workspaceRoot), and runVercelDeepsecWorkflow (.gitignore)
+    const ws = join(sandbox, 'ws')
+    const outsideDir = join(sandbox, 'outside')
+    mkdirSync(ws, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+
+    const outsideSecret = join(outsideDir, 'pwned-secret.txt')
+    const danglingSecret = join(ws, '.env.backoffice-owner.local')
+    symlinkSync(outsideSecret, danglingSecret)
+    assert.throws(
+      () => assertSafeWorkspaceSecretFile(ws, danglingSecret),
+      /symbolic link/i
+    )
+    assert.throws(
+      () => writeAtomicSecretFile0600(danglingSecret, 'SECRET=1\n'),
+      /symbolic link/i
+    )
+    assert.equal(existsSync(outsideSecret), false)
+
+    // Attack 3: existing real directory inside a symlinked ancestor (ws/symdir -> outside, outside/nested exists) without workspaceRoot
+    const outsideNested = join(outsideDir, 'nested')
+    mkdirSync(outsideNested, { recursive: true })
+    const symdir = join(ws, 'symdir')
+    symlinkSync(outsideDir, symdir)
+    assert.throws(
+      () => writeAtomicSecretFile0600(join(symdir, 'nested', 'new.env'), 'SECRET=1\n'),
+      /symbolic link/i
+    )
+    assert.equal(existsSync(join(outsideNested, 'new.env')), false)
+
+    const outsideGitignore = join(outsideDir, 'pwned-gitignore.txt')
+    symlinkSync(outsideGitignore, join(ws, '.gitignore'))
+    await assert.rejects(
+      () =>
+        runVercelDeepsecWorkflow({
+          cwd: ws,
+          dryRun: false,
+          spawnRunner: () => ({ status: 0 })
+        }),
+      /symlinked \.gitignore/i
+    )
+    assert.equal(existsSync(outsideGitignore), false)
+
+    // Probe 8 & 9: upsertKnownHostsEntry blocks dangling symlink & symlinked parent; bootstrap script fails closed on SHA-256 verification
+    const outsideHosts = join(outsideDir, 'pwned-known-hosts')
+    const hostsDir = join(sandbox, 'ssh-dir')
+    mkdirSync(hostsDir, { recursive: true })
+    const danglingHosts = join(hostsDir, 'known_hosts')
+    symlinkSync(outsideHosts, danglingHosts)
+    assert.throws(
+      () =>
+        upsertKnownHostsEntry(
+          danglingHosts,
+          '203.0.113.10',
+          22,
+          '203.0.113.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'
+        ),
+      /symbolic link/i
+    )
+    assert.equal(existsSync(outsideHosts), false)
+
+    const symlinkParent = join(sandbox, 'ssh-symlink-parent')
+    symlinkSync(outsideDir, symlinkParent)
+    assert.throws(
+      () =>
+        upsertKnownHostsEntry(
+          join(symlinkParent, 'nested', 'known_hosts'),
+          '203.0.113.10',
+          22,
+          '203.0.113.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'
+        ),
+      /symlinked/i
+    )
+
+    const coolifyScript = buildCoolifyServerBootstrapScript({
+      networkSecurity: 'ufw-only',
+      ingress: 'traefik',
+      sshPort: 22
+    })
+    assert.match(coolifyScript, /EGGY_COOLIFY_REQUIRE_SHA256:-0/)
+    assert.doesNotMatch(coolifyScript, /install\.sh\.sha256/)
+    assert.match(
+      coolifyScript,
+      /raw\.githubusercontent\.com\/coollabsio\/coolify\/v4\.x\/scripts\/install\.sh/
+    )
+    assert.match(
+      coolifyScript,
+      /Failed to verify Coolify installer SHA-256 against pinned digest or upstream GitHub release mirror/
+    )
+
+    // Probe 6 & 7: runWatchPrReviewWorkflow rejects stale COMMENTED review when CI hasn't queued, honors legacy /status pending->success, and reports CI_FAILED when checks fail
+    const fakeTok = ['gho', 'prL3WatchToken0123456789abcdef012345'].join('_')
+    let watchMode: 'stale-comment' | 'legacy-status' | 'ci-failed' = 'stale-comment'
+    let statusPolls = 0
+    const srv = createHttpServer((req, res) => {
+      const u = req.url || ''
+      res.setHeader('Content-Type', 'application/json')
+      if (u.endsWith('/pulls/91')) {
+        res.end(JSON.stringify({ state: 'open', merged: false, head: { sha: 'head_sha_91' } }))
+        return
+      }
+      if (u.includes('/check-runs')) {
+        if (watchMode === 'ci-failed') {
+          res.end(
+            JSON.stringify({
+              check_runs: [{ id: 1, name: 'unit-tests', status: 'completed', conclusion: 'failure' }]
+            })
+          )
+          return
+        }
+        res.end(JSON.stringify({ check_runs: [] }))
+        return
+      }
+      if (u.includes('/commits/head_sha_91/status')) {
+        if (watchMode === 'legacy-status') {
+          statusPolls += 1
+          res.end(
+            JSON.stringify({
+              statuses: [{ context: 'ci/legacy', state: statusPolls === 1 ? 'pending' : 'success' }]
+            })
+          )
+          return
+        }
+        res.end(JSON.stringify({ statuses: [] }))
+        return
+      }
+      if (u.includes('/pulls/91/reviews')) {
+        res.end(
+          JSON.stringify([
+            {
+              state: 'COMMENTED',
+              commit_id: '0000000000000000000000000000000000000000',
+              user: { login: 'human-reviewer', type: 'User' }
+            }
+          ])
+        )
+        return
+      }
+      if (u.includes('/issues/91/comments')) {
+        res.end(JSON.stringify([]))
+        return
+      }
+      if (u === '/graphql') {
+        res.end(
+          JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
+                }
+              }
+            }
+          })
+        )
+        return
+      }
+      res.statusCode = 404
+      res.end('{}')
+    })
+    await new Promise<void>((resolveListen) => srv.listen(0, '127.0.0.1', () => resolveListen()))
+    try {
+      const addr = srv.address() as { port: number }
+      const origin = `http://127.0.0.1:${addr.port}`
+      const watchEnv = {
+        GH_TOKEN: fakeTok,
+        GITHUB_API_URL: origin,
+        GITHUB_GRAPHQL_URL: `${origin}/graphql`
+      }
+
+      // Stale COMMENTED review with 0 check-runs & reviewers='none' must NOT false-positive APPROVED
+      let clockNow = Date.now()
+      const realNow = Date.now
+      Date.now = () => clockNow
+      try {
+        const staleRes = await runWatchPrReviewWorkflow({
+          repo: 'acme/demo',
+          prNumber: 91,
+          reviewers: 'none',
+          intervalSec: 3,
+          timeoutSec: 10,
+          sleep: async () => {
+            clockNow += 15_000
+          },
+          env: watchEnv
+        })
+        assert.equal(staleRes.status, 'TIMEOUT')
+      } finally {
+        Date.now = realNow
+      }
+
+      // Legacy Commit Status API pending -> success transitions cleanly to APPROVED
+      watchMode = 'legacy-status'
+      const legacyRes = await runWatchPrReviewWorkflow({
+        repo: 'acme/demo',
+        prNumber: 91,
+        reviewers: 'none',
+        intervalSec: 3,
+        timeoutSec: 30,
+        sleep: async () => {},
+        env: watchEnv
+      })
+      assert.equal(legacyRes.status, 'APPROVED')
+      assert.equal(statusPolls, 2)
+
+      // Failing CI check with reviewers='none' returns CI_FAILED (never APPROVED)
+      watchMode = 'ci-failed'
+      const ciFailedRes = await runWatchPrReviewWorkflow({
+        repo: 'acme/demo',
+        prNumber: 91,
+        reviewers: 'none',
+        intervalSec: 3,
+        timeoutSec: 30,
+        sleep: async () => {},
+        env: watchEnv
+      })
+      assert.equal(ciFailedRes.status, 'CI_FAILED')
+      assert.deepEqual(ciFailedRes.failedCi, ['unit-tests:failure'])
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()))
+    }
+
+    // Probe 10: daemon port-reuse 404 cleans stale daemon.json, writeSecureJson blocks dangling symlink, and inspectWorkspaceTelemetryAsync computes real redundantStashCount
+    const { dirname: pathDirname } = await import('node:path')
+    const fakeHome = join(sandbox, 'home')
+    const portReuseSrv = createHttpServer((_req, res) => {
+      res.statusCode = 404
+      res.end('Not Eggy Daemon')
+    })
+    await new Promise<void>((r) => portReuseSrv.listen(0, '127.0.0.1', () => r()))
+    try {
+      const reusedPort = (portReuseSrv.address() as { port: number }).port
+      const stateFile = resolveDaemonStatePath({}, fakeHome)
+      mkdirSync(pathDirname(stateFile), { recursive: true })
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          pid: 999_999,
+          port: reusedPort,
+          token: ['eggy_daemon', 'dead0123456789abcdef01234567'].join('_'),
+          startedAt: new Date().toISOString(),
+          protocolVersion: '1.0'
+        }),
+        'utf8'
+      )
+      const reusedLive = await readLiveDaemonState({
+        homeDirectory: fakeHome,
+        env: {},
+        isPidAlive: () => false
+      })
+      assert.equal(reusedLive, null)
+      assert.equal(existsSync(stateFile), false, 'stale daemon.json must be removed on port-reuse 404')
+
+      // Stale-reader race guard: if daemon.json was replaced by a newer daemon mid-fetch, stale 401 reader must NOT delete the new daemon.json
+      const staleTok = ['eggy_daemon', 'stale0123456789abcdef0123456'].join('_')
+      const freshTok = ['eggy_daemon', 'fresh0123456789abcdef0123456'].join('_')
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          pid: 111_111,
+          port: reusedPort,
+          token: staleTok,
+          startedAt: new Date().toISOString(),
+          protocolVersion: '1.0'
+        }),
+        'utf8'
+      )
+      const raceLive = await readLiveDaemonState({
+        homeDirectory: fakeHome,
+        env: {},
+        isPidAlive: () => true,
+        fetchImpl: (async () => {
+          writeFileSync(
+            stateFile,
+            JSON.stringify({
+              pid: 222_222,
+              port: reusedPort,
+              token: freshTok,
+              startedAt: new Date().toISOString(),
+              protocolVersion: '1.0'
+            }),
+            'utf8'
+          )
+          return new Response('Unauthorized', { status: 401 })
+        }) as typeof fetch
+      })
+      assert.equal(raceLive, null)
+      assert.equal(existsSync(stateFile), true, 'freshly replaced daemon.json must not be unlinked by stale reader')
+      assert.equal((JSON.parse(readFileSync(stateFile, 'utf8')) as { pid: number }).pid, 222_222)
+    } finally {
+      await new Promise<void>((r) => portReuseSrv.close(() => r()))
+    }
+
+    // Dangling workspaces.json symlink blocked by writeSecureJson
+    const bareGit = join(sandbox, 'remote.git')
+    const localGit = join(sandbox, 'local-repo')
+    mkdirSync(bareGit, { recursive: true })
+    mkdirSync(localGit, { recursive: true })
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Acme',
+      GIT_AUTHOR_EMAIL: 'acme@acme.example',
+      GIT_COMMITTER_NAME: 'Acme',
+      GIT_COMMITTER_EMAIL: 'acme@acme.example'
+    }
+    execFileSync('git', ['init', '--bare', '-b', 'dev'], { cwd: bareGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['init', '-b', 'dev'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['remote', 'add', 'origin', bareGit], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    writeFileSync(join(localGit, 'hello.txt'), 'v1\n', 'utf8')
+    execFileSync('git', ['add', 'hello.txt'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+
+    const wsConfigPath = resolveDaemonWorkspacesPath({}, fakeHome)
+    const outsideWsJson = join(outsideDir, 'pwned-workspaces.json')
+    symlinkSync(outsideWsJson, wsConfigPath)
+    assert.throws(
+      () => registerWorkspacePath(localGit, { homeDirectory: fakeHome, env: {} }),
+      /symbolic link/i
+    )
+    assert.equal(existsSync(outsideWsJson), false)
+
+    // Real redundant stash detected by inspectWorkspaceTelemetryAsync
+    writeFileSync(join(localGit, 'hello.txt'), 'v2\n', 'utf8')
+    execFileSync('git', ['stash', 'push', '-m', 'eggy: auto-stash before feat/demo'], {
+      cwd: localGit,
+      env: gitEnv,
+      stdio: 'ignore'
+    })
+    writeFileSync(join(localGit, 'hello.txt'), 'v2\n', 'utf8')
+    execFileSync('git', ['add', 'hello.txt'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'feat: land v2'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', 'origin', 'dev'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+
+    const asyncTelemetry = await inspectWorkspaceTelemetryAsync(localGit)
+    assert.ok(asyncTelemetry)
+    assert.equal(asyncTelemetry.stashCount, 1)
+    assert.equal(asyncTelemetry.redundantStashCount, 1)
+
+    // deps.ts: invalid GITHUB_GRAPHQL_URL fails closed instead of being swallowed into null
+    await assert.rejects(
+      () =>
+        resolveEggyAppPoolClient({
+          owner: 'acme',
+          repo: 'demo',
+          env: {
+            GITHUB_APP_ID: '12345',
+            GITHUB_APP_PRIVATE_KEY: 'dummy-pem',
+            GITHUB_GRAPHQL_URL: 'http://evil.example/graphql'
+          }
+        }),
+      /GITHUB_GRAPHQL_URL/
+    )
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
