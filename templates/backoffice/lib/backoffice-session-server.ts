@@ -6881,8 +6881,11 @@ export async function readBoundedRequestText(
   request: Request,
   maxBytes: number
 ): Promise<string | null> {
-  const cl = Number(request.headers.get('content-length') ?? '')
-  if (Number.isFinite(cl) && cl > maxBytes) return null
+  const rawCl = request.headers.get('content-length')?.trim()
+  if (rawCl) {
+    const cl = Number(rawCl)
+    if (!Number.isFinite(cl) || cl < 0 || cl > maxBytes) return null
+  }
   if (request.body && typeof request.body.getReader === 'function') {
     const reader = request.body.getReader()
     const chunks: Uint8Array[] = []

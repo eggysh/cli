@@ -70,7 +70,11 @@ export async function POST(request: Request) {
 
   let body: Record<string, unknown>
   try {
-    body = JSON.parse(rawBody || '{}') as Record<string, unknown>
+    const parsed: unknown = rawBody ? JSON.parse(rawBody) : {}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid JSON object')
+    }
+    body = parsed as Record<string, unknown>
   } catch {
     return NextResponse.json(
       { ok: false, error: 'Invalid JSON payload.' },

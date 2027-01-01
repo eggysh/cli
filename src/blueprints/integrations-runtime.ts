@@ -93,6 +93,12 @@ export function resolveW3CTraceparent(incoming?: string | null): {
   return { traceId, spanId, traceparent: \`00-\${traceId}-\${spanId}-01\` }
 }
 
+function trimTrailingChar(value: string, ch: string): string {
+  let end = value.length
+  while (end > 0 && value[end - 1] === ch) end -= 1
+  return value.slice(0, end)
+}
+
 export async function captureSentryException(
   err: unknown,
   context: { route?: string; traceparent?: string | null; env?: NodeJS.ProcessEnv } = {}
@@ -104,7 +110,14 @@ export async function captureSentryException(
   if (!parsed) return false
   const publicKey = parsed.username
   const projectId = parsed.pathname.split('/').filter(Boolean).pop()
-  if (!publicKey || !projectId || !/^[A-Za-z0-9_-]{1,64}$/.test(projectId)) return false
+  if (
+    !publicKey ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(publicKey) ||
+    !projectId ||
+    !/^[A-Za-z0-9_-]{1,64}$/.test(projectId)
+  ) {
+    return false
+  }
 
   const trace = resolveW3CTraceparent(context.traceparent)
   const eventId = randomBytes(16).toString('hex')
@@ -176,7 +189,7 @@ export async function trackPostHogZeroPiiEvent(
   if (!apiKey) return false
   const parsedHost = validateSafeOutboundHttpsUrl(env.POSTHOG_HOST || 'https://us.i.posthog.com')
   if (!parsedHost) return false
-  const host = \`\${parsedHost.origin}\${parsedHost.pathname.replace(/\\/+$/, '')}\`
+  const host = \`\${parsedHost.origin}\${trimTrailingChar(parsedHost.pathname, '/')}\`
   const hashedActor = createHash('sha256').update(distinctId).digest('hex').slice(0, 32)
   const res = await fetch(\`\${host}/capture/\`, {
     method: 'POST',
@@ -305,13 +318,13 @@ export async function checkUpstashSlidingWindowRateLimit(params: {
   env?: NodeJS.ProcessEnv
 }): Promise<{ allowed: boolean; remaining: number }> {
   const env = params.env ?? process.env
-  const baseUrl = (env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\\/+$/, '')
+  const baseUrl = (env.UPSTASH_REDIS_REST_URL || '').trim()
   const token = (env.UPSTASH_REDIS_REST_TOKEN || '').trim()
   const parsedBase = validateSafeOutboundHttpsUrl(baseUrl)
   if (!parsedBase || !token) {
     return checkInMemorySlidingWindowFallback(params)
   }
-  const safeBaseUrl = \`\${parsedBase.origin}\${parsedBase.pathname.replace(/\\/+$/, '')}\`
+  const safeBaseUrl = \`\${parsedBase.origin}\${trimTrailingChar(parsedBase.pathname, '/')}\`
   const bucket = Math.floor(Date.now() / 1000 / Math.max(1, params.windowSeconds))
   const redisKey = \`rl:\${params.key}:\${bucket}\`
   try {
@@ -1589,7 +1602,7 @@ function parseIpv6Hextets(addr: string): number[] | null {
 export function isPrivateOrLoopbackWebhookHost(hostname: string): boolean {
   const raw = hostname.trim().toLowerCase().replace(/^\\[|\\]$/g, '')
   if (!raw || raw.includes('%')) return true
-  const lower = raw.replace(/\\.+$/, '')
+  const lower = trimTrailingChar(raw, '.')
   if (
     lower === 'localhost' ||
     lower.endsWith('.localhost') ||

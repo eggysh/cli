@@ -67,6 +67,7 @@ test('PR-C2 SSoT sync: blueprint SSRF/IPv6/OAuth fail-closed, env classifier, ma
     }) as typeof fetch
 
     assert.equal(await mod.captureSentryException(new Error('x'), { env: { SENTRY_DSN: 'https://pub@[0:0:0:0:0:ffff:7f00:1]/1' } }), false)
+    assert.equal(await mod.captureSentryException(new Error('x'), { env: { SENTRY_DSN: 'https://pub,sentry_client=evil@o1.ingest.sentry.io/42' } }), false)
     assert.equal(await mod.trackPostHogZeroPiiEvent('u', 'e', {}, { POSTHOG_PROJECT_API_KEY: 'k', POSTHOG_HOST: 'https://[fe90::1]' }), false)
     assert.equal((await mod.checkUpstashSlidingWindowRateLimit({ key: 'k', limit: 5, windowSeconds: 60, env: { UPSTASH_REDIS_REST_URL: 'https://[2002:7f00:1::1]', UPSTASH_REDIS_REST_TOKEN: 't' } })).allowed, true)
     assert.equal(await mod.reportNestJsObserveDiagnosticSpan({ route: '/r', method: 'GET', statusCode: 200, durationMs: 5, env: { NESTJS_OBSERVE_ENABLED: 'true', OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1/v1' } }), false)
