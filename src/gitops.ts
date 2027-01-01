@@ -1334,20 +1334,18 @@ function isAllowedDependabotPackageJsonValue(key: string, rawVal: string): boole
     if (!protoMatch?.[2]) return false
     rest = protoMatch[2].trim()
   }
-  const orBranches = rest.split(/\s*\|\|\s*/)
+  const orBranches = rest.split('||')
   if (orBranches.length === 0) return false
   for (const branch of orBranches) {
     const trimmed = branch.trim()
     if (!trimmed) return false
-    const hyphenParts = trimmed.split(/\s+-\s+/)
+    const hyphenParts = trimmed.replace(/[ \t]+/g, ' ').split(' - ')
     if (hyphenParts.length === 2) {
       if (!hyphenParts.every((p) => SEMVER_COMPARATOR_TOKEN_RE.test(p.trim()))) return false
       continue
     }
     const tokens = trimmed.split(/\s+/)
-    if (tokens.length > 3 || !tokens.every((tok) => SEMVER_COMPARATOR_TOKEN_RE.test(tok))) {
-      return false
-    }
+    if (tokens.length > 3 || !tokens.every((tok) => SEMVER_COMPARATOR_TOKEN_RE.test(tok))) return false
   }
   return true
 }
@@ -1564,17 +1562,19 @@ export function evaluateDependabotPromoteSafetyGuard(input: {
                 }
               }
               if (rawLine.startsWith('+') && /\S/.test(contentLine)) {
-                if (
-                  /^\s*\},?\s*$/.test(contentLine) ||
-                  ALLOWED_DEPENDABOT_DEP_BLOCK_KEY_RE.test(contentLine)
-                ) {
+                const trimmedContent = contentLine.trim()
+                if (trimmedContent === '}' || trimmedContent === '},' || ALLOWED_DEPENDABOT_DEP_BLOCK_KEY_RE.test(trimmedContent)) {
                   continue
                 }
-                const kv = contentLine.match(/^\s*"([^"\\]+)"\s*:\s*"((?:\\.|[^"\\])*)"\s*,?\s*$/)
-                if (!kv || !isAllowedDependabotPackageJsonValue(kv[1]!, kv[2]!)) {
-                  scriptModified = true
-                  break
+                const strippedLine = trimmedContent.endsWith(',') ? trimmedContent.slice(0, -1) : trimmedContent
+                let kvOk = false
+                try {
+                  const entries = Object.entries(JSON.parse(`{${strippedLine}}`) as Record<string, unknown>)
+                  kvOk = entries.length === 1 && typeof entries[0]![1] === 'string' && !FORBIDDEN_OBJECT_KEYS.has(entries[0]![0]) && isAllowedDependabotPackageJsonValue(entries[0]![0], entries[0]![1])
+                } catch {
+                  // Invalid JSON key-value line
                 }
+                if (!kvOk) { scriptModified = true; break }
               }
             }
             if (scriptModified) {
