@@ -1334,17 +1334,26 @@ jobs:
       group: pr-merge-\${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
+      actions: write
       checks: read
       contents: write
       issues: write
       pull-requests: write
       statuses: read
     steps:
-      - uses: ${GITOPS_REF}
+      - id: merge
+        uses: ${GITOPS_REF}
         with:
           mode: pr-merge
           use-oidc: "false"
           github-token: \${{ github.token }}${branchInputsWithHeader}
+      - name: Dispatch release workflow
+        if: steps.merge.outputs.version != ''
+        env:
+          GH_TOKEN: \${{ github.token }}
+          REPO: \${{ github.repository }}
+          MAIN_BRANCH: ${JSON.stringify(mainBranch)}
+        run: gh workflow run release.yml --repo "$REPO" --ref "$MAIN_BRANCH"
 
   close-linked-issue:
     if: github.event_name == 'pull_request_target'
@@ -1386,7 +1395,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-      id-token: write
     outputs:
       version: \${{ steps.gitops.outputs.version }}
       tag: \${{ steps.gitops.outputs.tag }}
@@ -1395,7 +1403,7 @@ jobs:
         uses: ${GITOPS_REF}
         with:
           mode: release
-          use-oidc: "true"
+          use-oidc: "false"
           github-token: \${{ github.token }}${branchInputsWithHeader}
 `
 
