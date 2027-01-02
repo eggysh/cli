@@ -3,7 +3,8 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
-import { resolve } from 'node:path'
+import { rmSync } from 'node:fs'
+import { isAbsolute, relative, resolve } from 'node:path'
 import type { ExecRunner } from './git.js'
 import type { Prompter } from './prompts.js'
 import {
@@ -1132,6 +1133,34 @@ export async function restoreManagedEggyStash(options: {
     return { outcome: 'missing', selector: null, message, conflictingFiles: [] }
   }
 
+  const listUntrackedPaths = (): string[] => {
+    try {
+      return exec('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
+        cwd: repoRoot,
+        env
+      })
+        .split('\0')
+        .filter(Boolean)
+    } catch {
+      return []
+    }
+  }
+  const preExistingUntracked = new Set(listUntrackedPaths())
+  const cleanNewlyCreatedUntracked = (): void => {
+    const absRoot = resolve(repoRoot)
+    for (const relPath of listUntrackedPaths()) {
+      if (preExistingUntracked.has(relPath)) continue
+      const targetAbs = resolve(absRoot, relPath)
+      const rel = relative(absRoot, targetAbs)
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue
+      try {
+        rmSync(targetAbs, { force: true })
+      } catch {
+        // Best-effort cleanup of half-applied untracked stash entry
+      }
+    }
+  }
+
   // Stage 1: Clean apply + OID-verified drop
   let applyErr: unknown = null
   let appliedClean = false
@@ -1144,6 +1173,7 @@ export async function restoreManagedEggyStash(options: {
     } catch {
       // Best-effort cleanup before retry without --index
     }
+    cleanNewlyCreatedUntracked()
     try {
       exec('git', ['stash', 'apply', selector], { cwd: repoRoot, env })
       appliedClean = true
@@ -1164,6 +1194,7 @@ export async function restoreManagedEggyStash(options: {
   } catch {
     // Best-effort reset
   }
+  cleanNewlyCreatedUntracked()
 
   const inspected = inspectRepositoryStashes({
     repoRoot,

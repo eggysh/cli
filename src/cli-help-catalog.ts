@@ -136,9 +136,10 @@ Options:
   --account-type <mode>        Ruleset preset: personal or organization
   --bot-reviewer <app-slug>    Optional GitHub App bot reviewer override (e.g. coderabbit)
   --eggy <slug|none>           Eggy GitHub App to auto-install (default: eggysh)
-  --reviewer <coderabbit|none> Automated AI PR reviewer (default: coderabbit)
+  --reviewer <provider|csv>    AI PR reviewer(s): coderabbit,copilot,gemini,codex,claude,cursor,qodo,greptile,sourcery,none (default: coderabbit)
   --reviewer-plan <free|pro>   CodeRabbit plan tier (default: free)
   --[no-]reviewer-drafts       Auto-review Draft PRs before Ready for Review (default: false)
+  --[no-]coderabbit-cli        Enable/disable local CodeRabbit CLI review pre-push probe (default: off)
   --tester <codecov|none>      Automated test coverage app (default: codecov)
   --tester-plan <free|pro>     Codecov plan tier (default: free)
   --merger <builtin|mergify|none> Automated squash merger (default: builtin)
