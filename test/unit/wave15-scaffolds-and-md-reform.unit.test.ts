@@ -130,6 +130,37 @@ test('[D-01, REFORM-MD-1..4] writeInitialRepositoryFiles, writeCommonScaffolding
     ]) {
       execFileSync(process.execPath, [join(sandbox, scriptRel)], { cwd: sandbox, stdio: 'pipe' })
     }
+
+    // M-CRIT-04 & MED-11: Verify zero regex-decoy strings, real runtime $queryRaw/$transaction/ValidationPipe execution, @nestjs/* + @prisma/client deps, pnpm@12.30.1, Escape dialog, and Planet49-gated theme storage
+    const rootPkg = JSON.parse(readFileSync(join(sandbox, 'package.json'), 'utf8')) as { packageManager?: string }
+    assert.equal(rootPkg.packageManager, 'pnpm@12.30.1')
+    const apiPkg = JSON.parse(readFileSync(join(sandbox, 'apps/api/package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>
+      devDependencies?: Record<string, string>
+    }
+    assert.equal(typeof apiPkg.dependencies?.['@nestjs/core'], 'string')
+    assert.equal(typeof apiPkg.dependencies?.['@prisma/client'], 'string')
+    assert.equal(typeof apiPkg.devDependencies?.prisma, 'string')
+
+    const prismaSvcSrc = readFileSync(join(sandbox, 'apps/api/src/prisma/prisma.service.ts'), 'utf8')
+    const appFactorySrc = readFileSync(join(sandbox, 'apps/api/src/app.factory.ts'), 'utf8')
+    assert.doesNotMatch(prismaSvcSrc, /queryProbe|txMarker/)
+    assert.doesNotMatch(appFactorySrc, /bootstrapMarkers/)
+
+    const childTestEnv = { ...process.env }
+    delete childTestEnv.NODE_TEST_CONTEXT
+    execFileSync(process.execPath, ['--test', join(sandbox, 'apps/api/test/api.test.mjs')], {
+      cwd: sandbox,
+      env: childTestEnv,
+      stdio: 'pipe'
+    })
+
+    const dashShellSrc = readFileSync(join(sandbox, 'apps/web/components/dashboard-shell.tsx'), 'utf8')
+    const cookieDlgSrc = readFileSync(join(sandbox, 'apps/web/components/cookie-consent-dialog.tsx'), 'utf8')
+    const dialogUiSrc = readFileSync(join(sandbox, 'packages/ui/src/components/dialog.tsx'), 'utf8')
+    assert.match(dashShellSrc, /eggy_cookie_consent=v1\\\.p1\\\./)
+    assert.match(cookieDlgSrc, /if \(!preferences\) window\.localStorage\.removeItem\('theme'\)/)
+    assert.match(dialogUiSrc, /ev\.key === 'Escape'/)
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }
