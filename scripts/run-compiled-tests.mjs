@@ -36,6 +36,22 @@ function resolveVerifiedPackageDir(cwd = process.cwd()) {
   return pkgDir;
 }
 
+const STEM_TO_TEST_FILES = {
+  "branch-hygiene": ["test/stash-hygiene.test.ts", "test/task.test.ts"],
+  "cli-help-catalog": ["test/cli.test.ts", "test/unit/all-cli-modules.unit.test.ts"],
+  cloud: ["test/parity-and-cloud.test.ts", "test/auth.test.ts"],
+  daemon: ["test/ops-and-daemon.test.ts"],
+  github: ["test/push.test.ts", "test/release.test.ts", "test/create.test.ts"],
+  ops: ["test/ops-and-daemon.test.ts", "test/step-019-rollback-workflows-and-tags.test.ts"],
+  "reviewer-adapter": ["test/unit/wave15-multi-reviewer-gate.unit.test.ts", "test/push.test.ts"],
+  "runnable-project": [
+    "test/create.test.ts",
+    "test/unit/wave15-scaffolds-and-md-reform.unit.test.ts",
+    "test/integration/runnable-project-compile-lint.integration.test.ts",
+  ],
+  templates: ["test/create.test.ts", "test/ops-and-daemon.test.ts"],
+};
+
 export function resolveChangedTestTargets(pkgDir, defaultPatterns, runGit = execFileSync) {
   const out = new Set(defaultPatterns);
   const changedPaths = new Set();
@@ -68,9 +84,14 @@ export function resolveChangedTestTargets(pkgDir, defaultPatterns, runGit = exec
     }
     if (rel.startsWith("src/") && rel.endsWith(".ts")) {
       const stem = basename(rel, ".ts");
-      const directTestRel = `test/${stem}.test.ts`;
-      if (existsSync(join(pkgDir, directTestRel))) {
-        out.add(`${FIXED_OUT_DIR}/${directTestRel.replace(/\.ts$/i, ".js")}`);
+      const candidateTests = [
+        `test/${stem}.test.ts`,
+        ...(Object.hasOwn(STEM_TO_TEST_FILES, stem) ? STEM_TO_TEST_FILES[stem] : []),
+      ];
+      for (const testRel of candidateTests) {
+        if (existsSync(join(pkgDir, testRel))) {
+          out.add(`${FIXED_OUT_DIR}/${testRel.replace(/\.ts$/i, ".js")}`);
+        }
       }
     }
   }

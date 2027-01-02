@@ -63,7 +63,7 @@ import {
   type PushRepoConfig
 } from './commit.js'
 import { ensureEggyTaskIssueBodyWithMandatoryChecklist } from '../eggy-blueprint.js'
-import { validateBranchNameInput } from './create.js'
+import { stripSensitiveSubprocessEnv, validateBranchNameInput } from './create.js'
 import {
   encodeTier3SyncMetaComment,
   extractIssueNumbersFromPrBody,
@@ -84,6 +84,7 @@ export {
   isParkedDraftTrustedBotPr,
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl,
+  stripSensitiveSubprocessEnv,
   validateExplicitPushTitle,
   validateWorkBranchForPush,
   type DevQueueLockMode,
@@ -91,6 +92,74 @@ export {
 }
 
 const TRUSTED_TRIGGER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
+
+export interface PeerApprovalReviewCandidate {
+  user?: { login?: unknown; type?: unknown } | null
+  state?: unknown
+  commit_id?: unknown
+  author_association?: unknown
+}
+
+export async function hasVerifiedPeerHumanApproval(params: {
+  reviews: ReadonlyArray<PeerApprovalReviewCandidate>
+  headSha: string
+  prAuthorLogin: string
+  isOrganizationRepo: boolean
+  requestCollaboratorPermission: (
+    login: string
+  ) => Promise<{ ok: boolean; data?: { permission?: unknown } | null }>
+}): Promise<boolean> {
+  const latestByAuthor = new Map<
+    string,
+    { login: string; state: string; commitId: string; assoc: string; isBot: boolean }
+  >()
+  for (const rev of params.reviews) {
+    const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
+    const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
+    if (!login || !state || state === 'PENDING') continue
+    const key = login.toLowerCase()
+    if (state === 'DISMISSED') {
+      latestByAuthor.delete(key)
+      continue
+    }
+    if (state === 'APPROVED' || state === 'CHANGES_REQUESTED') {
+      const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : ''
+      const assoc =
+        typeof rev.author_association === 'string'
+          ? rev.author_association.trim().toUpperCase()
+          : ''
+      const isBot =
+        isVerifiedCodeRabbitBotUser(rev.user) ||
+        key.endsWith('[bot]') ||
+        (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
+      latestByAuthor.set(key, { login, state, commitId, assoc, isBot })
+    }
+  }
+  const authorSelf = params.prAuthorLogin.trim().toLowerCase()
+  for (const rev of latestByAuthor.values()) {
+    if (
+      rev.state !== 'APPROVED' ||
+      rev.isBot ||
+      rev.commitId !== params.headSha ||
+      rev.login.toLowerCase() === authorSelf ||
+      !TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.assoc)
+    ) {
+      continue
+    }
+    if (!params.isOrganizationRepo) return true
+    const permRes = await params
+      .requestCollaboratorPermission(rev.login)
+      .catch(() => ({ ok: false, data: null }))
+    const permLevel =
+      permRes.ok && typeof permRes.data?.permission === 'string'
+        ? permRes.data.permission.trim().toLowerCase()
+        : ''
+    if (permLevel === 'admin' || permLevel === 'maintain' || permLevel === 'write') {
+      return true
+    }
+  }
+  return false
+}
 
 export interface PushReviewFinding {
   author: string
@@ -1154,12 +1223,17 @@ export async function runPushWorkflow(
       body?: unknown
       html_url?: unknown
       draft?: unknown
+      user?: { login?: unknown } | null
     }>
   >(
     `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${currentBranch}`)}&base=${encodeURIComponent(targetBaseBranch)}`
   )
   const existingPr =
     existingPrsRes.ok && Array.isArray(existingPrsRes.data) ? existingPrsRes.data[0] : undefined
+  const prAuthorLogin =
+    typeof existingPr?.user?.login === 'string' && existingPr.user.login.trim()
+      ? existingPr.user.login.trim()
+      : identity.login
   const preservedSyncMeta = isSystemSyncBranch
     ? parseTier3SyncMetaComment(existingPr?.body)
     : null
@@ -2376,6 +2450,10 @@ export async function runPushWorkflow(
         login.toLowerCase().endsWith('[bot]') ||
         (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
       if (!login || !state || state === 'PENDING') continue
+      if (state === 'DISMISSED') {
+        latestReviewStateByAuthor.delete(login)
+        continue
+      }
 
       const prev = latestReviewStateByAuthor.get(login)
       const botSupersededOnHead =
@@ -2437,7 +2515,6 @@ export async function runPushWorkflow(
 
     const findings: PushReviewFinding[] = []
     let changesRequested = reviewDecision === 'CHANGES_REQUESTED'
-    let humanApproved = false
 
     for (const [author, rev] of latestReviewStateByAuthor.entries()) {
       if (rev.state === 'CHANGES_REQUESTED') {
@@ -2449,16 +2526,18 @@ export async function runPushWorkflow(
             ...(rev.htmlUrl ? { htmlUrl: rev.htmlUrl } : {})
           })
         }
-      } else if (
-        rev.state === 'APPROVED' &&
-        !rev.isBot &&
-        author.toLowerCase() !== identity.login.toLowerCase() &&
-        (!rev.commitId || rev.commitId === headSha) &&
-        (!rev.authorAssociation || TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation))
-      ) {
-        humanApproved = true
       }
     }
+    const humanApproved = await hasVerifiedPeerHumanApproval({
+      reviews: reviewsRes.items,
+      headSha,
+      prAuthorLogin,
+      isOrganizationRepo: repoCfg.accountType === 'organization',
+      requestCollaboratorPermission: (login) =>
+        client.request<{ permission?: unknown }>(
+          `${repoPath}/collaborators/${encodeURIComponent(login)}/permission`
+        )
+    })
 
     for (const thread of blockingThreadNodes) {
       const firstComment = thread.comments?.nodes?.[0]
@@ -3066,7 +3145,7 @@ export async function runPushWorkflow(
     }
 
     // Software-Layer Guard (Unprotected Branch): enforce up-to-date base branch before merge (`strict_required_status_checks_policy` parity)
-    if (targetBranchUnprotected && mergeAttempt === 0) {
+    if (targetBranchUnprotected) {
       let preMergeBehind: number | null = null
       let driftCheckError = ''
       try {
@@ -4432,7 +4511,8 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
   const cwd = resolve(options.cwd ?? process.cwd())
   let fullRepo = (options.repo ?? '').trim()
   if (!fullRepo) {
-    const parsed = parseGitHubRepoFromRemoteUrl(exec('git', ['remote', 'get-url', 'origin'], { cwd, env }).trim())
+    const cleanRemoteEnv = stripSensitiveSubprocessEnv(env, { GIT_TERMINAL_PROMPT: '0' })
+    const parsed = parseGitHubRepoFromRemoteUrl(exec('git', ['remote', 'get-url', 'origin'], { cwd, env: cleanRemoteEnv }).trim())
     if (!parsed) throw new CliError("Unable to infer GitHub repository; pass '--repo <owner/repo>'.")
     fullRepo = `${parsed.owner}/${parsed.repo}`
   }
@@ -4520,14 +4600,14 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
         rv.commit_id.trim() === headSha &&
         (rv.state === 'APPROVED' || rv.state === 'CHANGES_REQUESTED')
     )
-    const hasVerificationSignal =
+    const hasCiOrReviewEvidence =
       runs.length > 0 ||
       latestStatusByContext.size > 0 ||
-      activeReviewers.length > 0 ||
-      hasHeadDecisionReview
+      hasHeadDecisionReview ||
+      evalGate.outcome === 'changes_requested'
     const allCiCompleted =
       runs.every((r) => r.status === 'completed') && pendingCommitStatuses.length === 0
-    if (hasVerificationSignal && allCiCompleted && evalGate.outcome !== 'pending') {
+    if (hasCiOrReviewEvidence && allCiCompleted && evalGate.outcome !== 'pending') {
       const status: WatchPrReviewResult['status'] =
         evalGate.outcome !== 'passed' || hasMoreThreads
           ? 'CHANGES_REQUESTED'

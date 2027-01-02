@@ -70,10 +70,12 @@ import {
   detectLocalConflicts,
   EXCLUDED_TRIGGER_BOT_LOGINS,
   fetchUniversalPrGateSnapshot,
+  hasVerifiedPeerHumanApproval,
   isNonBlockingCodeRabbitThread,
   isVerifiedCodeRabbitBotUser,
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl,
+  type PeerApprovalReviewCandidate,
   type PushCheckFailure,
   type PushReviewFinding
 } from './push.js'
@@ -3861,6 +3863,7 @@ export async function runReleaseWorkflow(
       title?: unknown
       draft?: unknown
       head?: { sha?: unknown } | null
+      user?: { login?: unknown } | null
     }>
   >(
     `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${releaseBranch}`)}&base=${encodeURIComponent(mainBranch)}`
@@ -3869,6 +3872,24 @@ export async function runReleaseWorkflow(
     existingReleasePrRes.ok && Array.isArray(existingReleasePrRes.data)
       ? existingReleasePrRes.data[0]
       : undefined
+  const prAuthorLogin =
+    typeof foundPr?.user?.login === 'string' && foundPr.user.login.trim()
+      ? foundPr.user.login.trim()
+      : identity.login
+
+  const checkReleasePeerApproval = (
+    reviews: ReadonlyArray<PeerApprovalReviewCandidate>
+  ): Promise<boolean> =>
+    hasVerifiedPeerHumanApproval({
+      reviews,
+      headSha: releaseHeadSha,
+      prAuthorLogin,
+      isOrganizationRepo: repoCfg.accountType === 'organization',
+      requestCollaboratorPermission: (login) =>
+        client.request<{ permission?: unknown }>(
+          `${repoPath}/collaborators/${encodeURIComponent(login)}/permission`
+        )
+    })
 
   if (foundPr && typeof foundPr.number === 'number') {
     prNumber = foundPr.number
@@ -4419,6 +4440,10 @@ export async function runReleaseWorkflow(
           login.toLowerCase().endsWith('[bot]') ||
           (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
         if (!login || !state || state === 'PENDING') continue
+        if (state === 'DISMISSED') {
+          latestByAuthor.delete(login)
+          continue
+        }
         if (state !== 'COMMENTED' || !latestByAuthor.has(login)) {
           latestByAuthor.set(login, { state, body, isBot: isAnyBot, authorAssociation, commitId })
         }
@@ -4464,16 +4489,9 @@ export async function runReleaseWorkflow(
             author,
             body: (rev.body.split(/\r?\n/)[0] || 'Requested changes on Release Pull Request.').slice(0, 240)
           })
-        } else if (
-          rev.state === 'APPROVED' &&
-          !rev.isBot &&
-          rev.commitId === releaseHeadSha &&
-          author.toLowerCase() !== identity.login.toLowerCase() &&
-          (!rev.authorAssociation || TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation))
-        ) {
-          hasPeerHumanApproval = true
         }
       }
+      hasPeerHumanApproval = await checkReleasePeerApproval(reviewsRes.items)
 
       for (const thread of threadsRes.nodes) {
         if (thread.isResolved || thread.isOutdated) continue
@@ -4593,14 +4611,7 @@ export async function runReleaseWorkflow(
         await sleep(pollIntervalMs)
         continue
       }
-      hasPeerHumanApproval = snap.reviews.some((rev) => {
-        const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
-        const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
-        const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : ''
-        const assoc = typeof rev.author_association === 'string' ? rev.author_association.trim().toUpperCase() : ''
-        const isBot = login.toLowerCase().endsWith('[bot]') || (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
-        return state === 'APPROVED' && !isBot && commitId === releaseHeadSha && login.toLowerCase() !== identity.login.toLowerCase() && (!assoc || TRUSTED_TRIGGER_ASSOCIATIONS.has(assoc))
-      })
+      hasPeerHumanApproval = await checkReleasePeerApproval(snap.reviews)
       if (snap.providerActivitySeen) providerActivitySeen = true
       if (snap.evalGate.outcome === 'changes_requested' || snap.hasMoreThreads) {
         const mapped: PushReviewFinding[] = snap.evalGate.blockingFindings.map((bf) => ({ author: bf.authorLogin, ...(bf.path ? { path: bf.path } : {}), ...(bf.line !== null ? { line: bf.line } : {}), body: bf.summary }))
@@ -4651,6 +4662,10 @@ export async function runReleaseWorkflow(
         login.toLowerCase().endsWith('[bot]') ||
         (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
       if (!login || !state || state === 'PENDING') continue
+      if (state === 'DISMISSED') {
+        latestHumanByAuthor.delete(login)
+        continue
+      }
       if (state !== 'COMMENTED' || !latestHumanByAuthor.has(login)) {
         latestHumanByAuthor.set(login, { state, body, isBot, authorAssociation, commitId })
       }
@@ -4665,16 +4680,9 @@ export async function runReleaseWorkflow(
             rev.body.split(/\r?\n/)[0] || 'Requested changes on Release Pull Request.'
           ).slice(0, 240)
         })
-      } else if (
-        rev.state === 'APPROVED' &&
-        !rev.isBot &&
-        rev.commitId === releaseHeadSha &&
-        author.toLowerCase() !== identity.login.toLowerCase() &&
-        (!rev.authorAssociation || TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation))
-      ) {
-        hasPeerHumanApproval = true
       }
     }
+    hasPeerHumanApproval = await checkReleasePeerApproval(reviewsRes.items)
 
     for (const thread of threadsRes.nodes) {
       if (thread.isResolved || thread.isOutdated) continue

@@ -464,6 +464,26 @@ export async function startInProcessDaemonServer(options: {
   const startedAtMs = Date.now()
   let cachedWorkspaces: RegisteredWorkspaceStatus[] = []
   let syncing = false
+  const workspaceLocks = new Map<string, Promise<void>>()
+
+  const withWorkspaceMutex = async <T>(workspaceKey: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = workspaceLocks.get(workspaceKey) ?? Promise.resolve()
+    let releaseLock!: () => void
+    const gate = new Promise<void>((resolveLock) => {
+      releaseLock = resolveLock
+    })
+    const chained = prev.then(() => gate, () => gate)
+    workspaceLocks.set(workspaceKey, chained)
+    await prev.catch(() => undefined)
+    try {
+      return await fn()
+    } finally {
+      releaseLock()
+      if (workspaceLocks.get(workspaceKey) === chained) {
+        workspaceLocks.delete(workspaceKey)
+      }
+    }
+  }
 
   const refreshWorkspaces = async (): Promise<void> => {
     syncing = true
@@ -684,6 +704,9 @@ export async function startInProcessDaemonServer(options: {
 
         let data: unknown
         let summary = ''
+        const isReadOnlyDaemonAction =
+          action === 'status' || action === 'release-preview' || action === 'stash-list'
+        const runDaemonAction = async (): Promise<void> => {
         if (action === 'status') {
           const st = await runStatusWorkflow({
             cwd: resolvedWorkspace,
@@ -883,8 +906,14 @@ export async function startInProcessDaemonServer(options: {
           data = st
           summary = `Dropped stash '${st.selected?.selector ?? 'stash@{0}'}'`
         } else {
-          sendJson(res, 400, { error: `Unsupported daemon action '${action}'.` }, originHdr)
-          return
+          throw new DaemonHttpError(400, `Unsupported daemon action '${action}'.`)
+        }
+        }
+
+        if (isReadOnlyDaemonAction) {
+          await runDaemonAction()
+        } else {
+          await withWorkspaceMutex(resolvedWorkspace, runDaemonAction)
         }
 
         await refreshWorkspaces()
