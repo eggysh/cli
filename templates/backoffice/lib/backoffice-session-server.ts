@@ -4058,7 +4058,7 @@ export async function enableStaffTotp(
     let prevHashes = liveAccount.recoveryCodeHashes
     let didMutateTotp = false
     const codes = generateRecoveryCodes(10)
-    const nextHashes = codes.map((c) => hashRecoveryCode(c, resolveBackofficeSecret()))
+    const nextHashes = codes.map((c: string) => hashRecoveryCode(c, resolveBackofficeSecret()))
     const nextRecord: StaffAccountRecord = {
       ...liveAccount,
       totpEnabled: true,
@@ -4953,7 +4953,11 @@ async function dispatchBackofficePhoneOtpMessage(
   if (channel === 'telegram') {
     const tgBotToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || ''
     const cleanChatId = (telegramChatId ?? '').trim()
-    if (tgBotToken && /^-?\d{5,20}$/.test(cleanChatId)) {
+    if (
+      tgBotToken &&
+      /^\d{5,16}:[A-Za-z0-9_-]{20,128}$/.test(tgBotToken) &&
+      /^-?\d{5,20}$/.test(cleanChatId)
+    ) {
       try {
         const res = await fetch(`https://api.telegram.org/bot${tgBotToken}/sendMessage`, {
           method: 'POST',
@@ -6865,9 +6869,47 @@ export function assertSameOriginMutation(request: Request): NextResponse | null 
     ''
   ).trim()
   if (!isSameOriginRequest(request, { ...process.env, APP_URL: configuredBackofficeUrl })) {
-    return NextResponse.json({ ok: false, error: 'Cross-origin request forbidden.' }, { status: 403 })
+    return NextResponse.json(
+      { ok: false, error: 'Cross-origin request forbidden.' },
+      { status: 403, headers: { 'Cache-Control': 'no-store' } }
+    )
   }
   return null
+}
+
+export async function readBoundedRequestText(
+  request: Request,
+  maxBytes: number
+): Promise<string | null> {
+  const rawCl = request.headers.get('content-length')?.trim()
+  if (rawCl) {
+    const cl = Number(rawCl)
+    if (!Number.isFinite(cl) || cl < 0 || cl > maxBytes) return null
+  }
+  if (request.body && typeof request.body.getReader === 'function') {
+    const reader = request.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) {
+          total += value.byteLength
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {})
+            return null
+          }
+          chunks.push(value)
+        }
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    return Buffer.concat(chunks).toString('utf8')
+  }
+  const raw = await request.text()
+  return Buffer.byteLength(raw, 'utf8') > maxBytes ? null : raw
 }
 
 export async function getServerAuthorizingSessionMeta(): Promise<{

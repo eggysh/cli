@@ -119,7 +119,7 @@ export function SiteLegalFooter({
           <a
             href="#cookie-preferences"
             aria-label="Cookie preferences"
-            onClick={(event) => {
+            onClick={(event: React.MouseEvent<HTMLAnchorElement>) => {
               event.preventDefault()
               setCookieOpen(true)
             }}

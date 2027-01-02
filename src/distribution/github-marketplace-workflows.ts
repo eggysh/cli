@@ -1019,12 +1019,17 @@ function readEnvKeys(envFilePath, keys) {
 
 function openBrowser(url) {
   try {
+    const raw = String(url ?? '').trim()
+    if (!raw || /[\\r\\n\\0]/.test(raw)) return
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return
+    const safeUrl = parsed.toString()
     const child =
       process.platform === 'darwin'
-        ? spawn('open', [url], { detached: true, stdio: 'ignore' })
+        ? spawn('open', [safeUrl], { detached: true, stdio: 'ignore' })
         : process.platform === 'win32'
-          ? spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' })
-          : spawn('xdg-open', [url], { detached: true, stdio: 'ignore' })
+          ? spawn('rundll32', ['url.dll,FileProtocolHandler', safeUrl], { detached: true, stdio: 'ignore' })
+          : spawn('xdg-open', [safeUrl], { detached: true, stdio: 'ignore' })
     child.on('error', () => {})
     child.unref()
   } catch {

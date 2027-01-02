@@ -78,7 +78,7 @@ export function UsersTab({
                 id="users-search"
                 placeholder="Name, @username, email, phone, GitHub..."
                 value={query}
-                onChange={(e) => {
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
                   setQuery(e.target.value)
                   setPage(1)
                 }}
@@ -91,7 +91,7 @@ export function UsersTab({
               <SelectBox
                 id="users-plan-filter"
                 value={planFilter}
-                onValueChange={(v) => {
+                onValueChange={(v: string) => {
                   setPlanFilter(v)
                   setPage(1)
                 }}
@@ -109,7 +109,7 @@ export function UsersTab({
               <SelectBox
                 id="users-payment-filter"
                 value={paymentFilter}
-                onValueChange={(v) => {
+                onValueChange={(v: string) => {
                   setPaymentFilter(v)
                   setPage(1)
                 }}
@@ -129,7 +129,7 @@ export function UsersTab({
               <SelectBox
                 id="users-role-filter"
                 value={roleFilter}
-                onValueChange={(v) => {
+                onValueChange={(v: string) => {
                   setRoleFilter(v)
                   setPage(1)
                 }}
@@ -287,7 +287,7 @@ export function UsersTab({
 
       <Sheet
         open={Boolean(selectedUser)}
-        onOpenChange={(open) => {
+        onOpenChange={(open: boolean) => {
           if (!open) setSelectedUserId(null)
         }}
       >
@@ -309,7 +309,7 @@ export function UsersTab({
                   <SelectBox
                     id="detail-plan"
                     value={selectedUser.plan}
-                    onValueChange={(val) => {
+                    onValueChange={(val: string) => {
                       const nextPlan = val as PlanTier
                       onUpdateUser(selectedUser.id, {
                         plan: nextPlan,
@@ -332,7 +332,7 @@ export function UsersTab({
                   <SelectBox
                     id="detail-payment"
                     value={selectedUser.paymentStatus}
-                    onValueChange={(val) =>
+                    onValueChange={(val: string) =>
                       onUpdateUser(selectedUser.id, { paymentStatus: val as PaymentStatus })
                     }
                     options={[
@@ -353,7 +353,7 @@ export function UsersTab({
                 <SelectBox
                   id="detail-role"
                   value={selectedUser.role}
-                  onValueChange={(val) => onUpdateUser(selectedUser.id, { role: val as StaffRole })}
+                  onValueChange={(val: string) => onUpdateUser(selectedUser.id, { role: val as StaffRole })}
                   options={[
                     { value: 'user', label: 'User' },
                     { value: 'support', label: 'Support' },

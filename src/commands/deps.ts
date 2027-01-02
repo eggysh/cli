@@ -24,6 +24,7 @@ import {
   ensureDependabotPoolLabels,
   formatUnprotectedRepositoryWarning,
   isGitHubRulesetPlanRestrictionError,
+  normalizeApiUrl,
   parsePositiveIntFlag,
   parseTimeoutMs,
   resolveEnvironmentBypassAppIds,
@@ -899,10 +900,13 @@ export async function resolveEggyAppPoolClient(options: {
   if (!appId || !privateKey || !/^\d+$/.test(appId)) {
     return null
   }
-  let apiBase = (options.env.GITHUB_API_URL || 'https://api.github.com').trim()
-  while (apiBase.endsWith('/')) {
-    apiBase = apiBase.slice(0, -1)
-  }
+  const apiBase = normalizeApiUrl(
+    options.env.GITHUB_API_URL || 'https://api.github.com',
+    'GITHUB_API_URL'
+  )
+  const graphqlUrl = options.env.GITHUB_GRAPHQL_URL
+    ? normalizeApiUrl(options.env.GITHUB_GRAPHQL_URL, 'GITHUB_GRAPHQL_URL')
+    : undefined
   const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 15_000, 3_000), 30_000)
 
   try {
@@ -949,8 +953,8 @@ export async function resolveEggyAppPoolClient(options: {
 
     return createGitHubClient({
       token: tokenBody.token.trim(),
-      apiUrl: options.env.GITHUB_API_URL,
-      graphqlUrl: options.env.GITHUB_GRAPHQL_URL,
+      apiUrl: apiBase,
+      graphqlUrl,
       timeoutMs
     })
   } catch {

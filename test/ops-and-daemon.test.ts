@@ -1760,3 +1760,656 @@ test('Tier-3 Zero-Sync-Commit CLI: linear promotion (1-parent, 2-parent Web UI, 
     rmSync(sandbox, { recursive: true, force: true })
   }
 })
+
+test('H-22 hardening: assertSafeRepoWriteTarget blocks intermediate directory symlinks BEFORE mkdirSync', async () => {
+  const { assertSafeRepoWriteTarget } = await import('../src/commands/ops.js')
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-ops-symlink-'))
+  const repoDir = join(sandbox, 'repo')
+  const outsideDir = join(sandbox, 'outside')
+  mkdirSync(repoDir, { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+  try {
+    symlinkSync(outsideDir, join(repoDir, 'linked'))
+    const targetAbs = join(repoDir, 'linked', 'deep', 'nested', 'ci.yml')
+    assert.throws(
+      () => assertSafeRepoWriteTarget(repoDir, targetAbs, 'linked/deep/nested/ci.yml'),
+      /symbolic link|outside repository root/i
+    )
+    assert.equal(existsSync(join(outsideDir, 'deep')), false)
+
+    const danglingOutside = join(sandbox, 'dangling-outside')
+    symlinkSync(danglingOutside, join(repoDir, 'dangling'))
+    assert.throws(
+      () =>
+        assertSafeRepoWriteTarget(
+          repoDir,
+          join(repoDir, 'dangling', 'deep', 'ci.yml'),
+          'dangling/deep/ci.yml'
+        ),
+      /symbolic link|outside repository root/i
+    )
+    assert.equal(existsSync(danglingOutside), false)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('PR-L2 hardening: readLiveDaemonState preserves live busy daemon.json, reviewThreads paginates >100 threads, multi-bot reviewFixRounds counts distinct commits per bot, and hooks/templates enforce OIDC & delete guards', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const { createServer: createHttpServer } = await import('node:http')
+  const { readLiveDaemonState, resolveDaemonStatePath } = await import('../src/commands/daemon.js')
+  const { fetchUniversalPrGateSnapshot, runWatchPrReviewWorkflow } = await import(
+    '../src/commands/push.js'
+  )
+  const { createGitHubClient } = await import('../src/github.js')
+  const { renderPrePushHook, renderStandaloneGitopsActionWorkflows } = await import(
+    '../src/templates.js'
+  )
+
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-pr-l2-'))
+  try {
+    // 1. Live busy daemon (fetch timeout) keeps daemon.json intact; dead PID cleans it up
+    const stateFile = resolveDaemonStatePath(process.env, sandbox)
+    mkdirSync(join(sandbox, '.config', 'eggy'), { recursive: true })
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        pid: process.pid,
+        port: 54321,
+        token: 'eggy_daemon_1234567890123456789012345678',
+        protocolVersion: '1.0',
+        startedAt: '2026-12-31T00:00:00.000Z'
+      }),
+      { mode: 0o600 }
+    )
+    const busyRes = await readLiveDaemonState({
+      homeDirectory: sandbox,
+      isPidAlive: () => true,
+      fetchImpl: async () => {
+        throw new Error('TimeoutError: The operation was aborted due to timeout')
+      }
+    })
+    assert.equal(busyRes, null)
+    assert.equal(existsSync(stateFile), true, 'Live busy daemon PID must never have daemon.json deleted')
+
+    const deadRes = await readLiveDaemonState({
+      homeDirectory: sandbox,
+      isPidAlive: () => false,
+      fetchImpl: async () => {
+        throw new Error('ECONNREFUSED')
+      }
+    })
+    assert.equal(deadRes, null)
+    assert.equal(existsSync(stateFile), false, 'Dead daemon PID must clean up stale daemon.json')
+
+    // 2. Paginated reviewThreads (>100 threads across 2 pages) + multi-bot distinct-commit reviewFixRounds
+    const fakeTok = ['ghp', 'unit', 'prl2', '1234567890abcdef'].join('_')
+    const srv = createHttpServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      const chunks: Buffer[] = []
+      req.on('data', (c) => chunks.push(Buffer.from(c)))
+      req.on('end', () => {
+        const body = chunks.length > 0 ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { variables?: { after?: string | null } }) : {}
+        const send = (code: number, payload: unknown) => {
+          res.writeHead(code, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(payload))
+        }
+        if (reqUrl.pathname === '/graphql') {
+          const after = body.variables?.after ?? null
+          if (!after) {
+            return send(200, {
+              data: {
+                repository: {
+                  pullRequest: {
+                    reviewThreads: {
+                      pageInfo: { hasNextPage: true, endCursor: 'cursor_p1' },
+                      nodes: Array.from({ length: 100 }, (_, i) => ({
+                        id: `t_${i}`,
+                        isResolved: true,
+                        isOutdated: false,
+                        comments: { nodes: [] }
+                      }))
+                    }
+                  }
+                }
+              }
+            })
+          }
+          return send(200, {
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: 't_101',
+                        isResolved: false,
+                        isOutdated: false,
+                        comments: {
+                          nodes: [
+                            {
+                              body: '_⚠️ Potential issue_ | _🔴 Critical_\nFix auth bypass',
+                              path: 'src/guard.ts',
+                              line: 44,
+                              author: { __typename: 'Bot', login: 'coderabbitai' }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          })
+        }
+        if (reqUrl.pathname === '/repos/acme/demo/pulls/88') {
+          return send(200, { state: 'open', merged: false, head: { sha: 'sha_round_1' } })
+        }
+        if (reqUrl.pathname.includes('/check-runs')) {
+          return send(200, {
+            check_runs: [
+              { id: 1, name: 'ci', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+              { id: 2, name: 'CodeRabbit', status: 'completed', conclusion: 'success', app: { slug: 'coderabbitai' } },
+              { id: 3, name: 'gemini-review', status: 'completed', conclusion: 'success', app: { slug: 'gemini-code-assist' } }
+            ]
+          })
+        }
+        if (reqUrl.pathname === '/repos/acme/demo/pulls/88/reviews') {
+          return send(200, [
+            { state: 'CHANGES_REQUESTED', commit_id: 'sha_round_0', submitted_at: '2026-12-31T01:00:00Z', user: { login: 'coderabbitai[bot]', type: 'Bot' } },
+            { state: 'CHANGES_REQUESTED', commit_id: 'sha_round_0', submitted_at: '2026-12-31T01:01:00Z', user: { login: 'gemini-code-assist[bot]', type: 'Bot' } },
+            { state: 'CHANGES_REQUESTED', commit_id: 'sha_round_1', submitted_at: '2026-12-31T01:10:00Z', user: { login: 'coderabbitai[bot]', type: 'Bot' } },
+            { state: 'CHANGES_REQUESTED', commit_id: 'sha_round_1', submitted_at: '2026-12-31T01:11:00Z', user: { login: 'gemini-code-assist[bot]', type: 'Bot' } }
+          ])
+        }
+        return send(200, [])
+      })
+    })
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+    const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`
+    try {
+      const ghClient = createGitHubClient({
+        token: fakeTok,
+        apiUrl: origin,
+        graphqlUrl: `${origin}/graphql`
+      })
+      const snap = await fetchUniversalPrGateSnapshot({
+        client: ghClient,
+        owner: 'acme',
+        repo: 'demo',
+        prNumber: 88,
+        headSha: 'sha_round_1',
+        providers: ['coderabbit', 'gemini']
+      })
+      assert.equal(snap.hasMoreThreads, false)
+      assert.equal(snap.evalGate.blockingFindings[0]?.path, 'src/guard.ts')
+
+      const watchOut = await runWatchPrReviewWorkflow({
+        repo: 'acme/demo',
+        prNumber: 88,
+        reviewers: 'coderabbit,gemini',
+        env: { GH_TOKEN: fakeTok, GITHUB_API_URL: origin, GITHUB_GRAPHQL_URL: `${origin}/graphql` }
+      })
+      assert.equal(watchOut.status, 'CHANGES_REQUESTED')
+      assert.equal(watchOut.reviewFixRounds, 2, '2 bots across 2 commits = 2 rounds, not 4')
+      assert.equal(watchOut.circuitBreakerTriggered, false)
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()))
+    }
+
+    // 3. renderStandaloneGitopsActionWorkflows quotes branch inputs, keeps no-App pr-merge & release on runner token, and dispatches release.yml
+    const wfs = renderStandaloneGitopsActionWorkflows({
+      mainBranch: 'trunk',
+      devBranch: 'develop'
+    })
+    assert.match(wfs.prYml, /main-branch: "trunk"/)
+    assert.match(wfs.prYml, /dev-branch: "develop"/)
+    assert.match(wfs.prYml, /actions: write/)
+    assert.match(wfs.prYml, /- id: merge\n\s+uses: eggysh\/gitops@[0-9a-f]{40} # v0\.5\.9\n\s+with:\n\s+mode: pr-merge\n\s+use-oidc: "false"\n\s+github-token: \$\{\{ github\.token \}\}/)
+    assert.match(wfs.prYml, /if: steps\.merge\.outputs\.version != ''/)
+    assert.match(wfs.prYml, /MAIN_BRANCH: "trunk"\n\s+run: gh workflow run release\.yml --repo "\$REPO" --ref "\$MAIN_BRANCH"/)
+    assert.match(wfs.prYml, /statuses: read/)
+    assert.match(wfs.releaseYml, /mode: release\n\s+use-oidc: "false"\n\s+github-token: \$\{\{ github\.token \}\}/)
+    assert.doesNotMatch(wfs.releaseYml, /id-token: write/)
+    assert.throws(
+      () => renderStandaloneGitopsActionWorkflows({ mainBranch: 'main\nfoo: bar', devBranch: 'dev' }),
+      /Invalid main-branch/
+    )
+
+    const zeroSha = '0'.repeat(40)
+    const liveSha = 'a'.repeat(40)
+    const renderedHook = renderPrePushHook(['main', 'dev', 'hotfix', 'release'])
+    const hookResDeleteMain = spawnSync('sh', ['-c', renderedHook], {
+      input: `(delete) ${zeroSha} refs/heads/main ${liveSha}\n`,
+      encoding: 'utf8'
+    })
+    assert.notEqual(hookResDeleteMain.status, 0)
+    const hookResDeleteRelease = spawnSync('sh', ['-c', renderedHook], {
+      input: `(delete) ${zeroSha} refs/heads/release/v0.1.0 ${liveSha}\n`,
+      encoding: 'utf8'
+    })
+    assert.equal(hookResDeleteRelease.status, 0)
+
+    const repoPreCommit = readFileSync(join(process.cwd(), '.githooks', 'pre-commit'), 'utf8')
+    const patLine = repoPreCommit.split(/\r?\n/).find((l) => l.startsWith("secret_pattern='"))
+    assert.ok(patLine)
+    assert.equal(patLine.includes('(?:'), false, 'pre-commit secret_pattern must be pure POSIX ERE')
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('PR-L3 forensic probes 5-10: dangling symlinks, watch CI_FAILED/status/headSha guards, Coolify fail-closed SHA-256, daemon port-reuse/stash, and deps GraphQL URL', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { createServer: createHttpServer } = await import('node:http')
+  const { symlinkSync } = await import('node:fs')
+  const {
+    assertSafeWorkspaceSecretFile,
+    runVercelDeepsecWorkflow,
+    writeAtomicSecretFile0600
+  } = await import('../src/commands/vercel.js')
+  const { buildCoolifyServerBootstrapScript, upsertKnownHostsEntry } = await import(
+    '../src/commands/coolify.js'
+  )
+  const { runWatchPrReviewWorkflow } = await import('../src/commands/push.js')
+  const {
+    inspectWorkspaceTelemetryAsync,
+    readLiveDaemonState,
+    registerWorkspacePath,
+    resolveDaemonStatePath,
+    resolveDaemonWorkspacesPath
+  } = await import('../src/commands/daemon.js')
+  const { resolveEggyAppPoolClient } = await import('../src/commands/deps.js')
+
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-pr-l3-'))
+  try {
+    // Probe 5: dangling symlinks blocked in assertSafeWorkspaceSecretFile, writeAtomicSecretFile0600 (with & without workspaceRoot), and runVercelDeepsecWorkflow (.gitignore)
+    const ws = join(sandbox, 'ws')
+    const outsideDir = join(sandbox, 'outside')
+    mkdirSync(ws, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+
+    const outsideSecret = join(outsideDir, 'pwned-secret.txt')
+    const danglingSecret = join(ws, '.env.backoffice-owner.local')
+    symlinkSync(outsideSecret, danglingSecret)
+    assert.throws(
+      () => assertSafeWorkspaceSecretFile(ws, danglingSecret),
+      /symbolic link/i
+    )
+    assert.throws(
+      () => writeAtomicSecretFile0600(danglingSecret, 'SECRET=1\n'),
+      /symbolic link/i
+    )
+    assert.equal(existsSync(outsideSecret), false)
+
+    // Attack 3: existing real directory inside a symlinked ancestor (ws/symdir -> outside, outside/nested exists) without workspaceRoot
+    const outsideNested = join(outsideDir, 'nested')
+    mkdirSync(outsideNested, { recursive: true })
+    const symdir = join(ws, 'symdir')
+    symlinkSync(outsideDir, symdir)
+    assert.throws(
+      () => writeAtomicSecretFile0600(join(symdir, 'nested', 'new.env'), 'SECRET=1\n'),
+      /symbolic link/i
+    )
+    assert.equal(existsSync(join(outsideNested, 'new.env')), false)
+
+    const outsideGitignore = join(outsideDir, 'pwned-gitignore.txt')
+    symlinkSync(outsideGitignore, join(ws, '.gitignore'))
+    await assert.rejects(
+      () =>
+        runVercelDeepsecWorkflow({
+          cwd: ws,
+          dryRun: false,
+          spawnRunner: () => ({ status: 0 })
+        }),
+      /symlinked \.gitignore/i
+    )
+    assert.equal(existsSync(outsideGitignore), false)
+
+    // Probe 8 & 9: upsertKnownHostsEntry blocks dangling symlink & symlinked parent; bootstrap script fails closed on SHA-256 verification
+    const outsideHosts = join(outsideDir, 'pwned-known-hosts')
+    const hostsDir = join(sandbox, 'ssh-dir')
+    mkdirSync(hostsDir, { recursive: true })
+    const danglingHosts = join(hostsDir, 'known_hosts')
+    symlinkSync(outsideHosts, danglingHosts)
+    assert.throws(
+      () =>
+        upsertKnownHostsEntry(
+          danglingHosts,
+          '203.0.113.10',
+          22,
+          '203.0.113.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'
+        ),
+      /symbolic link/i
+    )
+    assert.equal(existsSync(outsideHosts), false)
+
+    const symlinkParent = join(sandbox, 'ssh-symlink-parent')
+    symlinkSync(outsideDir, symlinkParent)
+    assert.throws(
+      () =>
+        upsertKnownHostsEntry(
+          join(symlinkParent, 'nested', 'known_hosts'),
+          '203.0.113.10',
+          22,
+          '203.0.113.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'
+        ),
+      /symlinked/i
+    )
+
+    const coolifyScript = buildCoolifyServerBootstrapScript({
+      networkSecurity: 'ufw-only',
+      ingress: 'traefik',
+      sshPort: 22
+    })
+    assert.match(coolifyScript, /EGGY_COOLIFY_REQUIRE_SHA256:-0/)
+    assert.doesNotMatch(coolifyScript, /install\.sh\.sha256/)
+    assert.match(
+      coolifyScript,
+      /raw\.githubusercontent\.com\/coollabsio\/coolify\/v4\.x\/scripts\/install\.sh/
+    )
+    assert.match(
+      coolifyScript,
+      /Failed to verify Coolify installer SHA-256 against pinned digest or upstream GitHub release mirror/
+    )
+
+    // Probe 6 & 7: runWatchPrReviewWorkflow rejects stale COMMENTED review when CI hasn't queued, honors legacy /status pending->success, and reports CI_FAILED when checks fail
+    const fakeTok = ['gho', 'prL3WatchToken0123456789abcdef012345'].join('_')
+    let watchMode: 'stale-comment' | 'legacy-status' | 'status-page2' | 'ci-failed' = 'stale-comment'
+    let statusPolls = 0
+    const srv = createHttpServer((req, res) => {
+      const u = req.url || ''
+      res.setHeader('Content-Type', 'application/json')
+      if (u.endsWith('/pulls/91')) {
+        res.end(JSON.stringify({ state: 'open', merged: false, head: { sha: 'head_sha_91' } }))
+        return
+      }
+      if (u.includes('/check-runs')) {
+        if (watchMode === 'ci-failed') {
+          res.end(
+            JSON.stringify({
+              check_runs: [{ id: 1, name: 'unit-tests', status: 'completed', conclusion: 'failure' }]
+            })
+          )
+          return
+        }
+        res.end(JSON.stringify({ check_runs: [] }))
+        return
+      }
+      if (u.includes('/commits/head_sha_91/status')) {
+        if (watchMode === 'status-page2') {
+          const parsedUrl = new URL(u, 'http://127.0.0.1')
+          const page = Number(parsedUrl.searchParams.get('page') || '1')
+          res.end(
+            JSON.stringify(
+              page === 1
+                ? {
+                    total_count: 101,
+                    statuses: Array.from({ length: 100 }, (_, i) => ({ context: `ctx-${i}`, state: 'success' }))
+                  }
+                : {
+                    total_count: 101,
+                    statuses: [{ context: 'ctx-100-late', state: 'failure' }]
+                  }
+            )
+          )
+          return
+        }
+        if (watchMode === 'legacy-status') {
+          statusPolls += 1
+          res.end(
+            JSON.stringify({
+              statuses: [{ context: 'ci/legacy', state: statusPolls === 1 ? 'pending' : 'success' }]
+            })
+          )
+          return
+        }
+        res.end(JSON.stringify({ statuses: [] }))
+        return
+      }
+      if (u.includes('/pulls/91/reviews')) {
+        res.end(
+          JSON.stringify([
+            {
+              state: 'COMMENTED',
+              commit_id: '0000000000000000000000000000000000000000',
+              user: { login: 'human-reviewer', type: 'User' }
+            }
+          ])
+        )
+        return
+      }
+      if (u.includes('/issues/91/comments')) {
+        res.end(JSON.stringify([]))
+        return
+      }
+      if (u === '/graphql') {
+        res.end(
+          JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
+                }
+              }
+            }
+          })
+        )
+        return
+      }
+      res.statusCode = 404
+      res.end('{}')
+    })
+    await new Promise<void>((resolveListen) => srv.listen(0, '127.0.0.1', () => resolveListen()))
+    try {
+      const addr = srv.address() as { port: number }
+      const origin = `http://127.0.0.1:${addr.port}`
+      const watchEnv = {
+        GH_TOKEN: fakeTok,
+        GITHUB_API_URL: origin,
+        GITHUB_GRAPHQL_URL: `${origin}/graphql`
+      }
+
+      // Stale COMMENTED review with 0 check-runs & reviewers='none' must NOT false-positive APPROVED
+      let clockNow = Date.now()
+      const realNow = Date.now
+      Date.now = () => clockNow
+      try {
+        const staleRes = await runWatchPrReviewWorkflow({
+          repo: 'acme/demo',
+          prNumber: 91,
+          reviewers: 'none',
+          intervalSec: 3,
+          timeoutSec: 10,
+          sleep: async () => {
+            clockNow += 15_000
+          },
+          env: watchEnv
+        })
+        assert.equal(staleRes.status, 'TIMEOUT')
+      } finally {
+        Date.now = realNow
+      }
+
+      // Legacy Commit Status API pending -> success transitions cleanly to APPROVED
+      watchMode = 'legacy-status'
+      const legacyRes = await runWatchPrReviewWorkflow({
+        repo: 'acme/demo',
+        prNumber: 91,
+        reviewers: 'none',
+        intervalSec: 3,
+        timeoutSec: 30,
+        sleep: async () => {},
+        env: watchEnv
+      })
+      assert.equal(legacyRes.status, 'APPROVED')
+      assert.equal(statusPolls, 2)
+
+      // Failing CI check with reviewers='none' returns CI_FAILED (never APPROVED)
+      watchMode = 'ci-failed'
+      const ciFailedRes = await runWatchPrReviewWorkflow({
+        repo: 'acme/demo',
+        prNumber: 91,
+        reviewers: 'none',
+        intervalSec: 3,
+        timeoutSec: 30,
+        sleep: async () => {},
+        env: watchEnv
+      })
+      assert.equal(ciFailedRes.status, 'CI_FAILED')
+      assert.deepEqual(ciFailedRes.failedCi, ['unit-tests:failure'])
+
+      // Paginated combined commit statuses (>100 contexts) block approval when page 2 fails
+      watchMode = 'status-page2'
+      const page2FailedRes = await runWatchPrReviewWorkflow({
+        repo: 'acme/demo',
+        prNumber: 91,
+        reviewers: 'none',
+        intervalSec: 3,
+        timeoutSec: 30,
+        sleep: async () => {},
+        env: watchEnv
+      })
+      assert.equal(page2FailedRes.status, 'CI_FAILED')
+      assert.deepEqual(page2FailedRes.failedCi, ['ctx-100-late:failure'])
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()))
+    }
+
+    // Probe 10: daemon port-reuse 404 cleans stale daemon.json, writeSecureJson blocks dangling symlink, and inspectWorkspaceTelemetryAsync computes real redundantStashCount
+    const { dirname: pathDirname } = await import('node:path')
+    const fakeHome = join(sandbox, 'home')
+    const portReuseSrv = createHttpServer((_req, res) => {
+      res.statusCode = 404
+      res.end('Not Eggy Daemon')
+    })
+    await new Promise<void>((r) => portReuseSrv.listen(0, '127.0.0.1', () => r()))
+    try {
+      const reusedPort = (portReuseSrv.address() as { port: number }).port
+      const stateFile = resolveDaemonStatePath({}, fakeHome)
+      mkdirSync(pathDirname(stateFile), { recursive: true })
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          pid: 999_999,
+          port: reusedPort,
+          token: ['eggy_daemon', 'dead0123456789abcdef01234567'].join('_'),
+          startedAt: new Date().toISOString(),
+          protocolVersion: '1.0'
+        }),
+        'utf8'
+      )
+      const reusedLive = await readLiveDaemonState({
+        homeDirectory: fakeHome,
+        env: {},
+        isPidAlive: () => false
+      })
+      assert.equal(reusedLive, null)
+      assert.equal(existsSync(stateFile), false, 'stale daemon.json must be removed on port-reuse 404')
+
+      // Stale-reader race guard: if daemon.json was replaced by a newer daemon mid-fetch, stale 401 reader must NOT delete the new daemon.json
+      const staleTok = ['eggy_daemon', 'stale0123456789abcdef0123456'].join('_')
+      const freshTok = ['eggy_daemon', 'fresh0123456789abcdef0123456'].join('_')
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          pid: 111_111,
+          port: reusedPort,
+          token: staleTok,
+          startedAt: new Date().toISOString(),
+          protocolVersion: '1.0'
+        }),
+        'utf8'
+      )
+      const raceLive = await readLiveDaemonState({
+        homeDirectory: fakeHome,
+        env: {},
+        isPidAlive: () => true,
+        fetchImpl: (async () => {
+          writeFileSync(
+            stateFile,
+            JSON.stringify({
+              pid: 222_222,
+              port: reusedPort,
+              token: freshTok,
+              startedAt: new Date().toISOString(),
+              protocolVersion: '1.0'
+            }),
+            'utf8'
+          )
+          return new Response('Unauthorized', { status: 401 })
+        }) as typeof fetch
+      })
+      assert.equal(raceLive, null)
+      assert.equal(existsSync(stateFile), true, 'freshly replaced daemon.json must not be unlinked by stale reader')
+      assert.equal((JSON.parse(readFileSync(stateFile, 'utf8')) as { pid: number }).pid, 222_222)
+    } finally {
+      await new Promise<void>((r) => portReuseSrv.close(() => r()))
+    }
+
+    // Dangling workspaces.json symlink blocked by writeSecureJson
+    const bareGit = join(sandbox, 'remote.git')
+    const localGit = join(sandbox, 'local-repo')
+    mkdirSync(bareGit, { recursive: true })
+    mkdirSync(localGit, { recursive: true })
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Acme',
+      GIT_AUTHOR_EMAIL: 'acme@acme.example',
+      GIT_COMMITTER_NAME: 'Acme',
+      GIT_COMMITTER_EMAIL: 'acme@acme.example'
+    }
+    execFileSync('git', ['init', '--bare', '-b', 'dev'], { cwd: bareGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['init', '-b', 'dev'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['remote', 'add', 'origin', bareGit], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    writeFileSync(join(localGit, 'hello.txt'), 'v1\n', 'utf8')
+    execFileSync('git', ['add', 'hello.txt'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+
+    const wsConfigPath = resolveDaemonWorkspacesPath({}, fakeHome)
+    const outsideWsJson = join(outsideDir, 'pwned-workspaces.json')
+    symlinkSync(outsideWsJson, wsConfigPath)
+    assert.throws(
+      () => registerWorkspacePath(localGit, { homeDirectory: fakeHome, env: {} }),
+      /symbolic link/i
+    )
+    assert.equal(existsSync(outsideWsJson), false)
+
+    // Real redundant stash detected by inspectWorkspaceTelemetryAsync
+    writeFileSync(join(localGit, 'hello.txt'), 'v2\n', 'utf8')
+    execFileSync('git', ['stash', 'push', '-m', 'eggy: auto-stash before feat/demo'], {
+      cwd: localGit,
+      env: gitEnv,
+      stdio: 'ignore'
+    })
+    writeFileSync(join(localGit, 'hello.txt'), 'v2\n', 'utf8')
+    execFileSync('git', ['add', 'hello.txt'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'feat: land v2'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+    execFileSync('git', ['push', 'origin', 'dev'], { cwd: localGit, env: gitEnv, stdio: 'ignore' })
+
+    const asyncTelemetry = await inspectWorkspaceTelemetryAsync(localGit)
+    assert.ok(asyncTelemetry)
+    assert.equal(asyncTelemetry.stashCount, 1)
+    assert.equal(asyncTelemetry.redundantStashCount, 1)
+
+    // deps.ts: invalid GITHUB_GRAPHQL_URL fails closed instead of being swallowed into null
+    await assert.rejects(
+      () =>
+        resolveEggyAppPoolClient({
+          owner: 'acme',
+          repo: 'demo',
+          env: {
+            GITHUB_APP_ID: '12345',
+            GITHUB_APP_PRIVATE_KEY: 'dummy-pem',
+            GITHUB_GRAPHQL_URL: 'http://evil.example/graphql'
+          }
+        }),
+      /GITHUB_GRAPHQL_URL/
+    )
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})

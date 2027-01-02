@@ -4,7 +4,15 @@
  * @license MIT
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -12,7 +20,8 @@ import { runCli } from '../src/cli.js'
 import {
   runVercelDeepsecWorkflow,
   runVercelWorkflow,
-  validateSafeUpstashRestUrl
+  validateSafeUpstashRestUrl,
+  writeSafeWorkspaceFile
 } from '../src/commands/vercel.js'
 import type { ExecRunner } from '../src/git.js'
 
@@ -829,6 +838,7 @@ test('eggy vercel automates Backoffice $0 Serverless Tailscale OAuth verificatio
     const upsertedEnvs: Array<{ key: string; value: string; type: string; target: string[] }> = []
     const attachedDomains: string[] = []
     let resendOwnerSentTo = ''
+    let resendOwnerEmailText = ''
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input)
@@ -860,8 +870,9 @@ test('eggy vercel automates Backoffice $0 Serverless Tailscale OAuth verificatio
         return new Response(JSON.stringify({ data: [] }), { status: 200 })
       }
       if (url === 'https://api.resend.com/emails' && method === 'POST') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { to?: string[] }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { to?: string[]; text?: string }
         resendOwnerSentTo = body.to?.[0] ?? ''
+        resendOwnerEmailText = body.text ?? ''
         return new Response(JSON.stringify({ id: 'email_bo_1' }), { status: 200 })
       }
       if (url.includes('/env?upsert=true') && method === 'POST') {
@@ -953,6 +964,12 @@ test('eggy vercel automates Backoffice $0 Serverless Tailscale OAuth verificatio
       )
     )
     assert.equal(existsSync(join(workDir, '.env.backoffice-owner.local')), true)
+    const ownerEnvRaw = readFileSync(join(workDir, '.env.backoffice-owner.local'), 'utf8')
+    const tempPassMatch = ownerEnvRaw.match(/^BACKOFFICE_OWNER_TEMP_PASSWORD=(.+)$/m)
+    assert.ok(tempPassMatch?.[1])
+    assert.equal(resendOwnerEmailText.includes(tempPassMatch[1]), false)
+    assert.equal(resendOwnerEmailText.includes('Temporary Password'), false)
+    assert.equal(resendOwnerEmailText.includes('1-Click Auto-Fill Login'), false)
     assert.equal(existsSync(join(workDir, '.eggy-backoffice-staff.json')), true)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
@@ -1036,5 +1053,31 @@ test('eggy vercel validates .eggy-backoffice-staff.json before writing owner env
     assert.ok(ids.includes('bo_staff_2'))
   } finally {
     rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('H-22 hardening: writeSafeWorkspaceFile blocks intermediate directory symlinks BEFORE mkdirSync', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'eggy-vercel-symlink-'))
+  const workDir = join(sandbox, 'repo')
+  const outsideDir = join(sandbox, 'outside')
+  mkdirSync(workDir, { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+  try {
+    symlinkSync(outsideDir, join(workDir, 'linked-escape'))
+    assert.throws(
+      () => writeSafeWorkspaceFile(workDir, 'linked-escape/new-sub/pwn.json', '{}\n'),
+      /symlink|outside workspace root/i
+    )
+    assert.equal(existsSync(join(outsideDir, 'new-sub')), false)
+
+    const danglingTarget = join(sandbox, 'dangling-outside')
+    symlinkSync(danglingTarget, join(workDir, 'dangling-escape'))
+    assert.throws(
+      () => writeSafeWorkspaceFile(workDir, 'dangling-escape/new-sub/pwn.json', '{}\n'),
+      /symlink|outside workspace root/i
+    )
+    assert.equal(existsSync(danglingTarget), false)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
   }
 })

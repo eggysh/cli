@@ -390,7 +390,7 @@ export function BackofficeLoginShell({
                   aria-disabled={anyAuthBusy || undefined}
                   tabIndex={anyAuthBusy ? -1 : undefined}
                   className={anyAuthBusy ? 'pointer-events-none block w-full opacity-50' : 'block w-full'}
-                  onClick={(e) => {
+                  onClick={(e: React.MouseEvent<HTMLAnchorElement>) => {
                     if (anyAuthBusy) {
                       e.preventDefault()
                       return
@@ -417,7 +417,7 @@ export function BackofficeLoginShell({
 
                 {/* #3 DEFAULT SIGN-IN METHOD: Email + Password (NON-primary secondary submit) */}
                 <form
-                  onSubmit={(e) => void handlePasswordSubmit(e)}
+                  onSubmit={(e: React.FormEvent<HTMLFormElement>) => void handlePasswordSubmit(e)}
                   className="grid min-w-0 grid-cols-1 gap-4"
                 >
                   <div className="grid min-w-0 content-start gap-1.5">
@@ -432,7 +432,7 @@ export function BackofficeLoginShell({
                       disabled={anyAuthBusy}
                       placeholder="ops@acme.example"
                       value={identifier}
-                      onChange={(e) => setIdentifier(e.target.value)}
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setIdentifier(e.target.value)}
                     />
                   </div>
                   <div className="grid min-w-0 content-start gap-1.5">
@@ -461,7 +461,7 @@ export function BackofficeLoginShell({
                       disabled={anyAuthBusy}
                       placeholder="Enter staff password"
                       value={password}
-                      onChange={(e) => setPassword(e.target.value)}
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPassword(e.target.value)}
                     />
                   </div>
 
@@ -539,7 +539,7 @@ export function BackofficeLoginShell({
                 ) : null}
 
                 <form
-                  onSubmit={(e) => {
+                  onSubmit={(e: React.FormEvent<HTMLFormElement>) => {
                     e.preventDefault()
                     void handleVerifyMfa(mfaCode)
                   }}
@@ -561,7 +561,7 @@ export function BackofficeLoginShell({
                       disabled={anyMfaBusy}
                       placeholder={mfaMode === 'recovery_code' ? 'XXXXX-XXXXX' : '123456'}
                       value={mfaCode}
-                      onChange={(e) => {
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
                         const next = e.target.value
                         setMfaCode(next)
                         if (mfaMode !== 'recovery_code' && /^\d{6}$/.test(next)) {

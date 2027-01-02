@@ -29,5 +29,5 @@
 
 ## 3. Single Source of Truth Enforcement (`@eggysh/core`)
 
-- Canonical implementation: [`core/src/blueprints/secret-env-policy.ts`](./core/src/blueprints/secret-env-policy.ts) (synced to `@eggysh/cli` and `@eggysh/platform`).
+- Canonical implementation: [`src/blueprints/secret-env-policy.ts`](../src/blueprints/secret-env-policy.ts) (synced to `@eggysh/cli` and `@eggysh/platform`).
 - CLI commands enforcing this policy: `eggy vercel env set`, `eggy vercel harden-secrets`, `eggy vercel deepsec`, `eggy vercel`, `eggy slack`, and `eggy coolify`.

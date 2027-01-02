@@ -208,7 +208,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
           </CardHeader>
           <CardContent className="grid min-w-0 grid-cols-1 gap-3">
             <form
-              onSubmit={(e) => void handlePasswordUpdate(e)}
+              onSubmit={(e: React.FormEvent<HTMLFormElement>) => void handlePasswordUpdate(e)}
               className="grid min-w-0 grid-cols-1 gap-3 @xl/main:grid-cols-2"
             >
               <div className="grid min-w-0 content-start gap-1.5">
@@ -221,7 +221,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                   required
                   placeholder="Enter generated password"
                   value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCurrentPassword(e.target.value)}
                 />
               </div>
               <div className="grid min-w-0 content-start gap-1.5">
@@ -235,7 +235,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                   required
                   placeholder="At least 8 characters"
                   value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
+                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewPassword(e.target.value)}
                 />
               </div>
               <div className="@xl/main:col-span-2">
@@ -271,7 +271,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                   id="staff-phone-e164"
                   placeholder="+6281234567890"
                   value={phoneNumber}
-                  onChange={(e) => setPhoneNumber(e.target.value)}
+                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPhoneNumber(e.target.value)}
                 />
               </div>
               <div className="grid min-w-0 content-start gap-1.5">
@@ -283,7 +283,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                   inputMode="numeric"
                   placeholder="123456789"
                   value={telegramChatId}
-                  onChange={(e) => setTelegramChatId(e.target.value)}
+                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTelegramChatId(e.target.value)}
                 />
               </div>
             </div>
@@ -376,7 +376,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                     autoComplete="one-time-code"
                     placeholder="123456"
                     value={phoneOtpCode}
-                    onChange={(e) => setPhoneOtpCode(e.target.value)}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPhoneOtpCode(e.target.value)}
                     className="max-w-[160px]"
                   />
                   <Button
@@ -463,7 +463,7 @@ export function SecurityTab({ viewer }: { viewer: BackofficeViewer }) {
                 autoComplete="one-time-code"
                 placeholder="123456"
                 value={totpCode}
-                onChange={(e) => setTotpCode(e.target.value)}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTotpCode(e.target.value)}
               />
             </div>
             <Button

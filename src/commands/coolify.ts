@@ -11,11 +11,13 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, join, parse, resolve, sep } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { collectConfiguredStaffStoreRelPaths } from '../backend-preset.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
@@ -24,8 +26,6 @@ import {
   buildCloudProvisioningScript,
   buildCoolifyCloudInitYaml,
   COOLIFY_AUTO_PROVISION_PROVIDERS,
-  COOLIFY_CLOUD_PROVIDER_CATALOG,
-  COOLIFY_CLOUD_PROVIDERS,
   getCoolifyCloudProviderPreset,
   isValidTailscaleAuthKey,
   normalizeCoolifyCloudProvider,
@@ -102,15 +102,17 @@ function buildSanitizedLocalSubprocessEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.Pr
   return cleanEnv
 }
 
+function isCoolifyPathSymlink(p: string): boolean {
+  try {
+    return lstatSync(p).isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
 function assertNotSymlinkTarget(filePath: string, rootDir?: string): void {
   const absPath = resolve(filePath)
-  let lst: ReturnType<typeof lstatSync> | null = null
-  try {
-    lst = lstatSync(absPath)
-  } catch {
-    lst = null
-  }
-  if (lst?.isSymbolicLink()) {
+  if (isCoolifyPathSymlink(absPath)) {
     throw new CliError(
       `Refusing to overwrite symbolic link '${filePath}' for security.`
     )
@@ -118,8 +120,16 @@ function assertNotSymlinkTarget(filePath: string, rootDir?: string): void {
   if (!rootDir) return
 
   const resolvedRoot = resolve(rootDir)
+  const fsRoot = parse(resolvedRoot).root
+  let rootProbe = resolvedRoot
+  while (dirname(rootProbe) !== fsRoot && dirname(rootProbe) !== rootProbe) {
+    if (isCoolifyPathSymlink(rootProbe)) {
+      throw new CliError(`Refusing to write inside symlinked root directory '${rootProbe}'.`)
+    }
+    rootProbe = dirname(rootProbe)
+  }
   mkdirSync(resolvedRoot, { recursive: true })
-  if (lstatSync(resolvedRoot).isSymbolicLink()) {
+  if (isCoolifyPathSymlink(resolvedRoot)) {
     throw new CliError(`Refusing to write inside symlinked root directory '${resolvedRoot}'.`)
   }
   const realRoot = realpathSync(resolvedRoot)
@@ -133,19 +143,15 @@ function assertNotSymlinkTarget(filePath: string, rootDir?: string): void {
   }
 
   let cursor = dirname(absPath)
+  let checkedExistingAncestor = false
   while (cursor.length >= resolvedRoot.length) {
-    let curLst: ReturnType<typeof lstatSync> | null = null
-    try {
-      curLst = lstatSync(cursor)
-    } catch {
-      curLst = null
+    if (isCoolifyPathSymlink(cursor)) {
+      throw new CliError(
+        `Refusing to write '${filePath}' through symlinked ancestor directory '${cursor}'.`
+      )
     }
-    if (curLst) {
-      if (curLst.isSymbolicLink()) {
-        throw new CliError(
-          `Refusing to write '${filePath}' through symlinked ancestor directory '${cursor}'.`
-        )
-      }
+    if (!checkedExistingAncestor && existsSync(cursor)) {
+      checkedExistingAncestor = true
       const realAncestor = realpathSync(cursor)
       if (
         realAncestor !== realRoot &&
@@ -157,7 +163,6 @@ function assertNotSymlinkTarget(filePath: string, rootDir?: string): void {
           `Refusing to write '${filePath}' outside root directory '${resolvedRoot}'.`
         )
       }
-      break
     }
     const nextCursor = dirname(cursor)
     if (nextCursor === cursor) break
@@ -885,11 +890,89 @@ export function ensureHardenedSshPrivateKey(params: {
   return { keyPath: resolvedPath, generated, publicKey }
 }
 
+export function validateCloudflareTunnelToken(raw: string | undefined): string {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) return ''
+  if (!/^[A-Za-z0-9+/=._-]{16,4096}$/.test(trimmed)) {
+    throw new CliError(
+      'Invalid CLOUDFLARE_TUNNEL_TOKEN: expected a single-line base64/JWT tunnel token without whitespace or control characters.'
+    )
+  }
+  return trimmed
+}
+
+export function validateCoolifyInstallSha256(raw: string | undefined): string {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) return ''
+  if (!/^[0-9a-f]{64}$/i.test(trimmed)) {
+    throw new CliError(
+      'Invalid COOLIFY_INSTALL_SHA256: expected a 64-character hexadecimal SHA-256 digest.'
+    )
+  }
+  return trimmed.toLowerCase()
+}
+
+export function upsertKnownHostsEntry(
+  knownHostsPath: string,
+  host: string,
+  port: number,
+  scannedKey: string
+): void {
+  const absKnownHosts = resolve(knownHostsPath)
+  assertNotSymlinkTarget(absKnownHosts, dirname(absKnownHosts))
+  const cleanHost = host.trim().toLowerCase()
+  const bareHost = cleanHost.replace(/^\[|\]$/g, '')
+  const bracketedToken = `[${bareHost}]:${port}`
+  const existingLines = existsSync(absKnownHosts)
+    ? readFileSync(absKnownHosts, 'utf8').split(/\r?\n/)
+    : []
+  const preserved = existingLines.filter((line) => {
+    const trimmed = line.trim()
+    if (!trimmed) return false
+    if (trimmed.startsWith('#')) return true
+    const firstField = (trimmed.split(/\s+/)[0] ?? '').toLowerCase()
+    const hosts = firstField.split(',')
+    return !hosts.some(
+      (h) => h === bracketedToken || (port === 22 && (h === bareHost || h === cleanHost))
+    )
+  })
+  const scannedLines = scannedKey
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'))
+  const merged = [...preserved, ...scannedLines].join('\n') + '\n'
+  const tmpPath = `${absKnownHosts}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+  try {
+    writeFileSync(tmpPath, merged, { encoding: 'utf8', mode: 0o600 })
+    try {
+      chmodSync(tmpPath, 0o600)
+    } catch {
+      // Ignore on non-POSIX
+    }
+    if (isCoolifyPathSymlink(absKnownHosts)) {
+      throw new CliError(`Refusing to overwrite symbolic link '${knownHostsPath}' for security.`)
+    }
+    renameSync(tmpPath, absKnownHosts)
+    try {
+      chmodSync(absKnownHosts, 0o600)
+    } catch {
+      // Ignore on non-POSIX
+    }
+  } finally {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath)
+    } catch {
+      // Best-effort temp cleanup
+    }
+  }
+}
+
 export function buildHardenedSshArgs(params: {
   sshKeyPath: string
   port: number
   knownHostsPath: string
   connectTimeoutSeconds?: number
+  strictHostKeyChecking?: boolean
 }): string[] {
   const cleanKnownHosts = String(params.knownHostsPath ?? '').replace(/[\x00\r\n"]+/g, '')
   const knownHostsOpt = cleanKnownHosts.includes(' ')
@@ -911,7 +994,7 @@ export function buildHardenedSshArgs(params: {
     '-o',
     'ForwardAgent=no',
     '-o',
-    'StrictHostKeyChecking=accept-new',
+    params.strictHostKeyChecking ? 'StrictHostKeyChecking=yes' : 'StrictHostKeyChecking=accept-new',
     '-o',
     knownHostsOpt,
     '-o',
@@ -934,14 +1017,17 @@ export function buildCoolifyServerBootstrapScript(params: {
   sshPort: number
   tailscaleAuthKey?: string
   cloudflareTunnelToken?: string
+  coolifyInstallSha256?: string
   sshPublicKey?: string | null
 }): string {
   const tsKeyB64 = params.tailscaleAuthKey?.trim()
     ? Buffer.from(params.tailscaleAuthKey.trim(), 'utf8').toString('base64')
     : ''
-  const cfTunB64 = params.cloudflareTunnelToken?.trim()
-    ? Buffer.from(params.cloudflareTunnelToken.trim(), 'utf8').toString('base64')
+  const validatedTunnelToken = validateCloudflareTunnelToken(params.cloudflareTunnelToken)
+  const cfTunB64 = validatedTunnelToken
+    ? Buffer.from(validatedTunnelToken, 'utf8').toString('base64')
     : ''
+  const cleanInstallSha = validateCoolifyInstallSha256(params.coolifyInstallSha256)
   const sshPubB64 =
     params.sshPublicKey && /^ssh-(?:ed25519|rsa)|^ecdsa-sha2-/.test(params.sshPublicKey.trim())
       ? Buffer.from(params.sshPublicKey.trim().replace(/[\r\n]+/g, ''), 'utf8').toString('base64')
@@ -955,6 +1041,7 @@ EGGY_NET_MODE="${params.networkSecurity}"
 EGGY_INGRESS_MODE="${params.ingress}"
 EGGY_TS_KEY_B64="${tsKeyB64}"
 EGGY_CF_TUN_B64="${cfTunB64}"
+EGGY_COOLIFY_INSTALL_SHA256="${cleanInstallSha}"
 EGGY_SSH_PUB_B64="${sshPubB64}"
 
 echo "[eggy-coolify] 1/7 Verifying root privileges & OS baseline..."
@@ -1159,9 +1246,16 @@ if [ "$EGGY_INGRESS_MODE" = "cloudflare-tunnel" ] && [ -n "$EGGY_CF_TUN_B64" ]; 
   mkdir -p /etc/cloudflared
   chmod 700 /etc/cloudflared
   umask 077
-  printf 'TUNNEL_TOKEN=%s\n' "$(printf '%s' "$EGGY_CF_TUN_B64" | base64 -d)" > /etc/cloudflared/tunnel.env
+  CF_TUN_DEC=$(printf '%s' "$EGGY_CF_TUN_B64" | base64 -d | tr -d '\\r\\n')
+  case "$CF_TUN_DEC" in
+    ""|*[[:space:]]*)
+      echo "ERROR: Invalid Cloudflare Tunnel token payload." >&2
+      exit 1
+      ;;
+  esac
+  printf 'TUNNEL_TOKEN=%s\\n' "$CF_TUN_DEC" > /etc/cloudflared/tunnel.env
   chmod 600 /etc/cloudflared/tunnel.env
-  unset EGGY_CF_TUN_B64
+  unset CF_TUN_DEC EGGY_CF_TUN_B64
   if command -v systemctl >/dev/null 2>&1; then
     CF_BIN_PATH=$(command -v cloudflared 2>/dev/null || echo "/usr/local/bin/cloudflared")
     cat > /etc/systemd/system/cloudflared.service <<EOF
@@ -1240,13 +1334,32 @@ if [ ! -d /data/coolify/source ]; then
   COOLIFY_INSTALL_TMP=$(mktemp)
   chmod 600 "$COOLIFY_INSTALL_TMP"
   curl --proto '=https' --tlsv1.2 -fsSL https://cdn.coollabs.io/coolify/install.sh -o "$COOLIFY_INSTALL_TMP"
-  if [ ! -s "$COOLIFY_INSTALL_TMP" ] || ! head -n 1 "$COOLIFY_INSTALL_TMP" | grep -Eq '^#!/(usr/)?bin/(env )?(ba)?sh'; then
+  if [ ! -s "$COOLIFY_INSTALL_TMP" ] || ! head -n 1 "$COOLIFY_INSTALL_TMP" | grep -Eq '^#!/(usr/)?bin/(env )?(ba)?sh' || grep -Eiq '<!DOCTYPE|<html' "$COOLIFY_INSTALL_TMP" || ! grep -Eiq 'coollabs|coolify' "$COOLIFY_INSTALL_TMP"; then
     rm -f "$COOLIFY_INSTALL_TMP"
-    echo "ERROR: Downloaded Coolify installer script failed integrity header verification." >&2
+    echo "ERROR: Downloaded Coolify installer script failed integrity verification." >&2
     exit 1
   fi
   if [ -n "\${EGGY_COOLIFY_INSTALL_SHA256:-}" ]; then
-    printf '%s  %s\n' "$EGGY_COOLIFY_INSTALL_SHA256" "$COOLIFY_INSTALL_TMP" | sha256sum -c -
+    printf '%s  %s\\n' "$EGGY_COOLIFY_INSTALL_SHA256" "$COOLIFY_INSTALL_TMP" | sha256sum -c -
+  elif [ "\${EGGY_COOLIFY_REQUIRE_SHA256:-0}" = "1" ]; then
+    rm -f "$COOLIFY_INSTALL_TMP"
+    echo "ERROR: EGGY_COOLIFY_INSTALL_SHA256 is required when EGGY_COOLIFY_REQUIRE_SHA256=1." >&2
+    exit 1
+  else
+    COOLIFY_MIRROR_TMP=$(mktemp)
+    chmod 600 "$COOLIFY_MIRROR_TMP"
+    if ! curl --proto '=https' --tlsv1.2 -fsSL --max-time 15 https://raw.githubusercontent.com/coollabsio/coolify/v4.x/scripts/install.sh -o "$COOLIFY_MIRROR_TMP" || [ ! -s "$COOLIFY_MIRROR_TMP" ]; then
+      rm -f "$COOLIFY_MIRROR_TMP" "$COOLIFY_INSTALL_TMP"
+      echo "ERROR: Failed to download Coolify installer verification mirror from GitHub; refusing unverified execution." >&2
+      exit 1
+    fi
+    UPSTREAM_GH_SHA=$(sha256sum "$COOLIFY_MIRROR_TMP" | awk '{print $1}' | head -n 1 || true)
+    rm -f "$COOLIFY_MIRROR_TMP"
+    if ! printf '%s' "$UPSTREAM_GH_SHA" | grep -Eq '^[0-9a-fA-F]{64}$' || ! printf '%s  %s\\n' "$UPSTREAM_GH_SHA" "$COOLIFY_INSTALL_TMP" | sha256sum -c - >/dev/null 2>&1; then
+      rm -f "$COOLIFY_INSTALL_TMP"
+      echo "ERROR: Failed to verify Coolify installer SHA-256 against pinned digest or upstream GitHub release mirror; refusing unverified execution." >&2
+      exit 1
+    fi
   fi
   bash "$COOLIFY_INSTALL_TMP"
   rm -f "$COOLIFY_INSTALL_TMP"
@@ -2224,7 +2337,7 @@ try {
     }
 
     if (empty($cfg['existingApiToken']) && $user && method_exists($user, 'createToken')) {
-        $newTok = $user->createToken('eggy-gitops-auto-deploy', ['*']);
+        $newTok = $user->createToken('eggy-gitops-auto-deploy', ['read', 'write', 'deploy']);
         if (isset($newTok->accessToken) && $hasCol('personal_access_tokens', 'team_id')) {
             $newTok->accessToken->team_id = $teamId;
             $newTok->accessToken->save();
@@ -2374,7 +2487,7 @@ fi
 
 if [ -n "$TOK" ] && [ -z "$UUID" ] && [ -n "$REPO" ]; then
   EXISTING_APPS=$(coolify_get "http://127.0.0.1:8000/api/v1/applications" || echo "[]")
-  FOUND_UUID=$(printf '%s' "$EXISTING_APPS" | jq -r --arg repo "$REPO" --arg fqdn "$APP_ORIGIN" '.[] | select((.git_repository // "" | contains($repo)) or (.fqdn // "" | contains($fqdn))) | .uuid' 2>/dev/null | head -n 1 || echo "")
+  FOUND_UUID=$(printf '%s' "$EXISTING_APPS" | jq -r --arg repo "$REPO" --arg fqdn "$APP_ORIGIN" 'def norm_repo: ascii_downcase | gsub(" "; "") | ltrimstr("https://github.com/") | ltrimstr("http://github.com/") | ltrimstr("ssh://git@github.com/") | ltrimstr("git@github.com:") | rtrimstr("/") | rtrimstr(".git") | ltrimstr("/") | rtrimstr("/"); def norm_url: ascii_downcase | gsub(" "; "") | rtrimstr("/"); .[] | select(((($repo | norm_repo) != "") and ((.git_repository // "" | norm_repo) == ($repo | norm_repo))) or ((($fqdn | norm_url) != "") and ((.fqdn // "" | split(",") | map(norm_url) | index($fqdn | norm_url)) != null))) | .uuid' 2>/dev/null | head -n 1 || echo "")
   if [ -n "$FOUND_UUID" ] && [ "$FOUND_UUID" != "null" ]; then
     UUID="$FOUND_UUID"
   else
@@ -3067,7 +3180,10 @@ export async function runCoolifyWorkflow(
     )
   }
 
-  let cloudflareTunnelToken = env.CLOUDFLARE_TUNNEL_TOKEN?.trim() || ''
+  const coolifyInstallSha256 = validateCoolifyInstallSha256(
+    env.COOLIFY_INSTALL_SHA256 ?? env.EGGY_COOLIFY_INSTALL_SHA256
+  )
+  let cloudflareTunnelToken = validateCloudflareTunnelToken(env.CLOUDFLARE_TUNNEL_TOKEN)
   if (
     ingress === 'cloudflare-tunnel' &&
     !cloudflareTunnelToken &&
@@ -3076,10 +3192,12 @@ export async function runCoolifyWorkflow(
     !options.scaffoldOnly &&
     !options.dryRun
   ) {
-    cloudflareTunnelToken = await prompter.askText({
-      label: 'Cloudflare Tunnel Token (eyJh... from Zero Trust -> Networks -> Tunnels)',
-      placeholder: 'skip to configure tunnel later'
-    })
+    cloudflareTunnelToken = validateCloudflareTunnelToken(
+      await prompter.askText({
+        label: 'Cloudflare Tunnel Token (eyJh... from Zero Trust -> Networks -> Tunnels)',
+        placeholder: 'skip to configure tunnel later'
+      })
+    )
   }
 
   let coolifyApiToken = env.COOLIFY_API_TOKEN?.trim() || ''
@@ -3605,7 +3723,7 @@ export async function runCoolifyWorkflow(
     const remoteCmd = user === 'root' ? 'bash -s' : 'sudo -n bash -s'
     let bootstrapOut = ''
     try {
-      mkdirSync(knownHostsDir, { recursive: true, mode: 0o700 })
+      assertNotSymlinkTarget(knownHostsPath, knownHostsDir)
       try {
         chmodSync(knownHostsDir, 0o700)
       } catch {
@@ -3642,7 +3760,7 @@ export async function runCoolifyWorkflow(
           )
         }
         assertNotSymlinkTarget(knownHostsPath, knownHostsDir)
-        writeFileSync(knownHostsPath, scannedKey, { encoding: 'utf8', mode: 0o600 })
+        upsertKnownHostsEntry(knownHostsPath, host, port, scannedKey)
       } else {
         log(
           `Using Trust-On-First-Use SSH host verification (${knownHostsPath}); pass '--host-fingerprint SHA256:...' for strict MITM pinning.`
@@ -3652,7 +3770,8 @@ export async function runCoolifyWorkflow(
       const sshBaseArgs = buildHardenedSshArgs({
         sshKeyPath: keyInfo.keyPath,
         port,
-        knownHostsPath
+        knownHostsPath,
+        strictHostKeyChecking: Boolean(hostFingerprint)
       })
 
       log(`Connecting to ${user}@${host}:${port} over SSH key authentication (preflight probe)...`)
@@ -3737,6 +3856,7 @@ export async function runCoolifyWorkflow(
         sshPort: port,
         tailscaleAuthKey,
         cloudflareTunnelToken,
+        coolifyInstallSha256,
         sshPublicKey: keyInfo.publicKey
       })
       bootstrapOut = exec(
@@ -3759,7 +3879,8 @@ export async function runCoolifyWorkflow(
     const sshBaseArgs = buildHardenedSshArgs({
       sshKeyPath: keyInfo.keyPath,
       port,
-      knownHostsPath
+      knownHostsPath,
+      strictHostKeyChecking: Boolean(hostFingerprint)
     })
 
     const tsMatch = bootstrapOut.match(/TAILSCALE_IP=([0-9.]+)/)

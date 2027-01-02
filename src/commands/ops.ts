@@ -14,7 +14,7 @@ import {
   renameSync,
   writeFileSync
 } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { CliError, resolveGitHubToken } from '../auth.js'
 import { stampEggyGeneratedFileHeader } from '../blueprints/generated-header.js'
 import {
@@ -154,18 +154,46 @@ function buildLocalGitSubprocessEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessE
   return clean
 }
 
-function assertSafeRepoWriteTarget(repoRoot: string, absPath: string, relPath: string): void {
-  const realRoot = existsSync(repoRoot) ? realpathSync(repoRoot) : resolve(repoRoot)
-  let lst: ReturnType<typeof lstatSync> | null = null
+function isPathSymbolicLink(p: string): boolean {
   try {
-    lst = lstatSync(absPath)
+    return lstatSync(p).isSymbolicLink()
   } catch {
-    lst = null
+    return false
   }
-  if (lst?.isSymbolicLink()) {
-    throw new CliError(`Refusing to overwrite symbolic link '${relPath}' inside '${repoRoot}'.`)
+}
+
+export function assertSafeRepoWriteTarget(repoRoot: string, absPath: string, relPath: string): void {
+  const absRoot = resolve(repoRoot)
+  const absTarget = resolve(absPath)
+  if (isPathSymbolicLink(absRoot)) {
+    throw new CliError(`Refusing to write inside symlinked repository root '${repoRoot}'.`)
   }
-  const parent = dirname(absPath)
+  const lexRel = relative(absRoot, absTarget)
+  if (lexRel.startsWith('..') || isAbsolute(lexRel)) {
+    throw new CliError(`Refusing to write '${relPath}' outside repository root '${repoRoot}'.`)
+  }
+  const realRoot = existsSync(absRoot) ? realpathSync(absRoot) : absRoot
+  let cur = absTarget
+  while (cur !== absRoot) {
+    if (isPathSymbolicLink(cur)) {
+      throw new CliError(`Refusing to write '${relPath}' through symbolic link '${cur}'.`)
+    }
+    const next = dirname(cur)
+    if (next === cur) break
+    cur = next
+  }
+  let probe = absTarget
+  while (!existsSync(probe)) {
+    const next = dirname(probe)
+    if (next === probe) break
+    probe = next
+  }
+  const existingReal = existsSync(probe) ? realpathSync(probe) : probe
+  const existingRel = relative(realRoot, existingReal)
+  if (existingRel.startsWith('..') || isAbsolute(existingRel)) {
+    throw new CliError(`Refusing to write '${relPath}' outside repository root '${repoRoot}'.`)
+  }
+  const parent = dirname(absTarget)
   mkdirSync(parent, { recursive: true })
   const realParent = realpathSync(parent)
   if (realParent !== realRoot && !realParent.startsWith(`${realRoot}/`) && !realParent.startsWith(`${realRoot}\\`)) {

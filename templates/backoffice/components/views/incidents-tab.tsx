@@ -34,7 +34,7 @@ export function IncidentsTab({
         </CardHeader>
         <CardContent className="grid min-w-0 grid-cols-1 gap-4">
           <form
-            onSubmit={(e) => {
+            onSubmit={(e: React.FormEvent<HTMLFormElement>) => {
               e.preventDefault()
               if (!title.trim()) return
               onCreateIncident(title.trim())
@@ -50,7 +50,7 @@ export function IncidentsTab({
                 id="incident-title"
                 placeholder="API latency degradation in us-east"
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTitle(e.target.value)}
               />
             </div>
             <Button type="submit" variant="secondary">

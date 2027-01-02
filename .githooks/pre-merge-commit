@@ -1,11 +1,11 @@
 #!/bin/sh
 # Copyright (c) 2026 Eggy
 # Author: Muhammad Rendra (https://github.com/mnrendra)
-# Eggy pre-merge-commit guard (locks local 'dev hotfix' branch(es) against merges from anywhere).
+# Eggy pre-merge-commit guard (locks local 'main dev hotfix release' branch(es) against merges from anywhere).
 set -eu
 
 branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
-for locked in dev hotfix; do
+for locked in main dev hotfix release; do
   if [ "$branch" = "$locked" ]; then
     git reset --merge >/dev/null 2>&1 || true
     echo "eggy: local merges into '$branch' are locked and rejected. Push your work branch and merge via remote Pull Request ('eggy push')." >&2

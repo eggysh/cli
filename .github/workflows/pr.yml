@@ -4,7 +4,7 @@ name: Pull Request
 
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, edited, synchronize, reopened, ready_for_review, converted_to_draft]
   pull_request_target:
     types: [closed]
   issue_comment:
@@ -22,12 +22,12 @@ jobs:
       group: pr-validate-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     permissions:
-      contents: read
       checks: write
+      contents: read
       issues: write
       pull-requests: write
     steps:
-      - uses: eggysh/gitops@1a4adf7bddc958de5c9b4945b8fcf40de97064f1 # v0.5.8
+      - uses: eggysh/gitops@d232969124fee2dea3498468ff3d29c65cf1ee8c # v0.5.9
         with:
           mode: pr-validate
           use-oidc: "false"
@@ -38,7 +38,9 @@ jobs:
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request != null &&
       github.event.issue.state == 'open' &&
-      (github.event.comment.body == '/release' || startsWith(github.event.comment.body, '/release ')) &&
+      (github.event.comment.body == '/production' || startsWith(github.event.comment.body, '/production ') ||
+       github.event.comment.body == '/release' || startsWith(github.event.comment.body, '/release ') ||
+       github.event.comment.body == '/sync-dev' || startsWith(github.event.comment.body, '/sync-dev ')) &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -46,30 +48,32 @@ jobs:
       group: pr-merge-${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
+      checks: read
       contents: write
       issues: write
       pull-requests: write
+      statuses: read
+      id-token: write
     steps:
-      - uses: eggysh/gitops@1a4adf7bddc958de5c9b4945b8fcf40de97064f1 # v0.5.8
+      - uses: eggysh/gitops@d232969124fee2dea3498468ff3d29c65cf1ee8c # v0.5.9
         with:
           mode: pr-merge
-          use-oidc: "false"
-          github-token: ${{ github.token }}
+          use-oidc: "true"
 
   close-linked-issue:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    if: github.event_name == 'pull_request_target' && github.event.action == 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
       group: pr-close-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
-      contents: read
       checks: write
+      contents: write
       issues: write
-      pull-requests: read
+      pull-requests: write
     steps:
-      - uses: eggysh/gitops@1a4adf7bddc958de5c9b4945b8fcf40de97064f1 # v0.5.8
+      - uses: eggysh/gitops@d232969124fee2dea3498468ff3d29c65cf1ee8c # v0.5.9
         with:
           mode: pr-close
           use-oidc: "false"

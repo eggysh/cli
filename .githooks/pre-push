@@ -13,20 +13,20 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       exit 1
       ;;
   esac
-  # Allow remote ref cleanup (all-zero local_sha) for ephemeral release/work branches; guard non-delete pushes to protected branches
-  case "$local_sha" in
-    *[!0]*) ;;
-    *) continue ;;
-  esac
   for protected in main dev hotfix release; do
     if [ "$remote_ref" = "refs/heads/$protected" ]; then
       echo "eggy: direct push to protected branch '$protected' is blocked. Push a work branch (<type>/<slug>) via 'eggy push' or cut releases via 'eggy release'." >&2
       exit 1
     fi
   done
+  # Allow remote ref cleanup (all-zero local_sha) for ephemeral release/work branches; guard non-delete pushes to protected branches
+  case "$local_sha" in
+    *[!0]*) ;;
+    *) continue ;;
+  esac
   case "$remote_ref" in
     refs/heads/release/*)
-      echo "eggy: direct push to ephemeral release branch '${remote_ref#refs/heads/}' is blocked. Run 'eggy fix \"<title>\" --release' or 'eggy release' instead." >&2
+      echo "eggy: direct push to ephemeral release branch '${remote_ref#refs/heads/}' is blocked. Run 'eggy task fix \"<title>\" --release' or 'eggy release' instead." >&2
       exit 1
       ;;
     refs/heads/hotfix/*)
