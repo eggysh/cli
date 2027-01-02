@@ -1074,14 +1074,22 @@ export function validateEggyAppInput(raw: string): string {
   return trimmed
 }
 
-function tryOpenUrlInBrowser(url: string): boolean {
-  if (!/^https:\/\/[^\s\x00-\x1f\x7f]+$/.test(url)) return false
-  const cleanBrowserEnv: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of Object.keys(cleanBrowserEnv)) {
+export function stripSensitiveSubprocessEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  extraOverrides?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = { ...baseEnv, ...extraOverrides }
+  for (const key of Object.keys(cleanEnv)) {
     if (/(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_KEY|AUTH_KEY)$/i.test(key)) {
-      delete cleanBrowserEnv[key]
+      delete cleanEnv[key]
     }
   }
+  return cleanEnv
+}
+
+function tryOpenUrlInBrowser(url: string): boolean {
+  if (!/^https:\/\/[^\s\x00-\x1f\x7f]+$/.test(url)) return false
+  const cleanBrowserEnv = stripSensitiveSubprocessEnv(process.env)
   try {
     if (process.platform === 'darwin') {
       execFileSync('open', [url], { stdio: 'ignore', timeout: 5_000, env: cleanBrowserEnv })

@@ -63,7 +63,7 @@ import {
   type PushRepoConfig
 } from './commit.js'
 import { ensureEggyTaskIssueBodyWithMandatoryChecklist } from '../eggy-blueprint.js'
-import { validateBranchNameInput } from './create.js'
+import { stripSensitiveSubprocessEnv, validateBranchNameInput } from './create.js'
 import {
   encodeTier3SyncMetaComment,
   extractIssueNumbersFromPrBody,
@@ -84,6 +84,7 @@ export {
   isParkedDraftTrustedBotPr,
   loadRepoEggyPushConfig,
   parseGitHubRepoFromRemoteUrl,
+  stripSensitiveSubprocessEnv,
   validateExplicitPushTitle,
   validateWorkBranchForPush,
   type DevQueueLockMode,
@@ -91,6 +92,74 @@ export {
 }
 
 const TRUSTED_TRIGGER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
+
+export interface PeerApprovalReviewCandidate {
+  user?: { login?: unknown; type?: unknown } | null
+  state?: unknown
+  commit_id?: unknown
+  author_association?: unknown
+}
+
+export async function hasVerifiedPeerHumanApproval(params: {
+  reviews: ReadonlyArray<PeerApprovalReviewCandidate>
+  headSha: string
+  prAuthorLogin: string
+  isOrganizationRepo: boolean
+  requestCollaboratorPermission: (
+    login: string
+  ) => Promise<{ ok: boolean; data?: { permission?: unknown } | null }>
+}): Promise<boolean> {
+  const latestByAuthor = new Map<
+    string,
+    { login: string; state: string; commitId: string; assoc: string; isBot: boolean }
+  >()
+  for (const rev of params.reviews) {
+    const login = typeof rev.user?.login === 'string' ? rev.user.login.trim() : ''
+    const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
+    if (!login || !state || state === 'PENDING') continue
+    const key = login.toLowerCase()
+    if (state === 'DISMISSED') {
+      latestByAuthor.delete(key)
+      continue
+    }
+    if (state === 'APPROVED' || state === 'CHANGES_REQUESTED') {
+      const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : ''
+      const assoc =
+        typeof rev.author_association === 'string'
+          ? rev.author_association.trim().toUpperCase()
+          : ''
+      const isBot =
+        isVerifiedCodeRabbitBotUser(rev.user) ||
+        key.endsWith('[bot]') ||
+        (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
+      latestByAuthor.set(key, { login, state, commitId, assoc, isBot })
+    }
+  }
+  const authorSelf = params.prAuthorLogin.trim().toLowerCase()
+  for (const rev of latestByAuthor.values()) {
+    if (
+      rev.state !== 'APPROVED' ||
+      rev.isBot ||
+      rev.commitId !== params.headSha ||
+      rev.login.toLowerCase() === authorSelf ||
+      !TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.assoc)
+    ) {
+      continue
+    }
+    if (!params.isOrganizationRepo) return true
+    const permRes = await params
+      .requestCollaboratorPermission(rev.login)
+      .catch(() => ({ ok: false, data: null }))
+    const permLevel =
+      permRes.ok && typeof permRes.data?.permission === 'string'
+        ? permRes.data.permission.trim().toLowerCase()
+        : ''
+    if (permLevel === 'admin' || permLevel === 'maintain' || permLevel === 'write') {
+      return true
+    }
+  }
+  return false
+}
 
 export interface PushReviewFinding {
   author: string
@@ -2446,7 +2515,6 @@ export async function runPushWorkflow(
 
     const findings: PushReviewFinding[] = []
     let changesRequested = reviewDecision === 'CHANGES_REQUESTED'
-    let humanApproved = false
 
     for (const [author, rev] of latestReviewStateByAuthor.entries()) {
       if (rev.state === 'CHANGES_REQUESTED') {
@@ -2458,31 +2526,18 @@ export async function runPushWorkflow(
             ...(rev.htmlUrl ? { htmlUrl: rev.htmlUrl } : {})
           })
         }
-      } else if (
-        rev.state === 'APPROVED' &&
-        !rev.isBot &&
-        author.toLowerCase() !== prAuthorLogin.toLowerCase() &&
-        rev.commitId === headSha &&
-        TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation)
-      ) {
-        if (repoCfg.accountType === 'organization') {
-          const permRes = await client
-            .request<{ permission?: unknown }>(
-              `${repoPath}/collaborators/${encodeURIComponent(author)}/permission`
-            )
-            .catch(() => ({ ok: false, status: 0, data: null, errorMessage: '' }))
-          const permLevel =
-            permRes.ok && typeof permRes.data?.permission === 'string'
-              ? permRes.data.permission.trim().toLowerCase()
-              : ''
-          if (permLevel === 'admin' || permLevel === 'maintain' || permLevel === 'write') {
-            humanApproved = true
-          }
-        } else {
-          humanApproved = true
-        }
       }
     }
+    const humanApproved = await hasVerifiedPeerHumanApproval({
+      reviews: reviewsRes.items,
+      headSha,
+      prAuthorLogin,
+      isOrganizationRepo: repoCfg.accountType === 'organization',
+      requestCollaboratorPermission: (login) =>
+        client.request<{ permission?: unknown }>(
+          `${repoPath}/collaborators/${encodeURIComponent(login)}/permission`
+        )
+    })
 
     for (const thread of blockingThreadNodes) {
       const firstComment = thread.comments?.nodes?.[0]
@@ -4456,12 +4511,7 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
   const cwd = resolve(options.cwd ?? process.cwd())
   let fullRepo = (options.repo ?? '').trim()
   if (!fullRepo) {
-    const cleanRemoteEnv: NodeJS.ProcessEnv = { ...env, GIT_TERMINAL_PROMPT: '0' }
-    for (const k of Object.keys(cleanRemoteEnv)) {
-      if (/(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_KEY|AUTH_KEY)$/i.test(k)) {
-        delete cleanRemoteEnv[k]
-      }
-    }
+    const cleanRemoteEnv = stripSensitiveSubprocessEnv(env, { GIT_TERMINAL_PROMPT: '0' })
     const parsed = parseGitHubRepoFromRemoteUrl(exec('git', ['remote', 'get-url', 'origin'], { cwd, env: cleanRemoteEnv }).trim())
     if (!parsed) throw new CliError("Unable to infer GitHub repository; pass '--repo <owner/repo>'.")
     fullRepo = `${parsed.owner}/${parsed.repo}`

@@ -2786,26 +2786,12 @@ async function provisionCloudVmInstance(params: {
     sshPort: params.sshPort
   })
   log(`Provisioning '${instanceName}' on ${provider} (${region}, ${instanceType}) via official cloud CLI...`)
-  const cleanCloudCliEnv: NodeJS.ProcessEnv = { ...env }
-  for (const k of [
-    'GH_TOKEN',
-    'GITHUB_TOKEN',
-    'EGGY_TOKEN',
-    'NPM_TOKEN',
-    'VERCEL_TOKEN',
-    'SLACK_BOT_TOKEN',
-    'COOLIFY_API_TOKEN',
-    'SUPABASE_ACCESS_TOKEN',
-    'NEON_API_KEY',
-    'RESEND_API_KEY',
-    'STRIPE_SECRET_KEY',
-    'POLAR_ACCESS_TOKEN',
-    'AUTH_SECRET',
-    'ENCRYPTION_MASTER_KEY'
-  ]) {
-    delete cleanCloudCliEnv[k]
-  }
-  const cliOut = exec('bash', ['-s'], { cwd, env: cleanCloudCliEnv, input: scriptContent, timeoutMs: 300_000 })
+  const cliOut = exec('bash', ['-s'], {
+    cwd,
+    env: stripNonCloudProviderSecretsFromEnv(env),
+    input: scriptContent,
+    timeoutMs: 300_000
+  })
   const ipv4Match = cliOut
     .trim()
     .split(/\s+/)
@@ -2817,6 +2803,31 @@ async function provisionCloudVmInstance(params: {
     )
   }
   return { ip: ipv4Match, method: 'cloud-cli' }
+}
+
+const NON_CLOUD_CLI_SECRET_ENV_KEYS = [
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'EGGY_TOKEN',
+  'NPM_TOKEN',
+  'VERCEL_TOKEN',
+  'SLACK_BOT_TOKEN',
+  'COOLIFY_API_TOKEN',
+  'SUPABASE_ACCESS_TOKEN',
+  'NEON_API_KEY',
+  'RESEND_API_KEY',
+  'STRIPE_SECRET_KEY',
+  'POLAR_ACCESS_TOKEN',
+  'AUTH_SECRET',
+  'ENCRYPTION_MASTER_KEY'
+] as const
+
+export function stripNonCloudProviderSecretsFromEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = { ...baseEnv }
+  for (const key of NON_CLOUD_CLI_SECRET_ENV_KEYS) {
+    delete cleanEnv[key]
+  }
+  return cleanEnv
 }
 
 export function parsePreflightOutput(rawOutput: string): CoolifyServerPreflight {
