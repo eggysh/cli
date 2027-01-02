@@ -271,9 +271,7 @@ export function writeProjectFile(
   return true
 }
 
-let activeScaffoldLicense = 'MIT'
-
-function detectScaffoldTargetLicense(rootDir: string): string {
+function detectScaffoldTargetLicense(rootDir: string, fallback = 'MIT'): string {
   try {
     const pkgPath = join(rootDir, 'package.json')
     if (existsSync(pkgPath)) {
@@ -283,9 +281,9 @@ function detectScaffoldTargetLicense(rootDir: string): string {
       }
     }
   } catch {
-    // Fallback to active scaffold license
+    // Fallback to explicit scaffold license
   }
-  return activeScaffoldLicense
+  return fallback
 }
 
 function writeScaffoldFile(
@@ -296,7 +294,7 @@ function writeScaffoldFile(
 ): boolean {
   const effectiveLicense = options?.license
     ? resolveProjectLicenseLabel(options.license)
-    : activeScaffoldLicense || detectScaffoldTargetLicense(rootDir)
+    : detectScaffoldTargetLicense(rootDir)
   const stamped = stampEggyGeneratedFileHeader(relPath, content, {
     license: effectiveLicense,
   })
@@ -589,6 +587,162 @@ ${sourceLine}
 ${pointerBlock}`
 }
 
+function buildIsoQrSvgModuleTs(): string {
+  return `export interface QrSvgRenderOptions { marginModules?: number; darkColor?: string; lightColor?: string; pixelSize?: number }
+type QrSpec = readonly [number, number, number, number, number, number, number, readonly number[]]
+const QR_SPECS_L: readonly QrSpec[] = [
+  [1, 26, 7, 1, 19, 0, 0, []], [2, 44, 10, 1, 34, 0, 0, [6, 18]], [3, 70, 15, 1, 55, 0, 0, [6, 22]],
+  [4, 100, 20, 1, 80, 0, 0, [6, 26]], [5, 134, 26, 1, 108, 0, 0, [6, 30]], [6, 172, 18, 2, 68, 0, 0, [6, 34]],
+  [7, 196, 20, 2, 78, 0, 0, [6, 22, 38]], [8, 242, 24, 2, 97, 0, 0, [6, 24, 42]], [9, 292, 30, 2, 116, 0, 0, [6, 26, 46]],
+  [10, 346, 18, 2, 68, 2, 69, [6, 28, 50]], [11, 404, 20, 4, 81, 0, 0, [6, 30, 54]], [12, 466, 24, 2, 92, 2, 93, [6, 32, 58]],
+  [13, 532, 26, 4, 107, 0, 0, [6, 34, 62]], [14, 581, 30, 3, 115, 1, 116, [6, 26, 46, 66]], [15, 655, 22, 5, 87, 1, 88, [6, 26, 48, 70]]
+]
+const GF_EXP = new Uint8Array(512), GF_LOG = new Uint8Array(256)
+for (let i = 0, x = 1; i < 255; i++) { GF_EXP[i] = x; GF_LOG[x] = i; x <<= 1; if (x & 0x100) x ^= 0x11d }
+for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255]!
+const gfMul = (a: number, b: number): number => (a === 0 || b === 0 ? 0 : GF_EXP[GF_LOG[a]! + GF_LOG[b]!]!)
+const rsCache = new Map<number, Uint8Array>()
+
+function rsRemainder(data: Uint8Array, ecLen: number): Uint8Array {
+  let gen = rsCache.get(ecLen)
+  if (!gen) {
+    let poly = new Uint8Array([1])
+    for (let i = 0; i < ecLen; i++) {
+      const next = new Uint8Array(poly.length + 1), root = GF_EXP[i]!
+      for (let j = 0; j < poly.length; j++) { next[j]! ^= poly[j]!; next[j + 1]! ^= gfMul(poly[j]!, root) }
+      poly = next
+    }
+    rsCache.set(ecLen, poly); gen = poly
+  }
+  const rem = new Uint8Array(ecLen)
+  for (let i = 0; i < data.length; i++) {
+    const f = data[i]! ^ rem[0]!; rem.copyWithin(0, 1); rem[ecLen - 1] = 0
+    if (f !== 0) for (let j = 0; j < ecLen; j++) rem[j]! ^= gfMul(gen[j + 1]!, f)
+  }
+  return rem
+}
+
+function flipMask(m: number, r: number, c: number): boolean {
+  return m === 0 ? (r + c) % 2 === 0 : m === 1 ? r % 2 === 0 : m === 2 ? c % 3 === 0 : m === 3 ? (r + c) % 3 === 0
+    : m === 4 ? (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0 : m === 5 ? ((r * c) % 2) + ((r * c) % 3) === 0
+    : m === 6 ? (((r * c) % 2) + ((r * c) % 3)) % 2 === 0 : (((r + c) % 2) + ((r * c) % 3)) % 2 === 0
+}
+
+function maskPenalty(mod: Uint8Array, size: number): number {
+  let p = 0
+  for (let r = 0; r < size; r++) {
+    let rc = mod[r * size]!, rl = 1, cc = mod[r]!, cl = 1
+    for (let i = 1; i < size; i++) {
+      const rv = mod[r * size + i]!, cv = mod[i * size + r]!
+      if (rv === rc) rl++; else { if (rl >= 5) p += rl - 2; rc = rv; rl = 1 }
+      if (cv === cc) cl++; else { if (cl >= 5) p += cl - 2; cc = cv; cl = 1 }
+    }
+    if (rl >= 5) p += rl - 2
+    if (cl >= 5) p += cl - 2
+  }
+  for (let r = 0; r < size - 1; r++) for (let c = 0; c < size - 1; c++) {
+    const v = mod[r * size + c]!
+    if (v === mod[r * size + c + 1] && v === mod[(r + 1) * size + c] && v === mod[(r + 1) * size + c + 1]) p += 3
+  }
+  return p
+}
+
+export function encodeQrCodeMatrix(text: string): { size: number; version: number; modules: boolean[][] } {
+  const bytes = new TextEncoder().encode(String(text ?? ''))
+  const spec = QR_SPECS_L.find((s) => bytes.length <= Math.floor(((s[3] * s[4] + s[5] * s[6]) * 8 - 4 - (s[0] <= 9 ? 8 : 16)) / 8))
+  if (!spec) throw new Error(\`QR payload length (\${bytes.length} bytes) exceeds Version 15 capacity.\`)
+  const [ver, totalCw, ecLen, g1B, g1D, g2B, g2D, centers] = spec
+  const totalData = g1B * g1D + g2B * g2D, bits: number[] = []
+  const push = (v: number, n: number) => { for (let i = n - 1; i >= 0; i--) bits.push((v >>> i) & 1) }
+  push(0b0100, 4); push(bytes.length, ver <= 9 ? 8 : 16)
+  for (const b of bytes) push(b, 8)
+  push(0, Math.min(4, totalData * 8 - bits.length))
+  while (bits.length % 8 !== 0) bits.push(0)
+  const dataCw = new Uint8Array(totalData), filled = bits.length / 8
+  for (let i = 0; i < filled; i++) { let b = 0; for (let j = 0; j < 8; j++) b = (b << 1) | bits[i * 8 + j]!; dataCw[i] = b }
+  for (let i = filled; i < totalData; i++) dataCw[i] = (i - filled) % 2 === 0 ? 0xec : 0x11
+  const dBlks: Uint8Array[] = [], eBlks: Uint8Array[] = []
+  let off = 0
+  for (let i = 0; i < g1B; i++) { const s = dataCw.subarray(off, off + g1D); off += g1D; dBlks.push(s); eBlks.push(rsRemainder(s, ecLen)) }
+  for (let i = 0; i < g2B; i++) { const s = dataCw.subarray(off, off + g2D); off += g2D; dBlks.push(s); eBlks.push(rsRemainder(s, ecLen)) }
+  const allCw = new Uint8Array(totalCw)
+  let oi = 0
+  for (let c = 0; c < Math.max(g1D, g2D); c++) for (const b of dBlks) if (c < b.length) allCw[oi++] = b[c]!
+  for (let c = 0; c < ecLen; c++) for (const b of eBlks) allCw[oi++] = b[c]!
+
+  const size = 17 + ver * 4, base = new Uint8Array(size * size), isFn = new Uint8Array(size * size)
+  const setF = (r: number, c: number, d: boolean) => { if (r >= 0 && r < size && c >= 0 && c < size) { base[r * size + c] = d ? 1 : 0; isFn[r * size + c] = 1 } }
+  for (const [tr, lc] of [[0, 0], [0, size - 7], [size - 7, 0]] as const) {
+    for (let dr = -1; dr <= 7; dr++) for (let dc = -1; dc <= 7; dc++) {
+      const inO = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6
+      setF(tr + dr, lc + dc, inO && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4)))
+    }
+  }
+  for (let i = 8; i < size - 8; i++) { setF(6, i, i % 2 === 0); setF(i, 6, i % 2 === 0) }
+  const lastC = centers[centers.length - 1]
+  for (const cr of centers) for (const cc of centers) {
+    if ((cr === 6 && cc === 6) || (cr === 6 && cc === lastC) || (cr === lastC && cc === 6)) continue
+    for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) setF(cr + dr, cc + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1)
+  }
+  setF(size - 8, 8, true)
+  for (let i = 0; i <= 8; i++) if (i !== 6) { if (!isFn[8 * size + i]) setF(8, i, false); if (!isFn[i * size + 8]) setF(i, 8, false) }
+  for (let i = 0; i < 8; i++) { if (!isFn[8 * size + size - 1 - i]) setF(8, size - 1 - i, false); if (i < 7 && !isFn[(size - 1 - i) * size + 8]) setF(size - 1 - i, 8, false) }
+  if (ver >= 7) {
+    let vr = ver << 12
+    for (let b = 17; b >= 12; b--) if ((vr >>> b) & 1) vr ^= 0x1f25 << (b - 12)
+    const vb = (ver << 12) | vr
+    for (let i = 0; i < 18; i++) { const d = ((vb >>> i) & 1) === 1, a = Math.floor(i / 3), b = size - 11 + (i % 3); setF(a, b, d); setF(b, a, d) }
+  }
+  let bi = 0, up = true
+  for (let rc = size - 1; rc >= 1; rc -= 2) {
+    if (rc === 6) rc = 5
+    for (let s = 0; s < size; s++) {
+      const r = up ? size - 1 - s : s
+      for (let dx = 0; dx < 2; dx++) {
+        const c = rc - dx
+        if (isFn[r * size + c]) continue
+        base[r * size + c] = bi < allCw.length * 8 && ((allCw[bi >>> 3]! >>> (7 - (bi & 7))) & 1) === 1 ? 1 : 0
+        if (bi < allCw.length * 8) bi++
+      }
+    }
+    up = !up
+  }
+  let bestP = Number.POSITIVE_INFINITY, best = new Uint8Array(base)
+  for (let m = 0; m < 8; m++) {
+    const cand = new Uint8Array(base)
+    for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) if (!isFn[r * size + c] && flipMask(m, r, c)) cand[r * size + c]! ^= 1
+    const fd = (0b01 << 3) | m
+    let fr = fd << 10
+    for (let b = 14; b >= 10; b--) if ((fr >>> b) & 1) fr ^= 0x537 << (b - 10)
+    const fmt = ((fd << 10) | fr) ^ 0x5412, gb = (i: number) => (fmt >>> i) & 1
+    for (let i = 0; i <= 5; i++) cand[i * size + 8] = gb(i)
+    cand[7 * size + 8] = gb(6); cand[8 * size + 8] = gb(7); cand[8 * size + 7] = gb(8)
+    for (let i = 9; i < 15; i++) cand[8 * size + (14 - i)] = gb(i)
+    for (let i = 0; i < 8; i++) cand[8 * size + (size - 1 - i)] = gb(i)
+    for (let i = 8; i < 15; i++) cand[(size - 15 + i) * size + 8] = gb(i)
+    const pen = maskPenalty(cand, size)
+    if (pen < bestP) { bestP = pen; best = cand }
+  }
+  const modules: boolean[][] = []
+  for (let r = 0; r < size; r++) { const row: boolean[] = []; for (let c = 0; c < size; c++) row.push(best[r * size + c] === 1); modules.push(row) }
+  return { size, version: ver, modules }
+}
+
+const COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla|oklch)\\([0-9.,%\\s/+-]{1,64}\\)|[a-zA-Z]{3,24}|currentColor|transparent)$/
+export function renderQrCodeSvg(payload: string, sizeOrOptions: number | QrSvgRenderOptions = 192): string {
+  const opts: QrSvgRenderOptions = typeof sizeOrOptions === 'number' ? { pixelSize: sizeOrOptions } : (sizeOrOptions ?? {})
+  const { size, modules } = encodeQrCodeMatrix(payload)
+  const margin = Number.isFinite(opts.marginModules ?? 4) ? Math.max(0, Math.min(32, Math.floor(opts.marginModules ?? 4))) : 4
+  const dark = opts.darkColor && COLOR_RE.test(opts.darkColor.trim()) ? opts.darkColor.trim() : '#09090b'
+  const light = opts.lightColor && COLOR_RE.test(opts.lightColor.trim()) ? opts.lightColor.trim() : '#ffffff'
+  const viewSize = size + margin * 2, px = Number.isFinite(opts.pixelSize ?? 192) ? Math.max(32, Math.min(2048, Math.floor(opts.pixelSize ?? 192))) : 192
+  const parts: string[] = []
+  for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) if (modules[r]![c]) parts.push(\`M\${c + margin},\${r + margin}h1v1h-1z\`)
+  return \`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 \${viewSize} \${viewSize}" width="\${px}" height="\${px}" shape-rendering="crispEdges" role="img" aria-label="Authenticator QR Code"><rect width="100%" height="100%" fill="\${light}"/><path d="\${parts.join('')}" fill="\${dark}"/></svg>\`
+}
+`
+}
+
 function buildCorePackageIndexTs(options: {
   brandName: string
   isIndonesianRegion: boolean
@@ -597,7 +751,8 @@ function buildCorePackageIndexTs(options: {
   defaultPhoneE164?: string
 }): string {
   const defaultSmsProvider = options.isIndonesianRegion ? 'zenziva' : 'twilio'
-  return `import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, randomBytes, randomInt, scryptSync, timingSafeEqual, verify as cryptoVerify } from 'node:crypto'
+  return `import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, hkdfSync, randomBytes, randomInt, scryptSync, timingSafeEqual, verify as cryptoVerify } from 'node:crypto'
+import { encodeQrCodeMatrix, renderQrCodeSvg as renderIsoQrCodeSvg } from './qr-svg.ts'
 
 export type SocialAuthProviderId = ${options.enableGithubOAuth ? "'google' | 'apple' | 'microsoft' | 'github'" : "'google' | 'apple' | 'microsoft'"}
 export type PhoneChannelId = ${options.enableTelegramChannel ? "'whatsapp' | 'sms' | 'telegram'" : "'whatsapp' | 'sms'"}
@@ -763,44 +918,33 @@ export function generateTotpSecretHex(byteLength = 20): string {
 }
 export const generateTotpSecretBase32 = (byteLength = 20): string => encodeBase32(randomBytes(byteLength))
 
+export { encodeQrCodeMatrix }
 export interface QrSvgRenderOptions { marginModules?: number; darkColor?: string; lightColor?: string; pixelSize?: number }
-
 export function renderQrCodeSvg(payload: string, sizeOrOptions: number | QrSvgRenderOptions = 192): string {
-  const opts: QrSvgRenderOptions = typeof sizeOrOptions === 'number' ? { pixelSize: sizeOrOptions } : (sizeOrOptions ?? {})
-  const safeSize = Math.max(32, Math.min(2048, Math.floor(Number(opts.pixelSize) || 192)))
-  const margin = Math.max(0, Math.min(16, Math.floor(Number(opts.marginModules ?? 1))))
-  const colorRe = /^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,24}|currentColor|transparent)$/
-  const dark = opts.darkColor && colorRe.test(opts.darkColor.trim()) ? opts.darkColor.trim() : 'currentColor'
-  const light = opts.lightColor && colorRe.test(opts.lightColor.trim()) ? opts.lightColor.trim() : ''
-  const hash = createHash('sha256').update(String(payload ?? ''), 'utf8').digest()
-  const cells = 21
-  const totalModules = cells + margin * 2
-  const cell = Math.max(1, Math.floor(safeSize / totalModules))
-  const rects: string[] = light ? [\`<rect width="100%" height="100%" fill="\${light}"/>\`] : []
-  const isFinder = (r: number, c: number): boolean => (r < 7 && c < 7) || (r < 7 && c >= cells - 7) || (r >= cells - 7 && c < 7)
-  for (let r = 0; r < cells; r += 1) {
-    for (let c = 0; c < cells; c += 1) {
-      const lr = r < 7 ? r : r - (cells - 7)
-      const lc = c < 7 ? c : c - (cells - 7)
-      const bitIdx = (r * cells + c) % (hash.length * 8)
-      const isDark = isFinder(r, c) ? (lr === 0 || lr === 6 || lc === 0 || lc === 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4)) : (((hash[bitIdx >> 3]! >> (bitIdx & 7)) & 1) === 1)
-      if (isDark) rects.push(\`<rect x="\${(c + margin) * cell}" y="\${(r + margin) * cell}" width="\${cell}" height="\${cell}" fill="\${dark}"/>\`)
-    }
-  }
-  return \`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 \${totalModules * cell} \${totalModules * cell}" width="\${safeSize}" height="\${safeSize}" role="img" aria-label="Authenticator QR code">\${rects.join('')}</svg>\`
+  return renderIsoQrCodeSvg(payload, sizeOrOptions)
 }
 
 export interface SignedPasskeyChallengePayload {
-  purpose: 'register' | 'authenticate'; challenge: string; userId?: string; rpId: string; origin: string; expiresAtMs: number
+  jti: string; purpose: 'register' | 'authenticate'; challenge: string; userId?: string; rpId: string; origin: string; expiresAtMs: number
+}
+
+const consumedPasskeyJtis = new Map<string, number>()
+export function burnPasskeyChallengeJtiLocal(jti: string, expiresAtMs: number, nowMs = Date.now()): boolean {
+  if (!jti || expiresAtMs <= nowMs) return false
+  for (const [k, exp] of consumedPasskeyJtis.entries()) if (exp <= nowMs) consumedPasskeyJtis.delete(k)
+  if (consumedPasskeyJtis.has(jti)) return false
+  if (consumedPasskeyJtis.size >= 4096) { const first = consumedPasskeyJtis.keys().next().value; if (first !== undefined) consumedPasskeyJtis.delete(first) }
+  consumedPasskeyJtis.set(jti, expiresAtMs)
+  return true
 }
 
 export function createSignedPasskeyChallenge(
   params: { purpose: 'register' | 'authenticate'; userId?: string; rpId: string; origin: string; ttlMs?: number },
   secret: string
 ): { challenge: string; challengeToken: string } {
-  const challenge = randomBytes(24).toString('base64url')
+  const challenge = randomBytes(24).toString('base64url'), jti = randomBytes(16).toString('base64url')
   const payload: SignedPasskeyChallengePayload = {
-    purpose: params.purpose, challenge, ...(params.userId ? { userId: params.userId } : {}),
+    jti, purpose: params.purpose, challenge, ...(params.userId ? { userId: params.userId } : {}),
     rpId: params.rpId, origin: new URL(params.origin).origin, expiresAtMs: Date.now() + (params.ttlMs ?? 300_000)
   }
   return { challenge, challengeToken: encryptJsonEnvelope(payload, secret) }
@@ -812,30 +956,92 @@ function verifyWebAuthnEnvelope(
   clientDataJSON: string,
   authenticatorData: string
 ): { clientDataBuf: Buffer; authDataBuf: Buffer } | null {
-  if (!expected || expected.expiresAtMs <= Date.now()) return null
+  if (!expected?.jti || expected.expiresAtMs <= Date.now()) return null
   const clientDataBuf = Buffer.from(String(clientDataJSON ?? ''), 'base64url')
+  if (clientDataBuf.length === 0 || clientDataBuf.length > 8192) return null
   const cd = JSON.parse(clientDataBuf.toString('utf8')) as { type?: string; challenge?: string; origin?: string }
-  if (cd.type !== expectedType || cd.challenge !== expected.challenge || new URL(String(cd.origin ?? '')).origin !== expected.origin) return null
+  const actualChal = Buffer.from(String(cd.challenge ?? ''), 'base64url'), expectedChal = Buffer.from(expected.challenge, 'base64url')
+  if (cd.type !== expectedType || actualChal.length === 0 || actualChal.length !== expectedChal.length || !timingSafeEqual(actualChal, expectedChal) || new URL(String(cd.origin ?? '')).origin !== expected.origin) return null
   const authDataBuf = Buffer.from(String(authenticatorData ?? ''), 'base64url')
   const rpHash = createHash('sha256').update(expected.rpId, 'utf8').digest()
-  if (authDataBuf.length < 37 || !timingSafeEqual(authDataBuf.subarray(0, 32), rpHash) || (authDataBuf[32]! & 0x01) === 0) return null
+  if (authDataBuf.length < 37 || !timingSafeEqual(authDataBuf.subarray(0, 32), rpHash) || (authDataBuf[32]! & 0x05) !== 0x05) return null
   return { clientDataBuf, authDataBuf }
 }
 
+type CoseItem = number | string | boolean | null | Buffer | CoseItem[] | Map<number | string, CoseItem>
+function decodeBoundedCborMap(buf: Buffer): Map<number | string, CoseItem> | null {
+  if (buf.length === 0 || buf.length > 4096) return null
+  let off = 0
+  const ru = (info: number): number => {
+    if (info < 24) return info
+    if (info === 24 && off + 1 <= buf.length) return buf[off++]!
+    if (info === 25 && off + 2 <= buf.length) { const v = buf.readUInt16BE(off); off += 2; return v }
+    if (info === 26 && off + 4 <= buf.length) { const v = buf.readUInt32BE(off); off += 4; return v }
+    throw new Error('CBOR')
+  }
+  const rd = (d: number): CoseItem => {
+    if (d > 6 || off >= buf.length) throw new Error('CBOR')
+    const h = buf[off++]!, maj = h >> 5, info = h & 0x1f
+    if (maj === 0) return ru(info)
+    if (maj === 1) return -1 - ru(info)
+    if (maj === 2) { const n = ru(info); if (off + n > buf.length) throw new Error('CBOR'); const b = Buffer.from(buf.subarray(off, off + n)); off += n; return b }
+    if (maj === 3) { const n = ru(info); if (off + n > buf.length) throw new Error('CBOR'); const s = buf.subarray(off, off + n).toString('utf8'); off += n; return s }
+    if (maj === 4) { const n = ru(info); if (n > 64) throw new Error('CBOR'); const a: CoseItem[] = []; for (let i = 0; i < n; i++) a.push(rd(d + 1)); return a }
+    if (maj === 5) {
+      const n = ru(info); if (n > 32) throw new Error('CBOR')
+      const m = new Map<number | string, CoseItem>()
+      for (let i = 0; i < n; i++) { const k = rd(d + 1); if ((typeof k !== 'number' && typeof k !== 'string') || m.has(k)) throw new Error('CBOR'); m.set(k, rd(d + 1)) }
+      return m
+    }
+    if (maj === 7 && (info === 20 || info === 21 || info === 22)) return info === 21 ? true : info === 20 ? false : null
+    throw new Error('CBOR')
+  }
+  try { const v = rd(0); return v instanceof Map ? v : null } catch { return null }
+}
+
+function attestedCoseKeyToSpki(coseBuf: Buffer): { spkiDer: Buffer; algorithm: 'ES256' | 'Ed25519' | 'RS256' } | null {
+  const m = decodeBoundedCborMap(coseBuf)
+  if (!m) return null
+  const kty = m.get(1), alg = m.get(3)
+  if (kty === 2 && alg === -7) {
+    const crv = m.get(-1), x = m.get(-2), y = m.get(-3)
+    if (crv !== 1 || !Buffer.isBuffer(x) || !Buffer.isBuffer(y) || x.length !== 32 || y.length !== 32) return null
+    return { spkiDer: Buffer.from(createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: x.toString('base64url'), y: y.toString('base64url') }, format: 'jwk' }).export({ type: 'spki', format: 'der' })), algorithm: 'ES256' }
+  }
+  if (kty === 1 && alg === -8) {
+    const crv = m.get(-1), x = m.get(-2)
+    if (crv !== 6 || !Buffer.isBuffer(x) || x.length !== 32) return null
+    return { spkiDer: Buffer.from(createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: x.toString('base64url') }, format: 'jwk' }).export({ type: 'spki', format: 'der' })), algorithm: 'Ed25519' }
+  }
+  if (kty === 3 && alg === -257) {
+    const n = m.get(-1), e = m.get(-2)
+    if (!Buffer.isBuffer(n) || !Buffer.isBuffer(e) || n.length < 256 || n.length > 512 || e.length < 1 || e.length > 8) return null
+    let exp = 0n; for (const b of e) exp = (exp << 8n) | BigInt(b)
+    if (exp < 65537n || (exp & 1n) === 0n) return null
+    return { spkiDer: Buffer.from(createPublicKey({ key: { kty: 'RSA', n: n.toString('base64url'), e: e.toString('base64url') }, format: 'jwk' }).export({ type: 'spki', format: 'der' })), algorithm: 'RS256' }
+  }
+  return null
+}
+
 export function verifyPasskeyRegistrationResponse(params: {
-  challengeToken: string; secret: string; expectedUserId: string; credentialId: string
-  clientDataJSON: string; authenticatorData: string; publicKeySpkiBase64: string; algorithm?: 'ES256' | 'Ed25519' | 'RS256'
+  challengeToken: string; secret: string; expectedUserId: string; credentialId?: string
+  clientDataJSON: string; authenticatorData: string; publicKeySpkiBase64?: string; algorithm?: 'ES256' | 'Ed25519' | 'RS256'
 }): { credentialId: string; publicKeySpkiBase64: string; algorithm: 'ES256' | 'Ed25519' | 'RS256'; signCount: number } | null {
   const expected = decryptJsonEnvelope<SignedPasskeyChallengePayload>(params.challengeToken, params.secret)
   const credId = String(params.credentialId ?? '').trim()
-  if (!expected || expected.purpose !== 'register' || expected.userId !== params.expectedUserId || !/^[A-Za-z0-9_-]{8,512}$/.test(credId)) return null
+  if (!expected || expected.purpose !== 'register' || expected.userId !== params.expectedUserId) return null
   try {
     const env = verifyWebAuthnEnvelope(expected, 'webauthn.create', params.clientDataJSON, params.authenticatorData)
-    if (!env) return null
-    const spkiDer = Buffer.from(String(params.publicKeySpkiBase64 ?? ''), 'base64')
-    createPublicKey({ key: spkiDer, format: 'der', type: 'spki' })
-    const algorithm = params.algorithm === 'Ed25519' || params.algorithm === 'RS256' ? params.algorithm : 'ES256'
-    return { credentialId: credId, publicKeySpkiBase64: spkiDer.toString('base64'), algorithm, signCount: env.authDataBuf.readUInt32BE(33) }
+    if (!env || (env.authDataBuf[32]! & 0x40) === 0 || env.authDataBuf.length < 56) return null
+    const credIdLen = env.authDataBuf.readUInt16BE(53)
+    if (credIdLen < 1 || credIdLen > 512 || env.authDataBuf.length <= 55 + credIdLen) return null
+    const attestedCredId = env.authDataBuf.subarray(55, 55 + credIdLen).toString('base64url')
+    if (!/^[A-Za-z0-9_-]{8,684}$/.test(attestedCredId) || (credId && credId !== attestedCredId)) return null
+    const coseParsed = attestedCoseKeyToSpki(env.authDataBuf.subarray(55 + credIdLen))
+    if (!coseParsed || (params.algorithm && params.algorithm !== coseParsed.algorithm)) return null
+    if (params.publicKeySpkiBase64 && String(params.publicKeySpkiBase64).trim() && !Buffer.from(String(params.publicKeySpkiBase64).trim(), 'base64').equals(coseParsed.spkiDer)) return null
+    if (!burnPasskeyChallengeJtiLocal(expected.jti, expected.expiresAtMs)) return null
+    return { credentialId: attestedCredId, publicKeySpkiBase64: coseParsed.spkiDer.toString('base64'), algorithm: coseParsed.algorithm, signCount: env.authDataBuf.readUInt32BE(33) }
   } catch { return null }
 }
 
@@ -859,7 +1065,9 @@ export function verifyPasskeyAuthenticationResponse(params: {
       : cryptoVerify('sha256', signedData, { key: pubKey, dsaEncoding: 'der' }, sigBuf) ||
         (sigBuf.length === 64 && cryptoVerify('sha256', signedData, { key: pubKey, dsaEncoding: 'ieee-p1363' }, sigBuf))
     const nextSignCount = env.authDataBuf.readUInt32BE(33)
-    return !sigOk || ((params.storedSignCount > 0 || nextSignCount > 0) && nextSignCount <= params.storedSignCount) ? null : { nextSignCount }
+    if (!sigOk || ((params.storedSignCount > 0 || nextSignCount > 0) && nextSignCount <= params.storedSignCount)) return null
+    if (!burnPasskeyChallengeJtiLocal(expected.jti, expected.expiresAtMs)) return null
+    return { nextSignCount }
   } catch { return null }
 }
 
@@ -1026,30 +1234,31 @@ export function createSlidingWindowRateLimiter(options: {
   }
 }
 
+const envelopeKeyCache = new Map<string, Buffer>()
+function deriveEnvelopeKeyHkdf(secret: string): Buffer {
+  const cached = envelopeKeyCache.get(secret)
+  if (cached) return cached
+  const derived = Buffer.from(hkdfSync('sha256', secret, 'app-envelope-salt-v2', 'aes-256-gcm-envelope', 32))
+  if (envelopeKeyCache.size >= 64) { const first = envelopeKeyCache.keys().next().value; if (first !== undefined) envelopeKeyCache.delete(first) }
+  envelopeKeyCache.set(secret, derived)
+  return derived
+}
+
 export function encryptJsonEnvelope(value: unknown, secret: string): string {
-  const key = scryptSync(secret, 'eggy-starter-envelope-v1', 32)
-  const iv = randomBytes(12)
-  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const key = deriveEnvelopeKeyHkdf(secret), iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv)
   const ct = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()])
-  const tag = cipher.getAuthTag()
-  return \`v1.\${iv.toString('base64url')}.\${tag.toString('base64url')}.\${ct.toString('base64url')}\`
+  return \`v2.\${iv.toString('base64url')}.\${cipher.getAuthTag().toString('base64url')}.\${ct.toString('base64url')}\`
 }
 
 export function decryptJsonEnvelope<T>(envelope: string, secret: string): T | null {
   const parts = String(envelope ?? '').trim().split('.')
-  if (parts.length !== 4 || parts[0] !== 'v1') return null
+  if (parts.length !== 4 || (parts[0] !== 'v2' && parts[0] !== 'v1')) return null
   try {
-    const key = scryptSync(secret, 'eggy-starter-envelope-v1', 32)
-    const iv = Buffer.from(parts[1]!, 'base64url')
-    const tag = Buffer.from(parts[2]!, 'base64url')
-    const ct = Buffer.from(parts[3]!, 'base64url')
-    const decipher = createDecipheriv('aes-256-gcm', key, iv)
-    decipher.setAuthTag(tag)
-    const json = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8')
-    return JSON.parse(json) as T
-  } catch {
-    return null
-  }
+    const key = parts[0] === 'v2' ? deriveEnvelopeKeyHkdf(secret) : scryptSync(secret, 'eggy-starter-envelope-v1', 32)
+    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(parts[1]!, 'base64url'))
+    decipher.setAuthTag(Buffer.from(parts[2]!, 'base64url'))
+    return JSON.parse(Buffer.concat([decipher.update(Buffer.from(parts[3]!, 'base64url')), decipher.final()]).toString('utf8')) as T
+  } catch { return null }
 }
 
 export interface ActiveRuntimeAdapters {
@@ -4824,7 +5033,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
 `
 }
 
-function buildNestCompatibleApiFiles(repoName: string, monorepo: boolean): Array<[string, string]> {
+function buildNestCompatibleApiFiles(repoName: string, monorepo: boolean, scaffoldLicense = 'MIT'): Array<[string, string]> {
   const prefix = monorepo ? 'apps/api/' : ''
   const npmApiName = monorepo ? 'api' : repoName.toLowerCase()
   return [
@@ -5013,7 +5222,7 @@ Module({
     ],
     [
       `${prefix}src/slack-ops.ts`,
-      renderUserSlackOpsRuntimeModule({ license: activeScaffoldLicense })
+      renderUserSlackOpsRuntimeModule({ license: scaffoldLicense })
     ],
     [
       `${prefix}src/app.factory.ts`,
@@ -5225,9 +5434,12 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
   const owner = options.owner.trim().replace(/^@+/, '')
   const repoName = options.repoName.trim()
   const resolvedPkgLicense = resolveProjectLicenseLabel(options.license)
-  const previousScaffoldLicense = activeScaffoldLicense
-  activeScaffoldLicense = resolvedPkgLicense
-  try {
+  const writeScopedFile = (
+    rootDir: string,
+    relPath: string,
+    content: string,
+    opts?: { preserveExisting?: boolean; mode?: number; license?: string }
+  ): boolean => writeScaffoldFile(rootDir, relPath, content, { ...opts, license: opts?.license ?? resolvedPkgLicense })
   const brandName = toDisplayBrandName(repoName)
   const repoUrl = `https://github.com/${owner}/${repoName}`
   const prodOrigin = options.domains?.production
@@ -5258,7 +5470,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         return customIcon.assetPath
       }
       if (customIcon.sanitizedUtf8) {
-        if (writeScaffoldFile(options.localPath, customIcon.assetPath, customIcon.sanitizedUtf8, { preserveExisting })) {
+        if (writeScopedFile(options.localPath, customIcon.assetPath, customIcon.sanitizedUtf8, { preserveExisting })) {
           written.push(customIcon.assetPath)
         }
         return customIcon.assetPath
@@ -5270,7 +5482,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       brandingIcon: dist.githubMarketplace.actionBrandingIcon,
       brandingColor: dist.githubMarketplace.actionBrandingColor
     })
-    if (writeScaffoldFile(options.localPath, fallbackPath, fallbackSvg, { preserveExisting })) {
+    if (writeScopedFile(options.localPath, fallbackPath, fallbackSvg, { preserveExisting })) {
       written.push(fallbackPath)
     }
     return fallbackPath
@@ -5384,7 +5596,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       )
     }
     for (const [rel, content] of actionFiles) {
-      if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting })) {
+      if (writeScopedFile(options.localPath, rel, content, { preserveExisting })) {
         written.push(rel)
       }
     }
@@ -5606,7 +5818,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       }
     }
     for (const [rel, content] of appFiles) {
-      if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting })) {
+      if (writeScopedFile(options.localPath, rel, content, { preserveExisting })) {
         written.push(rel)
       }
     }
@@ -5726,7 +5938,7 @@ test('OCI container service exposes deterministic health payload', () => {
       ]
     ]
     for (const [rel, content] of dockerFiles) {
-      if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting })) {
+      if (writeScopedFile(options.localPath, rel, content, { preserveExisting })) {
         written.push(rel)
       }
     }
@@ -5863,7 +6075,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
     }
 
     for (const [rel, content, mode] of files) {
-      if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting, mode })) {
+      if (writeScopedFile(options.localPath, rel, content, { preserveExisting, mode })) {
         written.push(rel)
       }
     }
@@ -5891,7 +6103,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
 
   // 2. Backend-only (`backend`)
   if (!hasWeb && hasApi) {
-    const apiFiles = buildNestCompatibleApiFiles(repoName, monorepo)
+    const apiFiles = buildNestCompatibleApiFiles(repoName, monorepo, resolvedPkgLicense)
     if (monorepo) {
       apiFiles.unshift([
         'package.json',
@@ -5957,7 +6169,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
       ])
     }
     for (const [rel, content] of apiFiles) {
-      if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting })) {
+      if (writeScopedFile(options.localPath, rel, content, { preserveExisting })) {
         written.push(rel)
       }
     }
@@ -6163,6 +6375,7 @@ onlyBuiltDependencies:
         2
       )}\n`
     ],
+    ['packages/core/src/qr-svg.ts', buildIsoQrSvgModuleTs()],
     ['packages/core/src/backoffice-vpn.ts', buildBackofficeVpnModuleTs()],
     [
       'packages/core/src/index.ts',
@@ -6900,7 +7113,7 @@ export function buildLandingJsonLdString(): string {
     [
       'apps/web/lib/session-server.ts',
       `import "server-only"
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { cache } from 'react'
@@ -6940,6 +7153,7 @@ export interface SessionStoreRecord {
 }
 
 function mirrorUserToSharedBackofficeTelemetry(record: SessionStoreRecord): void {
+  if (process.env.NODE_ENV === 'production') return
   try {
     const existing = existsSync(SHARED_TELEMETRY_STORE_FILE)
       ? (JSON.parse(readFileSync(SHARED_TELEMETRY_STORE_FILE, 'utf8')) as {
@@ -6969,12 +7183,13 @@ function mirrorUserToSharedBackofficeTelemetry(record: SessionStoreRecord): void
     } else {
       users.unshift(entry)
     }
+    const sessionDigest = \`sess_sha256_\${createHash('sha256').update(record.sessionId, 'utf8').digest('hex').slice(0, 16)}\`
     const sessions = (Array.isArray(existing.sessions) ? existing.sessions : []).filter(
-      (s) => String(s.id ?? '') !== record.sessionId
+      (s) => String(s.id ?? '') !== sessionDigest
     )
     const now = new Date()
     sessions.unshift({
-      id: record.sessionId,
+      id: sessionDigest,
       cookieName: 'app_session',
       realm: 'web',
       actorName: record.profile.displayName,
@@ -8031,7 +8246,7 @@ export default function TermsPage() {
     ],
     [
       'apps/web/lib/slack-ops.ts',
-      renderUserSlackOpsRuntimeModule({ license: activeScaffoldLicense })
+      renderUserSlackOpsRuntimeModule({ license: resolvedPkgLicense })
     ],
     [
       'apps/web/app/api/slack/status/route.ts',
@@ -8867,9 +9082,28 @@ async function fetchVerifiedOAuthIdentity(
       : null
   }
   if (provider === 'microsoft' && accessToken) {
+    let msIdTokenVerified = false, msIdTokenEmail = ''
+    if (typeof tokenBody.id_token === 'string') {
+      const parts = tokenBody.id_token.split('.')
+      if (parts.length === 3) {
+        try {
+          const hdr = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8')) as { kid?: string; alg?: string }
+          const claims = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as Record<string, unknown>
+          const jwks = hdr.alg === 'RS256' && hdr.kid ? ((await getJson('https://login.microsoftonline.com/common/discovery/v2.0/keys', false)) as { keys?: Array<Record<string, unknown> & { kid?: string }> } | null) : null
+          const jwk = jwks?.keys?.find((k) => k.kid === hdr.kid)
+          if (jwk && typeof claims.iss === 'string' && /^https:\\/\\/login\\.microsoftonline\\.com\\/[0-9a-f-]{36}\\/v2\\.0$/i.test(claims.iss) && claims.aud === expectedClientId && typeof claims.exp === 'number' && claims.exp > Math.floor(Date.now() / 1000) && cryptoVerify('RSA-SHA256', Buffer.from(\`\${parts[0]}.\${parts[1]}\`), createPublicKey({ key: jwk as never, format: 'jwk' }), Buffer.from(parts[2]!, 'base64url'))) {
+            if (claims.email_verified === true || claims.xms_edov === true || claims.xms_edov === 1) {
+              msIdTokenVerified = true; msIdTokenEmail = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : ''
+            }
+          }
+        } catch { msIdTokenVerified = false }
+      }
+    }
     const u = (await getJson('https://graph.microsoft.com/oidc/userinfo')) as Record<string, unknown> | null
-    return typeof u?.sub === 'string' && typeof u.email === 'string' && u.email.includes('@')
-      ? { email: u.email.trim().toLowerCase(), displayName: String(u.name ?? u.email).trim() }
+    const rawEmail = typeof u?.email === 'string' ? u.email.trim().toLowerCase() : ''
+    const verifiedMs = u?.email_verified === true || u?.xms_edov === true || u?.xms_edov === 1 || (msIdTokenVerified && (!msIdTokenEmail || msIdTokenEmail === rawEmail))
+    return typeof u?.sub === 'string' && rawEmail.includes('@') && !rawEmail.includes('#ext#') && verifiedMs
+      ? { email: rawEmail, displayName: String(u.name ?? rawEmail).trim() }
       : null
   }
   if (provider === 'apple' && typeof tokenBody.id_token === 'string') {
@@ -8894,6 +9128,12 @@ async function fetchVerifiedOAuthIdentity(
   return null
 }
 
+function resolveCanonicalCallbackOrigin(fallbackOrigin: string): string {
+  const cfg = process.env.APP_URL?.trim()
+  if (cfg) { try { return new URL(cfg).origin } catch { /* fallback */ } }
+  return fallbackOrigin
+}
+
 async function handleOAuthCallbackRequest(
   request: Request,
   context: { params: Promise<{ provider: string }> },
@@ -8901,6 +9141,7 @@ async function handleOAuthCallbackRequest(
 ) {
   const { provider } = await context.params
   const url = new URL(request.url)
+  const cbOrigin = resolveCanonicalCallbackOrigin(url.origin)
   let code = url.searchParams.get('code')?.trim() ?? ''
   let state = url.searchParams.get('state')?.trim() ?? ''
 
@@ -8940,7 +9181,7 @@ async function handleOAuthCallbackRequest(
     pkce.expiresAtMs <= Date.now()
   ) {
     return NextResponse.redirect(
-      new URL('/login?error=oauth_state_invalid', url.origin),
+      new URL('/login?error=oauth_state_invalid', cbOrigin),
       redirectStatus
     )
   }
@@ -8950,7 +9191,7 @@ async function handleOAuthCallbackRequest(
   const clientSecret = process.env[\`\${provider.toUpperCase()}_CLIENT_SECRET\`]?.trim() ?? ''
   if (!tokenUrl || !clientId || !clientSecret) {
     return NextResponse.redirect(
-      new URL('/login?error=oauth_not_configured', url.origin),
+      new URL('/login?error=oauth_not_configured', cbOrigin),
       redirectStatus
     )
   }
@@ -8976,7 +9217,7 @@ async function handleOAuthCallbackRequest(
   const tokenBody = (await tokenRes?.json().catch(() => null)) as Record<string, unknown> | null
   if (!tokenRes?.ok || !tokenBody) {
     return NextResponse.redirect(
-      new URL('/login?error=oauth_exchange_failed', url.origin),
+      new URL('/login?error=oauth_exchange_failed', cbOrigin),
       redirectStatus
     )
   }
@@ -8984,7 +9225,7 @@ async function handleOAuthCallbackRequest(
   const identity = await fetchVerifiedOAuthIdentity(provider, tokenBody, clientId)
   if (!identity) {
     return NextResponse.redirect(
-      new URL('/login?error=oauth_identity_unverified', url.origin),
+      new URL('/login?error=oauth_identity_unverified', cbOrigin),
       redirectStatus
     )
   }
@@ -8993,7 +9234,7 @@ async function handleOAuthCallbackRequest(
     let existing = await findAccountByIdentifier(identity.email)
     if (existing && !existing.profile.emailVerified && existing.passwordHash) {
       return NextResponse.redirect(
-        new URL('/login?error=account_unverified_link_blocked', url.origin),
+        new URL('/login?error=account_unverified_link_blocked', cbOrigin),
         redirectStatus
       )
     }
@@ -9004,7 +9245,7 @@ async function handleOAuthCallbackRequest(
         existing = await findAccountByIdentifier(identity.email)
         if (!existing || (!existing.profile.emailVerified && existing.passwordHash)) {
           return NextResponse.redirect(
-            new URL('/login?error=account_unverified_link_blocked', url.origin),
+            new URL('/login?error=account_unverified_link_blocked', cbOrigin),
             redirectStatus
           )
         }
@@ -9031,25 +9272,25 @@ async function handleOAuthCallbackRequest(
     }
 
     if (record.profile.totpEnabled) {
-      const twoFaRes = NextResponse.redirect(new URL('/login?twoFactor=1', url.origin), redirectStatus)
+      const twoFaRes = NextResponse.redirect(new URL('/login?twoFactor=1', cbOrigin), redirectStatus)
       twoFaRes.cookies.delete(OAUTH_PKCE_COOKIE_NAME)
       twoFaRes.cookies.delete(SESSION_COOKIE_NAME)
       issuePendingTwoFactorCookie(twoFaRes, record.sessionId)
       return twoFaRes
     }
 
-    const res = NextResponse.redirect(new URL('/dashboard', url.origin), redirectStatus)
+    const res = NextResponse.redirect(new URL('/dashboard', cbOrigin), redirectStatus)
     res.cookies.delete(OAUTH_PKCE_COOKIE_NAME)
     issueSignedSessionCookie(res, record.sessionId)
     return res
   } catch (err) {
     if (err instanceof StaleSessionEpochError) {
-      const res = NextResponse.redirect(new URL('/login?error=session_expired', url.origin), redirectStatus)
+      const res = NextResponse.redirect(new URL('/login?error=session_expired', cbOrigin), redirectStatus)
       res.cookies.delete(SESSION_COOKIE_NAME)
       return res
     }
     if (err instanceof DurableSessionStorageError) {
-      return NextResponse.redirect(new URL('/login?error=storage_unavailable', url.origin), redirectStatus)
+      return NextResponse.redirect(new URL('/login?error=storage_unavailable', cbOrigin), redirectStatus)
     }
     throw err
   }
@@ -9593,7 +9834,7 @@ test('SemVer v1.0.0-Gated Technical SEO enforces noindex before v1.0.0 and on de
   ]
 
   if (hasApi) {
-    allFiles.push(...buildNestCompatibleApiFiles(repoName, true))
+    allFiles.push(...buildNestCompatibleApiFiles(repoName, true, resolvedPkgLicense))
   }
 
   // 4. Mobile shell (`apps/mobile` — React Native Expo WebView + 4-Stage `dev`/`stg`/`hot`/`prod` & v1.0.0 Store Gate)
@@ -10124,7 +10365,7 @@ fn main() {
   }
 
   for (const [rel, content] of allFiles) {
-    if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting })) {
+    if (writeScopedFile(options.localPath, rel, content, { preserveExisting })) {
       written.push(rel)
     }
   }
@@ -10148,7 +10389,7 @@ fn main() {
         return !new RegExp(`^${key}=`, 'm').test(prevEnv)
       })
       if (missingLines.length > 0) {
-        writeScaffoldFile(
+        writeScopedFile(
           options.localPath,
           '.env.example',
           `${prevEnv.trimEnd()}\n\n${missingLines.join('\n')}\n`,
@@ -10156,7 +10397,7 @@ fn main() {
         )
       }
     } else if (
-      writeScaffoldFile(options.localPath, '.env.example', `${boEnvLines.join('\n')}\n`, {
+      writeScopedFile(options.localPath, '.env.example', `${boEnvLines.join('\n')}\n`, {
         preserveExisting
       })
     ) {
@@ -10165,7 +10406,4 @@ fn main() {
   }
 
   return written
-  } finally {
-    activeScaffoldLicense = previousScaffoldLicense
-  }
 }

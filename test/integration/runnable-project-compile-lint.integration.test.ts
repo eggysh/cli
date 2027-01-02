@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { encodeQrCodeMatrix as canonicalEncodeQrCodeMatrix } from '../../src/qr-svg.js'
 import { writeRunnableProjectFiles } from '../../src/scaffolds/runnable-project.js'
 import { writeCommonScaffoldingFiles, writeInitialRepositoryFiles } from '../../src/templates.js'
 
@@ -326,6 +327,9 @@ declare module 'lucide-react' {
     const coreMod = (await import(
       pathToFileURL(join(sandbox, 'packages/core/src/index.ts')).href
     )) as {
+      encodeQrCodeMatrix: (text: string) => { size: number; version: number; modules: boolean[][] }
+      encryptJsonEnvelope: (val: unknown, secret: string) => string
+      decryptJsonEnvelope: <T>(env: string, secret: string) => T | null
       createSignedPasskeyChallenge: (
         params: {
           purpose: 'register' | 'authenticate'
@@ -349,14 +353,32 @@ declare module 'lucide-react' {
       verifyTotpCode: (secret: string, code: string, ts?: number) => boolean
     }
 
+    const sampleOtpUri = 'otpauth://totp/Acme:alice@acme.io?secret=JBSWY3DPEHPK3PXP&issuer=Acme'
+    assert.deepEqual(coreMod.encodeQrCodeMatrix(sampleOtpUri), canonicalEncodeQrCodeMatrix(sampleOtpUri))
+
     const secret = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+    const envV2 = coreMod.encryptJsonEnvelope({ ok: 1 }, secret)
+    assert.ok(envV2.startsWith('v2.'))
+    assert.deepEqual(coreMod.decryptJsonEnvelope(envV2, secret), { ok: 1 })
+
     const b32 = coreMod.generateTotpSecretBase32()
     assert.match(b32, /^[A-Z2-7]{32}$/)
     const totpCode = coreMod.generateTotpCode(b32, 1_700_000_000_000)
     assert.equal(coreMod.verifyTotpCode(b32, totpCode, 1_700_000_000_000), true)
 
     const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    const { publicKey: attackerPubKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
     const spkiB64 = (publicKey.export({ format: 'der', type: 'spki' }) as Buffer).toString('base64')
+    const attackerSpkiB64 = (attackerPubKey.export({ format: 'der', type: 'spki' }) as Buffer).toString('base64')
+    const pubJwk = publicKey.export({ format: 'jwk' }) as { x: string; y: string }
+    const coseP256 = Buffer.concat([
+      Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]),
+      Buffer.from(pubJwk.x, 'base64url'),
+      Buffer.from([0x22, 0x58, 0x20]),
+      Buffer.from(pubJwk.y, 'base64url')
+    ])
+    const credIdRaw = Buffer.from('cred_es256_alice_01_attested', 'utf8')
+    const attestedCredIdB64Url = credIdRaw.toString('base64url')
     const rpId = 'acme.example.com'
     const origin = 'https://acme.example.com'
     const rpHash = createHash('sha256').update(rpId, 'utf8').digest()
@@ -365,18 +387,49 @@ declare module 'lucide-react' {
       { purpose: 'register', userId: 'usr_alice_01', rpId, origin },
       secret
     )
-    const regAuthData = Buffer.alloc(37)
-    rpHash.copy(regAuthData, 0)
-    regAuthData[32] = 0x05
-    regAuthData.writeUInt32BE(1, 33)
     const regClientData = Buffer.from(
       JSON.stringify({ type: 'webauthn.create', challenge: regCh.challenge, origin })
+    )
+    const unattestedAuthData = Buffer.alloc(37)
+    rpHash.copy(unattestedAuthData, 0)
+    unattestedAuthData[32] = 0x05
+    assert.equal(
+      coreMod.verifyPasskeyRegistrationResponse({
+        challengeToken: regCh.challengeToken,
+        secret,
+        expectedUserId: 'usr_alice_01',
+        credentialId: attestedCredIdB64Url,
+        clientDataJSON: regClientData.toString('base64url'),
+        authenticatorData: unattestedAuthData.toString('base64url'),
+        publicKeySpkiBase64: spkiB64,
+        algorithm: 'ES256'
+      }),
+      null
+    )
+    const regHeader = Buffer.alloc(55)
+    rpHash.copy(regHeader, 0)
+    regHeader[32] = 0x45
+    regHeader.writeUInt32BE(1, 33)
+    regHeader.writeUInt16BE(credIdRaw.length, 53)
+    const regAuthData = Buffer.concat([regHeader, credIdRaw, coseP256])
+    assert.equal(
+      coreMod.verifyPasskeyRegistrationResponse({
+        challengeToken: regCh.challengeToken,
+        secret,
+        expectedUserId: 'usr_alice_01',
+        credentialId: attestedCredIdB64Url,
+        clientDataJSON: regClientData.toString('base64url'),
+        authenticatorData: regAuthData.toString('base64url'),
+        publicKeySpkiBase64: attackerSpkiB64,
+        algorithm: 'ES256'
+      }),
+      null
     )
     const regVerified = coreMod.verifyPasskeyRegistrationResponse({
       challengeToken: regCh.challengeToken,
       secret,
       expectedUserId: 'usr_alice_01',
-      credentialId: 'cred_es256_alice_01',
+      credentialId: attestedCredIdB64Url,
       clientDataJSON: regClientData.toString('base64url'),
       authenticatorData: regAuthData.toString('base64url'),
       publicKeySpkiBase64: spkiB64,
@@ -384,6 +437,19 @@ declare module 'lucide-react' {
     })
     assert.ok(regVerified)
     assert.equal(regVerified.signCount, 1)
+    assert.equal(
+      coreMod.verifyPasskeyRegistrationResponse({
+        challengeToken: regCh.challengeToken,
+        secret,
+        expectedUserId: 'usr_alice_01',
+        credentialId: attestedCredIdB64Url,
+        clientDataJSON: regClientData.toString('base64url'),
+        authenticatorData: regAuthData.toString('base64url'),
+        publicKeySpkiBase64: spkiB64,
+        algorithm: 'ES256'
+      }),
+      null
+    )
 
     const authCh = coreMod.createSignedPasskeyChallenge(
       { purpose: 'authenticate', rpId, origin },
@@ -447,6 +513,43 @@ declare module 'lucide-react' {
       userHandle: 'usr_alice_01'
     })
     assert.deepEqual(authVerified, { nextSignCount: 2 })
+    // Synced passkey (signCount=0) replay rejection
+    const syncedCh = coreMod.createSignedPasskeyChallenge({ purpose: 'authenticate', rpId, origin }, secret)
+    const syncedClientData = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge: syncedCh.challenge, origin }))
+    const syncedAuthData = Buffer.alloc(37)
+    rpHash.copy(syncedAuthData, 0)
+    syncedAuthData[32] = 0x05
+    const syncedSig = cryptoSign('sha256', Buffer.concat([syncedAuthData, createHash('sha256').update(syncedClientData).digest()]), privateKey)
+    assert.deepEqual(
+      coreMod.verifyPasskeyAuthenticationResponse({
+        challengeToken: syncedCh.challengeToken,
+        secret,
+        expectedUserHandle: 'usr_alice_01',
+        storedPublicKeySpkiBase64: spkiB64,
+        storedAlgorithm: 'ES256',
+        storedSignCount: 0,
+        clientDataJSON: syncedClientData.toString('base64url'),
+        authenticatorData: syncedAuthData.toString('base64url'),
+        signature: syncedSig.toString('base64url'),
+        userHandle: 'usr_alice_01'
+      }),
+      { nextSignCount: 0 }
+    )
+    assert.equal(
+      coreMod.verifyPasskeyAuthenticationResponse({
+        challengeToken: syncedCh.challengeToken,
+        secret,
+        expectedUserHandle: 'usr_alice_01',
+        storedPublicKeySpkiBase64: spkiB64,
+        storedAlgorithm: 'ES256',
+        storedSignCount: 0,
+        clientDataJSON: syncedClientData.toString('base64url'),
+        authenticatorData: syncedAuthData.toString('base64url'),
+        signature: syncedSig.toString('base64url'),
+        userHandle: 'usr_alice_01'
+      }),
+      null
+    )
 
     // 5. Behavioral verification of authoritative account state vs thin session envelopes, atomic email claim, sibling session revocation on erasure, OAuth 2FA/unverified-link guards, and password recovery
     const authRouteSrc = readFileSync(
