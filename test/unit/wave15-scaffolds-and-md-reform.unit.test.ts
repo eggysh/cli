@@ -18,7 +18,9 @@ import {
   writeCommonScaffoldingFiles,
   writeInitialRepositoryFiles
 } from '../../src/index.js'
-import { runCoolifyWorkflow } from '../../src/commands/coolify.js'
+import { buildCoolifyServerBootstrapScript, runCoolifyWorkflow } from '../../src/commands/coolify.js'
+import { restoreManagedEggyStash } from '../../src/branch-hygiene.js'
+import { CREATE_HELP } from '../../src/cli-help-catalog.js'
 import { writeRunnableProjectFiles } from '../../src/scaffolds/runnable-project.js'
 
 const TOKEN = 'gho_0123456789abcdefghijABCDEFGHIJ'
@@ -359,15 +361,198 @@ test('[D-01, REFORM-MD-1..4] Coolify backend startCmd fallback, pre-push floatin
   }
 
   try {
-    await runInitWorkflow({
+    const nodeDryRun = await runInitWorkflow({
+      cwd: initWork,
+      repo: 'acme/init-md',
+      overwrite: true,
+      dryRun: true,
+      env: apiEnv
+    })
+    const nodeInitRes = await runInitWorkflow({
       cwd: initWork,
       repo: 'acme/init-md',
       overwrite: true,
       env: apiEnv
     })
+    assert.deepEqual(
+      nodeDryRun.writtenFiles,
+      nodeInitRes.writtenFiles,
+      'eggy init --dry-run must report 1:1 file list parity with real runInitWorkflow'
+    )
+    assert.ok(existsSync(join(initWork, '.github/dependabot.yml')))
+    const nodeDepYml = readFileSync(join(initWork, '.github/dependabot.yml'), 'utf8')
+    assert.match(nodeDepYml, /package-ecosystem: github-actions/)
+    assert.match(nodeDepYml, /package-ecosystem: npm/)
+    assert.match(nodeDepYml, /"@eggysh\/\*"/)
     assert.ok(!readFileSync(join(initWork, 'AGENTS.md'), 'utf8').includes('@eggy/'))
     assert.ok(!readFileSync(join(initWork, 'CLAUDE.md'), 'utf8').includes('@eggy/'))
     assert.match(readFileSync(join(initWork, 'AGENTS.md'), 'utf8'), /zero fake import-scanner tests/i)
+    assert.doesNotMatch(
+      readFileSync(join(initWork, 'AGENTS.md'), 'utf8'),
+      /node scripts\/verify-security\.mjs/,
+      'Brownfield repo without scripts/verify-security.mjs must not reference non-existent script'
+    )
+
+    // Polyglot Go repo: scaffolds gomod dependabot.yml, omits TypeScript secret-env-policy.ts, and preserves 1:1 --dry-run parity
+    const goInitWork = mkdtempSync(join(tmpdir(), 'eggy-w15-go-init-'))
+    try {
+      execFileSync('git', ['init', '-b', 'main', goInitWork], { stdio: 'ignore' })
+      execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/go-svc.git'], {
+        cwd: goInitWork,
+        stdio: 'ignore'
+      })
+      writeFileSync(join(goInitWork, 'go.mod'), 'module github.com/acme/go-svc\n\ngo 1.24\n', 'utf8')
+      const goDry = await runInitWorkflow({
+        cwd: goInitWork,
+        repo: 'acme/go-svc',
+        eggyApp: 'none',
+        dryRun: true,
+        env: apiEnv
+      })
+      const goLive = await runInitWorkflow({
+        cwd: goInitWork,
+        repo: 'acme/go-svc',
+        eggyApp: 'none',
+        env: apiEnv
+      })
+      assert.equal(goLive.ecosystem, 'go')
+      assert.deepEqual(goDry.writtenFiles, goLive.writtenFiles)
+      assert.equal(
+        existsSync(join(goInitWork, 'eggy/scaffolding/secret-env-policy.ts')),
+        false,
+        'Polyglot Go repo must not dump TypeScript scaffolding file'
+      )
+      assert.match(readFileSync(join(goInitWork, '.github/dependabot.yml'), 'utf8'), /package-ecosystem: gomod/)
+      assert.doesNotMatch(readFileSync(join(goInitWork, 'eggy/AI_AUTOPILOT.md'), 'utf8'), /node scripts\/verify-/)
+    } finally {
+      rmSync(goInitWork, { recursive: true, force: true })
+    }
+
+    // Also exercise py/rust/ruby/php/dotnet ecosystems via dryRun for dependabot & plannedGovernanceFiles coverage
+    for (const [markerFile, markerContent, expectedEco] of [
+      ['Cargo.toml', '[package]\nname = "demo"\n', 'rust'],
+      ['pyproject.toml', '[project]\nname = "demo"\n', 'python'],
+      ['Gemfile', 'source "https://rubygems.org"\n', 'ruby'],
+      ['composer.json', '{"name":"acme/demo"}\n', 'php'],
+      ['global.json', '{"sdk":{"version":"9.0.100"}}\n', 'dotnet']
+    ] as const) {
+      const polyDir = mkdtempSync(join(tmpdir(), `eggy-poly-${expectedEco}-`))
+      try {
+        execFileSync('git', ['init', '-b', 'main', polyDir], { stdio: 'ignore' })
+        writeFileSync(join(polyDir, markerFile), markerContent, 'utf8')
+        const polyRes = await runInitWorkflow({
+          cwd: polyDir,
+          repo: `acme/${expectedEco}-svc`,
+          env: apiEnv
+        })
+        assert.equal(polyRes.ecosystem, expectedEco)
+        assert.ok(existsSync(join(polyDir, '.github/dependabot.yml')))
+      } finally {
+        rmSync(polyDir, { recursive: true, force: true })
+      }
+    }
+
+    // Stash restore untracked-collision protection (`MED-10`): cleans newly created untracked stash files after failed `--index` before retrying `stash apply`, while keeping pre-existing user untracked files untouched
+    const stashDir = mkdtempSync(join(tmpdir(), 'eggy-stash-untracked-'))
+    try {
+      const userUntracked = join(stashDir, 'keep-my-notes.txt')
+      const stashCreatedUntracked = join(stashDir, 'from-half-applied-stash.txt')
+      writeFileSync(userUntracked, 'important local notes\n', 'utf8')
+      let lsCount = 0
+      let applyCalls = 0
+      const fakeOid = '1111222233334444555566667777888899990000'
+      const restored = await restoreManagedEggyStash({
+        repoRoot: stashDir,
+        oid: fakeOid,
+        message: 'eggy-auto-stash: test',
+        mainBranch: 'main',
+        devBranch: 'dev',
+        targetBranch: 'feat/demo',
+        env: process.env,
+        exec: (cmd, args) => {
+          if (cmd === 'git' && args[0] === 'log') {
+            return `${fakeOid}\x1fstash@{0}\x1e\n`
+          }
+          if (cmd === 'git' && args[0] === 'ls-files') {
+            lsCount += 1
+            return lsCount === 1
+              ? 'keep-my-notes.txt\0'
+              : 'keep-my-notes.txt\0from-half-applied-stash.txt\0'
+          }
+          if (cmd === 'git' && args[0] === 'stash' && args[1] === 'apply' && args[2] === '--index') {
+            applyCalls += 1
+            writeFileSync(stashCreatedUntracked, 'half-applied untracked\n', 'utf8')
+            throw new Error('index conflict after writing untracked')
+          }
+          if (cmd === 'git' && args[0] === 'stash' && args[1] === 'apply' && args[2] === 'stash@{0}') {
+            applyCalls += 1
+            assert.equal(
+              existsSync(stashCreatedUntracked),
+              false,
+              'Half-applied untracked file must be cleaned before fallback stash apply'
+            )
+            return ''
+          }
+          if (cmd === 'git' && args[0] === 'rev-parse') return `${fakeOid}\n`
+          return ''
+        }
+      })
+      assert.equal(restored.outcome, 'applied')
+      assert.equal(applyCalls, 2)
+      assert.equal(existsSync(userUntracked), true, 'Pre-existing user untracked file must remain intact')
+    } finally {
+      rmSync(stashDir, { recursive: true, force: true })
+    }
+
+    // Zero-SHA action rejection (`M-HIGH-20`), GPG-verified `cloudflared` (`M-HIGH-21`), & CREATE_HELP parity (`EGGY-025`)
+    const zeroShaDir = mkdtempSync(join(tmpdir(), 'eggy-zero-sha-'))
+    try {
+      writeCommonScaffoldingFiles({
+        localPath: zeroShaDir,
+        owner: 'acme',
+        repoName: 'zero-sha-test',
+        description: 'Zero SHA test',
+        mainBranch: 'main',
+        devBranch: 'dev',
+        mode: 'actions',
+        projectType: 'cli'
+      })
+      writeFileSync(
+        join(zeroShaDir, '.github/workflows/issue.yml'),
+        [
+          'name: Issue',
+          'on: [issues]',
+          'permissions:',
+          '  contents: read',
+          'jobs:',
+          '  run:',
+          '    runs-on: ubuntu-latest',
+          '    timeout-minutes: 5',
+          '    steps:',
+          '      - uses: eggysh/gitops@0000000000000000000000000000000000000000 # placeholder',
+          ''
+        ].join('\n'),
+        'utf8'
+      )
+      const zeroRun = spawnSync(
+        process.execPath,
+        [join(zeroShaDir, 'scripts/verify-production-readiness.mjs')],
+        { cwd: zeroShaDir, encoding: 'utf8' }
+      )
+      assert.equal(zeroRun.status, 1)
+      assert.match(zeroRun.stderr, /unpinned or placeholder GitHub Action/)
+    } finally {
+      rmSync(zeroShaDir, { recursive: true, force: true })
+    }
+    assert.match(CREATE_HELP, /--\[no-\]coderabbit-cli/)
+    const bootstrapSh = buildCoolifyServerBootstrapScript({
+      networkSecurity: 'tailscale',
+      ingress: 'cloudflare-tunnel',
+      sshPort: 22,
+      cloudflareTunnelToken: 'eyJhIjoiMTIzNDU2Nzg5MDEyMzQ1NiIsInQiOiJhYmNkZWZnaCJ9'
+    })
+    assert.match(bootstrapSh, /https:\/\/pkg\.cloudflare\.com\/cloudflare-main\.gpg/)
+    assert.equal(bootstrapSh.includes('releases/latest/download/cloudflared-linux'), false)
 
     const createOut: string[] = []
     const createErr: string[] = []

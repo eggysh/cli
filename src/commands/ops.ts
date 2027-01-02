@@ -12,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   writeFileSync
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -412,22 +413,33 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     ...(!parsedReviewerProviders.includes('none') ? ['eggy/CODE_INVARIANTS.md'] : [])
   ]
 
+  const isNodeEcosystem = ecosystem === 'node'
+  const dependabotTargetBranch = eggyAppSlug === 'none' ? devBranch : 'chore/dependabot'
+
   const plannedGovernanceFiles = [
     '.github/eggy.json',
+    '.github/dependabot.yml',
     ...reviewerFilesForSelection,
     'codecov.yml',
     '.github/release.yml',
     '.github/workflows/ci.yml',
-    'eggy/GITFLOW_STRICT.md',
-    'eggy/AI_AUTOPILOT.md',
-    'AGENTS.md',
-    'CLAUDE.md',
-    'GEMINI.md',
-    '.github/copilot-instructions.md',
+    ...(eggyAppSlug === 'none'
+      ? ['.github/workflows/issue.yml', '.github/workflows/pr.yml', '.github/workflows/release.yml']
+      : []),
     '.githooks/pre-commit',
     '.githooks/pre-push',
     '.githooks/pre-merge-commit',
-    '.githooks/reference-transaction'
+    '.githooks/reference-transaction',
+    '.githooks/post-checkout',
+    '.githooks/post-merge',
+    'eggy/GITFLOW_STRICT.md',
+    'eggy/AI_AUTOPILOT.md',
+    'eggy/SECRET_ENV_POLICY.md',
+    ...(isNodeEcosystem ? ['eggy/scaffolding/secret-env-policy.ts'] : []),
+    'AGENTS.md',
+    'CLAUDE.md',
+    'GEMINI.md',
+    '.github/copilot-instructions.md'
   ]
 
   // Marker each AI guidance writer checks before appending Eggy guidance to an
@@ -716,18 +728,23 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     }
     const stamped = stampEggyGeneratedFileHeader(relPath, content, { license: detectedLicense })
     const tmpFile = `${abs}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
-    writeFileSync(tmpFile, stamped, {
-      encoding: 'utf8',
-      ...(executable ? { mode: 0o755 } : {})
-    })
-    if (executable) {
-      try {
-        chmodSync(tmpFile, 0o755)
-      } catch {
-        // Ignore Windows chmod non-op
+    try {
+      writeFileSync(tmpFile, stamped, {
+        encoding: 'utf8',
+        ...(executable ? { mode: 0o755 } : {})
+      })
+      if (executable) {
+        try {
+          chmodSync(tmpFile, 0o755)
+        } catch {
+          // Ignore Windows chmod non-op
+        }
       }
+      renameSync(tmpFile, abs)
+    } catch (err) {
+      rmSync(tmpFile, { force: true })
+      throw err
     }
-    renameSync(tmpFile, abs)
     writtenFiles.push(relPath)
   }
 
@@ -900,6 +917,109 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
       2
     )}\n`
   )
+  const dependabotPkgEcosystem =
+    ecosystem === 'node'
+      ? 'npm'
+      : ecosystem === 'go'
+        ? 'gomod'
+        : ecosystem === 'rust'
+          ? 'cargo'
+          : ecosystem === 'python'
+            ? 'pip'
+            : ecosystem === 'ruby'
+              ? 'bundler'
+              : ecosystem === 'php'
+                ? 'composer'
+                : ecosystem === 'dotnet'
+                  ? 'nuget'
+                  : null
+  const dependabotPkgSection =
+    dependabotPkgEcosystem === 'npm'
+      ? [
+          '  - package-ecosystem: npm',
+          '    directory: /',
+          `    target-branch: ${JSON.stringify(dependabotTargetBranch)}`,
+          '    open-pull-requests-limit: 5',
+          '    commit-message:',
+          '      prefix: "chore"',
+          '    labels:',
+          '      - "dependencies"',
+          '    schedule:',
+          '      interval: weekly',
+          '      day: monday',
+          '    cooldown:',
+          '      default-days: 7',
+          '      exclude:',
+          '        - "@eggysh/*"',
+          '    groups:',
+          '      eggysh:',
+          '        patterns:',
+          '          - "@eggysh/*"',
+          '      npm-minor-and-patch:',
+          '        patterns:',
+          '          - "*"',
+          '        exclude-patterns:',
+          '          - "@eggysh/*"',
+          '        update-types:',
+          '          - "minor"',
+          '          - "patch"'
+        ].join('\n')
+      : dependabotPkgEcosystem
+        ? [
+            `  - package-ecosystem: ${dependabotPkgEcosystem}`,
+            '    directory: /',
+            `    target-branch: ${JSON.stringify(dependabotTargetBranch)}`,
+            '    open-pull-requests-limit: 5',
+            '    commit-message:',
+            '      prefix: "chore"',
+            '    labels:',
+            '      - "dependencies"',
+            '    schedule:',
+            '      interval: weekly',
+            '      day: monday',
+            '    cooldown:',
+            '      default-days: 7'
+          ].join('\n')
+        : ''
+  writeIfAllowed(
+    '.github/dependabot.yml',
+    [
+      'version: 2',
+      'updates:',
+      '  - package-ecosystem: github-actions',
+      '    directory: /',
+      `    target-branch: ${JSON.stringify(dependabotTargetBranch)}`,
+      '    open-pull-requests-limit: 5',
+      '    commit-message:',
+      '      prefix: "chore"',
+      '    labels:',
+      '      - "dependencies"',
+      '    schedule:',
+      '      interval: weekly',
+      '      day: monday',
+      '    cooldown:',
+      '      default-days: 7',
+      '      exclude:',
+      '        - "eggysh/*"',
+      '    groups:',
+      '      eggysh:',
+      '        patterns:',
+      '          - "eggysh/*"',
+      '      codeql-action:',
+      '        patterns:',
+      '          - "github/codeql-action*"',
+      '      github-actions:',
+      '        patterns:',
+      '          - "*"',
+      '        exclude-patterns:',
+      '          - "eggysh/*"',
+      '        update-types:',
+      '          - "minor"',
+      '          - "patch"',
+      ...(dependabotPkgSection ? [dependabotPkgSection] : []),
+      ''
+    ].join('\n')
+  )
   if (parsedReviewerProviders.includes('coderabbit')) {
     writeIfAllowed(
       '.coderabbit.yaml',
@@ -998,6 +1118,16 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     true
   )
 
+  const hasLocalSecurityScripts =
+    existsSync(join(repoRoot, 'scripts/verify-security.mjs')) &&
+    existsSync(join(repoRoot, 'scripts/verify-production-readiness.mjs'))
+  const lintGuidancePhrase = isNodeEcosystem
+    ? 'ESLint `eslint --max-warnings=0` by default, zero errors and zero warnings'
+    : `the repository's native ${ecosystem} linter/static analyzer with zero warnings`
+  const securityCheckCommandDesc = hasLocalSecurityScripts
+    ? '`node scripts/verify-security.mjs` + `node scripts/verify-production-readiness.mjs` / `pnpm check:security`, secret & Trojan-Source `CVE-2021-42574` scan'
+    : "the repository's secret, dependency, & Trojan-Source `CVE-2021-42574` security checks (`eggy commit --check` runs Eggy's built-in staged secret guard)"
+
   const initGitflowStrictMd = buildEggyGitflowStrictMarkdown({
     repoName: parsedRemote.repo,
     mainBranch,
@@ -1020,8 +1150,8 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     '   - **Rule 1 — Real Behavioral Automated Tests:** Add or update real behavioral unit tests (plus integration, component, and E2E tests as applicable) executing actual runtime logic — **zero fake import-scanner tests**.',
     '   - **Rule 2 — Public-Contract `README.md` Synchronized:** Update `README.md` only when public commands, flags, environment variables, or external API contracts change.',
     '   - **Rule 3 — Two-Speed Test Verification:** Run fast targeted checks (`verify:fast`) for iterative local commits, and execute full unit/integration/component/E2E suites with **100% pass** before push or release.',
-    '   - **Rule 4 — Code Lint (`eslint --max-warnings=0` Default):** Run code lint verification (**ESLint** `eslint --max-warnings=0` by default, zero errors and zero warnings).',
-    '   - **Rule 5 — Zero-Risk Security Checks:** Run zero-risk security checks (`node scripts/verify-security.mjs` + `node scripts/verify-production-readiness.mjs` / `pnpm check:security`, secret & Trojan-Source `CVE-2021-42574` scan) with zero findings.',
+    `   - **Rule 4 — Code Lint:** Run code lint verification (${lintGuidancePhrase}).`,
+    `   - **Rule 5 — Zero-Risk Security Checks:** Run zero-risk security checks (${securityCheckCommandDesc}) with zero findings.`,
     `3. **1 Completed Prompt = 1 New Local Commit (\`eggy commit\`):** Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (\`git status --porcelain\` non-empty; pure read-only Q&A with 0 changed files skips committing), run \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** (or \`npx --yes @eggysh/cli@latest commit --check ...\` if \`eggy\` is not globally in \`PATH\`) **before** ending your reply:`,
     `   - Syncs latest \`origin/<baseBranch>\` first (\`origin/${devBranch}\` for \`${devBranch}\` tasks, \`origin/release/v*\` for \`--release\` \`fix/*\` tasks, or \`origin/hotfix/v*\` for \`--hotfix\` \`fix/*\` tasks; falling back to local \`<baseBranch>\` when offline).`,
     '   - If merge conflicts (`<<<<<<< / ======= / >>>>>>>`) occur, resolve every conflict semantically preserving both upstream and branch intent, re-run non-committing scoped checks, then run `eggy commit --check` once.',
@@ -1037,16 +1167,18 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     'eggy/SECRET_ENV_POLICY.md',
     buildEggySecretEnvPolicyMarkdown({ repoName: parsedRemote.repo })
   )
-  writeIfAllowed(
-    'eggy/scaffolding/secret-env-policy.ts',
-    buildSecretEnvPolicyScaffoldTs()
-  )
+  if (isNodeEcosystem) {
+    writeIfAllowed(
+      'eggy/scaffolding/secret-env-policy.ts',
+      buildSecretEnvPolicyScaffoldTs()
+    )
+  }
 
   const eggyAgentsRuleSection = [
     '## Eggy GitFlow & Per-Prompt Local Auto-Commit Rule (Non-Negotiable)',
     '',
     `- **Strict Eggy GitFlow & \`release/*\` / \`hotfix/v*\` \`fix/*\`-Only Routing (\`eggy/GITFLOW_STRICT.md\` & \`eggy/AI_AUTOPILOT.md\`):** Never commit directly on protected branches (\`${mainBranch}\`, \`${devBranch}\`, \`release/*\`, \`hotfix/*\`), never create branches manually via \`git checkout -b\` / \`git switch -c\`, and never push, tag, merge into protected branches, release, or deploy (\`eggy push\`, \`git push\`, \`eggy release\`, \`eggy production\`) unless explicitly requested by the user. \`release/*\` and \`hotfix/v*\` strictly accept **non-breaking \`fix/*\`** branches only (\`eggy task fix "<summary>" --release\` / \`--hotfix\`); whenever the user prompts any non-\`fix\` task — even while on \`release/*\`, \`hotfix/v*\`, \`${mainBranch}\`, \`${devBranch}\`, or a \`fix/*\` staging/hotfix branch — automatically run \`eggy task <type> "<summary>"\` to create the 1:1 GitHub Issue immediately and create-or-checkout \`<type>/<slug>\` from \`origin/${devBranch}\`, keeping only standing \`${mainBranch}\` and \`${devBranch}\` branches locally once tasks merge.`,
-    `- **Mandatory 5 Smart Eggy Task Rules & \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** For every task started via \`eggy task\` or Eggy Studio, ALWAYS: (1) add or update real behavioral unit tests executing actual runtime logic (zero fake import-scanner tests), plus integration, component, and E2E tests as applicable; (2) update \`README.md\` only on public contract changes; (3) run fast targeted checks for local commits and full unit/integration/component/E2E suites (100% pass) before push or release; (4) run code lint (\`eslint --max-warnings=0\` by default, zero errors and zero warnings); and (5) run zero-risk security checks (\`node scripts/verify-security.mjs\` + \`node scripts/verify-production-readiness.mjs\` / \`pnpm check:security\`). Whenever any completed prompt changes files (\`git status --porcelain\` non-empty) and passes checks, sync \`origin/<baseBranch>\` first (resolving conflicts semantically), run fast non-committing scoped checks, and auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** (or \`npx --yes @eggysh/cli@latest commit --check ...\`, without pushing).`,
+    `- **Mandatory 5 Smart Eggy Task Rules & \`1 Prompt Completed = 1 New Local Commit\` (\`eggy commit\`):** For every task started via \`eggy task\` or Eggy Studio, ALWAYS: (1) add or update real behavioral unit tests executing actual runtime logic (zero fake import-scanner tests), plus integration, component, and E2E tests as applicable; (2) update \`README.md\` only on public contract changes; (3) run fast targeted checks for local commits and full unit/integration/component/E2E suites (100% pass) before push or release; (4) run code lint (${lintGuidancePhrase}); and (5) run zero-risk security checks (${securityCheckCommandDesc}). Whenever any completed prompt changes files (\`git status --porcelain\` non-empty) and passes checks, sync \`origin/<baseBranch>\` first (resolving conflicts semantically), run fast non-committing scoped checks, and auto-commit locally via \`eggy commit --check --title "<type>[(<scope>)]: <summary>" --desc "<concise change description>"\` **exactly once** (or \`npx --yes @eggysh/cli@latest commit --check ...\`, without pushing).`,
     `- **Zero-Garbage-Branch & Worktree Hygiene:** When idle after explicit \`eggy push\` / \`eggy production\` / \`eggy sync --clean\`, keep only \`${mainBranch}\` and \`${devBranch}\` locally (except unrelated local branches that still contain unmerged commits) with zero stale merged branches or abandoned \`git worktree\` locks.`,
     `- **Universal Private Secret & Env Policy (\`eggy/SECRET_ENV_POLICY.md\`):** Always store secrets & unknown server env vars as private/Sensitive (\`type: "sensitive"\` on Vercel with isolated \`["production"]\`, encrypted Secrets on GitHub Actions, \`is_shown_once: true\` runtime-only on Coolify, \`secret_text\` on Cloudflare, \`--visibility secret\` on Expo EAS), and never expose secrets in \`NEXT_PUBLIC_*\` or CLI flags.`,
     ''
@@ -1069,7 +1201,7 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
 
   const defaultInitClaudeGeminiMd = `@AGENTS.md\n\nOn-demand domain specifications (read only the spec relevant to your edit):\n${initOnDemandLinks}\n`
 
-  const eggyCopilotRuleBullet = `- **Mandatory Eggy GitFlow (\`release/*\` & \`hotfix/v*\` \`fix/*\`-Only), 5 Smart Task Rules, & Per-Prompt Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`):** Obey [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), [eggy/SECRET_ENV_POLICY.md](../eggy/SECRET_ENV_POLICY.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md). Never commit on \`${mainBranch}\`/\`${devBranch}\`/\`release/*\`/\`hotfix/*\`, never run \`git checkout -b\` / \`git switch -c\` manually, and never push/release/deploy unless requested; \`release/*\` and \`hotfix/v*\` strictly accept non-breaking \`fix/*\` branches only, so automatically run \`eggy task <type> "<summary>"\` onto \`${devBranch}\` whenever any non-\`fix\` task is requested; for every task, ALWAYS (1) add/update real behavioral tests executing actual runtime logic (zero fake import-scanner tests), (2) update \`README.md\` only on public contract changes, (3) run fast targeted checks locally and full suites (100% pass) before push/release, (4) run code lint (\`eslint --max-warnings=0\` default), and (5) run zero-risk security checks (\`scripts/verify-security.mjs\` + \`scripts/verify-production-readiness.mjs\`); whenever a completed prompt changes any file (\`git status --porcelain\` non-empty), finish by running \`eggy commit --check\` once before replying.`
+  const eggyCopilotRuleBullet = `- **Mandatory Eggy GitFlow (\`release/*\` & \`hotfix/v*\` \`fix/*\`-Only), 5 Smart Task Rules, & Per-Prompt Local Auto-Commit (\`1 Prompt Completed = 1 New Commit\` via \`eggy commit\`):** Obey [AGENTS.md](../AGENTS.md), [eggy/GITFLOW_STRICT.md](../eggy/GITFLOW_STRICT.md), [eggy/SECRET_ENV_POLICY.md](../eggy/SECRET_ENV_POLICY.md), and [eggy/AI_AUTOPILOT.md](../eggy/AI_AUTOPILOT.md). Never commit on \`${mainBranch}\`/\`${devBranch}\`/\`release/*\`/\`hotfix/*\`, never run \`git checkout -b\` / \`git switch -c\` manually, and never push/release/deploy unless requested; \`release/*\` and \`hotfix/v*\` strictly accept non-breaking \`fix/*\` branches only, so automatically run \`eggy task <type> "<summary>"\` onto \`${devBranch}\` whenever any non-\`fix\` task is requested; for every task, ALWAYS (1) add/update real behavioral tests executing actual runtime logic (zero fake import-scanner tests), (2) update \`README.md\` only on public contract changes, (3) run fast targeted checks locally and full suites (100% pass) before push/release, (4) run code lint (${lintGuidancePhrase}), and (5) run zero-risk security checks (${securityCheckCommandDesc}); whenever a completed prompt changes any file (\`git status --porcelain\` non-empty), finish by running \`eggy commit --check\` once before replying.`
   const defaultInitCopilotMd = [
     `# GitHub Copilot Instructions — ${parsedRemote.repo}`,
     '',
@@ -1106,8 +1238,13 @@ export async function runInitWorkflow(options: InitWorkflowOptions = {}): Promis
     assertSafeRepoWriteTarget(repoRoot, abs, relPath)
     const mergedContent = `${existingText.trimEnd()}\n\n${appendIfMissingMarker.appendBlock.trimEnd()}\n`
     const tmpFile = `${abs}.eggy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
-    writeFileSync(tmpFile, mergedContent, { encoding: 'utf8' })
-    renameSync(tmpFile, abs)
+    try {
+      writeFileSync(tmpFile, mergedContent, { encoding: 'utf8' })
+      renameSync(tmpFile, abs)
+    } catch (err) {
+      rmSync(tmpFile, { force: true })
+      throw err
+    }
     writtenFiles.push(relPath)
   }
 
