@@ -99,4 +99,26 @@ test('PR-Q1 H-24 & H-26: @eggysh/cli ESLint enforces TypeScript AST rules across
   assert.match(prYml, /\/sync-dev/)
   assert.match(prYml, /mode:\s*pr-merge\s+use-oidc:\s*"true"/)
   assert.doesNotMatch(prYml, /pull_request\.merged\s*==\s*true/)
+
+  const { createDefaultUserConfiguration, generateAllConfigurationArtifacts } = await import(
+    '../../src/scaffolding.js'
+  )
+  const unifiedCfg = createDefaultUserConfiguration('npm-library')
+  unifiedCfg.workflowMode = 'unified-action'
+  const unifiedArtifacts = generateAllConfigurationArtifacts(unifiedCfg)
+  const scaffoldIssueYml =
+    unifiedArtifacts.find((a) => a.path === '.github/workflows/issue.yml')?.content ?? ''
+  const scaffoldPrYml =
+    unifiedArtifacts.find((a) => a.path === '.github/workflows/pr.yml')?.content ?? ''
+  assert.ok(scaffoldIssueYml.includes('github-token: ${{ github.token }}'))
+  assert.ok(
+    scaffoldPrYml
+      .slice(scaffoldPrYml.indexOf('  validate:'), scaffoldPrYml.indexOf('  merge-release:'))
+      .includes('github-token: ${{ github.token }}')
+  )
+  assert.ok(
+    scaffoldPrYml
+      .slice(scaffoldPrYml.indexOf('  close-linked-issue:'))
+      .includes('github-token: ${{ github.token }}')
+  )
 })

@@ -517,7 +517,8 @@ jobs:
       - uses: ${appAction}
         with:
           mode: issue
-          use-oidc: \${{ contains(fromJSON('${assocJson}'), github.event.issue.author_association) && 'true' || 'false' }}${brokerLine}${branchBlock}
+          use-oidc: \${{ contains(fromJSON('${assocJson}'), github.event.issue.author_association) && 'true' || 'false' }}
+          github-token: \${{ github.token }}${brokerLine}${branchBlock}
 `
     })
 
@@ -555,7 +556,8 @@ jobs:
       - uses: ${appAction}
         with:
           mode: pr-validate
-          use-oidc: "false"${branchBlock}
+          use-oidc: "false"
+          github-token: \${{ github.token }}${branchBlock}
 
   merge-release:
     if: >-
@@ -598,7 +600,8 @@ jobs:
       - uses: ${appAction}
         with:
           mode: pr-close
-          use-oidc: "false"${branchBlock}
+          use-oidc: "false"
+          github-token: \${{ github.token }}${branchBlock}
 `
     })
 
