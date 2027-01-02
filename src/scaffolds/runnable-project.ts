@@ -6587,6 +6587,7 @@ test('Smart phone normalization, masking, scrypt, TOTP 2FA, HMAC session/OTP, CS
             '@workspace/ui': 'workspace:*',
             [iconPkgName]: iconPkgVersion,
             next: '^16.4.6',
+            pg: '^8.16.0',
             react: '^19.3.1',
             'react-dom': '^19.3.1',
             'server-only': '^0.0.1'
@@ -6594,6 +6595,7 @@ test('Smart phone normalization, masking, scrypt, TOTP 2FA, HMAC session/OTP, CS
           devDependencies: {
             '@tailwindcss/postcss': '^4.1.0',
             '@types/node': '^24.0.0',
+            '@types/pg': '^8.15.0',
             '@types/react': '^19.0.0',
             '@types/react-dom': '^19.0.0',
             tailwindcss: '^4.1.0',
@@ -7130,7 +7132,8 @@ import {
   signHmacSessionToken,
   upstashRestCommand,
   verifyHmacSessionToken,
-  type AccountProfileState
+  type AccountProfileState,
+  type SignedPasskeyChallengePayload
 } from '@workspace/core'
 
 export const SESSION_COOKIE_NAME = 'app_session'
@@ -7252,15 +7255,99 @@ function hasUpstashSessionStore(): boolean {
   return a.rateLimit === 'upstash-redis' || a.storage === 'upstash-redis'
 }
 
+function hasPostgresSessionStore(): boolean {
+  return !hasUpstashSessionStore() && detectActiveRuntimeAdapters().storage === 'prisma-postgres'
+}
+function hasDurableSessionStore(): boolean {
+  return hasUpstashSessionStore() || hasPostgresSessionStore()
+}
 function assertDurableStorageReady(): boolean {
-  const useUpstash = hasUpstashSessionStore()
-  if (!useUpstash && (process.env.NODE_ENV === 'production' || detectActiveRuntimeAdapters().storage === 'prisma-postgres')) {
-    throw new DurableSessionStorageError('Configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for durable web authentication storage.')
+  const durable = hasDurableSessionStore()
+  if (!durable && process.env.NODE_ENV === 'production') {
+    throw new DurableSessionStorageError('Configure DATABASE_URL (PostgreSQL) or UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for durable web authentication storage.')
   }
-  return useUpstash
+  return durable
+}
+export interface PostgresQueryResult { rows: Array<Record<string, unknown>>; rowCount?: number | null }
+export type PostgresQueryRunner = <T = PostgresQueryResult>(fn: (query: (sql: string, params?: unknown[]) => Promise<PostgresQueryResult>) => Promise<T>) => Promise<T>
+type PgPoolLike = { connect: () => Promise<{ query: (sql: string, params?: unknown[]) => Promise<PostgresQueryResult>; release: () => void }> }
+let customPgRunner: PostgresQueryRunner | null = null
+let pgPoolPromise: Promise<PgPoolLike> | null = null
+let pgTableReady = false
+export function setPostgresQueryRunnerForTest(runner: PostgresQueryRunner | null): void {
+  customPgRunner = runner; pgTableReady = false; thinSessionStore.clear(); accountByIdStore.clear(); claimedEmailToAccountId.clear(); erasedAccountIds.clear()
+}
+async function withPostgresClient<T>(fn: (query: (sql: string, params?: unknown[]) => Promise<PostgresQueryResult>) => Promise<T>): Promise<T> {
+  if (customPgRunner) return customPgRunner(fn)
+  const dbUrl = String(process.env.DATABASE_URL ?? '').trim()
+  if (!/^postgres(?:ql)?:\\/\\//i.test(dbUrl)) throw new DurableSessionStorageError('PostgreSQL DATABASE_URL is missing or invalid.')
+  if (!pgPoolPromise) {
+    const pgModName = 'pg'
+    pgPoolPromise = import(pgModName).then((mod: { Pool?: new (o: Record<string, unknown>) => PgPoolLike; default?: { Pool?: new (o: Record<string, unknown>) => PgPoolLike } }) => {
+      const PoolCtor = mod.Pool ?? mod.default?.Pool
+      if (!PoolCtor) throw new Error('pg.Pool unavailable')
+      return new PoolCtor({ connectionString: dbUrl, max: 4, connectionTimeoutMillis: 5_000 })
+    }).catch((err) => { pgPoolPromise = null; throw new DurableSessionStorageError(\`Unable to initialize PostgreSQL session adapter: \${err instanceof Error ? err.message : 'driver error'}\`) })
+  }
+  const pool = await pgPoolPromise
+  const client = await pool.connect().catch(() => { throw new DurableSessionStorageError('Unable to connect to PostgreSQL session store.') })
+  try {
+    if (!pgTableReady) { await client.query('CREATE TABLE IF NOT EXISTS app_auth_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, expires_at_ms BIGINT)'); pgTableReady = true }
+    return await fn((sql, params) => client.query(sql, params))
+  } catch (err) {
+    if (err instanceof DurableSessionStorageError || err instanceof StaleSessionEpochError) throw err
+    throw new DurableSessionStorageError('PostgreSQL session store query failed.')
+  } finally { client.release() }
+}
+async function postgresKvCommand(command: Array<string | number>): Promise<unknown> {
+  const op = String(command[0] ?? '').toUpperCase(), now = Date.now()
+  return withPostgresClient(async (query) => {
+    if (op === 'GET') {
+      const r = await query('SELECT v FROM app_auth_kv WHERE k = $1 AND (expires_at_ms IS NULL OR expires_at_ms > $2)', [String(command[1] ?? ''), now])
+      return typeof r.rows[0]?.v === 'string' ? r.rows[0].v : null
+    }
+    if (op === 'SET') {
+      const k = String(command[1] ?? ''), v = String(command[2] ?? ''), flags = command.slice(3).map((x) => String(x).toUpperCase())
+      const exIdx = flags.indexOf('EX'), expMs = exIdx >= 0 && command[3 + exIdx + 1] !== undefined ? now + Number(command[3 + exIdx + 1]) * 1000 : null
+      if (flags.includes('NX')) {
+        const r = await query('INSERT INTO app_auth_kv (k, v, expires_at_ms) VALUES ($1, $2, $3) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, expires_at_ms = EXCLUDED.expires_at_ms WHERE app_auth_kv.expires_at_ms IS NOT NULL AND app_auth_kv.expires_at_ms <= $4 RETURNING k', [k, v, expMs, now])
+        return r.rows.length > 0 ? 'OK' : null
+      }
+      await query('INSERT INTO app_auth_kv (k, v, expires_at_ms) VALUES ($1, $2, $3) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, expires_at_ms = EXCLUDED.expires_at_ms', [k, v, expMs])
+      return 'OK'
+    }
+    if (op === 'DEL') {
+      const keys = command.slice(1).map((x) => String(x)).filter(Boolean)
+      return keys.length === 0 ? 0 : ((await query('DELETE FROM app_auth_kv WHERE k = ANY($1::text[])', [keys])).rowCount ?? 0)
+    }
+    if (op === 'INCR_EX') {
+      const r = await query("INSERT INTO app_auth_kv (k, v, expires_at_ms) VALUES ($1, '1', $2) ON CONFLICT (k) DO UPDATE SET v = CASE WHEN app_auth_kv.expires_at_ms IS NOT NULL AND app_auth_kv.expires_at_ms <= $3 THEN '1' ELSE (COALESCE(app_auth_kv.v, '0')::int + 1)::text END, expires_at_ms = CASE WHEN app_auth_kv.expires_at_ms IS NOT NULL AND app_auth_kv.expires_at_ms <= $3 THEN EXCLUDED.expires_at_ms ELSE app_auth_kv.expires_at_ms END RETURNING v", [String(command[1] ?? ''), now + Number(command[2] ?? 65) * 1000, now])
+      return Number(r.rows[0]?.v ?? 1)
+    }
+    if (op === 'EVAL') {
+      const acctKey = String(command[3] ?? ''), epochKey = String(command[4] ?? ''), expectedEpoch = Number(command[5] ?? -1), nextEpoch = String(command[6] ?? '0'), encAcct = String(command[7] ?? '')
+      await query('BEGIN')
+      try {
+        const epRow = await query('SELECT v FROM app_auth_kv WHERE k = $1 FOR UPDATE', [epochKey])
+        let curEpoch: number | null = typeof epRow.rows[0]?.v === 'string' ? Number(epRow.rows[0].v) : null
+        if (String(command[8] ?? '0') === '1' && curEpoch === null) {
+          if ((await query('SELECT k FROM app_auth_kv WHERE k = $1 FOR UPDATE', [acctKey])).rows.length === 0) { await query('ROLLBACK'); return 'ERR_MISSING' }
+          curEpoch = Number(command[9] ?? 0)
+        }
+        if (expectedEpoch >= 0 && curEpoch !== null && curEpoch !== expectedEpoch) { await query('ROLLBACK'); return 'ERR_STALE' }
+        await query('INSERT INTO app_auth_kv (k, v, expires_at_ms) VALUES ($1, $2, NULL) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, expires_at_ms = NULL', [acctKey, encAcct])
+        await query('INSERT INTO app_auth_kv (k, v, expires_at_ms) VALUES ($1, $2, NULL) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, expires_at_ms = NULL', [epochKey, nextEpoch])
+        await query('COMMIT'); return 'OK'
+      } catch (txErr) { await query('ROLLBACK').catch(() => null); throw txErr }
+    }
+    return null
+  })
 }
 
 async function upstashCommandStrict(command: Array<string | number>): Promise<unknown> {
+  if (!hasUpstashSessionStore() && hasPostgresSessionStore()) {
+    return postgresKvCommand(command)
+  }
   const url = String(process.env.UPSTASH_REDIS_REST_URL ?? '').trim().replace(/\\/+$/, '')
   const token = String(process.env.UPSTASH_REDIS_REST_TOKEN ?? '').trim()
   if (!url.startsWith('https://') || !token) throw new DurableSessionStorageError('Upstash Redis credentials are missing or invalid.')
@@ -7315,17 +7402,25 @@ function flushLocalDevEncryptedStore(): void {
 async function isAccountErased(accountId: string): Promise<boolean> {
   if (!accountId) return false
   if (erasedAccountIds.has(accountId)) return true
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const tomb = await upstashCommandStrict(['GET', \`eggy:acct_erased:\${accountId}\`]).catch(() => null)
     if (tomb) { erasedAccountIds.add(accountId); return true }
   }
   return false
 }
 
+export async function consumeDurablePasskeyChallengeOnce(challengeToken: string): Promise<boolean> {
+  const claims = decryptJsonEnvelope<SignedPasskeyChallengePayload>(challengeToken, resolveAuthSecret())
+  if (!claims || !claims.jti || claims.expiresAtMs <= Date.now()) return false
+  if (!hasDurableSessionStore()) return true
+  const nx = await upstashCommandStrict(['SET', \`eggy:pk_used:\${claims.jti}\`, '1', 'NX', 'EX', 360])
+  return nx === 'OK'
+}
+
 export async function loadAccountRecordById(accountId: string): Promise<CanonicalAccountRecord | null> {
   hydrateLocalDevEncryptedStore()
   if (!accountId) return null
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const raw = await upstashCommandStrict(['GET', \`eggy:acct:\${accountId}\`])
     if (typeof raw !== 'string' || !raw) {
       const stale = accountByIdStore.get(accountId)
@@ -7378,7 +7473,7 @@ export async function claimAccountEmailAtomically(email: string, accountId: stri
 export async function releaseClaimedAccountEmail(email: string, accountId: string): Promise<void> {
   const emailKey = email.trim().toLowerCase()
   if (claimedEmailToAccountId.get(emailKey) === accountId) claimedEmailToAccountId.delete(emailKey)
-  if (hasUpstashSessionStore() && emailKey) {
+  if (hasDurableSessionStore() && emailKey) {
     const cur = await upstashCommandStrict(['GET', \`eggy:acct_email:\${emailKey}\`]).catch(() => null)
     if (cur === accountId) await upstashCommandStrict(['DEL', \`eggy:acct_email:\${emailKey}\`]).catch(() => null)
   }
@@ -7388,7 +7483,7 @@ export async function rollbackFailedNewAccountCreation(record: SessionStoreRecor
   const acctId = record.profile.id
   thinSessionStore.delete(record.sessionId)
   accountByIdStore.delete(acctId)
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const cleanups: Array<Promise<unknown>> = [
       upstashCommandStrict(['DEL', \`eggy:sess:\${record.sessionId}\`, \`eggy:acct:\${acctId}\`]).catch(() => null)
     ]
@@ -7426,18 +7521,7 @@ export async function persistCanonicalAccountOnly(account: CanonicalAccountRecor
   const emailKey = nextAcct.profile.email.trim().toLowerCase()
   if (useUpstash) {
     const encAcct = encryptJsonEnvelope(nextAcct, resolveAuthSecret())
-    const luaRes = await upstashCommandStrict([
-      'EVAL',
-      ATOMIC_ACCOUNT_EPOCH_LUA,
-      '2',
-      \`eggy:acct:\${nextAcct.profile.id}\`,
-      \`eggy:acct_epoch:\${nextAcct.profile.id}\`,
-      String(options?.rotateSessions ? baseEpoch : -1),
-      String(nextEpoch),
-      encAcct,
-      '0',
-      String(baseEpoch)
-    ])
+    const luaRes = await upstashCommandStrict(['EVAL', ATOMIC_ACCOUNT_EPOCH_LUA, '2', \`eggy:acct:\${nextAcct.profile.id}\`, \`eggy:acct_epoch:\${nextAcct.profile.id}\`, String(options?.rotateSessions ? baseEpoch : -1), String(nextEpoch), encAcct, '0', String(baseEpoch)])
     if (luaRes === 'ERR_STALE') throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
     if (luaRes !== 'OK') throw new DurableSessionStorageError('Failed to persist account record.')
     const settled = await Promise.allSettled([
@@ -7492,31 +7576,13 @@ export async function persistSessionRecord(
   if (useUpstash) {
     const secret = resolveAuthSecret()
     if (!options?.sessionOnly || !existingAcct) {
-      const luaRes = await upstashCommandStrict([
-        'EVAL',
-        ATOMIC_ACCOUNT_EPOCH_LUA,
-        '2',
-        \`eggy:acct:\${canonical.profile.id}\`,
-        \`eggy:acct_epoch:\${canonical.profile.id}\`,
-        String(existingAcct ? callerEpoch : -1),
-        String(nextEpoch),
-        encryptJsonEnvelope(canonical, secret),
-        existingAcct ? '1' : '0',
-        String(existingAcct?.sessionEpoch ?? 0)
-      ])
-      if (luaRes === 'ERR_STALE' || luaRes === 'ERR_MISSING') {
-        throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
-      }
+      const luaRes = await upstashCommandStrict(['EVAL', ATOMIC_ACCOUNT_EPOCH_LUA, '2', \`eggy:acct:\${canonical.profile.id}\`, \`eggy:acct_epoch:\${canonical.profile.id}\`, String(existingAcct ? callerEpoch : -1), String(nextEpoch), encryptJsonEnvelope(canonical, secret), existingAcct ? '1' : '0', String(existingAcct?.sessionEpoch ?? 0)])
+      if (luaRes === 'ERR_STALE' || luaRes === 'ERR_MISSING') throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
       if (luaRes !== 'OK') throw new DurableSessionStorageError('Durable account persistence failed.')
     } else if (existingAcct) {
       let liveEpochRaw = await upstashCommandStrict(['GET', \`eggy:acct_epoch:\${canonical.profile.id}\`])
       if (liveEpochRaw === null) {
-        await upstashCommandStrict([
-          'SET',
-          \`eggy:acct_epoch:\${canonical.profile.id}\`,
-          String(existingAcct.sessionEpoch ?? 0),
-          'NX'
-        ]).catch(() => null)
+        await upstashCommandStrict(['SET', \`eggy:acct_epoch:\${canonical.profile.id}\`, String(existingAcct.sessionEpoch ?? 0), 'NX']).catch(() => null)
         liveEpochRaw = await upstashCommandStrict(['GET', \`eggy:acct_epoch:\${canonical.profile.id}\`])
       }
       if (liveEpochRaw !== null && Number(liveEpochRaw) !== callerEpoch) {
@@ -7558,7 +7624,7 @@ export async function persistSessionRecord(
 }
 
 async function lookupUpstashAccountByIndex(indexKey: string): Promise<CanonicalAccountRecord | null> {
-  if (!hasUpstashSessionStore()) return null
+  if (!hasDurableSessionStore()) return null
   const accountId = await upstashCommandStrict(['GET', indexKey]).catch(() => null)
   return typeof accountId === 'string' && accountId ? loadAccountRecordById(accountId) : null
 }
@@ -7567,13 +7633,13 @@ export async function findAccountByIdentifier(identifier: string): Promise<Sessi
   hydrateLocalDevEncryptedStore()
   const clean = String(identifier ?? '').trim().toLowerCase()
   if (!clean) return null
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const fromIdx = await lookupUpstashAccountByIndex(\`eggy:acct_email:\${clean}\`)
     if (fromIdx) return fromIdx
   }
   for (const acc of [...accountByIdStore.values()]) {
     if (acc.profile.email.trim().toLowerCase() === clean || acc.profile.username.trim().toLowerCase() === clean) {
-      if (hasUpstashSessionStore()) {
+      if (hasDurableSessionStore()) {
         const live = await loadAccountRecordById(acc.profile.id)
         if (live && (live.profile.email.trim().toLowerCase() === clean || live.profile.username.trim().toLowerCase() === clean)) return live
         continue
@@ -7588,13 +7654,13 @@ export async function findAccountByPasskeyCredentialId(credentialId: string): Pr
   hydrateLocalDevEncryptedStore()
   const clean = String(credentialId ?? '').trim()
   if (!clean) return null
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const fromIdx = await lookupUpstashAccountByIndex(\`eggy:cred:\${clean}\`)
     if (fromIdx && (fromIdx.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) return fromIdx
   }
   for (const acc of [...accountByIdStore.values()]) {
     if ((acc.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) {
-      if (hasUpstashSessionStore()) {
+      if (hasDurableSessionStore()) {
         const live = await loadAccountRecordById(acc.profile.id)
         if (live && (live.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) return live
         continue
@@ -7632,6 +7698,11 @@ export async function checkAdaptiveRateLimit(
       }
       return count <= maxRequests
     }
+  } else if (hasPostgresSessionStore()) {
+    const windowBucket = Math.floor(Date.now() / 60_000)
+    const pgKey = \`eggy:rl:\${bucketPrefix}:\${clientKey}:\${windowBucket}\`
+    const count = await postgresKvCommand(['INCR_EX', pgKey, 65]).catch(() => null)
+    if (typeof count === 'number') return count <= maxRequests
   }
   return fallbackLimiter.allow(clientKey)
 }
@@ -7678,7 +7749,7 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
   hydrateLocalDevEncryptedStore()
   let envelope: ThinSessionEnvelope | null = thinSessionStore.get(sessionId) ?? null
   let legacySeed: (ThinSessionEnvelope & Partial<SessionStoreRecord>) | null = null
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const raw = await upstashCommandStrict(['GET', \`eggy:sess:\${sessionId}\`]).catch(() => null)
     if (typeof raw !== 'string' || !raw) { thinSessionStore.delete(sessionId); return null }
     const dec = decryptJsonEnvelope<ThinSessionEnvelope & Partial<SessionStoreRecord>>(raw, resolveAuthSecret())
@@ -7692,7 +7763,7 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
   }
   if (!envelope || !envelope.accountId) return null
   let account = await loadAccountRecordById(envelope.accountId)
-  if (!account && legacySeed?.profile?.id && hasUpstashSessionStore() && !(await isAccountErased(legacySeed.profile.id))) {
+  if (!account && legacySeed?.profile?.id && hasDurableSessionStore() && !(await isAccountErased(legacySeed.profile.id))) {
     const emailKey = (legacySeed.profile.email ?? '').trim().toLowerCase()
     const existingEmailOwner = emailKey
       ? await upstashCommandStrict(['GET', \`eggy:acct_email:\${emailKey}\`]).catch(() => null)
@@ -7717,7 +7788,7 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
   }
   if (!account || (account.sessionEpoch ?? 0) !== (envelope.sessionEpoch ?? 0)) {
     thinSessionStore.delete(sessionId)
-    if (hasUpstashSessionStore() && !legacySeed) void upstashCommandStrict(['DEL', \`eggy:sess:\${sessionId}\`]).catch(() => null)
+    if (hasDurableSessionStore() && !legacySeed) void upstashCommandStrict(['DEL', \`eggy:sess:\${sessionId}\`]).catch(() => null)
     return null
   }
   return Object.assign(structuredClone(account), {
@@ -7726,7 +7797,7 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
 }
 
 export async function deleteSessionRecord(sessionId: string, options?: { eraseAccount?: boolean }): Promise<void> {
-  const useUpstash = options?.eraseAccount ? assertDurableStorageReady() : hasUpstashSessionStore()
+  const useUpstash = options?.eraseAccount ? assertDurableStorageReady() : hasDurableSessionStore()
   const live = await getSessionRecordById(sessionId).catch(() => null)
   const fallbackAcctId = thinSessionStore.get(sessionId)?.accountId ?? ''
   const targetAcct = live ?? (fallbackAcctId ? await loadAccountRecordById(fallbackAcctId) : null)
@@ -8788,6 +8859,7 @@ import {
   checkAdaptiveRateLimit,
   claimAccountEmailAtomically,
   cloneAccountIntoNewSession,
+  consumeDurablePasskeyChallengeOnce,
   createIsolatedSessionRecord,
   deleteSessionRecord,
   findAccountByIdentifier,
@@ -8994,13 +9066,16 @@ export async function POST(
     const account = await findAccountByPasskeyCredentialId(credentialId)
     const cred = account?.passkeyCredentials.find((pk) => pk.credentialId === credentialId)
     if (!account || !cred) return NextResponse.json({ ok: false, message: 'Unknown or unregistered passkey.' }, { status: 401 })
+    const rawChallengeToken = String(payload.challengeToken ?? '')
     const verified = verifyPasskeyAuthenticationResponse({
-      challengeToken: String(payload.challengeToken ?? ''), secret: resolveAuthSecret(), expectedUserHandle: account.profile.id,
+      challengeToken: rawChallengeToken, secret: resolveAuthSecret(), expectedUserHandle: account.profile.id,
       storedPublicKeySpkiBase64: cred.publicKeySpkiBase64, storedAlgorithm: cred.algorithm, storedSignCount: cred.signCount,
       clientDataJSON: String(payload.clientDataJSON ?? ''), authenticatorData: String(payload.authenticatorData ?? ''),
       signature: String(payload.signature ?? ''), userHandle: typeof payload.userHandle === 'string' ? payload.userHandle : null
     })
-    if (!verified) return NextResponse.json({ ok: false, message: 'Passkey cryptographic verification failed.' }, { status: 401 })
+    if (!verified || !(await consumeDurablePasskeyChallengeOnce(rawChallengeToken))) {
+      return NextResponse.json({ ok: false, message: 'Passkey cryptographic verification failed.' }, { status: 401 })
+    }
     cred.signCount = verified.nextSignCount
     const session = cloneAccountIntoNewSession(account)
     await persistSessionRecord(session, { updateSecurity: true })
@@ -9336,6 +9411,7 @@ import {
   PENDING_2FA_COOKIE_NAME,
   SESSION_COOKIE_NAME,
   StaleSessionEpochError,
+  consumeDurablePasskeyChallengeOnce,
   deleteSessionRecord,
   persistSessionRecord,
   requireAuthenticatedSession,
@@ -9424,8 +9500,9 @@ export async function POST(
         displayName: record.profile.displayName
       })
     }
+    const rawRegChal = String(body.challengeToken ?? '')
     const verified = verifyPasskeyRegistrationResponse({
-      challengeToken: String(body.challengeToken ?? ''),
+      challengeToken: rawRegChal,
       secret: resolveAuthSecret(),
       expectedUserId: record.profile.id,
       credentialId: String(body.credentialId ?? ''),
@@ -9435,7 +9512,7 @@ export async function POST(
       algorithm:
         body.algorithm === 'Ed25519' || body.algorithm === 'RS256' ? body.algorithm : 'ES256'
     })
-    if (!verified) {
+    if (!verified || !(await consumeDurablePasskeyChallengeOnce(rawRegChal))) {
       return NextResponse.json(
         { ok: false, message: 'Passkey attestation verification failed.' },
         { status: 400 }

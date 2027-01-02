@@ -23,7 +23,7 @@ export const REVIEWER_CONFIG_FILE_PATHS = [
 
 export const EXCLUDED_NON_REVIEWER_BOT_LOGINS = [
   'github-actions[bot]', 'codecov[bot]', 'vercel[bot]', 'dependabot[bot]',
-  'mergify[bot]', 'eggysh[bot]', 'eggyshbot',
+  'mergify[bot]', 'eggysh[bot]', 'eggyshbot', 'eggyshbot[bot]',
 ] as const
 
 export type NormalizedReviewFindingSeverity = 'critical' | 'major' | 'minor' | 'trivial'
@@ -273,7 +273,15 @@ export function evaluateUniversalPrReviewGate(input: UniversalPrReviewGateInput)
   for (const rev of input.reviews ?? []) {
     const login = String(rev.author?.login ?? '').trim().toLowerCase()
     const state = String(rev.state ?? '').trim().toUpperCase()
-    if (!login || (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED' && state !== 'COMMENTED')) continue
+    if (
+      !login ||
+      (state !== 'APPROVED' &&
+        state !== 'CHANGES_REQUESTED' &&
+        state !== 'COMMENTED' &&
+        state !== 'DISMISSED')
+    ) {
+      continue
+    }
     if (state === 'COMMENTED' && latestReviewStateByAuthor.get(login) === 'CHANGES_REQUESTED') continue
     latestReviewStateByAuthor.set(login, state)
   }

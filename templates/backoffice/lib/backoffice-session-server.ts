@@ -859,7 +859,10 @@ end
 
 local function verifyActorAndResolveRole(fallbackRole, actorId, actorHash, actorStoredRole, actorAllowSuper, actorSid, actorIssuedRaw, bootstrapOwnerId, bootstrapBaselineRaw)
   if not actorId or actorId == '' then
-    return true, (fallbackRole ~= '' and fallbackRole or 'superadmin')
+    if fallbackRole ~= 'admin' and fallbackRole ~= 'superadmin' then
+      return false, 'ERR_AUTH_STALE'
+    end
+    return true, fallbackRole
   end
   if redis.call('SISMEMBER', removedKey, actorId) == 1 then
     return false, 'ERR_AUTH_STALE'
@@ -1760,6 +1763,19 @@ local revokedBeforeKey = KEYS[3]
 local revokedSidsKey = KEYS[4]
 local legacyKey = KEYS[5]
 
+local function encodeCleanStaffRecord(rec, emptySentinel)
+  for _, arrField in ipairs({ 'passkeys', 'recoveryCodeHashes', 'verifiedPhoneChannels' }) do
+    if type(rec[arrField]) ~= 'table' or next(rec[arrField]) == nil then
+      rec[arrField] = { emptySentinel }
+    end
+  end
+  local encoded = cjson.encode(rec)
+  local sentinelJson = cjson.encode({ emptySentinel })
+  local escapedPattern = string.gsub(sentinelJson, '([%^%$%(%)%%%.%[%]%*%+%-%?])', '%%%1')
+  local cleaned = string.gsub(encoded, escapedPattern, '[]')
+  return cleaned
+end
+
 if redis.call('EXISTS', legacyKey) == 0 then
   return 'ALREADY_MIGRATED'
 end
@@ -1774,7 +1790,7 @@ if type(data['staff']) == 'table' then
     if type(rec) == 'table' and type(rec['id']) == 'string' and rec['id'] ~= '' then
       local id = rec['id']
       if redis.call('SISMEMBER', removedKey, id) == 0 and redis.call('HEXISTS', accountsKey, id) == 0 then
-        redis.call('HSET', accountsKey, id, cjson.encode(rec))
+        redis.call('HSET', accountsKey, id, encodeCleanStaffRecord(rec, '__EGGY_EMPTY_ARR_SENTINEL_9f8a7b6c__'))
       end
     end
   end
@@ -3173,6 +3189,7 @@ export async function inviteStaffMember(
 
   const origin = resolveBackofficeOrigin().replace(/\/+$/, '')
   const setupLoginUrl = `${origin}/login#bo_setup=1&email=${encodeURIComponent(cleanEmail)}&pw=${encodeURIComponent(tempPassword)}`
+  const emailSafeLoginUrl = `${origin}/login#bo_setup=1&email=${encodeURIComponent(cleanEmail)}`
   let emailSent = false
   const resendKey = process.env.RESEND_API_KEY?.trim()
   if (resendKey) {
@@ -3189,7 +3206,7 @@ export async function inviteStaffMember(
           to: [cleanEmail],
           subject: `[Action Required] Your ${SITE_NAME} Staff Invite (${input.role})`,
           headers: { Importance: 'high', 'X-Priority': '1 (Highest)', Priority: 'urgent' },
-          text: `You have been invited to ${SITE_NAME} as ${input.role}.\n\nOne-click setup link: ${setupLoginUrl}\nTemporary password: ${tempPassword}\n\nReplace your temporary password and enable 2FA & Passkey after first sign-in.`,
+          text: `You have been invited to ${SITE_NAME} as ${input.role}.\n\nSign-in link: ${emailSafeLoginUrl}\nTemporary password: ${tempPassword}\n\nReplace your temporary password and enable 2FA & Passkey after first sign-in.`,
         }),
         redirect: 'error',
         signal: AbortSignal.timeout(6000),
@@ -6251,7 +6268,7 @@ function coseMapToSpkiDerBase64Url(coseMap: Map<number | string, MinimalCborValu
   if (kty === 3 && alg === -257) {
     const n = coseMap.get(-1)
     const e = coseMap.get(-2)
-    if (!Buffer.isBuffer(n) || !Buffer.isBuffer(e) || n.length < 256 || e.length < 1 || e.length > 8) {
+    if (!Buffer.isBuffer(n) || !Buffer.isBuffer(e) || n.length < 256 || n.length > 512 || e.length < 1 || e.length > 8) {
       throw new Error('Invalid COSE RS256 key.')
     }
     let exp = 0n

@@ -629,7 +629,7 @@ async function main() {
       signal: AbortSignal.timeout(8_000),
     }).catch(() => null)
     const loginRes = await fetch(`${cleanBase}/login`, {
-      redirect: 'manual',
+      redirect: 'error',
       headers: { 'User-Agent': 'eggy-backoffice-probe/1.0' },
       signal: AbortSignal.timeout(8_000),
     }).catch(() => null)

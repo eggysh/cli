@@ -20,7 +20,7 @@ const MAX_SMART_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
 const PKCS8_ED25519_DER_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex')
 const OPENSSH_MAGIC = Buffer.from('openssh-key-v1\0', 'ascii')
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
-const COMMIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i
 const TAG_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
 
 function isValidSignerEmail(raw: string): boolean {
