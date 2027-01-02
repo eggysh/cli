@@ -1959,15 +1959,14 @@ test('PR-L2 hardening: readLiveDaemonState preserves live busy daemon.json, revi
       await new Promise<void>((r) => srv.close(() => r()))
     }
 
-    // 3. renderStandaloneGitopsActionWorkflows quotes branch inputs & enables OIDC pr-merge; pre-push blocks --delete main
+    // 3. renderStandaloneGitopsActionWorkflows quotes branch inputs & keeps no-App pr-merge on runner token; pre-push blocks --delete main
     const wfs = renderStandaloneGitopsActionWorkflows({
       mainBranch: 'trunk',
       devBranch: 'develop'
     })
     assert.match(wfs.prYml, /main-branch: "trunk"/)
     assert.match(wfs.prYml, /dev-branch: "develop"/)
-    assert.match(wfs.prYml, /mode: pr-merge\n\s+use-oidc: "true"/)
-    assert.match(wfs.prYml, /id-token: write/)
+    assert.match(wfs.prYml, /mode: pr-merge\n\s+use-oidc: "false"\n\s+github-token: \$\{\{ github\.token \}\}/)
     assert.match(wfs.prYml, /statuses: read/)
     assert.throws(
       () => renderStandaloneGitopsActionWorkflows({ mainBranch: 'main\nfoo: bar', devBranch: 'dev' }),
@@ -2113,7 +2112,7 @@ test('PR-L3 forensic probes 5-10: dangling symlinks, watch CI_FAILED/status/head
 
     // Probe 6 & 7: runWatchPrReviewWorkflow rejects stale COMMENTED review when CI hasn't queued, honors legacy /status pending->success, and reports CI_FAILED when checks fail
     const fakeTok = ['gho', 'prL3WatchToken0123456789abcdef012345'].join('_')
-    let watchMode: 'stale-comment' | 'legacy-status' | 'ci-failed' = 'stale-comment'
+    let watchMode: 'stale-comment' | 'legacy-status' | 'status-page2' | 'ci-failed' = 'stale-comment'
     let statusPolls = 0
     const srv = createHttpServer((req, res) => {
       const u = req.url || ''
@@ -2135,6 +2134,24 @@ test('PR-L3 forensic probes 5-10: dangling symlinks, watch CI_FAILED/status/head
         return
       }
       if (u.includes('/commits/head_sha_91/status')) {
+        if (watchMode === 'status-page2') {
+          const parsedUrl = new URL(u, 'http://127.0.0.1')
+          const page = Number(parsedUrl.searchParams.get('page') || '1')
+          res.end(
+            JSON.stringify(
+              page === 1
+                ? {
+                    total_count: 101,
+                    statuses: Array.from({ length: 100 }, (_, i) => ({ context: `ctx-${i}`, state: 'success' }))
+                  }
+                : {
+                    total_count: 101,
+                    statuses: [{ context: 'ctx-100-late', state: 'failure' }]
+                  }
+            )
+          )
+          return
+        }
         if (watchMode === 'legacy-status') {
           statusPolls += 1
           res.end(
@@ -2238,6 +2255,20 @@ test('PR-L3 forensic probes 5-10: dangling symlinks, watch CI_FAILED/status/head
       })
       assert.equal(ciFailedRes.status, 'CI_FAILED')
       assert.deepEqual(ciFailedRes.failedCi, ['unit-tests:failure'])
+
+      // Paginated combined commit statuses (>100 contexts) block approval when page 2 fails
+      watchMode = 'status-page2'
+      const page2FailedRes = await runWatchPrReviewWorkflow({
+        repo: 'acme/demo',
+        prNumber: 91,
+        reviewers: 'none',
+        intervalSec: 3,
+        timeoutSec: 30,
+        sleep: async () => {},
+        env: watchEnv
+      })
+      assert.equal(page2FailedRes.status, 'CI_FAILED')
+      assert.deepEqual(page2FailedRes.failedCi, ['ctx-100-late:failure'])
     } finally {
       await new Promise<void>((r) => srv.close(() => r()))
     }
