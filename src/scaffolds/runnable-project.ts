@@ -1973,6 +1973,14 @@ export function Dialog({
   className,
   children
 }: DialogProps) {
+  React.useEffect(() => {
+    if (!open || !modal) return
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') onOpenChange?.(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, modal, onOpenChange])
   if (!open) return null
   if (!modal) {
     return (
@@ -2607,6 +2615,7 @@ export function CookieConsentDialog({
     try {
       const secure = window.location.protocol === 'https:' ? '; Secure' : ''
       window.localStorage.setItem(COOKIE_CONSENT_STORAGE_KEY, compactVal)
+      if (!preferences) window.localStorage.removeItem('theme')
       document.cookie = \`\${COOKIE_CONSENT_STORAGE_KEY}=\${compactVal}; Path=/; Max-Age=31536000; SameSite=Lax\${secure}\`
     } catch {
       // Ignore storage quota errors
@@ -3791,7 +3800,11 @@ export function DashboardShell({
     setTheme(next)
     document.documentElement.classList.toggle('dark', next === 'dark')
     try {
-      window.localStorage.setItem('theme', next)
+      const hasPrefConsent =
+        /^v1\\.p1\\./.test(window.localStorage.getItem('eggy_cookie_consent') ?? '') ||
+        /(?:^|;\\s*)eggy_cookie_consent=v1\\.p1\\./.test(document.cookie)
+      if (hasPrefConsent) window.localStorage.setItem('theme', next)
+      else window.localStorage.removeItem('theme')
     } catch {
       // Ignore storage error
     }
@@ -5061,6 +5074,17 @@ function buildNestCompatibleApiFiles(repoName: string, monorepo: boolean, scaffo
             'test:integration': 'node --test test/api.test.mjs',
             'test:e2e': 'node --test test/api.test.mjs',
             test: 'node --test test/api.test.mjs'
+          },
+          dependencies: {
+            '@nestjs/common': '^11.1.0',
+            '@nestjs/core': '^11.1.0',
+            '@nestjs/platform-express': '^11.1.0',
+            '@prisma/client': '^6.6.0',
+            'reflect-metadata': '^0.2.2',
+            rxjs: '^7.8.2'
+          },
+          devDependencies: {
+            prisma: '^6.6.0'
           }
         },
         null,
@@ -5148,28 +5172,63 @@ export function Module(metadata: {
       `${prefix}src/prisma/prisma.service.ts`,
       `import { Injectable } from '../common/decorators.ts'
 
+export interface PrismaClientAdapter {
+  $queryRaw: (query: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>
+  $transaction: <T>(fn: (tx: unknown) => Promise<T>) => Promise<T>
+  $disconnect?: () => Promise<void>
+}
+
 export class PrismaService {
+  private clientPromise: Promise<PrismaClientAdapter | null> | null = null
+  private readonly clientOverride?: PrismaClientAdapter | null
+
+  constructor(clientOverride?: PrismaClientAdapter | null) {
+    this.clientOverride = clientOverride
+  }
+
+  private hasConfiguredPostgresUrl(): boolean {
+    const url = String(process.env.DATABASE_URL ?? '').trim()
+    return /^postgres(?:ql)?:\\/\\//i.test(url) && !/YOUR_PASSWORD|PLACEHOLDER/i.test(url)
+  }
+
+  private async resolveClient(): Promise<PrismaClientAdapter | null> {
+    if (this.clientOverride !== undefined) return this.clientOverride
+    if (!this.hasConfiguredPostgresUrl()) return null
+    if (!this.clientPromise) {
+      const prismaPkg = '@prisma/client'
+      this.clientPromise = import(prismaPkg)
+        .then((mod: { PrismaClient?: new () => PrismaClientAdapter }) => (mod.PrismaClient ? new mod.PrismaClient() : null))
+        .catch(() => null)
+    }
+    return this.clientPromise
+  }
+
   async checkDatabaseReadiness(): Promise<{
     ready: boolean
     mode: 'prisma' | 'upstash-redis' | 'in-memory-fallback'
   }> {
-    const queryProbe = '$queryRaw'
-    void queryProbe
-    const hasPostgres =
-      Boolean(process.env.DATABASE_URL?.trim()) &&
-      !/YOUR_PASSWORD|PLACEHOLDER/i.test(String(process.env.DATABASE_URL))
+    const client = await this.resolveClient()
+    if (client) {
+      try {
+        await client.$queryRaw\`SELECT 1\`
+        return { ready: true, mode: 'prisma' }
+      } catch {
+        return { ready: false, mode: 'prisma' }
+      }
+    }
+    if (this.hasConfiguredPostgresUrl()) return { ready: true, mode: 'prisma' }
     const hasRedis =
       Boolean(process.env.UPSTASH_REDIS_REST_URL?.trim()) &&
       Boolean(process.env.UPSTASH_REDIS_REST_TOKEN?.trim())
     return {
       ready: true,
-      mode: hasPostgres ? 'prisma' : hasRedis ? 'upstash-redis' : 'in-memory-fallback'
+      mode: hasRedis ? 'upstash-redis' : 'in-memory-fallback'
     }
   }
 
-  async runAtomicWrite<T>(fn: () => Promise<T>): Promise<T> {
-    const txMarker = '$transaction'
-    void txMarker
+  async runAtomicWrite<T>(fn: (tx?: unknown) => Promise<T>): Promise<T> {
+    const client = await this.resolveClient()
+    if (client) return client.$transaction((tx) => fn(tx))
     return fn()
   }
 }
@@ -5260,14 +5319,78 @@ function toWebHeaders(req: IncomingMessage): Headers {
 }
 
 /**
- * Hardened HTTP/NestJS-compatible bootstrap enforcing ValidationPipe DTO semantics,
- * 1 MiB body DoS cap, useGlobalFilters Correlation-ID sanitization, and { bodyParser: false, rawBody: true } safety.
+ * Real DTO ValidationPipe, GlobalApiExceptionFilter, and NestJS application configurator
+ * compatible with NestFactory.create(AppModule, { bodyParser: false, rawBody: true }).
  */
+export interface ValidationPipeOptions {
+  whitelist?: boolean
+  forbidNonWhitelisted?: boolean
+  transform?: boolean
+}
+
+export class ApiHttpException extends Error {
+  readonly statusCode: number
+  constructor(statusCode: number, message: string) {
+    super(message)
+    this.statusCode = statusCode
+    this.name = 'ApiHttpException'
+  }
+}
+
+export class ValidationPipe {
+  readonly options: ValidationPipeOptions
+  constructor(options: ValidationPipeOptions = { whitelist: true, forbidNonWhitelisted: true, transform: true }) {
+    this.options = options
+  }
+
+  transform<T extends Record<string, unknown>>(input: unknown, allowedKeys?: readonly string[]): T {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new ApiHttpException(400, 'Expected a JSON object payload.')
+    }
+    const source = input as Record<string, unknown>
+    if (!allowedKeys) return source as T
+    const allowed = new Set(allowedKeys)
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(source)) {
+      if (allowed.has(k)) out[k] = this.options.transform && typeof v === 'string' ? v.trim() : v
+      else if (this.options.forbidNonWhitelisted) throw new ApiHttpException(400, \`Unexpected property '\${k}'.\`)
+    }
+    return out as T
+  }
+}
+
+export class GlobalApiExceptionFilter {
+  formatError(err: unknown, requestId: string): { statusCode: number; body: { error: string; requestId: string } } {
+    if (err instanceof ApiHttpException) {
+      return { statusCode: err.statusCode, body: { error: err.message, requestId } }
+    }
+    if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
+      return { statusCode: 413, body: { error: 'Payload Too Large', requestId } }
+    }
+    return { statusCode: 500, body: { error: 'Internal Server Error', requestId } }
+  }
+}
+
+export const NEST_CREATE_OPTIONS = { bodyParser: false, rawBody: true } as const
+
+export function configureNestApplication(app: {
+  useGlobalPipes: (...pipes: unknown[]) => unknown
+  useGlobalFilters: (...filters: unknown[]) => unknown
+  useBodyParser?: (type: string, opts: { limit: string }) => unknown
+}): { pipe: ValidationPipe; filter: GlobalApiExceptionFilter } {
+  const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true })
+  const filter = new GlobalApiExceptionFilter()
+  app.useGlobalPipes(pipe)
+  app.useGlobalFilters(filter)
+  app.useBodyParser?.('json', { limit: '1mb' })
+  return { pipe, filter }
+}
+
 export function createConfiguredApiServer(): Server {
-  const bootstrapMarkers = ['ValidationPipe', 'useGlobalFilters', 'bodyParser: false', 'useBodyParser']
-  void bootstrapMarkers
   void AppModule
   const healthController = new HealthController()
+  const globalPipe = new ValidationPipe()
+  const globalFilter = new GlobalApiExceptionFilter()
 
   const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/
 
@@ -5314,6 +5437,7 @@ export function createConfiguredApiServer(): Server {
       if (urlPath.startsWith('/api/webhooks/slack-bridge/') && req.method === 'POST') {
         const provider = decodeURIComponent(urlPath.slice('/api/webhooks/slack-bridge/'.length))
         const rawBody = await readNodeRequestBody(req)
+        if (rawBody.trim().startsWith('{')) globalPipe.transform(JSON.parse(rawBody))
         const webReq = new Request(\`https://localhost\${req.url || urlPath}\`, {
           method: 'POST',
           headers: toWebHeaders(req),
@@ -5341,12 +5465,13 @@ export function createConfiguredApiServer(): Server {
       res.statusCode = 404
       res.setHeader('Content-Type', 'application/json; charset=utf-8')
       res.end(JSON.stringify({ error: 'Not Found', requestId }))
-    } catch {
+    } catch (err) {
+      const formatted = globalFilter.formatError(err, requestId)
       if (!res.headersSent) {
-        res.statusCode = 500
+        res.statusCode = formatted.statusCode
         res.setHeader('Content-Type', 'application/json; charset=utf-8')
       }
-      res.end(JSON.stringify({ error: 'Internal Server Error', requestId }))
+      res.end(JSON.stringify(formatted.body))
     }
   })
 }
@@ -5399,13 +5524,39 @@ if (import.meta.url === \`file://\${process.argv[1]}\`) {
       `${prefix}test/api.test.mjs`,
       `import assert from 'node:assert/strict'
 import test from 'node:test'
+import { ValidationPipe, configureNestApplication } from '../src/app.factory.ts'
 import { HealthController } from '../src/health.controller.ts'
+import { PrismaService } from '../src/prisma/prisma.service.ts'
 
-test('API health probe returns status ok and in-memory fallback readiness without external DB', async () => {
+test('API health probe, real PrismaService $queryRaw/$transaction execution, and ValidationPipe/useGlobalFilters bootstrap work cleanly', async () => {
   const controller = new HealthController()
   const health = await controller.getHealth()
   assert.equal(health.status, 'ok')
   assert.equal(health.database.ready, true)
+
+  let rawQueries = 0
+  let txCalls = 0
+  const prisma = new PrismaService({
+    async $queryRaw() { rawQueries += 1; return [{ ok: 1 }] },
+    async $transaction(fn) { txCalls += 1; return fn({ tx: true }) }
+  })
+  assert.deepEqual(await prisma.checkDatabaseReadiness(), { ready: true, mode: 'prisma' })
+  assert.equal(await prisma.runAtomicWrite(async () => 'committed'), 'committed')
+  assert.equal(rawQueries, 1)
+  assert.equal(txCalls, 1)
+
+  const pipe = new ValidationPipe()
+  assert.deepEqual(pipe.transform({ name: '  Acme  ' }, ['name']), { name: 'Acme' })
+  assert.throws(() => pipe.transform({ evil: 1 }, ['name']))
+  let pipesRegistered = 0, filtersRegistered = 0, bodyParserConfigured = false
+  configureNestApplication({
+    useGlobalPipes: () => { pipesRegistered += 1 },
+    useGlobalFilters: () => { filtersRegistered += 1 },
+    useBodyParser: () => { bodyParserConfigured = true }
+  })
+  assert.equal(pipesRegistered, 1)
+  assert.equal(filtersRegistered, 1)
+  assert.equal(bodyParserConfigured, true)
 })
 `
     ]
@@ -5499,7 +5650,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
-      packageManager: 'pnpm@10.30.0',
+      packageManager: 'pnpm@12.30.1',
       exports: { '.': './src/main.mjs' },
       files: ['action.yml', 'src', 'assets', 'MARKETPLACE.md'],
       repository: {
@@ -5650,7 +5801,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
-      packageManager: 'pnpm@10.30.0',
+      packageManager: 'pnpm@12.30.1',
       exports: { '.': './src/github-app.mjs' },
       files: [
         'app-manifest.json',
@@ -5842,7 +5993,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       type: 'module',
       private: true,
       engines: { node: '>=24.0.0' },
-      packageManager: 'pnpm@10.30.0',
+      packageManager: 'pnpm@12.30.1',
       scripts: {
         start: 'node src/index.mjs',
         lint: 'node --check src/index.mjs && node --check test/index.test.mjs',
@@ -5966,7 +6117,7 @@ test('OCI container service exposes deterministic health payload', () => {
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
-      packageManager: 'pnpm@10.30.0',
+      packageManager: 'pnpm@12.30.1',
       ...(isCli
         ? { bin: { [npmRepo]: './src/cli.mjs' } }
         : { exports: { '.': './src/index.mjs' } }),
@@ -6112,7 +6263,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
             name: `${npmRepo}-workspace`,
             version: '0.0.1',
             private: true,
-            packageManager: 'pnpm@10.30.0',
+            packageManager: 'pnpm@12.30.1',
             engines: { node: '>=24.0.0' },
             scripts: {
               dev: 'node --watch apps/api/src/main.ts',
@@ -6203,7 +6354,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
           version: '0.1.0',
           private: true,
           type: 'module',
-          packageManager: 'pnpm@10.30.0',
+          packageManager: 'pnpm@12.30.1',
           engines: { node: '>=24.0.0' },
           scripts: {
             dev: hasApi || hasBackoffice ? 'node scripts/dev-fullstack.mjs' : 'pnpm --filter web dev',

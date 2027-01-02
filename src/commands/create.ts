@@ -3556,7 +3556,7 @@ export async function runFullCreateWorkflow(
             version: '0.1.0',
             private: true,
             type: 'module',
-            packageManager: 'pnpm@10.30.0',
+            packageManager: 'pnpm@12.30.1',
             engines: { node: '>=24.0.0' },
             scripts: {
               'check:security': 'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',
