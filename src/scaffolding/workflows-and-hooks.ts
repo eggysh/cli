@@ -891,14 +891,19 @@ jobs:
       group: pr-merge-\${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
-      contents: read
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: read
       id-token: write
     steps:
       - id: token
         uses: ${PUBLISHED_ACTION_REFS.tokenSetup}${tokenWith}
-      - uses: ${PUBLISHED_ACTION_REFS.gitops}
+      - uses: ${PUBLISHED_ACTION_REFS.eggyshGitops}
         with:
           mode: pr-merge
+          use-oidc: "false"
           github-token: \${{ steps.token.outputs.token }}${branchBlock}
 
   close-linked-issue:

@@ -121,4 +121,18 @@ test('PR-Q1 H-24 & H-26: @eggysh/cli ESLint enforces TypeScript AST rules across
       .slice(scaffoldPrYml.indexOf('  close-linked-issue:'))
       .includes('github-token: ${{ github.token }}')
   )
+
+  const splitCfg = createDefaultUserConfiguration('npm-library')
+  splitCfg.workflowMode = 'split-actions'
+  const splitPrYml =
+    generateAllConfigurationArtifacts(splitCfg).find((a) => a.path === '.github/workflows/pr.yml')
+      ?.content ?? ''
+  const splitMergeSection = splitPrYml.slice(
+    splitPrYml.indexOf('  merge-release:'),
+    splitPrYml.indexOf('  close-linked-issue:')
+  )
+  assert.match(splitMergeSection, /uses:\s*eggysh\/gitops@[0-9a-f]{40}\s*#\s*v0\.5\.9/)
+  assert.doesNotMatch(splitMergeSection, /mnrendra\/eggy-gitops@/)
+  assert.ok(splitMergeSection.includes('use-oidc: "false"'))
+  assert.ok(splitMergeSection.includes('github-token: ${{ steps.token.outputs.token }}'))
 })
