@@ -48,6 +48,7 @@ Daily Governed Delivery:
   status [options]           Show current branch, linked Issue, dev queue lock state, ahead/behind counts, & next calculated SemVer tag
   sync [options]             Fetch & prune remotes/tags, fast-forward main & dev, prune merged local branches, & carry uncommitted work
   stash [action] [options]   Inspect, clean 100%-redundant stashes, apply/pop/drop, or promote a stash to a governed Issue+branch
+  deps [action] [options]    Inspect, initialize, pool, check, rebase, & promote Dependabot pool PRs into dev (alias: dependabot)
 
 Staging, Production & Recovery:
   release [options]          Calculate SemVer, confirm repo+version, cut linked 'release/v<ver>' -> Staging (stg), & gate checks/CodeRabbit

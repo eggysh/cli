@@ -1154,12 +1154,17 @@ export async function runPushWorkflow(
       body?: unknown
       html_url?: unknown
       draft?: unknown
+      user?: { login?: unknown } | null
     }>
   >(
     `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${currentBranch}`)}&base=${encodeURIComponent(targetBaseBranch)}`
   )
   const existingPr =
     existingPrsRes.ok && Array.isArray(existingPrsRes.data) ? existingPrsRes.data[0] : undefined
+  const prAuthorLogin =
+    typeof existingPr?.user?.login === 'string' && existingPr.user.login.trim()
+      ? existingPr.user.login.trim()
+      : identity.login
   const preservedSyncMeta = isSystemSyncBranch
     ? parseTier3SyncMetaComment(existingPr?.body)
     : null
@@ -2376,6 +2381,10 @@ export async function runPushWorkflow(
         login.toLowerCase().endsWith('[bot]') ||
         (typeof rev.user?.type === 'string' && rev.user.type.toLowerCase() === 'bot')
       if (!login || !state || state === 'PENDING') continue
+      if (state === 'DISMISSED') {
+        latestReviewStateByAuthor.delete(login)
+        continue
+      }
 
       const prev = latestReviewStateByAuthor.get(login)
       const botSupersededOnHead =
@@ -2452,11 +2461,26 @@ export async function runPushWorkflow(
       } else if (
         rev.state === 'APPROVED' &&
         !rev.isBot &&
-        author.toLowerCase() !== identity.login.toLowerCase() &&
-        (!rev.commitId || rev.commitId === headSha) &&
-        (!rev.authorAssociation || TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation))
+        author.toLowerCase() !== prAuthorLogin.toLowerCase() &&
+        rev.commitId === headSha &&
+        TRUSTED_TRIGGER_ASSOCIATIONS.has(rev.authorAssociation)
       ) {
-        humanApproved = true
+        if (repoCfg.accountType === 'organization') {
+          const permRes = await client
+            .request<{ permission?: unknown }>(
+              `${repoPath}/collaborators/${encodeURIComponent(author)}/permission`
+            )
+            .catch(() => ({ ok: false, status: 0, data: null, errorMessage: '' }))
+          const permLevel =
+            permRes.ok && typeof permRes.data?.permission === 'string'
+              ? permRes.data.permission.trim().toLowerCase()
+              : ''
+          if (permLevel === 'admin' || permLevel === 'maintain' || permLevel === 'write') {
+            humanApproved = true
+          }
+        } else {
+          humanApproved = true
+        }
       }
     }
 
@@ -3066,7 +3090,7 @@ export async function runPushWorkflow(
     }
 
     // Software-Layer Guard (Unprotected Branch): enforce up-to-date base branch before merge (`strict_required_status_checks_policy` parity)
-    if (targetBranchUnprotected && mergeAttempt === 0) {
+    if (targetBranchUnprotected) {
       let preMergeBehind: number | null = null
       let driftCheckError = ''
       try {
@@ -4432,7 +4456,13 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
   const cwd = resolve(options.cwd ?? process.cwd())
   let fullRepo = (options.repo ?? '').trim()
   if (!fullRepo) {
-    const parsed = parseGitHubRepoFromRemoteUrl(exec('git', ['remote', 'get-url', 'origin'], { cwd, env }).trim())
+    const cleanRemoteEnv: NodeJS.ProcessEnv = { ...env, GIT_TERMINAL_PROMPT: '0' }
+    for (const k of Object.keys(cleanRemoteEnv)) {
+      if (/(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_KEY|AUTH_KEY)$/i.test(k)) {
+        delete cleanRemoteEnv[k]
+      }
+    }
+    const parsed = parseGitHubRepoFromRemoteUrl(exec('git', ['remote', 'get-url', 'origin'], { cwd, env: cleanRemoteEnv }).trim())
     if (!parsed) throw new CliError("Unable to infer GitHub repository; pass '--repo <owner/repo>'.")
     fullRepo = `${parsed.owner}/${parsed.repo}`
   }
@@ -4520,14 +4550,14 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
         rv.commit_id.trim() === headSha &&
         (rv.state === 'APPROVED' || rv.state === 'CHANGES_REQUESTED')
     )
-    const hasVerificationSignal =
+    const hasCiOrReviewEvidence =
       runs.length > 0 ||
       latestStatusByContext.size > 0 ||
-      activeReviewers.length > 0 ||
-      hasHeadDecisionReview
+      hasHeadDecisionReview ||
+      evalGate.outcome === 'changes_requested'
     const allCiCompleted =
       runs.every((r) => r.status === 'completed') && pendingCommitStatuses.length === 0
-    if (hasVerificationSignal && allCiCompleted && evalGate.outcome !== 'pending') {
+    if (hasCiOrReviewEvidence && allCiCompleted && evalGate.outcome !== 'pending') {
       const status: WatchPrReviewResult['status'] =
         evalGate.outcome !== 'passed' || hasMoreThreads
           ? 'CHANGES_REQUESTED'

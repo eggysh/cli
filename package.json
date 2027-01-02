@@ -53,13 +53,14 @@
     "man",
     "README.md",
     "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
     "CODE_OF_CONDUCT.md"
   ],
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/pack-backoffice-templates.mjs && chmod +x dist/cli.js",
+    "build": "rm -rf .dist-next && tsc -p tsconfig.build.json --outDir .dist-next && mkdir -p dist && cp -R .dist-next/. dist/ && rm -rf .dist-next && node scripts/pack-backoffice-templates.mjs && chmod +x dist/cli.js",
     "check:production": "node scripts/verify-production-readiness.mjs",
     "check:security": "node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs",
     "lint": "eslint --max-warnings=0 \"src/**/*.ts\" \"templates/backoffice/**/*.{ts,tsx,mjs}\" \"test/**/*.ts\" \"scripts/**/*.mjs\" eslint.config.mjs",

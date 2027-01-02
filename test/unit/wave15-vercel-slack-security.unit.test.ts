@@ -489,3 +489,116 @@ test('[S-06, S-09, P-07.2] eggy slack & scaffolds enforce Tern binary-only loggi
     rmSync(homeDir, { recursive: true, force: true })
   }
 })
+
+test('[PR-CLI1] STEM_TO_TEST_FILES coverage mapping, ROOT_HELP deps listing, THIRD_PARTY_NOTICES.md packaging, POSIX .githooks, and fail-closed hooks.json parse guard', async () => {
+  const cliRoot = existsSync(join(import.meta.dirname, '..', '..', 'scripts', 'run-compiled-tests.mjs'))
+    ? join(import.meta.dirname, '..', '..')
+    : join(import.meta.dirname, '..', '..', '..')
+  const { pathToFileURL } = await import('node:url')
+  const runnerModUrl = pathToFileURL(join(cliRoot, 'scripts', 'run-compiled-tests.mjs')).href
+  const runnerMod = (await import(runnerModUrl)) as {
+    resolveChangedTestTargets: (
+      pkgDir: string,
+      defaults: string[],
+      runGit: () => string
+    ) => string[]
+  }
+  const resolvedTargets = runnerMod.resolveChangedTestTargets(
+    cliRoot,
+    ['.test-build/test/unit/*.test.js'],
+    () =>
+      [
+        'src/scaffolds/runnable-project.ts',
+        'src/commands/ops.ts',
+        'src/commands/daemon.ts',
+        'src/cloud.ts',
+        'src/github.ts'
+      ].join('\n')
+  )
+  assert.ok(resolvedTargets.includes('.test-build/test/create.test.js'))
+  assert.ok(resolvedTargets.includes('.test-build/test/ops-and-daemon.test.js'))
+  assert.ok(resolvedTargets.includes('.test-build/test/parity-and-cloud.test.js'))
+  assert.ok(resolvedTargets.includes('.test-build/test/push.test.js'))
+  assert.ok(resolvedTargets.includes('.test-build/test/release.test.js'))
+
+  const { ROOT_HELP } = await import('../../src/cli-help-catalog.js')
+  assert.match(ROOT_HELP, /\bdeps \[action\] \[options\]/)
+
+  const pkgJson = JSON.parse(readFileSync(join(cliRoot, 'package.json'), 'utf8')) as {
+    files?: string[]
+  }
+  assert.ok(pkgJson.files?.includes('THIRD_PARTY_NOTICES.md'))
+  const notices = readFileSync(join(cliRoot, 'THIRD_PARTY_NOTICES.md'), 'utf8')
+  assert.match(notices, /Mozilla Public License Version 2\.0 \(MPL-2\.0\)/)
+
+  const preCommit = readFileSync(join(cliRoot, '.githooks', 'pre-commit'), 'utf8')
+  const preMerge = readFileSync(join(cliRoot, '.githooks', 'pre-merge-commit'), 'utf8')
+  const refTx = readFileSync(join(cliRoot, '.githooks', 'reference-transaction'), 'utf8')
+  assert.match(preCommit, /scripts\/verify-security\.mjs/)
+  assert.match(preMerge, /release\/\*/)
+  assert.match(refTx, /refs\/heads\/release\/\*/)
+  assert.equal(refTx.includes('<<EOF'), false)
+
+  // Fail-closed hooks.json parse guard: never overwrite user's ~/.gemini/config/hooks.json on syntax error
+  const sbRoot = mkdtempSync(join(tmpdir(), 'eggy-cli1-hooks-'))
+  const sbHome = mkdtempSync(join(tmpdir(), 'eggy-cli1-home-'))
+  const slackSrv = createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1')
+    res.writeHead(200, { 'content-type': 'application/json' })
+    if (u.pathname === '/api/auth.test') {
+      res.end(JSON.stringify({ ok: true, team: 'Acme', user_id: 'U1' }))
+      return
+    }
+    if (u.pathname === '/api/users.list') {
+      res.end(JSON.stringify({ ok: true, members: [] }))
+      return
+    }
+    if (u.pathname === '/api/conversations.list') {
+      res.end(JSON.stringify({ ok: true, channels: [], response_metadata: { next_cursor: '' } }))
+      return
+    }
+    if (u.pathname === '/api/conversations.create') {
+      res.end(JSON.stringify({ ok: true, channel: { id: 'C_NEW', name: 'ops' } }))
+      return
+    }
+    res.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise<void>((r) => slackSrv.listen(0, '127.0.0.1', r))
+  const sPort = (slackSrv.address() as { port: number }).port
+  try {
+    writeFileSync(join(sbRoot, 'package.json'), JSON.stringify({ name: 'demo-hooks', private: true }), 'utf8')
+    const hooksPath = join(sbHome, '.gemini', 'config', 'hooks.json')
+    mkdirSync(join(sbHome, '.gemini', 'config'), { recursive: true })
+    const malformedHooks = '{ /* user comment */ "myHook": true }\n'
+    writeFileSync(hooksPath, malformedHooks, 'utf8')
+    await assert.rejects(
+      () =>
+        runSlackWorkflow({
+          cwd: sbRoot,
+          homeDirectory: sbHome,
+          setupLocal: true,
+          noScaffold: true,
+          noSyncSecrets: true,
+          noSyncVercel: true,
+          noSyncWebhooks: true,
+          noBrowser: true,
+          yes: true,
+          exec: ((cmd, args) => {
+            if (cmd === 'git' && args[0] === 'rev-parse') return `${sbRoot}\n`
+            if (cmd === 'git' && args[0] === 'remote') return 'https://github.com/acme/demo-hooks.git\n'
+            return ''
+          }) as ExecRunner,
+          env: {
+            SLACK_BOT_TOKEN: FAKE_SLACK_TOKEN,
+            SLACK_API_BASE: `http://127.0.0.1:${sPort}/api`
+          }
+        }),
+      /Refusing to overwrite.*hooks\.json/
+    )
+    assert.equal(readFileSync(hooksPath, 'utf8'), malformedHooks, 'Malformed hooks.json must remain untouched')
+  } finally {
+    await new Promise<void>((r) => slackSrv.close(() => r()))
+    rmSync(sbRoot, { recursive: true, force: true })
+    rmSync(sbHome, { recursive: true, force: true })
+  }
+})

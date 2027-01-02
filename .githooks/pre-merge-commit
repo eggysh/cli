@@ -5,12 +5,12 @@
 set -eu
 
 branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
-for locked in main dev hotfix release; do
-  if [ "$branch" = "$locked" ]; then
+case "$branch" in
+  main|dev|hotfix|hotfix/*|release|release/*)
     git reset --merge >/dev/null 2>&1 || true
     echo "eggy: local merges into '$branch' are locked and rejected. Push your work branch and merge via remote Pull Request ('eggy push')." >&2
     exit 1
-  fi
-done
+    ;;
+esac
 
 exit 0

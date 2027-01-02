@@ -2786,7 +2786,26 @@ async function provisionCloudVmInstance(params: {
     sshPort: params.sshPort
   })
   log(`Provisioning '${instanceName}' on ${provider} (${region}, ${instanceType}) via official cloud CLI...`)
-  const cliOut = exec('bash', ['-s'], { cwd, env, input: scriptContent, timeoutMs: 300_000 })
+  const cleanCloudCliEnv: NodeJS.ProcessEnv = { ...env }
+  for (const k of [
+    'GH_TOKEN',
+    'GITHUB_TOKEN',
+    'EGGY_TOKEN',
+    'NPM_TOKEN',
+    'VERCEL_TOKEN',
+    'SLACK_BOT_TOKEN',
+    'COOLIFY_API_TOKEN',
+    'SUPABASE_ACCESS_TOKEN',
+    'NEON_API_KEY',
+    'RESEND_API_KEY',
+    'STRIPE_SECRET_KEY',
+    'POLAR_ACCESS_TOKEN',
+    'AUTH_SECRET',
+    'ENCRYPTION_MASTER_KEY'
+  ]) {
+    delete cleanCloudCliEnv[k]
+  }
+  const cliOut = exec('bash', ['-s'], { cwd, env: cleanCloudCliEnv, input: scriptContent, timeoutMs: 300_000 })
   const ipv4Match = cliOut
     .trim()
     .split(/\s+/)

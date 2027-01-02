@@ -1076,19 +1076,26 @@ export function validateEggyAppInput(raw: string): string {
 
 function tryOpenUrlInBrowser(url: string): boolean {
   if (!/^https:\/\/[^\s\x00-\x1f\x7f]+$/.test(url)) return false
+  const cleanBrowserEnv: NodeJS.ProcessEnv = { ...process.env }
+  for (const key of Object.keys(cleanBrowserEnv)) {
+    if (/(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_KEY|AUTH_KEY)$/i.test(key)) {
+      delete cleanBrowserEnv[key]
+    }
+  }
   try {
     if (process.platform === 'darwin') {
-      execFileSync('open', [url], { stdio: 'ignore', timeout: 5_000 })
+      execFileSync('open', [url], { stdio: 'ignore', timeout: 5_000, env: cleanBrowserEnv })
       return true
     }
     if (process.platform === 'linux') {
-      execFileSync('xdg-open', [url], { stdio: 'ignore', timeout: 5_000 })
+      execFileSync('xdg-open', [url], { stdio: 'ignore', timeout: 5_000, env: cleanBrowserEnv })
       return true
     }
     if (process.platform === 'win32') {
       execFileSync('rundll32', ['url.dll,FileProtocolHandler', url], {
         stdio: 'ignore',
-        timeout: 5_000
+        timeout: 5_000,
+        env: cleanBrowserEnv
       })
       return true
     }

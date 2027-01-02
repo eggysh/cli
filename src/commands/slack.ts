@@ -2584,19 +2584,32 @@ export async function runSlackWorkflow(options: SlackWorkflowOptions = {}): Prom
     mkdirSync(dirname(geminiHooksPath), { recursive: true })
     let hooksJson: Record<string, unknown> = {}
     if (existsSync(geminiHooksPath)) {
-      try {
-        hooksJson = JSON.parse(readFileSync(geminiHooksPath, 'utf8')) as Record<string, unknown>
-      } catch {
-        hooksJson = {}
+      const rawHooks = readFileSync(geminiHooksPath, 'utf8').trim()
+      if (rawHooks) {
+        let parsedHooks: unknown
+        try {
+          parsedHooks = JSON.parse(rawHooks)
+        } catch (err) {
+          throw new CliError(
+            `Refusing to overwrite '${geminiHooksPath}': existing file is not valid JSON (${err instanceof Error ? err.message : 'parse error'}). Fix its syntax first so existing hooks are preserved.`
+          )
+        }
+        if (!parsedHooks || typeof parsedHooks !== 'object' || Array.isArray(parsedHooks)) {
+          throw new CliError(
+            `Refusing to overwrite '${geminiHooksPath}': root value must be a JSON object.`
+          )
+        }
+        hooksJson = parsedHooks as Record<string, unknown>
       }
     }
+    const quotedAgyHookCommand = `node ${JSON.stringify(agyHookPath)}`
     hooksJson[`eggy-slack-${repoSlug}`] = {
       enabled: true,
-      Stop: [{ type: 'command', command: `node "${agyHookPath}"`, timeout: 5 }],
+      Stop: [{ type: 'command', command: quotedAgyHookCommand, timeout: 5 }],
       PostToolUse: [
         {
           matcher: '*',
-          hooks: [{ type: 'command', command: `node "${agyHookPath}"`, timeout: 5 }]
+          hooks: [{ type: 'command', command: quotedAgyHookCommand, timeout: 5 }]
         }
       ]
     }
