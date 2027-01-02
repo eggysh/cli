@@ -807,22 +807,31 @@ export function isDependabotPrSafeMinorOrPatch(input: {
     const rawFrom = trimVersionTokenEdgePunctuation(m[1] ?? '')
     const rawTo = trimVersionTokenEdgePunctuation(m[2] ?? '')
     const parsedFrom = STRICT_SEMVER_VERSION_RE.exec(rawFrom)
-    const parsedTo = STRICT_SEMVER_VERSION_RE.exec(rawTo)
+    const parsedTo = STABLE_SEMVER_VERSION_RE.exec(rawTo)
     if (!parsedFrom || !parsedTo) {
       return false
     }
     const oldMajor = Number(parsedFrom[1])
     const oldMinor = Number(parsedFrom[2])
+    const oldPatch = Number(parsedFrom[3] ?? '0')
     const newMajor = Number(parsedTo[1])
     const newMinor = Number(parsedTo[2])
+    const newPatch = Number(parsedTo[3] ?? '0')
     if (
       !Number.isSafeInteger(oldMajor) ||
+      !Number.isSafeInteger(oldMinor) ||
+      !Number.isSafeInteger(oldPatch) ||
       !Number.isSafeInteger(newMajor) ||
+      !Number.isSafeInteger(newMinor) ||
+      !Number.isSafeInteger(newPatch) ||
       newMajor !== oldMajor
     ) {
       return false
     }
     if (oldMajor === 0 && newMinor !== oldMinor) {
+      return false
+    }
+    if (newMinor < oldMinor || (newMinor === oldMinor && newPatch < oldPatch)) {
       return false
     }
   }
@@ -1503,7 +1512,27 @@ export function evaluateDependabotPromoteSafetyGuard(input: {
         const addedLines = rawLines.filter(
           (line) => line.startsWith('+') && !line.startsWith('+++')
         )
+        const removedLines = rawLines.filter(
+          (line) => line.startsWith('-') && !line.startsWith('---')
+        )
         if (WORKFLOW_FILE_PATH_RE.test(filename)) {
+          const extractActionId = (spec: string): string => {
+            const cleaned = String(spec || '').replace(/^['"]|['"]$/g, '')
+            if (cleaned.startsWith('docker://')) return (cleaned.split(/[@:]/)[0] ?? '').toLowerCase()
+            return (cleaned.split('@')[0] ?? '').toLowerCase()
+          }
+          const removedActionIds = new Set<string>()
+          let hasInvalidRemovedLine = false
+          for (const rLine of removedLines) {
+            if (/^-\s*(?:#|$)/.test(rLine)) continue
+            const remUses = rLine.match(/^-\s*(?:-\s*)?uses:\s*([^\s#]+)/)
+            if (!remUses?.[1]) {
+              hasInvalidRemovedLine = true
+            } else {
+              removedActionIds.add(extractActionId(remUses[1]))
+            }
+          }
+          let addedBlocked = false
           for (const line of addedLines) {
             if (/^\+\s*(?:#|$)/.test(line)) continue
             if (
@@ -1513,23 +1542,37 @@ export function evaluateDependabotPromoteSafetyGuard(input: {
               )
             ) {
               reasons.push(`workflow-privilege-escalation:${filename}`)
+              addedBlocked = true
               break
             }
             const usesMatch = line.match(/^\+\s*(?:-\s*)?uses:\s*([^\s#]+)/)
             if (!usesMatch) {
               reasons.push(`workflow-script-added:${filename}`)
+              addedBlocked = true
               break
             }
             const refSpec = usesMatch[1]?.replace(/^['"]|['"]$/g, '') || ''
-            if (refSpec && !refSpec.startsWith('./')) {
-              const validPinned = refSpec.startsWith('docker://')
-                ? /@sha256:[0-9a-f]{64}$/i.test(refSpec) && !/@sha256:0{64}$/i.test(refSpec)
-                : /@[0-9a-f]{40}$/i.test(refSpec) && !/@0{40}$/.test(refSpec)
-              if (!validPinned) {
-                reasons.push(`unpinned-workflow-action:${filename}`)
-                break
-              }
+            if (!refSpec || refSpec.startsWith('./')) {
+              reasons.push(`unpinned-workflow-action:${filename}`)
+              addedBlocked = true
+              break
             }
+            const validPinned = refSpec.startsWith('docker://')
+              ? /@sha256:[0-9a-f]{64}$/i.test(refSpec) && !/@sha256:0{64}$/i.test(refSpec)
+              : /@[0-9a-f]{40}$/i.test(refSpec) && !/@0{40}$/.test(refSpec)
+            if (!validPinned) {
+              reasons.push(`unpinned-workflow-action:${filename}`)
+              addedBlocked = true
+              break
+            }
+            if (removedActionIds.size > 0 && !removedActionIds.has(extractActionId(refSpec))) {
+              reasons.push(`workflow-action-swapped:${filename}`)
+              addedBlocked = true
+              break
+            }
+          }
+          if (!addedBlocked && hasInvalidRemovedLine) {
+            reasons.push(`workflow-script-removed:${filename}`)
           }
         } else if (PACKAGE_JSON_PATH_RE.test(filename)) {
           if (addedLines.some((line) => LIFECYCLE_SCRIPT_RE.test(line))) {
@@ -1581,15 +1624,46 @@ export function evaluateDependabotPromoteSafetyGuard(input: {
               reasons.push(`package-script-modified:${filename}`)
             }
           }
+        } else if (!PURE_LOCKFILE_PATH_RE.test(filename)) {
+          reasons.push(`uninspected-manifest-patch:${filename}`)
         }
       }
     }
   }
 
+  const isDiffStrictlyEggyFirstParty =
+    input.changedFiles.length > 0 &&
+    input.changedFiles.every((file) => {
+      const filename = String(file.filename ?? '').trim()
+      if (PURE_LOCKFILE_PATH_RE.test(filename)) return true
+      if (typeof file.patch !== 'string' || !file.patch.trim()) return false
+      const added = file.patch
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith('+') && !l.startsWith('+++') && !/^\+\s*(?:#|\},?|$)/.test(l))
+      if (WORKFLOW_FILE_PATH_RE.test(filename)) {
+        return added.length > 0 && added.every((l) => /^\+\s*(?:-\s*)?uses:\s*['"]?eggysh\/[a-z0-9._-]+@/i.test(l))
+      }
+      if (PACKAGE_JSON_PATH_RE.test(filename)) {
+        return (
+          added.length > 0 &&
+          added.every(
+            (l) =>
+              ALLOWED_DEPENDABOT_DEP_BLOCK_KEY_RE.test(l.slice(1)) ||
+              /^\+\s*"@eggysh\/[a-z0-9._-]+"\s*:/.test(l)
+          )
+        )
+      }
+      return false
+    })
+
   const messages = input.commitMessages.map((msg) => String(msg ?? '').trim()).filter(Boolean)
-  const isEggyFirstPartyOnly =
+  const claimsEggyFirstParty =
     messages.length > 0 &&
     messages.every((msg) => isDependabotCommitMessageOfficialEggyFirstParty(msg))
+  if (claimsEggyFirstParty && !isDiffStrictlyEggyFirstParty) {
+    reasons.push('eggy-first-party-diff-mismatch')
+  }
+  const isEggyFirstPartyOnly = claimsEggyFirstParty && isDiffStrictlyEggyFirstParty
 
   if (input.policy.autoMergeOnlyMinorPatch && !isEggyFirstPartyOnly) {
     if (messages.some((msg) => hasMajorVersionBumpMessage(msg))) {

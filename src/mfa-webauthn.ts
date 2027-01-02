@@ -12,6 +12,7 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from 'node:crypto'
+import { isIP } from 'node:net'
 import { MFA_METHOD_KINDS, type MfaMethodKind } from './enums/index.js'
 import { AppHttpError } from './errors.js'
 import type { PublicPhoneSecurityStatus } from './messaging-types.js'
@@ -120,6 +121,9 @@ export function decodeBase32(raw: string): Buffer {
       out.push((value >>> (bits - 8)) & 0xff)
       bits -= 8
     }
+  }
+  if (out.length === 0) {
+    throw new AppHttpError(400, 'Invalid Base32 TOTP secret.')
   }
   return Buffer.from(out)
 }
@@ -271,6 +275,12 @@ export function normalizeRecoveryCode(raw: string): string {
   return raw.normalize('NFKC').toUpperCase().replace(/[\s-]+/g, '')
 }
 
+function computeLegacyUnkeyedRecoveryHashV1(normalized: string, userId: string): string {
+  return createHash('sha256')
+    .update(`eggy:recovery:v1:${userId}:${normalized}`, 'utf8')
+    .digest('hex')
+}
+
 export function hashRecoveryCode(
   rawCode: string,
   userId: string,
@@ -278,15 +288,16 @@ export function hashRecoveryCode(
 ): string {
   const normalized = normalizeRecoveryCode(rawCode)
   const cleanSecret = secret?.trim()
-  if (cleanSecret && cleanSecret.length >= 16) {
-    const mac = createHmac('sha256', cleanSecret)
-      .update(`eggy:recovery:v2:${userId}:${normalized}`, 'utf8')
-      .digest('hex')
-    return `${RECOVERY_HMAC_V2_PREFIX}${mac}`
+  if (!cleanSecret || cleanSecret.length < 16) {
+    throw new AppHttpError(
+      500,
+      'Recovery code HMAC secret (>= 16 characters) is required.'
+    )
   }
-  return createHash('sha256')
-    .update(`eggy:recovery:v1:${userId}:${normalized}`, 'utf8')
+  const mac = createHmac('sha256', cleanSecret)
+    .update(`eggy:recovery:v2:${userId}:${normalized}`, 'utf8')
     .digest('hex')
+  return `${RECOVERY_HMAC_V2_PREFIX}${mac}`
 }
 
 export function verifyAndConsumeRecoveryCode(params: {
@@ -300,7 +311,7 @@ export function verifyAndConsumeRecoveryCode(params: {
   if (!/^[A-Z0-9]{8}$/.test(normalized)) {
     return { valid: false, matchedHash: null, remainingHashes: [...params.storedHashes] }
   }
-  const legacyV1Buf = Buffer.from(hashRecoveryCode(normalized, params.userId), 'utf8')
+  const legacyV1Buf = Buffer.from(computeLegacyUnkeyedRecoveryHashV1(normalized, params.userId), 'utf8')
   const candidateHmacBufs: Buffer[] = []
   const allSecrets = [
     params.secret?.trim() || '',
@@ -489,18 +500,23 @@ function coseKeyMapToSpki(coseMap: Map<number | string, CborValue>): {
     ) {
       throw new AppHttpError(400, 'Invalid COSE ES256 P-256 public key parameters.')
     }
-    const pubKey = createPublicKey({
-      key: {
-        kty: 'EC',
-        crv: 'P-256',
-        x: x.toString('base64url'),
-        y: y.toString('base64url'),
-      },
-      format: 'jwk',
-    })
-    const spki = pubKey.export({ type: 'spki', format: 'der' })
+    let spki: Buffer
+    try {
+      const pubKey = createPublicKey({
+        key: {
+          kty: 'EC',
+          crv: 'P-256',
+          x: x.toString('base64url'),
+          y: y.toString('base64url'),
+        },
+        format: 'jwk',
+      })
+      spki = Buffer.from(pubKey.export({ type: 'spki', format: 'der' }))
+    } catch {
+      throw new AppHttpError(400, 'Invalid COSE ES256 P-256 public key parameters.')
+    }
     return {
-      publicKeySpki: Buffer.from(spki).toString('base64url'),
+      publicKeySpki: spki.toString('base64url'),
       coseAlgorithm: -7,
     }
   }
@@ -512,26 +528,31 @@ function coseKeyMapToSpki(coseMap: Map<number | string, CborValue>): {
     if (crv !== 6 || !Buffer.isBuffer(x) || x.length !== 32) {
       throw new AppHttpError(400, 'Invalid COSE Ed25519 public key parameters.')
     }
-    const pubKey = createPublicKey({
-      key: {
-        kty: 'OKP',
-        crv: 'Ed25519',
-        x: x.toString('base64url'),
-      },
-      format: 'jwk',
-    })
-    const spki = pubKey.export({ type: 'spki', format: 'der' })
+    let spki: Buffer
+    try {
+      const pubKey = createPublicKey({
+        key: {
+          kty: 'OKP',
+          crv: 'Ed25519',
+          x: x.toString('base64url'),
+        },
+        format: 'jwk',
+      })
+      spki = Buffer.from(pubKey.export({ type: 'spki', format: 'der' }))
+    } catch {
+      throw new AppHttpError(400, 'Invalid COSE Ed25519 public key parameters.')
+    }
     return {
-      publicKeySpki: Buffer.from(spki).toString('base64url'),
+      publicKeySpki: spki.toString('base64url'),
       coseAlgorithm: -8,
     }
   }
 
-  // RSA RS256 (enforce safe odd public exponent >= 65537 to block e=1 / low-exponent forgery)
+  // RSA RS256 (enforce safe odd public exponent >= 65537 and max 4096-bit modulus)
   if (kty === 3 && alg === -257) {
     const n = coseMap.get(-1)
     const e = coseMap.get(-2)
-    if (!Buffer.isBuffer(n) || !Buffer.isBuffer(e) || n.length < 256 || e.length < 1 || e.length > 8) {
+    if (!Buffer.isBuffer(n) || !Buffer.isBuffer(e) || n.length < 256 || n.length > 512 || e.length < 1 || e.length > 8) {
       throw new AppHttpError(400, 'Invalid COSE RS256 public key parameters.')
     }
     let expBig = 0n
@@ -544,17 +565,22 @@ function coseKeyMapToSpki(coseMap: Map<number | string, CborValue>): {
         'Unsafe COSE RS256 public exponent (must be odd and >= 65537).'
       )
     }
-    const pubKey = createPublicKey({
-      key: {
-        kty: 'RSA',
-        n: n.toString('base64url'),
-        e: e.toString('base64url'),
-      },
-      format: 'jwk',
-    })
-    const spki = pubKey.export({ type: 'spki', format: 'der' })
+    let spki: Buffer
+    try {
+      const pubKey = createPublicKey({
+        key: {
+          kty: 'RSA',
+          n: n.toString('base64url'),
+          e: e.toString('base64url'),
+        },
+        format: 'jwk',
+      })
+      spki = Buffer.from(pubKey.export({ type: 'spki', format: 'der' }))
+    } catch {
+      throw new AppHttpError(400, 'Invalid COSE RS256 public key parameters.')
+    }
     return {
-      publicKeySpki: Buffer.from(spki).toString('base64url'),
+      publicKeySpki: spki.toString('base64url'),
       coseAlgorithm: -257,
     }
   }
@@ -958,23 +984,26 @@ export function verifyWebAuthnAuthenticationResponse(params: {
   const clientDataHash = createHash('sha256').update(clientDataBytes).digest()
   const signedData = Buffer.concat([authDataBytes, clientDataHash])
 
-  const publicKey = createPublicKey({
-    key: Buffer.from(params.storedCredential.publicKeySpki, 'base64url'),
-    format: 'der',
-    type: 'spki',
-  })
-
   let signatureValid = false
-  if (params.storedCredential.coseAlgorithm === -8) {
-    signatureValid = cryptoVerify(null, signedData, publicKey, signatureBytes)
-  } else if (params.storedCredential.coseAlgorithm === -7) {
-    // WebAuthn §6.5.5 strictly mandates ASN.1 DER ECDSA signatures for COSE -7 (ES256)
-    signatureValid =
-      signatureBytes.length >= 8 &&
-      signatureBytes[0] === 0x30 &&
-      cryptoVerify('sha256', signedData, publicKey, signatureBytes)
-  } else if (params.storedCredential.coseAlgorithm === -257) {
-    signatureValid = cryptoVerify('sha256', signedData, publicKey, signatureBytes)
+  try {
+    const publicKey = createPublicKey({
+      key: Buffer.from(params.storedCredential.publicKeySpki, 'base64url'),
+      format: 'der',
+      type: 'spki',
+    })
+    if (params.storedCredential.coseAlgorithm === -8) {
+      signatureValid = cryptoVerify(null, signedData, publicKey, signatureBytes)
+    } else if (params.storedCredential.coseAlgorithm === -7) {
+      // WebAuthn §6.5.5 strictly mandates ASN.1 DER ECDSA signatures for COSE -7 (ES256)
+      signatureValid =
+        signatureBytes.length >= 8 &&
+        signatureBytes[0] === 0x30 &&
+        cryptoVerify('sha256', signedData, publicKey, signatureBytes)
+    } else if (params.storedCredential.coseAlgorithm === -257) {
+      signatureValid = cryptoVerify('sha256', signedData, publicKey, signatureBytes)
+    }
+  } catch {
+    throw new AppHttpError(401, 'WebAuthn Passkey cryptographic signature verification failed.')
   }
 
   if (!signatureValid) {
@@ -1020,9 +1049,10 @@ export function buildWellKnownWebAuthnPayload(
     if (!trimmed) continue
     try {
       const parsed = new URL(trimmed)
-      if (parsed.protocol !== 'https:' || parsed.hostname === 'localhost') continue
+      const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '')
+      if (parsed.protocol !== 'https:' || cleanHost === 'localhost' || isIP(cleanHost) !== 0) continue
       if (seenOrigins.has(parsed.origin)) continue
-      const parts = parsed.hostname.toLowerCase().replace(/\.$/, '').split('.').filter(Boolean)
+      const parts = cleanHost.split('.').filter(Boolean)
       const psLabelCount = getPublicSuffixLabelCount(parts)
       if (parts.length <= psLabelCount) continue
       const approxEtldLabel = parts.slice(-(psLabelCount + 1)).join('.')

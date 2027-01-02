@@ -1967,7 +1967,7 @@ test('PR-L2 hardening: readLiveDaemonState preserves live busy daemon.json, revi
     assert.match(wfs.prYml, /main-branch: "trunk"/)
     assert.match(wfs.prYml, /dev-branch: "develop"/)
     assert.match(wfs.prYml, /actions: write/)
-    assert.match(wfs.prYml, /- id: merge\n\s+uses: eggysh\/gitops@[0-9a-f]{40} # v0\.5\.9\n\s+with:\n\s+mode: pr-merge\n\s+use-oidc: "false"\n\s+github-token: \$\{\{ github\.token \}\}/)
+    assert.match(wfs.prYml, /- id: merge\n\s+uses: eggysh\/gitops@[0-9a-f]{40} # v0\.5\.10\n\s+with:\n\s+mode: pr-merge\n\s+use-oidc: "false"\n\s+github-token: \$\{\{ github\.token \}\}/)
     assert.match(wfs.prYml, /if: steps\.merge\.outputs\.version != ''/)
     assert.match(wfs.prYml, /MAIN_BRANCH: "trunk"\n\s+run: gh workflow run release\.yml --repo "\$REPO" --ref "\$MAIN_BRANCH"/)
     assert.match(wfs.prYml, /statuses: read/)

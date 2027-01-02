@@ -822,6 +822,93 @@ const postEpochKey = await (await origFetch('http://127.0.0.1:${upPort}', {
   body: JSON.stringify(['GET', 'eggy:acct_epoch:usr_pre_upgrade_e1'])
 })).json() as { result: string }
 assert.equal(postEpochKey.result, '1')
+
+// (i) M-CRIT-03 & M-CRIT-02(4): Production PostgreSQL-only mode (no Upstash) succeeds end-to-end with zero telemetry disk dump
+const { existsSync: fsExists, rmSync: fsRm } = await import('node:fs')
+const { join: pathJoin } = await import('node:path')
+const telemetryPath = pathJoin(process.cwd(), '.eggy-platform-telemetry.json')
+fsRm(telemetryPath, { force: true })
+delete process.env.UPSTASH_REDIS_REST_URL
+delete process.env.UPSTASH_REDIS_REST_TOKEN
+process.env.NODE_ENV = 'production'
+process.env.DATABASE_URL = 'postgresql://user:pass@db.acme.example:5432/app'
+
+const pgRows = new Map<string, { v: string; exp: number | null }>()
+sess.setPostgresQueryRunnerForTest(async (fn: any) =>
+  fn(async (sql: string, params: any[] = []) => {
+    const norm = sql.trim().toUpperCase()
+    if (norm === 'BEGIN' || norm === 'COMMIT' || norm === 'ROLLBACK' || norm.startsWith('CREATE TABLE')) {
+      return { rows: [], rowCount: 0 }
+    }
+    if (norm.startsWith('SELECT V FROM APP_AUTH_KV WHERE K = $1 AND')) {
+      const row = pgRows.get(String(params[0]))
+      const nowMs = Number(params[1])
+      if (!row || (row.exp !== null && row.exp <= nowMs)) return { rows: [], rowCount: 0 }
+      return { rows: [{ v: row.v }], rowCount: 1 }
+    }
+    if (norm.startsWith('SELECT V FROM APP_AUTH_KV WHERE K = $1 FOR UPDATE')) {
+      const row = pgRows.get(String(params[0]))
+      return row ? { rows: [{ v: row.v }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    }
+    if (norm.startsWith('SELECT K FROM APP_AUTH_KV WHERE K = $1 FOR UPDATE')) {
+      return pgRows.has(String(params[0])) ? { rows: [{ k: String(params[0]) }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    }
+    if (norm.includes('WHERE APP_AUTH_KV.EXPIRES_AT_MS IS NOT NULL')) {
+      const [k, v, expMs, nowMs] = params
+      const cur = pgRows.get(String(k))
+      if (cur && (cur.exp === null || cur.exp > Number(nowMs))) return { rows: [], rowCount: 0 }
+      pgRows.set(String(k), { v: String(v), exp: expMs === null ? null : Number(expMs) })
+      return { rows: [{ k: String(k) }], rowCount: 1 }
+    }
+    if (norm.includes('RETURNING V')) {
+      const [k, expMs, nowMs] = params
+      const cur = pgRows.get(String(k))
+      const nextVal = !cur || (cur.exp !== null && cur.exp <= Number(nowMs)) ? 1 : Number(cur.v) + 1
+      const nextExp = !cur || (cur.exp !== null && cur.exp <= Number(nowMs)) ? Number(expMs) : cur.exp
+      pgRows.set(String(k), { v: String(nextVal), exp: nextExp })
+      return { rows: [{ v: String(nextVal) }], rowCount: 1 }
+    }
+    if (norm.startsWith('INSERT INTO APP_AUTH_KV')) {
+      const [k, v, expMs = null] = params
+      pgRows.set(String(k), { v: String(v), exp: expMs === null ? null : Number(expMs) })
+      return { rows: [], rowCount: 1 }
+    }
+    if (norm.startsWith('DELETE FROM APP_AUTH_KV')) {
+      let deleted = 0
+      for (const k of (params[0] as string[]) ?? []) {
+        if (pgRows.delete(String(k))) deleted += 1
+      }
+      return { rows: [], rowCount: deleted }
+    }
+    return { rows: [], rowCount: 0 }
+  })
+)
+
+assert.equal(await sess.claimAccountEmailAtomically('pgprod@acme.example', 'usr_pg_prod'), true)
+assert.equal(await sess.claimAccountEmailAtomically('pgprod@acme.example', 'usr_pg_dup'), false)
+const pgRec = sess.createIsolatedSessionRecord({ passwordHash: 'pwd_pg_1' })
+pgRec.profile.id = 'usr_pg_prod'
+pgRec.profile.email = 'pgprod@acme.example'
+pgRec.profile.hasPassword = true
+await sess.persistSessionRecord(pgRec, { updateSecurity: true, createAccount: true })
+assert.equal(fsExists(telemetryPath), false, 'Production mode must never write .eggy-platform-telemetry.json to disk')
+const loadedPgSess = await sess.getSessionRecordById(pgRec.sessionId)
+assert.ok(loadedPgSess)
+assert.equal(loadedPgSess.profile.email, 'pgprod@acme.example')
+
+const pgChal = coreHelpers.createSignedPasskeyChallenge(
+  { purpose: 'authenticate', rpId: 'acme.example.com', origin: 'https://acme.example.com' },
+  process.env.AUTH_SECRET!
+)
+assert.equal(await sess.consumeDurablePasskeyChallengeOnce(pgChal.challengeToken), true)
+assert.equal(await sess.consumeDurablePasskeyChallengeOnce(pgChal.challengeToken), false, 'Postgres durable passkey challenge burn must reject replay')
+assert.equal(await sess.checkAdaptiveRateLimit('auth', '198.51.100.9', 2, sess.authRateLimiter), true)
+assert.equal(await sess.checkAdaptiveRateLimit('auth', '198.51.100.9', 2, sess.authRateLimiter), true)
+assert.equal(await sess.checkAdaptiveRateLimit('auth', '198.51.100.9', 2, sess.authRateLimiter), false)
+
+await sess.deleteSessionRecord(pgRec.sessionId, { eraseAccount: true })
+assert.equal(await sess.getSessionRecordById(pgRec.sessionId), null)
+assert.equal(await sess.findAccountByIdentifier('pgprod@acme.example'), null)
 `,
         'utf8'
       )

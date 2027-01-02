@@ -93,7 +93,7 @@ test('PR-Q1 H-24 & H-26: @eggysh/cli ESLint enforces TypeScript AST rules across
   assert.equal(existsSync(resolve(CLI_ROOT, 'eggy', '../src/blueprints/secret-env-policy.ts')), true)
 
   const prYml = readFileSync(join(CLI_ROOT, '.github/workflows/pr.yml'), 'utf8')
-  assert.match(prYml, /eggysh\/gitops@d232969124fee2dea3498468ff3d29c65cf1ee8c # v0\.5\.9/)
+  assert.match(prYml, /eggysh\/gitops@63eaf6b43676872642694ee259d6188c3e43b8f1 # v0\.5\.10/)
   assert.match(prYml, /ready_for_review,\s*converted_to_draft/)
   assert.match(prYml, /\/production/)
   assert.match(prYml, /\/sync-dev/)
@@ -131,7 +131,7 @@ test('PR-Q1 H-24 & H-26: @eggysh/cli ESLint enforces TypeScript AST rules across
     splitPrYml.indexOf('  merge-release:'),
     splitPrYml.indexOf('  close-linked-issue:')
   )
-  assert.match(splitMergeSection, /uses:\s*eggysh\/gitops@[0-9a-f]{40}\s*#\s*v0\.5\.9/)
+  assert.match(splitMergeSection, /uses:\s*eggysh\/gitops@[0-9a-f]{40}\s*#\s*v0\.5\.10/)
   assert.doesNotMatch(splitMergeSection, /mnrendra\/eggy-gitops@/)
   assert.ok(splitMergeSection.includes('use-oidc: "false"'))
   assert.ok(splitMergeSection.includes('github-token: ${{ steps.token.outputs.token }}'))

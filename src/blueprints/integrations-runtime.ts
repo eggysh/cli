@@ -1122,6 +1122,7 @@ export function decodeTotpBase32Secret(base32Secret: string): Buffer {
       out.push((value >>> bits) & 0xff)
     }
   }
+  if (out.length === 0) throw new Error('Invalid Base32 TOTP secret.')
   return Buffer.from(out)
 }
 
@@ -1900,6 +1901,12 @@ export function generateWebPushVapidKeys(): { publicKey: string; privateKey: str
   }
 }
 
+function deriveNeutralUserChannelDigest(userId: string): string {
+  const clean = String(userId ?? '').trim()
+  if (!clean) throw new Error('Non-empty userId is required for realtime user channel.')
+  return createHash('sha256').update(clean, 'utf8').digest('hex').slice(0, 32)
+}
+
 export function createAblyUserSubscribeJwt(params: {
   userId: string
   ablyApiKey: string
@@ -1910,7 +1917,7 @@ export function createAblyUserSubscribeJwt(params: {
   )
   if (!m?.[1] || !m[2]) throw new Error('Invalid ABLY_API_KEY format.')
   const nowSec = Math.floor(Date.now() / 1000)
-  const channel = \`eggy-user-\${params.userId.replace(/[^A-Za-z0-9_-]/g, '')}\`
+  const channel = \`app-user-\${deriveNeutralUserChannelDigest(params.userId)}\`
   const header = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'HS256', kid: m[1] })).toString('base64url')
   const payload = Buffer.from(
     JSON.stringify({
@@ -1934,7 +1941,7 @@ export function authorizePusherUserChannel(params: {
   if (!/^\\d{1,24}\\.\\d{1,24}$/.test(params.socketId.trim())) {
     throw new Error('Invalid Pusher socket_id.')
   }
-  const expected = \`private-eggy-user-\${params.userId.replace(/[^A-Za-z0-9_-]/g, '')}\`
+  const expected = \`private-user-\${deriveNeutralUserChannelDigest(params.userId)}\`
   const a = Buffer.from(params.channelName.trim(), 'utf8')
   const b = Buffer.from(expected, 'utf8')
   if (a.length !== b.length || !timingSafeEqual(a, b)) {
