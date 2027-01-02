@@ -4459,9 +4459,23 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
     const elapsedSec = Math.round((Date.now() - startedAt) / 1_000)
     if (prRes.data?.merged) return { status: 'MERGED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, activeReviewers }
     if (prRes.data?.state === 'closed') return { status: 'CLOSED', repository: fullRepo, pr: options.prNumber, headSha, elapsedSec, activeReviewers }
+    const fetchAllCombinedStatuses = async () => {
+      const statuses: Array<{ context?: string; state?: string }> = []
+      for (let page = 1; page <= 20; page += 1) {
+        const res = await client.request<{ total_count?: number; statuses?: Array<{ context?: string; state?: string }> }>(
+          `${repoPath}/commits/${encodeURIComponent(headSha)}/status?per_page=100&page=${page}`
+        )
+        if (!res.ok) return { ok: false as const, status: res.status, errorMessage: res.errorMessage, statuses }
+        const chunk = Array.isArray(res.data?.statuses) ? res.data.statuses : []
+        statuses.push(...chunk)
+        const total = typeof res.data?.total_count === 'number' ? res.data.total_count : null
+        if (chunk.length === 0 || (total !== null ? statuses.length >= total : chunk.length < 100)) break
+      }
+      return { ok: true as const, status: 200, errorMessage: '', statuses }
+    }
     const [{ runs, reviews, evalGate, apiError, apiErrorMessage, hasMoreThreads }, commitStatusRes] = await Promise.all([
       fetchUniversalPrGateSnapshot({ client, owner, repo, prNumber: options.prNumber, headSha, providers: configuredProviders, trustedTriggerCommentIds }),
-      client.request<{ state?: string; statuses?: Array<{ context?: string; state?: string }> }>(`${repoPath}/commits/${encodeURIComponent(headSha)}/status`)
+      fetchAllCombinedStatuses()
     ])
     const statusApiFailed = !commitStatusRes.ok && commitStatusRes.status !== 404
     if (apiError || statusApiFailed) {
@@ -4471,8 +4485,8 @@ export async function runWatchPrReviewWorkflow(options: WatchPrReviewOptions): P
       continue
     }
     const latestStatusByContext = new Map<string, string>()
-    if (commitStatusRes.ok && Array.isArray(commitStatusRes.data?.statuses)) {
-      for (const st of commitStatusRes.data.statuses) {
+    if (commitStatusRes.ok) {
+      for (const st of commitStatusRes.statuses) {
         const ctx = String(st?.context ?? '').trim()
         const stState = String(st?.state ?? '').trim().toLowerCase()
         if (ctx && stState && !latestStatusByContext.has(ctx)) {

@@ -1339,12 +1339,12 @@ jobs:
       issues: write
       pull-requests: write
       statuses: read
-      id-token: write
     steps:
       - uses: ${GITOPS_REF}
         with:
           mode: pr-merge
-          use-oidc: "true"${branchInputsWithHeader}
+          use-oidc: "false"
+          github-token: \${{ github.token }}${branchInputsWithHeader}
 
   close-linked-issue:
     if: github.event_name == 'pull_request_target'
