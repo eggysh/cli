@@ -1959,15 +1959,20 @@ test('PR-L2 hardening: readLiveDaemonState preserves live busy daemon.json, revi
       await new Promise<void>((r) => srv.close(() => r()))
     }
 
-    // 3. renderStandaloneGitopsActionWorkflows quotes branch inputs & keeps no-App pr-merge on runner token; pre-push blocks --delete main
+    // 3. renderStandaloneGitopsActionWorkflows quotes branch inputs, keeps no-App pr-merge & release on runner token, and dispatches release.yml
     const wfs = renderStandaloneGitopsActionWorkflows({
       mainBranch: 'trunk',
       devBranch: 'develop'
     })
     assert.match(wfs.prYml, /main-branch: "trunk"/)
     assert.match(wfs.prYml, /dev-branch: "develop"/)
-    assert.match(wfs.prYml, /mode: pr-merge\n\s+use-oidc: "false"\n\s+github-token: \$\{\{ github\.token \}\}/)
+    assert.match(wfs.prYml, /actions: write/)
+    assert.match(wfs.prYml, /- id: merge\n\s+uses: eggysh\/gitops@[0-9a-f]{40} # v0\.5\.9\n\s+with:\n\s+mode: pr-merge\n\s+use-oidc: "false"\n\s+github-token: \$\{\{ github\.token \}\}/)
+    assert.match(wfs.prYml, /if: steps\.merge\.outputs\.version != ''/)
+    assert.match(wfs.prYml, /MAIN_BRANCH: "trunk"\n\s+run: gh workflow run release\.yml --repo "\$REPO" --ref "\$MAIN_BRANCH"/)
     assert.match(wfs.prYml, /statuses: read/)
+    assert.match(wfs.releaseYml, /mode: release\n\s+use-oidc: "false"\n\s+github-token: \$\{\{ github\.token \}\}/)
+    assert.doesNotMatch(wfs.releaseYml, /id-token: write/)
     assert.throws(
       () => renderStandaloneGitopsActionWorkflows({ mainBranch: 'main\nfoo: bar', devBranch: 'dev' }),
       /Invalid main-branch/
