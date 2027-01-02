@@ -26,26 +26,30 @@ resolve_expected_origin_sha() {
 
 printf '%s\n' "$tx_lines" | while IFS=' ' read -r old_val new_val ref_name; do
   [ -z "$ref_name" ] && continue
-  for locked in main dev hotfix release; do
-    if [ "$ref_name" = "refs/heads/$locked" ]; then
-      case "$old_val" in
-        ""|*[!0]*) ;;
-        *) continue ;;
-      esac
-      case "$new_val" in
-        ""|*[!0]*) ;;
-        *) continue ;;
-      esac
-      if [ "$old_val" = "$new_val" ]; then
-        continue
-      fi
-      origin_sha=$(resolve_expected_origin_sha "$locked")
-      if [ -z "$origin_sha" ] || [ "$new_val" != "$origin_sha" ]; then
-        echo "eggy: local branch '$locked' is locked — rejecting local merge/update (only fast-forward sync from 'origin/$locked' is permitted; merge exclusively via remote Pull Request / 'eggy push')." >&2
-        exit 1
-      fi
+  locked_branch=""
+  case "$ref_name" in
+    refs/heads/main|refs/heads/dev|refs/heads/hotfix|refs/heads/hotfix/*|refs/heads/release|refs/heads/release/*)
+      locked_branch="${ref_name#refs/heads/}"
+      ;;
+  esac
+  if [ -n "$locked_branch" ]; then
+    case "$old_val" in
+      ""|*[!0]*) ;;
+      *) continue ;;
+    esac
+    case "$new_val" in
+      ""|*[!0]*) ;;
+      *) continue ;;
+    esac
+    if [ "$old_val" = "$new_val" ]; then
+      continue
     fi
-  done
+    origin_sha=$(resolve_expected_origin_sha "$locked_branch")
+    if [ -z "$origin_sha" ] || [ "$new_val" != "$origin_sha" ]; then
+      echo "eggy: local branch '$locked_branch' is locked — rejecting local merge/update (only fast-forward sync from 'origin/$locked_branch' is permitted; merge exclusively via remote Pull Request / 'eggy push')." >&2
+      exit 1
+    fi
+  fi
 done
 
 exit 0

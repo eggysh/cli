@@ -48,6 +48,7 @@ Daily Governed Delivery:
   status [options]           Show current branch, linked Issue, dev queue lock state, ahead/behind counts, & next calculated SemVer tag
   sync [options]             Fetch & prune remotes/tags, fast-forward main & dev, prune merged local branches, & carry uncommitted work
   stash [action] [options]   Inspect, clean 100%-redundant stashes, apply/pop/drop, or promote a stash to a governed Issue+branch
+  deps [action] [options]    Inspect, initialize, pool, check, rebase, & promote Dependabot pool PRs into dev (alias: dependabot)
 
 Staging, Production & Recovery:
   release [options]          Calculate SemVer, confirm repo+version, cut linked 'release/v<ver>' -> Staging (stg), & gate checks/CodeRabbit
@@ -135,9 +136,10 @@ Options:
   --account-type <mode>        Ruleset preset: personal or organization
   --bot-reviewer <app-slug>    Optional GitHub App bot reviewer override (e.g. coderabbit)
   --eggy <slug|none>           Eggy GitHub App to auto-install (default: eggysh)
-  --reviewer <coderabbit|none> Automated AI PR reviewer (default: coderabbit)
+  --reviewer <provider|csv>    AI PR reviewer(s): coderabbit,copilot,gemini,codex,claude,cursor,qodo,greptile,sourcery,none (default: coderabbit)
   --reviewer-plan <free|pro>   CodeRabbit plan tier (default: free)
   --[no-]reviewer-drafts       Auto-review Draft PRs before Ready for Review (default: false)
+  --[no-]coderabbit-cli        Enable/disable local CodeRabbit CLI review pre-push probe (default: off)
   --tester <codecov|none>      Automated test coverage app (default: codecov)
   --tester-plan <free|pro>     Codecov plan tier (default: free)
   --merger <builtin|mergify|none> Automated squash merger (default: builtin)

@@ -36,6 +36,7 @@ import {
   isStaffMfaAccountLocked,
   issueBackofficePasskeyChallengeCookie,
   listPasskeyAllowCredentials,
+  readBoundedRequestText,
   recordBackofficePasswordLoginOutcome,
   registerStaffPasskey,
   removeBackofficePhoneChannel,
@@ -114,7 +115,21 @@ export async function POST(
   }
   const { action } = await context.params
   await ensureStaffStateHydrated()
-  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+  const rawBodyText = await readBoundedRequestText(request, 65_536)
+  if (rawBodyText === null) {
+    return NextResponse.json({ ok: false, error: 'Request body too large.' }, { status: 413 })
+  }
+  let body: Record<string, unknown> = {}
+  if (rawBodyText.trim()) {
+    try {
+      const parsed = JSON.parse(rawBodyText) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        body = parsed as Record<string, unknown>
+      }
+    } catch {
+      return NextResponse.json({ ok: false, error: 'Malformed JSON body.' }, { status: 400 })
+    }
+  }
 
   if (action === 'passkey-options') {
     let rpId: string
@@ -301,7 +316,15 @@ export async function POST(
     if (!verifyStepUp.ok) {
       return NextResponse.json({ ok: false, error: verifyStepUp.error }, { status: verifyStepUp.status })
     }
-    const remaining = await removeStaffPasskey({ staffId: targetStaff.id, passkeyId: String(body.passkeyId ?? '') })
+    let remaining: Awaited<ReturnType<typeof removeStaffPasskey>>
+    try {
+      remaining = await removeStaffPasskey({ staffId: targetStaff.id, passkeyId: String(body.passkeyId ?? '') })
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'Unable to remove Passkey.' },
+        { status: 503 }
+      )
+    }
     if (!remaining) return NextResponse.json({ ok: false, error: 'Passkey not found.' }, { status: 404 })
     return NextResponse.json({ ok: true, passkeys: remaining })
   }
@@ -627,6 +650,13 @@ export async function POST(
   }
 
   if (action === 'reset') {
+    const resetRateKey = `pw_reset:${vpn.clientIp ?? 'ip'}`
+    if (await isBackofficePasswordLoginLocked(resetRateKey, vpn.clientIp)) {
+      return NextResponse.json(
+        { ok: false, error: 'Too many invalid password reset attempts. Try again in 15 minutes.' },
+        { status: 429 }
+      )
+    }
     const password = String(body.password ?? '')
     if (password.length < 8) {
       return NextResponse.json(
@@ -644,14 +674,21 @@ export async function POST(
       )
     }
     if (resetOutcome === 'invalid') {
+      const nowLocked = await recordBackofficePasswordLoginOutcome(resetRateKey, false, vpn.clientIp)
       return NextResponse.json(
-        { ok: false, error: 'Invalid or expired password reset token.' },
-        { status: 401 }
+        {
+          ok: false,
+          error: nowLocked
+            ? 'Too many invalid password reset attempts. Try again in 15 minutes.'
+            : 'Invalid or expired password reset token.',
+        },
+        { status: nowLocked ? 429 : 401 }
       )
     }
     if (resetOutcome === 'not_found') {
       return NextResponse.json({ ok: false, error: 'Staff account not found.' }, { status: 404 })
     }
+    await recordBackofficePasswordLoginOutcome(resetRateKey, true, vpn.clientIp)
     return NextResponse.json({ ok: true })
   }
 
@@ -659,6 +696,13 @@ export async function POST(
     const viewer = await getServerBackofficeViewer()
     if (!viewer.authenticated || !viewer.authorized || !viewer.user) {
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
+    }
+    const changeRateKey = `pw_change:${viewer.user.id}`
+    if (await isBackofficePasswordLoginLocked(changeRateKey, vpn.clientIp)) {
+      return NextResponse.json(
+        { ok: false, error: 'Too many failed password change attempts. Try again in 15 minutes.' },
+        { status: 429 }
+      )
     }
     const currentPassword = String(body.currentPassword ?? '')
     const newPassword = String(body.newPassword ?? '')
@@ -668,11 +712,18 @@ export async function POST(
       return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 })
     }
     if (!targetStaff || !verifyStaffPassword(currentPassword, targetStaff)) {
+      const nowLocked = await recordBackofficePasswordLoginOutcome(changeRateKey, false, vpn.clientIp)
       return NextResponse.json(
-        { ok: false, error: 'Current password is incorrect.' },
-        { status: 400 }
+        {
+          ok: false,
+          error: nowLocked
+            ? 'Too many failed password change attempts. Try again in 15 minutes.'
+            : 'Current password is incorrect.',
+        },
+        { status: nowLocked ? 429 : 400 }
       )
     }
+    await recordBackofficePasswordLoginOutcome(changeRateKey, true, vpn.clientIp)
     if (newPassword.length < 8) {
       return NextResponse.json(
         { ok: false, error: 'New password must be at least 8 characters.' },
@@ -1053,6 +1104,10 @@ export async function POST(
     }
     const res = NextResponse.json({ ok: true })
     res.cookies.delete(BACKOFFICE_SESSION_COOKIE)
+    clearBackofficeMfaChallengeCookie(res)
+    clearBackofficePasskeyChallengeCookie(res)
+    clearBackofficePhoneEnrollCookie(res)
+    res.cookies.delete(BACKOFFICE_OAUTH_PKCE_COOKIE)
     return res
   }
 

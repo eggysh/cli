@@ -1074,21 +1074,36 @@ export function validateEggyAppInput(raw: string): string {
   return trimmed
 }
 
+export function stripSensitiveSubprocessEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  extraOverrides?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = { ...baseEnv, ...extraOverrides }
+  for (const key of Object.keys(cleanEnv)) {
+    if (/(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_KEY|AUTH_KEY)$/i.test(key)) {
+      delete cleanEnv[key]
+    }
+  }
+  return cleanEnv
+}
+
 function tryOpenUrlInBrowser(url: string): boolean {
   if (!/^https:\/\/[^\s\x00-\x1f\x7f]+$/.test(url)) return false
+  const cleanBrowserEnv = stripSensitiveSubprocessEnv(process.env)
   try {
     if (process.platform === 'darwin') {
-      execFileSync('open', [url], { stdio: 'ignore', timeout: 5_000 })
+      execFileSync('open', [url], { stdio: 'ignore', timeout: 5_000, env: cleanBrowserEnv })
       return true
     }
     if (process.platform === 'linux') {
-      execFileSync('xdg-open', [url], { stdio: 'ignore', timeout: 5_000 })
+      execFileSync('xdg-open', [url], { stdio: 'ignore', timeout: 5_000, env: cleanBrowserEnv })
       return true
     }
     if (process.platform === 'win32') {
       execFileSync('rundll32', ['url.dll,FileProtocolHandler', url], {
         stdio: 'ignore',
-        timeout: 5_000
+        timeout: 5_000,
+        env: cleanBrowserEnv
       })
       return true
     }
@@ -3541,7 +3556,7 @@ export async function runFullCreateWorkflow(
             version: '0.1.0',
             private: true,
             type: 'module',
-            packageManager: 'pnpm@10.30.0',
+            packageManager: 'pnpm@12.30.1',
             engines: { node: '>=24.0.0' },
             scripts: {
               'check:security': 'node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs',

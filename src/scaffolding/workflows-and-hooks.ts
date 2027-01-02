@@ -341,7 +341,7 @@ jobs:
             if [ "$HAS_NPM_TOKEN" = "true" ]; then
               npm publish "$TARBALL_PATH" --provenance --access public
             else
-              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "$(npm --version)" || npm install -g npm@latest
+              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "$(npm --version)" || npm install -g --ignore-scripts npm@11.15.0
               set +e
               NPM_PUB_OUT="$(npm publish "$TARBALL_PATH" --provenance --access public 2>&1)"
               NPM_PUB_STATUS=$?
@@ -664,7 +664,7 @@ jobs:
             if [ "$HAS_NPM_TOKEN" = "true" ]; then
               npm publish "$TARBALL" --provenance --access public
             else
-              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "$(npm --version)" || npm install -g npm@latest
+              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "$(npm --version)" || npm install -g --ignore-scripts npm@11.15.0
               set +e
               NPM_PUB_OUT="$(npm publish "$TARBALL" --provenance --access public 2>&1)"
               NPM_PUB_STATUS=$?
@@ -785,6 +785,8 @@ ${extraVerifyBlock}      - run: pnpm test
     timeout-minutes: 10
     permissions:
       contents: write
+      issues: write
+      pull-requests: write
       id-token: write
     outputs:
       version: \${{ steps.gitops.outputs.version }}
@@ -984,7 +986,7 @@ jobs:
             if [ "$HAS_NPM_TOKEN" = "true" ]; then
               npm publish "$TARBALL" --provenance --access public
             else
-              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "$(npm --version)" || npm install -g npm@latest
+              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "$(npm --version)" || npm install -g --ignore-scripts npm@11.15.0
               set +e
               NPM_PUB_OUT="$(npm publish "$TARBALL" --provenance --access public 2>&1)"
               NPM_PUB_STATUS=$?
@@ -1605,7 +1607,7 @@ resolve_expected_origin_sha() {
   git rev-parse --verify --quiet "refs/remotes/origin/$target_branch" 2>/dev/null || echo ""
 }
 
-while read -r old_val new_val ref_name; do
+printf '%s\\n' "$tx_lines" | while read -r old_val new_val ref_name; do
   [ -z "$ref_name" ] && continue
   for locked in ${lockedList}; do
     case "$ref_name" in
@@ -1630,9 +1632,7 @@ while read -r old_val new_val ref_name; do
         ;;
     esac
   done
-done <<EOF
-$tx_lines
-EOF
+done
 
 exit 0
 `

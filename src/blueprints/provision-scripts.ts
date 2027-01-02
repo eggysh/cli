@@ -36,7 +36,25 @@ import { resolve } from "node:path";
 const ENV_PATH = resolve(process.cwd(), ".env");
 const DEFAULT_BRAND = ${JSON.stringify(brandTitle)};
 const PLACEHOLDER_RE = /^(?:replace[-_]|change[-_]|your[-_]|example|placeholder|xxx)/i;
-const MULTI_LABEL_PUBLIC_SUFFIXES = new Set(["co.uk", "org.uk", "co.id", "ac.id", "or.id", "go.id", "com.au", "co.jp", "com.sg", "com.br", "co.in"]);
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "gov.uk", "ac.uk", "co.id", "ac.id", "or.id", "go.id", "web.id", "my.id",
+  "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp", "com.sg", "com.br", "co.in", "co.nz", "co.za", "com.mx",
+  "vercel.app", "pages.dev", "workers.dev", "netlify.app", "github.io", "gitlab.io", "onrender.com",
+  "railway.app", "up.railway.app", "fly.dev", "herokuapp.com", "azurewebsites.net", "cloudfront.net",
+  "web.app", "firebaseapp.com", "ngrok-free.app", "ngrok.app", "sslip.io", "nip.io"
+]);
+
+function isSharedMultiTenantHostingHost(h) {
+  for (const sfx of [
+    ".vercel.app", ".pages.dev", ".workers.dev", ".netlify.app", ".github.io", ".gitlab.io",
+    ".onrender.com", ".railway.app", ".fly.dev", ".herokuapp.com", ".azurewebsites.net",
+    ".cloudfront.net", ".web.app", ".firebaseapp.com", ".ngrok-free.app", ".ngrok.app",
+    ".sslip.io", ".nip.io"
+  ]) {
+    if (h.endsWith(sfx) || h === sfx.slice(1)) return true;
+  }
+  return false;
+}
 
 const OPTIONAL_EXTERNAL_TOKEN_LINKS = [
   ["NEXT_PUBLIC_TURNSTILE_SITE_KEY / TURNSTILE_SECRET_KEY", "Cloudflare Turnstile Anti-Bot (Free Unlimited)", "https://dash.cloudflare.com/?to=/:account/turnstile"],
@@ -134,17 +152,24 @@ function main() {
         parsed.protocol === "https:" &&
         host !== "localhost" &&
         !host.endsWith(".localhost") &&
-        !host.endsWith(".vercel.app") &&
+        !isSharedMultiTenantHostingHost(host) &&
         isIP(host) === 0 &&
         /^[a-z0-9.-]+\\.[a-z]{2,}$/i.test(host)
       ) {
         const stripped = host.replace(/^(?:www|app)\\./, "");
-        const rootRpId = stripped.includes(".") && !MULTI_LABEL_PUBLIC_SUFFIXES.has(stripped) ? stripped : host;
-        if (!getVar("WEBAUTHN_RP_ID") || PLACEHOLDER_RE.test(getVar("WEBAUTHN_RP_ID"))) {
+        const rootRpId =
+          stripped.includes(".") &&
+          !MULTI_LABEL_PUBLIC_SUFFIXES.has(stripped) &&
+          !isSharedMultiTenantHostingHost(stripped)
+            ? stripped
+            : MULTI_LABEL_PUBLIC_SUFFIXES.has(host)
+              ? ""
+              : host;
+        if (rootRpId && (!getVar("WEBAUTHN_RP_ID") || PLACEHOLDER_RE.test(getVar("WEBAUTHN_RP_ID")))) {
           updates.WEBAUTHN_RP_ID = rootRpId;
           summary.push(\`WEBAUTHN_RP_ID: auto-bound "\${rootRpId}"\`);
         }
-        if (!getVar("WEBAUTHN_RELATED_ORIGINS") || PLACEHOLDER_RE.test(getVar("WEBAUTHN_RELATED_ORIGINS"))) {
+        if (rootRpId && (!getVar("WEBAUTHN_RELATED_ORIGINS") || PLACEHOLDER_RE.test(getVar("WEBAUTHN_RELATED_ORIGINS")))) {
           const origins = Array.from(new Set([\`https://\${rootRpId}\`, \`https://www.\${rootRpId}\`, \`https://app.\${rootRpId}\`, parsed.origin]))
             .slice(0, 5)
             .join(",");

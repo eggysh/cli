@@ -1226,22 +1226,22 @@ else
 fi
 
 if [ "$EGGY_INGRESS_MODE" = "cloudflare-tunnel" ] && [ -n "$EGGY_CF_TUN_B64" ]; then
-  echo "[eggy-coolify] 5b/7 Installing Cloudflare Tunnel (zero-inbound-port edge ingress)..."
+  echo "[eggy-coolify] 5b/7 Installing Cloudflare Tunnel (GPG-verified official repository)..."
   if ! command -v cloudflared >/dev/null 2>&1; then
-    TMP_CF_DIR=$(mktemp -d)
-    ARCH_UNAME=$(uname -m 2>/dev/null || echo "x86_64")
-    case "$ARCH_UNAME" in
-      aarch64|arm64) CF_BIN_ARCH="arm64" ;;
-      *) CF_BIN_ARCH="amd64" ;;
-    esac
-    if command -v dpkg >/dev/null 2>&1; then
-      curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-\${CF_BIN_ARCH}.deb" -o "$TMP_CF_DIR/cloudflared.deb"
-      dpkg -i "$TMP_CF_DIR/cloudflared.deb"
+    if command -v apt-get >/dev/null 2>&1; then
+      mkdir -p --mode=0755 /usr/share/keyrings
+      curl --proto '=https' --tlsv1.2 -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg
+      chmod 644 /usr/share/keyrings/cloudflare-main.gpg
+      echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' > /etc/apt/sources.list.d/cloudflared.list
+      apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cloudflared
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+      mkdir -p /etc/yum.repos.d
+      curl --proto '=https' --tlsv1.2 -fsSL https://pkg.cloudflare.com/cloudflared.repo -o /etc/yum.repos.d/cloudflared.repo
+      if command -v dnf >/dev/null 2>&1; then dnf install -y -q cloudflared; else yum install -y -q cloudflared; fi
     else
-      curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-\${CF_BIN_ARCH}" -o /usr/local/bin/cloudflared
-      chmod 755 /usr/local/bin/cloudflared
+      echo "ERROR: Unsupported package manager for GPG-verified cloudflared installation; pre-install cloudflared manually." >&2
+      exit 1
     fi
-    rm -rf "$TMP_CF_DIR"
   fi
   mkdir -p /etc/cloudflared
   chmod 700 /etc/cloudflared
@@ -2786,7 +2786,12 @@ async function provisionCloudVmInstance(params: {
     sshPort: params.sshPort
   })
   log(`Provisioning '${instanceName}' on ${provider} (${region}, ${instanceType}) via official cloud CLI...`)
-  const cliOut = exec('bash', ['-s'], { cwd, env, input: scriptContent, timeoutMs: 300_000 })
+  const cliOut = exec('bash', ['-s'], {
+    cwd,
+    env: stripNonCloudProviderSecretsFromEnv(env),
+    input: scriptContent,
+    timeoutMs: 300_000
+  })
   const ipv4Match = cliOut
     .trim()
     .split(/\s+/)
@@ -2798,6 +2803,31 @@ async function provisionCloudVmInstance(params: {
     )
   }
   return { ip: ipv4Match, method: 'cloud-cli' }
+}
+
+const NON_CLOUD_CLI_SECRET_ENV_KEYS = [
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'EGGY_TOKEN',
+  'NPM_TOKEN',
+  'VERCEL_TOKEN',
+  'SLACK_BOT_TOKEN',
+  'COOLIFY_API_TOKEN',
+  'SUPABASE_ACCESS_TOKEN',
+  'NEON_API_KEY',
+  'RESEND_API_KEY',
+  'STRIPE_SECRET_KEY',
+  'POLAR_ACCESS_TOKEN',
+  'AUTH_SECRET',
+  'ENCRYPTION_MASTER_KEY'
+] as const
+
+export function stripNonCloudProviderSecretsFromEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = { ...baseEnv }
+  for (const key of NON_CLOUD_CLI_SECRET_ENV_KEYS) {
+    delete cleanEnv[key]
+  }
+  return cleanEnv
 }
 
 export function parsePreflightOutput(rawOutput: string): CoolifyServerPreflight {

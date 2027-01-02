@@ -362,7 +362,7 @@ users:
     shell: /bin/bash
     sudo: ["ALL=(ALL) NOPASSWD:ALL"]
     ssh_authorized_keys:
-      - ${pubKeyLine}
+      - ${JSON.stringify(pubKeyLine)}
 
 packages:
   - curl
@@ -442,6 +442,19 @@ ${ufwIngressCmds.join('\n')}
           iptables -C DOCKER-USER ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp --dport "$p" -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 ! -i tailscale0 ! -s 172.16.0.0/12 -p tcp --dport "$p" -j DROP || true
           iptables -C DOCKER-USER -s 127.0.0.0/8 -p tcp --dport "$p" -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -s 127.0.0.0/8 -p tcp --dport "$p" -j RETURN || true
           iptables -C DOCKER-USER -s 100.64.0.0/10 -p tcp --dport "$p" -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -s 100.64.0.0/10 -p tcp --dport "$p" -j RETURN || true
+        fi
+      done
+    fi
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -L DOCKER-USER >/dev/null 2>&1; then
+      for p in 8000 6001 6002; do
+        if ip6tables -m conntrack -h >/dev/null 2>&1; then
+          ip6tables -C DOCKER-USER ! -i tailscale0 ! -s fd00::/8 -p tcp -m conntrack --ctorigdstport "$p" -j DROP 2>/dev/null || ip6tables -I DOCKER-USER 1 ! -i tailscale0 ! -s fd00::/8 -p tcp -m conntrack --ctorigdstport "$p" -j DROP || true
+          ip6tables -C DOCKER-USER -s ::1/128 -p tcp -m conntrack --ctorigdstport "$p" -j RETURN 2>/dev/null || ip6tables -I DOCKER-USER 1 -s ::1/128 -p tcp -m conntrack --ctorigdstport "$p" -j RETURN || true
+          ip6tables -C DOCKER-USER -s fd7a:115c:a1e0::/48 -p tcp -m conntrack --ctorigdstport "$p" -j RETURN 2>/dev/null || ip6tables -I DOCKER-USER 1 -s fd7a:115c:a1e0::/48 -p tcp -m conntrack --ctorigdstport "$p" -j RETURN || true
+        else
+          ip6tables -C DOCKER-USER ! -i tailscale0 ! -s fd00::/8 -p tcp --dport "$p" -j DROP 2>/dev/null || ip6tables -I DOCKER-USER 1 ! -i tailscale0 ! -s fd00::/8 -p tcp --dport "$p" -j DROP || true
+          ip6tables -C DOCKER-USER -s ::1/128 -p tcp --dport "$p" -j RETURN 2>/dev/null || ip6tables -I DOCKER-USER 1 -s ::1/128 -p tcp --dport "$p" -j RETURN || true
+          ip6tables -C DOCKER-USER -s fd7a:115c:a1e0::/48 -p tcp --dport "$p" -j RETURN 2>/dev/null || ip6tables -I DOCKER-USER 1 -s fd7a:115c:a1e0::/48 -p tcp --dport "$p" -j RETURN || true
         fi
       done
     fi

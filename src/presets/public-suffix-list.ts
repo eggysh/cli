@@ -1,7 +1,13 @@
 /**
  * Copyright (c) 2026 Eggy
  * @author Muhammad Rendra <https://github.com/mnrendra>
- * @license MIT
+ * @license MPL-2.0 AND MIT
+ *
+ * Wrapper resolver code Copyright (c) 2026 Eggy (MIT License).
+ * Embedded Public Suffix List suffix data is derived from the official Mozilla Public Suffix List
+ * (https://publicsuffix.org/list/) and is subject to the terms of the Mozilla Public License, v. 2.0
+ * (MPL-2.0). If a copy of the MPL was not distributed with this file, You can obtain one at
+ * https://mozilla.org/MPL/2.0/. Source code for this file is available at https://github.com/eggysh/core.
  */
 /**
  * Zero-dependency universal (Browser + Edge + Node 24) Public Suffix List (PSL) resolver.

@@ -345,7 +345,7 @@ export const SOCIAL_IDENTITY_PROVIDER_CATALOG: readonly SocialIdentityProviderDe
     tokenUrl: 'https://api.x.com/2/oauth2/token',
     userInfoUrl:
       'https://api.x.com/2/users/me?user.fields=id,name,username,profile_image_url,confirmed_email',
-    scopes: ['users.read', 'tweet.read', 'users.email'],
+    scopes: ['users.read', 'users.email'],
     scopeSeparator: ' ',
     usePkce: true,
     tokenAuthMethod: 'basic',

@@ -671,7 +671,7 @@ const DEPENDENCY_REVIEW_REF =
 const CODEQL_INIT_REF = 'github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7'
 const CODEQL_ANALYZE_REF =
   'github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7'
-const GITOPS_REF = 'eggysh/gitops@d232969124fee2dea3498468ff3d29c65cf1ee8c # v0.5.9'
+const GITOPS_REF = 'eggysh/gitops@63eaf6b43676872642694ee259d6188c3e43b8f1 # v0.5.10'
 
 export function buildProductionReadinessMarkdown(options: {
   repoName: string
@@ -915,13 +915,7 @@ if (existsSync(workflowsDir)) {
     while ((match = usesLineRe.exec(wfTxt)) !== null) {
       const actionRef = match[1].replace(/^["']|["']$/g, "");
       if (actionRef.startsWith("./")) continue;
-      if (
-        !pinnedShaRe.test(actionRef) ||
-        (/@0{40}$/.test(actionRef) &&
-          !actionRef.startsWith("eggysh/gitops@") &&
-          !actionRef.startsWith("eggysh/gh-action@") &&
-          !actionRef.startsWith("mnrendra/eggy-app@"))
-      ) {
+      if (!pinnedShaRe.test(actionRef) || /@0{40}$/.test(actionRef)) {
         fail(
           \`\${relWf}: unpinned or placeholder GitHub Action '\${actionRef}'; pin every external action to a valid 40-char commit SHA.\`
         );
@@ -1906,7 +1900,7 @@ MANDATORY PULL REQUEST RULES (enforced & auto-filled by eggysh/gitops):
    - Target \`hotfix/v*\` / \`release/v*\`: ONLY accepts PRs from \`fix/*\` branches (Squash & Merge).
    - Target \`${devBranch}\`: ONLY accepts PRs from \`<type>/*\` branches (Squash & Merge) and trusted bots.
 2. 1 Issue = 1 Branch = 1 Pull Request with identical title (individual commits inside a work branch may use distinct Conventional Commit messages; \`issues:\` and \`commits:\` are populated automatically).
-3. Mandatory 5 Strict Eggy Task Rules: (1) 100% unit test coverage (zero untested code) + integration + E2E + UI component tests for every UI component added/updated, (2) README.md updated when user-facing/documented behavior changed, (3) unit/integration/component/E2E tests executed (100% pass), (4) code lint (eslint --max-warnings=0 default) executed with zero warnings/errors, and (5) zero-risk security checks (scripts/verify-security.mjs + scripts/verify-production-readiness.mjs) executed.
+3. Mandatory 5 Smart Eggy Task Rules: (1) real behavioral automated tests added/updated executing actual runtime logic (zero fake import-scanner tests), (2) README.md updated only on public contract/flag/env changes, (3) Two-Speed test verification (verify:fast locally; 100% unit/integration/component/E2E pass before push/release), (4) code lint (eslint --max-warnings=0 default) executed with zero warnings/errors, and (5) zero-risk security checks (scripts/verify-security.mjs + scripts/verify-production-readiness.mjs) executed.
 4. Release PRs targeting \`${mainBranch}\` (\`release: v<version>\`): include concise release notes (and \`BREAKING CHANGE:\` for major bumps), then promote via \`eggy production\` (or \`/production\` / \`/release\`) once checks pass.
 -->
 `

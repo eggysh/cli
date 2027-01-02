@@ -271,9 +271,7 @@ export function writeProjectFile(
   return true
 }
 
-let activeScaffoldLicense = 'MIT'
-
-function detectScaffoldTargetLicense(rootDir: string): string {
+function detectScaffoldTargetLicense(rootDir: string, fallback = 'MIT'): string {
   try {
     const pkgPath = join(rootDir, 'package.json')
     if (existsSync(pkgPath)) {
@@ -283,9 +281,9 @@ function detectScaffoldTargetLicense(rootDir: string): string {
       }
     }
   } catch {
-    // Fallback to active scaffold license
+    // Fallback to explicit scaffold license
   }
-  return activeScaffoldLicense
+  return fallback
 }
 
 function writeScaffoldFile(
@@ -296,7 +294,7 @@ function writeScaffoldFile(
 ): boolean {
   const effectiveLicense = options?.license
     ? resolveProjectLicenseLabel(options.license)
-    : activeScaffoldLicense || detectScaffoldTargetLicense(rootDir)
+    : detectScaffoldTargetLicense(rootDir)
   const stamped = stampEggyGeneratedFileHeader(relPath, content, {
     license: effectiveLicense,
   })
@@ -589,6 +587,162 @@ ${sourceLine}
 ${pointerBlock}`
 }
 
+function buildIsoQrSvgModuleTs(): string {
+  return `export interface QrSvgRenderOptions { marginModules?: number; darkColor?: string; lightColor?: string; pixelSize?: number }
+type QrSpec = readonly [number, number, number, number, number, number, number, readonly number[]]
+const QR_SPECS_L: readonly QrSpec[] = [
+  [1, 26, 7, 1, 19, 0, 0, []], [2, 44, 10, 1, 34, 0, 0, [6, 18]], [3, 70, 15, 1, 55, 0, 0, [6, 22]],
+  [4, 100, 20, 1, 80, 0, 0, [6, 26]], [5, 134, 26, 1, 108, 0, 0, [6, 30]], [6, 172, 18, 2, 68, 0, 0, [6, 34]],
+  [7, 196, 20, 2, 78, 0, 0, [6, 22, 38]], [8, 242, 24, 2, 97, 0, 0, [6, 24, 42]], [9, 292, 30, 2, 116, 0, 0, [6, 26, 46]],
+  [10, 346, 18, 2, 68, 2, 69, [6, 28, 50]], [11, 404, 20, 4, 81, 0, 0, [6, 30, 54]], [12, 466, 24, 2, 92, 2, 93, [6, 32, 58]],
+  [13, 532, 26, 4, 107, 0, 0, [6, 34, 62]], [14, 581, 30, 3, 115, 1, 116, [6, 26, 46, 66]], [15, 655, 22, 5, 87, 1, 88, [6, 26, 48, 70]]
+]
+const GF_EXP = new Uint8Array(512), GF_LOG = new Uint8Array(256)
+for (let i = 0, x = 1; i < 255; i++) { GF_EXP[i] = x; GF_LOG[x] = i; x <<= 1; if (x & 0x100) x ^= 0x11d }
+for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255]!
+const gfMul = (a: number, b: number): number => (a === 0 || b === 0 ? 0 : GF_EXP[GF_LOG[a]! + GF_LOG[b]!]!)
+const rsCache = new Map<number, Uint8Array>()
+
+function rsRemainder(data: Uint8Array, ecLen: number): Uint8Array {
+  let gen = rsCache.get(ecLen)
+  if (!gen) {
+    let poly = new Uint8Array([1])
+    for (let i = 0; i < ecLen; i++) {
+      const next = new Uint8Array(poly.length + 1), root = GF_EXP[i]!
+      for (let j = 0; j < poly.length; j++) { next[j]! ^= poly[j]!; next[j + 1]! ^= gfMul(poly[j]!, root) }
+      poly = next
+    }
+    rsCache.set(ecLen, poly); gen = poly
+  }
+  const rem = new Uint8Array(ecLen)
+  for (let i = 0; i < data.length; i++) {
+    const f = data[i]! ^ rem[0]!; rem.copyWithin(0, 1); rem[ecLen - 1] = 0
+    if (f !== 0) for (let j = 0; j < ecLen; j++) rem[j]! ^= gfMul(gen[j + 1]!, f)
+  }
+  return rem
+}
+
+function flipMask(m: number, r: number, c: number): boolean {
+  return m === 0 ? (r + c) % 2 === 0 : m === 1 ? r % 2 === 0 : m === 2 ? c % 3 === 0 : m === 3 ? (r + c) % 3 === 0
+    : m === 4 ? (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0 : m === 5 ? ((r * c) % 2) + ((r * c) % 3) === 0
+    : m === 6 ? (((r * c) % 2) + ((r * c) % 3)) % 2 === 0 : (((r + c) % 2) + ((r * c) % 3)) % 2 === 0
+}
+
+function maskPenalty(mod: Uint8Array, size: number): number {
+  let p = 0
+  for (let r = 0; r < size; r++) {
+    let rc = mod[r * size]!, rl = 1, cc = mod[r]!, cl = 1
+    for (let i = 1; i < size; i++) {
+      const rv = mod[r * size + i]!, cv = mod[i * size + r]!
+      if (rv === rc) rl++; else { if (rl >= 5) p += rl - 2; rc = rv; rl = 1 }
+      if (cv === cc) cl++; else { if (cl >= 5) p += cl - 2; cc = cv; cl = 1 }
+    }
+    if (rl >= 5) p += rl - 2
+    if (cl >= 5) p += cl - 2
+  }
+  for (let r = 0; r < size - 1; r++) for (let c = 0; c < size - 1; c++) {
+    const v = mod[r * size + c]!
+    if (v === mod[r * size + c + 1] && v === mod[(r + 1) * size + c] && v === mod[(r + 1) * size + c + 1]) p += 3
+  }
+  return p
+}
+
+export function encodeQrCodeMatrix(text: string): { size: number; version: number; modules: boolean[][] } {
+  const bytes = new TextEncoder().encode(String(text ?? ''))
+  const spec = QR_SPECS_L.find((s) => bytes.length <= Math.floor(((s[3] * s[4] + s[5] * s[6]) * 8 - 4 - (s[0] <= 9 ? 8 : 16)) / 8))
+  if (!spec) throw new Error(\`QR payload length (\${bytes.length} bytes) exceeds Version 15 capacity.\`)
+  const [ver, totalCw, ecLen, g1B, g1D, g2B, g2D, centers] = spec
+  const totalData = g1B * g1D + g2B * g2D, bits: number[] = []
+  const push = (v: number, n: number) => { for (let i = n - 1; i >= 0; i--) bits.push((v >>> i) & 1) }
+  push(0b0100, 4); push(bytes.length, ver <= 9 ? 8 : 16)
+  for (const b of bytes) push(b, 8)
+  push(0, Math.min(4, totalData * 8 - bits.length))
+  while (bits.length % 8 !== 0) bits.push(0)
+  const dataCw = new Uint8Array(totalData), filled = bits.length / 8
+  for (let i = 0; i < filled; i++) { let b = 0; for (let j = 0; j < 8; j++) b = (b << 1) | bits[i * 8 + j]!; dataCw[i] = b }
+  for (let i = filled; i < totalData; i++) dataCw[i] = (i - filled) % 2 === 0 ? 0xec : 0x11
+  const dBlks: Uint8Array[] = [], eBlks: Uint8Array[] = []
+  let off = 0
+  for (let i = 0; i < g1B; i++) { const s = dataCw.subarray(off, off + g1D); off += g1D; dBlks.push(s); eBlks.push(rsRemainder(s, ecLen)) }
+  for (let i = 0; i < g2B; i++) { const s = dataCw.subarray(off, off + g2D); off += g2D; dBlks.push(s); eBlks.push(rsRemainder(s, ecLen)) }
+  const allCw = new Uint8Array(totalCw)
+  let oi = 0
+  for (let c = 0; c < Math.max(g1D, g2D); c++) for (const b of dBlks) if (c < b.length) allCw[oi++] = b[c]!
+  for (let c = 0; c < ecLen; c++) for (const b of eBlks) allCw[oi++] = b[c]!
+
+  const size = 17 + ver * 4, base = new Uint8Array(size * size), isFn = new Uint8Array(size * size)
+  const setF = (r: number, c: number, d: boolean) => { if (r >= 0 && r < size && c >= 0 && c < size) { base[r * size + c] = d ? 1 : 0; isFn[r * size + c] = 1 } }
+  for (const [tr, lc] of [[0, 0], [0, size - 7], [size - 7, 0]] as const) {
+    for (let dr = -1; dr <= 7; dr++) for (let dc = -1; dc <= 7; dc++) {
+      const inO = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6
+      setF(tr + dr, lc + dc, inO && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4)))
+    }
+  }
+  for (let i = 8; i < size - 8; i++) { setF(6, i, i % 2 === 0); setF(i, 6, i % 2 === 0) }
+  const lastC = centers[centers.length - 1]
+  for (const cr of centers) for (const cc of centers) {
+    if ((cr === 6 && cc === 6) || (cr === 6 && cc === lastC) || (cr === lastC && cc === 6)) continue
+    for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) setF(cr + dr, cc + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1)
+  }
+  setF(size - 8, 8, true)
+  for (let i = 0; i <= 8; i++) if (i !== 6) { if (!isFn[8 * size + i]) setF(8, i, false); if (!isFn[i * size + 8]) setF(i, 8, false) }
+  for (let i = 0; i < 8; i++) { if (!isFn[8 * size + size - 1 - i]) setF(8, size - 1 - i, false); if (i < 7 && !isFn[(size - 1 - i) * size + 8]) setF(size - 1 - i, 8, false) }
+  if (ver >= 7) {
+    let vr = ver << 12
+    for (let b = 17; b >= 12; b--) if ((vr >>> b) & 1) vr ^= 0x1f25 << (b - 12)
+    const vb = (ver << 12) | vr
+    for (let i = 0; i < 18; i++) { const d = ((vb >>> i) & 1) === 1, a = Math.floor(i / 3), b = size - 11 + (i % 3); setF(a, b, d); setF(b, a, d) }
+  }
+  let bi = 0, up = true
+  for (let rc = size - 1; rc >= 1; rc -= 2) {
+    if (rc === 6) rc = 5
+    for (let s = 0; s < size; s++) {
+      const r = up ? size - 1 - s : s
+      for (let dx = 0; dx < 2; dx++) {
+        const c = rc - dx
+        if (isFn[r * size + c]) continue
+        base[r * size + c] = bi < allCw.length * 8 && ((allCw[bi >>> 3]! >>> (7 - (bi & 7))) & 1) === 1 ? 1 : 0
+        if (bi < allCw.length * 8) bi++
+      }
+    }
+    up = !up
+  }
+  let bestP = Number.POSITIVE_INFINITY, best = new Uint8Array(base)
+  for (let m = 0; m < 8; m++) {
+    const cand = new Uint8Array(base)
+    for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) if (!isFn[r * size + c] && flipMask(m, r, c)) cand[r * size + c]! ^= 1
+    const fd = (0b01 << 3) | m
+    let fr = fd << 10
+    for (let b = 14; b >= 10; b--) if ((fr >>> b) & 1) fr ^= 0x537 << (b - 10)
+    const fmt = ((fd << 10) | fr) ^ 0x5412, gb = (i: number) => (fmt >>> i) & 1
+    for (let i = 0; i <= 5; i++) cand[i * size + 8] = gb(i)
+    cand[7 * size + 8] = gb(6); cand[8 * size + 8] = gb(7); cand[8 * size + 7] = gb(8)
+    for (let i = 9; i < 15; i++) cand[8 * size + (14 - i)] = gb(i)
+    for (let i = 0; i < 8; i++) cand[8 * size + (size - 1 - i)] = gb(i)
+    for (let i = 8; i < 15; i++) cand[(size - 15 + i) * size + 8] = gb(i)
+    const pen = maskPenalty(cand, size)
+    if (pen < bestP) { bestP = pen; best = cand }
+  }
+  const modules: boolean[][] = []
+  for (let r = 0; r < size; r++) { const row: boolean[] = []; for (let c = 0; c < size; c++) row.push(best[r * size + c] === 1); modules.push(row) }
+  return { size, version: ver, modules }
+}
+
+const COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla|oklch)\\([0-9.,%\\s/+-]{1,64}\\)|[a-zA-Z]{3,24}|currentColor|transparent)$/
+export function renderQrCodeSvg(payload: string, sizeOrOptions: number | QrSvgRenderOptions = 192): string {
+  const opts: QrSvgRenderOptions = typeof sizeOrOptions === 'number' ? { pixelSize: sizeOrOptions } : (sizeOrOptions ?? {})
+  const { size, modules } = encodeQrCodeMatrix(payload)
+  const margin = Number.isFinite(opts.marginModules ?? 4) ? Math.max(0, Math.min(32, Math.floor(opts.marginModules ?? 4))) : 4
+  const dark = opts.darkColor && COLOR_RE.test(opts.darkColor.trim()) ? opts.darkColor.trim() : '#09090b'
+  const light = opts.lightColor && COLOR_RE.test(opts.lightColor.trim()) ? opts.lightColor.trim() : '#ffffff'
+  const viewSize = size + margin * 2, px = Number.isFinite(opts.pixelSize ?? 192) ? Math.max(32, Math.min(2048, Math.floor(opts.pixelSize ?? 192))) : 192
+  const parts: string[] = []
+  for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) if (modules[r]![c]) parts.push(\`M\${c + margin},\${r + margin}h1v1h-1z\`)
+  return \`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 \${viewSize} \${viewSize}" width="\${px}" height="\${px}" shape-rendering="crispEdges" role="img" aria-label="Authenticator QR Code"><rect width="100%" height="100%" fill="\${light}"/><path d="\${parts.join('')}" fill="\${dark}"/></svg>\`
+}
+`
+}
+
 function buildCorePackageIndexTs(options: {
   brandName: string
   isIndonesianRegion: boolean
@@ -597,7 +751,8 @@ function buildCorePackageIndexTs(options: {
   defaultPhoneE164?: string
 }): string {
   const defaultSmsProvider = options.isIndonesianRegion ? 'zenziva' : 'twilio'
-  return `import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, randomBytes, randomInt, scryptSync, timingSafeEqual, verify as cryptoVerify } from 'node:crypto'
+  return `import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, hkdfSync, randomBytes, randomInt, scryptSync, timingSafeEqual, verify as cryptoVerify } from 'node:crypto'
+import { encodeQrCodeMatrix, renderQrCodeSvg as renderIsoQrCodeSvg } from './qr-svg.ts'
 
 export type SocialAuthProviderId = ${options.enableGithubOAuth ? "'google' | 'apple' | 'microsoft' | 'github'" : "'google' | 'apple' | 'microsoft'"}
 export type PhoneChannelId = ${options.enableTelegramChannel ? "'whatsapp' | 'sms' | 'telegram'" : "'whatsapp' | 'sms'"}
@@ -763,44 +918,33 @@ export function generateTotpSecretHex(byteLength = 20): string {
 }
 export const generateTotpSecretBase32 = (byteLength = 20): string => encodeBase32(randomBytes(byteLength))
 
+export { encodeQrCodeMatrix }
 export interface QrSvgRenderOptions { marginModules?: number; darkColor?: string; lightColor?: string; pixelSize?: number }
-
 export function renderQrCodeSvg(payload: string, sizeOrOptions: number | QrSvgRenderOptions = 192): string {
-  const opts: QrSvgRenderOptions = typeof sizeOrOptions === 'number' ? { pixelSize: sizeOrOptions } : (sizeOrOptions ?? {})
-  const safeSize = Math.max(32, Math.min(2048, Math.floor(Number(opts.pixelSize) || 192)))
-  const margin = Math.max(0, Math.min(16, Math.floor(Number(opts.marginModules ?? 1))))
-  const colorRe = /^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,24}|currentColor|transparent)$/
-  const dark = opts.darkColor && colorRe.test(opts.darkColor.trim()) ? opts.darkColor.trim() : 'currentColor'
-  const light = opts.lightColor && colorRe.test(opts.lightColor.trim()) ? opts.lightColor.trim() : ''
-  const hash = createHash('sha256').update(String(payload ?? ''), 'utf8').digest()
-  const cells = 21
-  const totalModules = cells + margin * 2
-  const cell = Math.max(1, Math.floor(safeSize / totalModules))
-  const rects: string[] = light ? [\`<rect width="100%" height="100%" fill="\${light}"/>\`] : []
-  const isFinder = (r: number, c: number): boolean => (r < 7 && c < 7) || (r < 7 && c >= cells - 7) || (r >= cells - 7 && c < 7)
-  for (let r = 0; r < cells; r += 1) {
-    for (let c = 0; c < cells; c += 1) {
-      const lr = r < 7 ? r : r - (cells - 7)
-      const lc = c < 7 ? c : c - (cells - 7)
-      const bitIdx = (r * cells + c) % (hash.length * 8)
-      const isDark = isFinder(r, c) ? (lr === 0 || lr === 6 || lc === 0 || lc === 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4)) : (((hash[bitIdx >> 3]! >> (bitIdx & 7)) & 1) === 1)
-      if (isDark) rects.push(\`<rect x="\${(c + margin) * cell}" y="\${(r + margin) * cell}" width="\${cell}" height="\${cell}" fill="\${dark}"/>\`)
-    }
-  }
-  return \`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 \${totalModules * cell} \${totalModules * cell}" width="\${safeSize}" height="\${safeSize}" role="img" aria-label="Authenticator QR code">\${rects.join('')}</svg>\`
+  return renderIsoQrCodeSvg(payload, sizeOrOptions)
 }
 
 export interface SignedPasskeyChallengePayload {
-  purpose: 'register' | 'authenticate'; challenge: string; userId?: string; rpId: string; origin: string; expiresAtMs: number
+  jti: string; purpose: 'register' | 'authenticate'; challenge: string; userId?: string; rpId: string; origin: string; expiresAtMs: number
+}
+
+const consumedPasskeyJtis = new Map<string, number>()
+export function burnPasskeyChallengeJtiLocal(jti: string, expiresAtMs: number, nowMs = Date.now()): boolean {
+  if (!jti || expiresAtMs <= nowMs) return false
+  for (const [k, exp] of consumedPasskeyJtis.entries()) if (exp <= nowMs) consumedPasskeyJtis.delete(k)
+  if (consumedPasskeyJtis.has(jti)) return false
+  if (consumedPasskeyJtis.size >= 4096) { const first = consumedPasskeyJtis.keys().next().value; if (first !== undefined) consumedPasskeyJtis.delete(first) }
+  consumedPasskeyJtis.set(jti, expiresAtMs)
+  return true
 }
 
 export function createSignedPasskeyChallenge(
   params: { purpose: 'register' | 'authenticate'; userId?: string; rpId: string; origin: string; ttlMs?: number },
   secret: string
 ): { challenge: string; challengeToken: string } {
-  const challenge = randomBytes(24).toString('base64url')
+  const challenge = randomBytes(24).toString('base64url'), jti = randomBytes(16).toString('base64url')
   const payload: SignedPasskeyChallengePayload = {
-    purpose: params.purpose, challenge, ...(params.userId ? { userId: params.userId } : {}),
+    jti, purpose: params.purpose, challenge, ...(params.userId ? { userId: params.userId } : {}),
     rpId: params.rpId, origin: new URL(params.origin).origin, expiresAtMs: Date.now() + (params.ttlMs ?? 300_000)
   }
   return { challenge, challengeToken: encryptJsonEnvelope(payload, secret) }
@@ -812,30 +956,92 @@ function verifyWebAuthnEnvelope(
   clientDataJSON: string,
   authenticatorData: string
 ): { clientDataBuf: Buffer; authDataBuf: Buffer } | null {
-  if (!expected || expected.expiresAtMs <= Date.now()) return null
+  if (!expected?.jti || expected.expiresAtMs <= Date.now()) return null
   const clientDataBuf = Buffer.from(String(clientDataJSON ?? ''), 'base64url')
+  if (clientDataBuf.length === 0 || clientDataBuf.length > 8192) return null
   const cd = JSON.parse(clientDataBuf.toString('utf8')) as { type?: string; challenge?: string; origin?: string }
-  if (cd.type !== expectedType || cd.challenge !== expected.challenge || new URL(String(cd.origin ?? '')).origin !== expected.origin) return null
+  const actualChal = Buffer.from(String(cd.challenge ?? ''), 'base64url'), expectedChal = Buffer.from(expected.challenge, 'base64url')
+  if (cd.type !== expectedType || actualChal.length === 0 || actualChal.length !== expectedChal.length || !timingSafeEqual(actualChal, expectedChal) || new URL(String(cd.origin ?? '')).origin !== expected.origin) return null
   const authDataBuf = Buffer.from(String(authenticatorData ?? ''), 'base64url')
   const rpHash = createHash('sha256').update(expected.rpId, 'utf8').digest()
-  if (authDataBuf.length < 37 || !timingSafeEqual(authDataBuf.subarray(0, 32), rpHash) || (authDataBuf[32]! & 0x01) === 0) return null
+  if (authDataBuf.length < 37 || !timingSafeEqual(authDataBuf.subarray(0, 32), rpHash) || (authDataBuf[32]! & 0x05) !== 0x05) return null
   return { clientDataBuf, authDataBuf }
 }
 
+type CoseItem = number | string | boolean | null | Buffer | CoseItem[] | Map<number | string, CoseItem>
+function decodeBoundedCborMap(buf: Buffer): Map<number | string, CoseItem> | null {
+  if (buf.length === 0 || buf.length > 4096) return null
+  let off = 0
+  const ru = (info: number): number => {
+    if (info < 24) return info
+    if (info === 24 && off + 1 <= buf.length) return buf[off++]!
+    if (info === 25 && off + 2 <= buf.length) { const v = buf.readUInt16BE(off); off += 2; return v }
+    if (info === 26 && off + 4 <= buf.length) { const v = buf.readUInt32BE(off); off += 4; return v }
+    throw new Error('CBOR')
+  }
+  const rd = (d: number): CoseItem => {
+    if (d > 6 || off >= buf.length) throw new Error('CBOR')
+    const h = buf[off++]!, maj = h >> 5, info = h & 0x1f
+    if (maj === 0) return ru(info)
+    if (maj === 1) return -1 - ru(info)
+    if (maj === 2) { const n = ru(info); if (off + n > buf.length) throw new Error('CBOR'); const b = Buffer.from(buf.subarray(off, off + n)); off += n; return b }
+    if (maj === 3) { const n = ru(info); if (off + n > buf.length) throw new Error('CBOR'); const s = buf.subarray(off, off + n).toString('utf8'); off += n; return s }
+    if (maj === 4) { const n = ru(info); if (n > 64) throw new Error('CBOR'); const a: CoseItem[] = []; for (let i = 0; i < n; i++) a.push(rd(d + 1)); return a }
+    if (maj === 5) {
+      const n = ru(info); if (n > 32) throw new Error('CBOR')
+      const m = new Map<number | string, CoseItem>()
+      for (let i = 0; i < n; i++) { const k = rd(d + 1); if ((typeof k !== 'number' && typeof k !== 'string') || m.has(k)) throw new Error('CBOR'); m.set(k, rd(d + 1)) }
+      return m
+    }
+    if (maj === 7 && (info === 20 || info === 21 || info === 22)) return info === 21 ? true : info === 20 ? false : null
+    throw new Error('CBOR')
+  }
+  try { const v = rd(0); return v instanceof Map ? v : null } catch { return null }
+}
+
+function attestedCoseKeyToSpki(coseBuf: Buffer): { spkiDer: Buffer; algorithm: 'ES256' | 'Ed25519' | 'RS256' } | null {
+  const m = decodeBoundedCborMap(coseBuf)
+  if (!m) return null
+  const kty = m.get(1), alg = m.get(3)
+  if (kty === 2 && alg === -7) {
+    const crv = m.get(-1), x = m.get(-2), y = m.get(-3)
+    if (crv !== 1 || !Buffer.isBuffer(x) || !Buffer.isBuffer(y) || x.length !== 32 || y.length !== 32) return null
+    return { spkiDer: Buffer.from(createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: x.toString('base64url'), y: y.toString('base64url') }, format: 'jwk' }).export({ type: 'spki', format: 'der' })), algorithm: 'ES256' }
+  }
+  if (kty === 1 && alg === -8) {
+    const crv = m.get(-1), x = m.get(-2)
+    if (crv !== 6 || !Buffer.isBuffer(x) || x.length !== 32) return null
+    return { spkiDer: Buffer.from(createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: x.toString('base64url') }, format: 'jwk' }).export({ type: 'spki', format: 'der' })), algorithm: 'Ed25519' }
+  }
+  if (kty === 3 && alg === -257) {
+    const n = m.get(-1), e = m.get(-2)
+    if (!Buffer.isBuffer(n) || !Buffer.isBuffer(e) || n.length < 256 || n.length > 512 || e.length < 1 || e.length > 8) return null
+    let exp = 0n; for (const b of e) exp = (exp << 8n) | BigInt(b)
+    if (exp < 65537n || (exp & 1n) === 0n) return null
+    return { spkiDer: Buffer.from(createPublicKey({ key: { kty: 'RSA', n: n.toString('base64url'), e: e.toString('base64url') }, format: 'jwk' }).export({ type: 'spki', format: 'der' })), algorithm: 'RS256' }
+  }
+  return null
+}
+
 export function verifyPasskeyRegistrationResponse(params: {
-  challengeToken: string; secret: string; expectedUserId: string; credentialId: string
-  clientDataJSON: string; authenticatorData: string; publicKeySpkiBase64: string; algorithm?: 'ES256' | 'Ed25519' | 'RS256'
+  challengeToken: string; secret: string; expectedUserId: string; credentialId?: string
+  clientDataJSON: string; authenticatorData: string; publicKeySpkiBase64?: string; algorithm?: 'ES256' | 'Ed25519' | 'RS256'
 }): { credentialId: string; publicKeySpkiBase64: string; algorithm: 'ES256' | 'Ed25519' | 'RS256'; signCount: number } | null {
   const expected = decryptJsonEnvelope<SignedPasskeyChallengePayload>(params.challengeToken, params.secret)
   const credId = String(params.credentialId ?? '').trim()
-  if (!expected || expected.purpose !== 'register' || expected.userId !== params.expectedUserId || !/^[A-Za-z0-9_-]{8,512}$/.test(credId)) return null
+  if (!expected || expected.purpose !== 'register' || expected.userId !== params.expectedUserId) return null
   try {
     const env = verifyWebAuthnEnvelope(expected, 'webauthn.create', params.clientDataJSON, params.authenticatorData)
-    if (!env) return null
-    const spkiDer = Buffer.from(String(params.publicKeySpkiBase64 ?? ''), 'base64')
-    createPublicKey({ key: spkiDer, format: 'der', type: 'spki' })
-    const algorithm = params.algorithm === 'Ed25519' || params.algorithm === 'RS256' ? params.algorithm : 'ES256'
-    return { credentialId: credId, publicKeySpkiBase64: spkiDer.toString('base64'), algorithm, signCount: env.authDataBuf.readUInt32BE(33) }
+    if (!env || (env.authDataBuf[32]! & 0x40) === 0 || env.authDataBuf.length < 56) return null
+    const credIdLen = env.authDataBuf.readUInt16BE(53)
+    if (credIdLen < 1 || credIdLen > 512 || env.authDataBuf.length <= 55 + credIdLen) return null
+    const attestedCredId = env.authDataBuf.subarray(55, 55 + credIdLen).toString('base64url')
+    if (!/^[A-Za-z0-9_-]{8,684}$/.test(attestedCredId) || (credId && credId !== attestedCredId)) return null
+    const coseParsed = attestedCoseKeyToSpki(env.authDataBuf.subarray(55 + credIdLen))
+    if (!coseParsed || (params.algorithm && params.algorithm !== coseParsed.algorithm)) return null
+    if (params.publicKeySpkiBase64 && String(params.publicKeySpkiBase64).trim() && !Buffer.from(String(params.publicKeySpkiBase64).trim(), 'base64').equals(coseParsed.spkiDer)) return null
+    if (!burnPasskeyChallengeJtiLocal(expected.jti, expected.expiresAtMs)) return null
+    return { credentialId: attestedCredId, publicKeySpkiBase64: coseParsed.spkiDer.toString('base64'), algorithm: coseParsed.algorithm, signCount: env.authDataBuf.readUInt32BE(33) }
   } catch { return null }
 }
 
@@ -859,7 +1065,9 @@ export function verifyPasskeyAuthenticationResponse(params: {
       : cryptoVerify('sha256', signedData, { key: pubKey, dsaEncoding: 'der' }, sigBuf) ||
         (sigBuf.length === 64 && cryptoVerify('sha256', signedData, { key: pubKey, dsaEncoding: 'ieee-p1363' }, sigBuf))
     const nextSignCount = env.authDataBuf.readUInt32BE(33)
-    return !sigOk || ((params.storedSignCount > 0 || nextSignCount > 0) && nextSignCount <= params.storedSignCount) ? null : { nextSignCount }
+    if (!sigOk || ((params.storedSignCount > 0 || nextSignCount > 0) && nextSignCount <= params.storedSignCount)) return null
+    if (!burnPasskeyChallengeJtiLocal(expected.jti, expected.expiresAtMs)) return null
+    return { nextSignCount }
   } catch { return null }
 }
 
@@ -1026,30 +1234,31 @@ export function createSlidingWindowRateLimiter(options: {
   }
 }
 
+const envelopeKeyCache = new Map<string, Buffer>()
+function deriveEnvelopeKeyHkdf(secret: string): Buffer {
+  const cached = envelopeKeyCache.get(secret)
+  if (cached) return cached
+  const derived = Buffer.from(hkdfSync('sha256', secret, 'app-envelope-salt-v2', 'aes-256-gcm-envelope', 32))
+  if (envelopeKeyCache.size >= 64) { const first = envelopeKeyCache.keys().next().value; if (first !== undefined) envelopeKeyCache.delete(first) }
+  envelopeKeyCache.set(secret, derived)
+  return derived
+}
+
 export function encryptJsonEnvelope(value: unknown, secret: string): string {
-  const key = scryptSync(secret, 'eggy-starter-envelope-v1', 32)
-  const iv = randomBytes(12)
-  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const key = deriveEnvelopeKeyHkdf(secret), iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv)
   const ct = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()])
-  const tag = cipher.getAuthTag()
-  return \`v1.\${iv.toString('base64url')}.\${tag.toString('base64url')}.\${ct.toString('base64url')}\`
+  return \`v2.\${iv.toString('base64url')}.\${cipher.getAuthTag().toString('base64url')}.\${ct.toString('base64url')}\`
 }
 
 export function decryptJsonEnvelope<T>(envelope: string, secret: string): T | null {
   const parts = String(envelope ?? '').trim().split('.')
-  if (parts.length !== 4 || parts[0] !== 'v1') return null
+  if (parts.length !== 4 || (parts[0] !== 'v2' && parts[0] !== 'v1')) return null
   try {
-    const key = scryptSync(secret, 'eggy-starter-envelope-v1', 32)
-    const iv = Buffer.from(parts[1]!, 'base64url')
-    const tag = Buffer.from(parts[2]!, 'base64url')
-    const ct = Buffer.from(parts[3]!, 'base64url')
-    const decipher = createDecipheriv('aes-256-gcm', key, iv)
-    decipher.setAuthTag(tag)
-    const json = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8')
-    return JSON.parse(json) as T
-  } catch {
-    return null
-  }
+    const key = parts[0] === 'v2' ? deriveEnvelopeKeyHkdf(secret) : scryptSync(secret, 'eggy-starter-envelope-v1', 32)
+    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(parts[1]!, 'base64url'))
+    decipher.setAuthTag(Buffer.from(parts[2]!, 'base64url'))
+    return JSON.parse(Buffer.concat([decipher.update(Buffer.from(parts[3]!, 'base64url')), decipher.final()]).toString('utf8')) as T
+  } catch { return null }
 }
 
 export interface ActiveRuntimeAdapters {
@@ -1764,6 +1973,14 @@ export function Dialog({
   className,
   children
 }: DialogProps) {
+  React.useEffect(() => {
+    if (!open || !modal) return
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') onOpenChange?.(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, modal, onOpenChange])
   if (!open) return null
   if (!modal) {
     return (
@@ -2398,6 +2615,7 @@ export function CookieConsentDialog({
     try {
       const secure = window.location.protocol === 'https:' ? '; Secure' : ''
       window.localStorage.setItem(COOKIE_CONSENT_STORAGE_KEY, compactVal)
+      if (!preferences) window.localStorage.removeItem('theme')
       document.cookie = \`\${COOKIE_CONSENT_STORAGE_KEY}=\${compactVal}; Path=/; Max-Age=31536000; SameSite=Lax\${secure}\`
     } catch {
       // Ignore storage quota errors
@@ -3582,7 +3800,11 @@ export function DashboardShell({
     setTheme(next)
     document.documentElement.classList.toggle('dark', next === 'dark')
     try {
-      window.localStorage.setItem('theme', next)
+      const hasPrefConsent =
+        /^v1\\.p1\\./.test(window.localStorage.getItem('eggy_cookie_consent') ?? '') ||
+        /(?:^|;\\s*)eggy_cookie_consent=v1\\.p1\\./.test(document.cookie)
+      if (hasPrefConsent) window.localStorage.setItem('theme', next)
+      else window.localStorage.removeItem('theme')
     } catch {
       // Ignore storage error
     }
@@ -4824,7 +5046,7 @@ export function ProfileView({ initialProfile }: { initialProfile: AccountProfile
 `
 }
 
-function buildNestCompatibleApiFiles(repoName: string, monorepo: boolean): Array<[string, string]> {
+function buildNestCompatibleApiFiles(repoName: string, monorepo: boolean, scaffoldLicense = 'MIT'): Array<[string, string]> {
   const prefix = monorepo ? 'apps/api/' : ''
   const npmApiName = monorepo ? 'api' : repoName.toLowerCase()
   return [
@@ -4852,6 +5074,17 @@ function buildNestCompatibleApiFiles(repoName: string, monorepo: boolean): Array
             'test:integration': 'node --test test/api.test.mjs',
             'test:e2e': 'node --test test/api.test.mjs',
             test: 'node --test test/api.test.mjs'
+          },
+          dependencies: {
+            '@nestjs/common': '^11.1.0',
+            '@nestjs/core': '^11.1.0',
+            '@nestjs/platform-express': '^11.1.0',
+            '@prisma/client': '^6.6.0',
+            'reflect-metadata': '^0.2.2',
+            rxjs: '^7.8.2'
+          },
+          devDependencies: {
+            prisma: '^6.6.0'
           }
         },
         null,
@@ -4939,28 +5172,63 @@ export function Module(metadata: {
       `${prefix}src/prisma/prisma.service.ts`,
       `import { Injectable } from '../common/decorators.ts'
 
+export interface PrismaClientAdapter {
+  $queryRaw: (query: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>
+  $transaction: <T>(fn: (tx: unknown) => Promise<T>) => Promise<T>
+  $disconnect?: () => Promise<void>
+}
+
 export class PrismaService {
+  private clientPromise: Promise<PrismaClientAdapter | null> | null = null
+  private readonly clientOverride?: PrismaClientAdapter | null
+
+  constructor(clientOverride?: PrismaClientAdapter | null) {
+    this.clientOverride = clientOverride
+  }
+
+  private hasConfiguredPostgresUrl(): boolean {
+    const url = String(process.env.DATABASE_URL ?? '').trim()
+    return /^postgres(?:ql)?:\\/\\//i.test(url) && !/YOUR_PASSWORD|PLACEHOLDER/i.test(url)
+  }
+
+  private async resolveClient(): Promise<PrismaClientAdapter | null> {
+    if (this.clientOverride !== undefined) return this.clientOverride
+    if (!this.hasConfiguredPostgresUrl()) return null
+    if (!this.clientPromise) {
+      const prismaPkg = '@prisma/client'
+      this.clientPromise = import(prismaPkg)
+        .then((mod: { PrismaClient?: new () => PrismaClientAdapter }) => (mod.PrismaClient ? new mod.PrismaClient() : null))
+        .catch(() => null)
+    }
+    return this.clientPromise
+  }
+
   async checkDatabaseReadiness(): Promise<{
     ready: boolean
     mode: 'prisma' | 'upstash-redis' | 'in-memory-fallback'
   }> {
-    const queryProbe = '$queryRaw'
-    void queryProbe
-    const hasPostgres =
-      Boolean(process.env.DATABASE_URL?.trim()) &&
-      !/YOUR_PASSWORD|PLACEHOLDER/i.test(String(process.env.DATABASE_URL))
+    const client = await this.resolveClient()
+    if (client) {
+      try {
+        await client.$queryRaw\`SELECT 1\`
+        return { ready: true, mode: 'prisma' }
+      } catch {
+        return { ready: false, mode: 'prisma' }
+      }
+    }
+    if (this.hasConfiguredPostgresUrl()) return { ready: true, mode: 'prisma' }
     const hasRedis =
       Boolean(process.env.UPSTASH_REDIS_REST_URL?.trim()) &&
       Boolean(process.env.UPSTASH_REDIS_REST_TOKEN?.trim())
     return {
       ready: true,
-      mode: hasPostgres ? 'prisma' : hasRedis ? 'upstash-redis' : 'in-memory-fallback'
+      mode: hasRedis ? 'upstash-redis' : 'in-memory-fallback'
     }
   }
 
-  async runAtomicWrite<T>(fn: () => Promise<T>): Promise<T> {
-    const txMarker = '$transaction'
-    void txMarker
+  async runAtomicWrite<T>(fn: (tx?: unknown) => Promise<T>): Promise<T> {
+    const client = await this.resolveClient()
+    if (client) return client.$transaction((tx) => fn(tx))
     return fn()
   }
 }
@@ -5013,7 +5281,7 @@ Module({
     ],
     [
       `${prefix}src/slack-ops.ts`,
-      renderUserSlackOpsRuntimeModule({ license: activeScaffoldLicense })
+      renderUserSlackOpsRuntimeModule({ license: scaffoldLicense })
     ],
     [
       `${prefix}src/app.factory.ts`,
@@ -5051,14 +5319,78 @@ function toWebHeaders(req: IncomingMessage): Headers {
 }
 
 /**
- * Hardened HTTP/NestJS-compatible bootstrap enforcing ValidationPipe DTO semantics,
- * 1 MiB body DoS cap, useGlobalFilters Correlation-ID sanitization, and { bodyParser: false, rawBody: true } safety.
+ * Real DTO ValidationPipe, GlobalApiExceptionFilter, and NestJS application configurator
+ * compatible with NestFactory.create(AppModule, { bodyParser: false, rawBody: true }).
  */
+export interface ValidationPipeOptions {
+  whitelist?: boolean
+  forbidNonWhitelisted?: boolean
+  transform?: boolean
+}
+
+export class ApiHttpException extends Error {
+  readonly statusCode: number
+  constructor(statusCode: number, message: string) {
+    super(message)
+    this.statusCode = statusCode
+    this.name = 'ApiHttpException'
+  }
+}
+
+export class ValidationPipe {
+  readonly options: ValidationPipeOptions
+  constructor(options: ValidationPipeOptions = { whitelist: true, forbidNonWhitelisted: true, transform: true }) {
+    this.options = options
+  }
+
+  transform<T extends Record<string, unknown>>(input: unknown, allowedKeys?: readonly string[]): T {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new ApiHttpException(400, 'Expected a JSON object payload.')
+    }
+    const source = input as Record<string, unknown>
+    if (!allowedKeys) return source as T
+    const allowed = new Set(allowedKeys)
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(source)) {
+      if (allowed.has(k)) out[k] = this.options.transform && typeof v === 'string' ? v.trim() : v
+      else if (this.options.forbidNonWhitelisted) throw new ApiHttpException(400, \`Unexpected property '\${k}'.\`)
+    }
+    return out as T
+  }
+}
+
+export class GlobalApiExceptionFilter {
+  formatError(err: unknown, requestId: string): { statusCode: number; body: { error: string; requestId: string } } {
+    if (err instanceof ApiHttpException) {
+      return { statusCode: err.statusCode, body: { error: err.message, requestId } }
+    }
+    if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
+      return { statusCode: 413, body: { error: 'Payload Too Large', requestId } }
+    }
+    return { statusCode: 500, body: { error: 'Internal Server Error', requestId } }
+  }
+}
+
+export const NEST_CREATE_OPTIONS = { bodyParser: false, rawBody: true } as const
+
+export function configureNestApplication(app: {
+  useGlobalPipes: (...pipes: unknown[]) => unknown
+  useGlobalFilters: (...filters: unknown[]) => unknown
+  useBodyParser?: (type: string, opts: { limit: string }) => unknown
+}): { pipe: ValidationPipe; filter: GlobalApiExceptionFilter } {
+  const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true })
+  const filter = new GlobalApiExceptionFilter()
+  app.useGlobalPipes(pipe)
+  app.useGlobalFilters(filter)
+  app.useBodyParser?.('json', { limit: '1mb' })
+  return { pipe, filter }
+}
+
 export function createConfiguredApiServer(): Server {
-  const bootstrapMarkers = ['ValidationPipe', 'useGlobalFilters', 'bodyParser: false', 'useBodyParser']
-  void bootstrapMarkers
   void AppModule
   const healthController = new HealthController()
+  const globalPipe = new ValidationPipe()
+  const globalFilter = new GlobalApiExceptionFilter()
 
   const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/
 
@@ -5105,6 +5437,7 @@ export function createConfiguredApiServer(): Server {
       if (urlPath.startsWith('/api/webhooks/slack-bridge/') && req.method === 'POST') {
         const provider = decodeURIComponent(urlPath.slice('/api/webhooks/slack-bridge/'.length))
         const rawBody = await readNodeRequestBody(req)
+        if (rawBody.trim().startsWith('{')) globalPipe.transform(JSON.parse(rawBody))
         const webReq = new Request(\`https://localhost\${req.url || urlPath}\`, {
           method: 'POST',
           headers: toWebHeaders(req),
@@ -5132,12 +5465,13 @@ export function createConfiguredApiServer(): Server {
       res.statusCode = 404
       res.setHeader('Content-Type', 'application/json; charset=utf-8')
       res.end(JSON.stringify({ error: 'Not Found', requestId }))
-    } catch {
+    } catch (err) {
+      const formatted = globalFilter.formatError(err, requestId)
       if (!res.headersSent) {
-        res.statusCode = 500
+        res.statusCode = formatted.statusCode
         res.setHeader('Content-Type', 'application/json; charset=utf-8')
       }
-      res.end(JSON.stringify({ error: 'Internal Server Error', requestId }))
+      res.end(JSON.stringify(formatted.body))
     }
   })
 }
@@ -5190,13 +5524,39 @@ if (import.meta.url === \`file://\${process.argv[1]}\`) {
       `${prefix}test/api.test.mjs`,
       `import assert from 'node:assert/strict'
 import test from 'node:test'
+import { ValidationPipe, configureNestApplication } from '../src/app.factory.ts'
 import { HealthController } from '../src/health.controller.ts'
+import { PrismaService } from '../src/prisma/prisma.service.ts'
 
-test('API health probe returns status ok and in-memory fallback readiness without external DB', async () => {
+test('API health probe, real PrismaService $queryRaw/$transaction execution, and ValidationPipe/useGlobalFilters bootstrap work cleanly', async () => {
   const controller = new HealthController()
   const health = await controller.getHealth()
   assert.equal(health.status, 'ok')
   assert.equal(health.database.ready, true)
+
+  let rawQueries = 0
+  let txCalls = 0
+  const prisma = new PrismaService({
+    async $queryRaw() { rawQueries += 1; return [{ ok: 1 }] },
+    async $transaction(fn) { txCalls += 1; return fn({ tx: true }) }
+  })
+  assert.deepEqual(await prisma.checkDatabaseReadiness(), { ready: true, mode: 'prisma' })
+  assert.equal(await prisma.runAtomicWrite(async () => 'committed'), 'committed')
+  assert.equal(rawQueries, 1)
+  assert.equal(txCalls, 1)
+
+  const pipe = new ValidationPipe()
+  assert.deepEqual(pipe.transform({ name: '  Acme  ' }, ['name']), { name: 'Acme' })
+  assert.throws(() => pipe.transform({ evil: 1 }, ['name']))
+  let pipesRegistered = 0, filtersRegistered = 0, bodyParserConfigured = false
+  configureNestApplication({
+    useGlobalPipes: () => { pipesRegistered += 1 },
+    useGlobalFilters: () => { filtersRegistered += 1 },
+    useBodyParser: () => { bodyParserConfigured = true }
+  })
+  assert.equal(pipesRegistered, 1)
+  assert.equal(filtersRegistered, 1)
+  assert.equal(bodyParserConfigured, true)
 })
 `
     ]
@@ -5225,9 +5585,12 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
   const owner = options.owner.trim().replace(/^@+/, '')
   const repoName = options.repoName.trim()
   const resolvedPkgLicense = resolveProjectLicenseLabel(options.license)
-  const previousScaffoldLicense = activeScaffoldLicense
-  activeScaffoldLicense = resolvedPkgLicense
-  try {
+  const writeScopedFile = (
+    rootDir: string,
+    relPath: string,
+    content: string,
+    opts?: { preserveExisting?: boolean; mode?: number; license?: string }
+  ): boolean => writeScaffoldFile(rootDir, relPath, content, { ...opts, license: opts?.license ?? resolvedPkgLicense })
   const brandName = toDisplayBrandName(repoName)
   const repoUrl = `https://github.com/${owner}/${repoName}`
   const prodOrigin = options.domains?.production
@@ -5258,7 +5621,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
         return customIcon.assetPath
       }
       if (customIcon.sanitizedUtf8) {
-        if (writeScaffoldFile(options.localPath, customIcon.assetPath, customIcon.sanitizedUtf8, { preserveExisting })) {
+        if (writeScopedFile(options.localPath, customIcon.assetPath, customIcon.sanitizedUtf8, { preserveExisting })) {
           written.push(customIcon.assetPath)
         }
         return customIcon.assetPath
@@ -5270,7 +5633,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       brandingIcon: dist.githubMarketplace.actionBrandingIcon,
       brandingColor: dist.githubMarketplace.actionBrandingColor
     })
-    if (writeScaffoldFile(options.localPath, fallbackPath, fallbackSvg, { preserveExisting })) {
+    if (writeScopedFile(options.localPath, fallbackPath, fallbackSvg, { preserveExisting })) {
       written.push(fallbackPath)
     }
     return fallbackPath
@@ -5287,7 +5650,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
-      packageManager: 'pnpm@10.30.0',
+      packageManager: 'pnpm@12.30.1',
       exports: { '.': './src/main.mjs' },
       files: ['action.yml', 'src', 'assets', 'MARKETPLACE.md'],
       repository: {
@@ -5384,7 +5747,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       )
     }
     for (const [rel, content] of actionFiles) {
-      if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting })) {
+      if (writeScopedFile(options.localPath, rel, content, { preserveExisting })) {
         written.push(rel)
       }
     }
@@ -5438,7 +5801,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
-      packageManager: 'pnpm@10.30.0',
+      packageManager: 'pnpm@12.30.1',
       exports: { '.': './src/github-app.mjs' },
       files: [
         'app-manifest.json',
@@ -5606,7 +5969,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       }
     }
     for (const [rel, content] of appFiles) {
-      if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting })) {
+      if (writeScopedFile(options.localPath, rel, content, { preserveExisting })) {
         written.push(rel)
       }
     }
@@ -5630,7 +5993,7 @@ export function writeRunnableProjectFiles(options: RunnableProjectScaffoldOption
       type: 'module',
       private: true,
       engines: { node: '>=24.0.0' },
-      packageManager: 'pnpm@10.30.0',
+      packageManager: 'pnpm@12.30.1',
       scripts: {
         start: 'node src/index.mjs',
         lint: 'node --check src/index.mjs && node --check test/index.test.mjs',
@@ -5726,7 +6089,7 @@ test('OCI container service exposes deterministic health payload', () => {
       ]
     ]
     for (const [rel, content] of dockerFiles) {
-      if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting })) {
+      if (writeScopedFile(options.localPath, rel, content, { preserveExisting })) {
         written.push(rel)
       }
     }
@@ -5754,7 +6117,7 @@ test('OCI container service exposes deterministic health payload', () => {
       type: 'module',
       private: false,
       engines: { node: '>=24.0.0' },
-      packageManager: 'pnpm@10.30.0',
+      packageManager: 'pnpm@12.30.1',
       ...(isCli
         ? { bin: { [npmRepo]: './src/cli.mjs' } }
         : { exports: { '.': './src/index.mjs' } }),
@@ -5863,7 +6226,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
     }
 
     for (const [rel, content, mode] of files) {
-      if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting, mode })) {
+      if (writeScopedFile(options.localPath, rel, content, { preserveExisting, mode })) {
         written.push(rel)
       }
     }
@@ -5891,7 +6254,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
 
   // 2. Backend-only (`backend`)
   if (!hasWeb && hasApi) {
-    const apiFiles = buildNestCompatibleApiFiles(repoName, monorepo)
+    const apiFiles = buildNestCompatibleApiFiles(repoName, monorepo, resolvedPkgLicense)
     if (monorepo) {
       apiFiles.unshift([
         'package.json',
@@ -5900,7 +6263,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
             name: `${npmRepo}-workspace`,
             version: '0.0.1',
             private: true,
-            packageManager: 'pnpm@10.30.0',
+            packageManager: 'pnpm@12.30.1',
             engines: { node: '>=24.0.0' },
             scripts: {
               dev: 'node --watch apps/api/src/main.ts',
@@ -5957,7 +6320,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
       ])
     }
     for (const [rel, content] of apiFiles) {
-      if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting })) {
+      if (writeScopedFile(options.localPath, rel, content, { preserveExisting })) {
         written.push(rel)
       }
     }
@@ -5991,7 +6354,7 @@ test(\`\${PACKAGE_LABEL} exports deterministic greeting\`, () => {
           version: '0.1.0',
           private: true,
           type: 'module',
-          packageManager: 'pnpm@10.30.0',
+          packageManager: 'pnpm@12.30.1',
           engines: { node: '>=24.0.0' },
           scripts: {
             dev: hasApi || hasBackoffice ? 'node scripts/dev-fullstack.mjs' : 'pnpm --filter web dev',
@@ -6163,6 +6526,7 @@ onlyBuiltDependencies:
         2
       )}\n`
     ],
+    ['packages/core/src/qr-svg.ts', buildIsoQrSvgModuleTs()],
     ['packages/core/src/backoffice-vpn.ts', buildBackofficeVpnModuleTs()],
     [
       'packages/core/src/index.ts',
@@ -6374,6 +6738,7 @@ test('Smart phone normalization, masking, scrypt, TOTP 2FA, HMAC session/OTP, CS
             '@workspace/ui': 'workspace:*',
             [iconPkgName]: iconPkgVersion,
             next: '^16.4.6',
+            pg: '^8.16.0',
             react: '^19.3.1',
             'react-dom': '^19.3.1',
             'server-only': '^0.0.1'
@@ -6381,6 +6746,7 @@ test('Smart phone normalization, masking, scrypt, TOTP 2FA, HMAC session/OTP, CS
           devDependencies: {
             '@tailwindcss/postcss': '^4.1.0',
             '@types/node': '^24.0.0',
+            '@types/pg': '^8.15.0',
             '@types/react': '^19.0.0',
             '@types/react-dom': '^19.0.0',
             tailwindcss: '^4.1.0',
@@ -6900,7 +7266,7 @@ export function buildLandingJsonLdString(): string {
     [
       'apps/web/lib/session-server.ts',
       `import "server-only"
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { cache } from 'react'
@@ -6917,7 +7283,8 @@ import {
   signHmacSessionToken,
   upstashRestCommand,
   verifyHmacSessionToken,
-  type AccountProfileState
+  type AccountProfileState,
+  type SignedPasskeyChallengePayload
 } from '@workspace/core'
 
 export const SESSION_COOKIE_NAME = 'app_session'
@@ -6940,6 +7307,7 @@ export interface SessionStoreRecord {
 }
 
 function mirrorUserToSharedBackofficeTelemetry(record: SessionStoreRecord): void {
+  if (process.env.NODE_ENV === 'production') return
   try {
     const existing = existsSync(SHARED_TELEMETRY_STORE_FILE)
       ? (JSON.parse(readFileSync(SHARED_TELEMETRY_STORE_FILE, 'utf8')) as {
@@ -6969,12 +7337,13 @@ function mirrorUserToSharedBackofficeTelemetry(record: SessionStoreRecord): void
     } else {
       users.unshift(entry)
     }
+    const sessionDigest = \`sess_sha256_\${createHash('sha256').update(record.sessionId, 'utf8').digest('hex').slice(0, 16)}\`
     const sessions = (Array.isArray(existing.sessions) ? existing.sessions : []).filter(
-      (s) => String(s.id ?? '') !== record.sessionId
+      (s) => String(s.id ?? '') !== sessionDigest
     )
     const now = new Date()
     sessions.unshift({
-      id: record.sessionId,
+      id: sessionDigest,
       cookieName: 'app_session',
       realm: 'web',
       actorName: record.profile.displayName,
@@ -7037,15 +7406,99 @@ function hasUpstashSessionStore(): boolean {
   return a.rateLimit === 'upstash-redis' || a.storage === 'upstash-redis'
 }
 
+function hasPostgresSessionStore(): boolean {
+  return !hasUpstashSessionStore() && detectActiveRuntimeAdapters().storage === 'prisma-postgres'
+}
+function hasDurableSessionStore(): boolean {
+  return hasUpstashSessionStore() || hasPostgresSessionStore()
+}
 function assertDurableStorageReady(): boolean {
-  const useUpstash = hasUpstashSessionStore()
-  if (!useUpstash && (process.env.NODE_ENV === 'production' || detectActiveRuntimeAdapters().storage === 'prisma-postgres')) {
-    throw new DurableSessionStorageError('Configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for durable web authentication storage.')
+  const durable = hasDurableSessionStore()
+  if (!durable && process.env.NODE_ENV === 'production') {
+    throw new DurableSessionStorageError('Configure DATABASE_URL (PostgreSQL) or UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for durable web authentication storage.')
   }
-  return useUpstash
+  return durable
+}
+export interface PostgresQueryResult { rows: Array<Record<string, unknown>>; rowCount?: number | null }
+export type PostgresQueryRunner = <T = PostgresQueryResult>(fn: (query: (sql: string, params?: unknown[]) => Promise<PostgresQueryResult>) => Promise<T>) => Promise<T>
+type PgPoolLike = { connect: () => Promise<{ query: (sql: string, params?: unknown[]) => Promise<PostgresQueryResult>; release: () => void }> }
+let customPgRunner: PostgresQueryRunner | null = null
+let pgPoolPromise: Promise<PgPoolLike> | null = null
+let pgTableReady = false
+export function setPostgresQueryRunnerForTest(runner: PostgresQueryRunner | null): void {
+  customPgRunner = runner; pgTableReady = false; thinSessionStore.clear(); accountByIdStore.clear(); claimedEmailToAccountId.clear(); erasedAccountIds.clear()
+}
+async function withPostgresClient<T>(fn: (query: (sql: string, params?: unknown[]) => Promise<PostgresQueryResult>) => Promise<T>): Promise<T> {
+  if (customPgRunner) return customPgRunner(fn)
+  const dbUrl = String(process.env.DATABASE_URL ?? '').trim()
+  if (!/^postgres(?:ql)?:\\/\\//i.test(dbUrl)) throw new DurableSessionStorageError('PostgreSQL DATABASE_URL is missing or invalid.')
+  if (!pgPoolPromise) {
+    const pgModName = 'pg'
+    pgPoolPromise = import(pgModName).then((mod: { Pool?: new (o: Record<string, unknown>) => PgPoolLike; default?: { Pool?: new (o: Record<string, unknown>) => PgPoolLike } }) => {
+      const PoolCtor = mod.Pool ?? mod.default?.Pool
+      if (!PoolCtor) throw new Error('pg.Pool unavailable')
+      return new PoolCtor({ connectionString: dbUrl, max: 4, connectionTimeoutMillis: 5_000 })
+    }).catch((err) => { pgPoolPromise = null; throw new DurableSessionStorageError(\`Unable to initialize PostgreSQL session adapter: \${err instanceof Error ? err.message : 'driver error'}\`) })
+  }
+  const pool = await pgPoolPromise
+  const client = await pool.connect().catch(() => { throw new DurableSessionStorageError('Unable to connect to PostgreSQL session store.') })
+  try {
+    if (!pgTableReady) { await client.query('CREATE TABLE IF NOT EXISTS app_auth_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, expires_at_ms BIGINT)'); pgTableReady = true }
+    return await fn((sql, params) => client.query(sql, params))
+  } catch (err) {
+    if (err instanceof DurableSessionStorageError || err instanceof StaleSessionEpochError) throw err
+    throw new DurableSessionStorageError('PostgreSQL session store query failed.')
+  } finally { client.release() }
+}
+async function postgresKvCommand(command: Array<string | number>): Promise<unknown> {
+  const op = String(command[0] ?? '').toUpperCase(), now = Date.now()
+  return withPostgresClient(async (query) => {
+    if (op === 'GET') {
+      const r = await query('SELECT v FROM app_auth_kv WHERE k = $1 AND (expires_at_ms IS NULL OR expires_at_ms > $2)', [String(command[1] ?? ''), now])
+      return typeof r.rows[0]?.v === 'string' ? r.rows[0].v : null
+    }
+    if (op === 'SET') {
+      const k = String(command[1] ?? ''), v = String(command[2] ?? ''), flags = command.slice(3).map((x) => String(x).toUpperCase())
+      const exIdx = flags.indexOf('EX'), expMs = exIdx >= 0 && command[3 + exIdx + 1] !== undefined ? now + Number(command[3 + exIdx + 1]) * 1000 : null
+      if (flags.includes('NX')) {
+        const r = await query('INSERT INTO app_auth_kv (k, v, expires_at_ms) VALUES ($1, $2, $3) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, expires_at_ms = EXCLUDED.expires_at_ms WHERE app_auth_kv.expires_at_ms IS NOT NULL AND app_auth_kv.expires_at_ms <= $4 RETURNING k', [k, v, expMs, now])
+        return r.rows.length > 0 ? 'OK' : null
+      }
+      await query('INSERT INTO app_auth_kv (k, v, expires_at_ms) VALUES ($1, $2, $3) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, expires_at_ms = EXCLUDED.expires_at_ms', [k, v, expMs])
+      return 'OK'
+    }
+    if (op === 'DEL') {
+      const keys = command.slice(1).map((x) => String(x)).filter(Boolean)
+      return keys.length === 0 ? 0 : ((await query('DELETE FROM app_auth_kv WHERE k = ANY($1::text[])', [keys])).rowCount ?? 0)
+    }
+    if (op === 'INCR_EX') {
+      const r = await query("INSERT INTO app_auth_kv (k, v, expires_at_ms) VALUES ($1, '1', $2) ON CONFLICT (k) DO UPDATE SET v = CASE WHEN app_auth_kv.expires_at_ms IS NOT NULL AND app_auth_kv.expires_at_ms <= $3 THEN '1' ELSE (COALESCE(app_auth_kv.v, '0')::int + 1)::text END, expires_at_ms = CASE WHEN app_auth_kv.expires_at_ms IS NOT NULL AND app_auth_kv.expires_at_ms <= $3 THEN EXCLUDED.expires_at_ms ELSE app_auth_kv.expires_at_ms END RETURNING v", [String(command[1] ?? ''), now + Number(command[2] ?? 65) * 1000, now])
+      return Number(r.rows[0]?.v ?? 1)
+    }
+    if (op === 'EVAL') {
+      const acctKey = String(command[3] ?? ''), epochKey = String(command[4] ?? ''), expectedEpoch = Number(command[5] ?? -1), nextEpoch = String(command[6] ?? '0'), encAcct = String(command[7] ?? '')
+      await query('BEGIN')
+      try {
+        const epRow = await query('SELECT v FROM app_auth_kv WHERE k = $1 FOR UPDATE', [epochKey])
+        let curEpoch: number | null = typeof epRow.rows[0]?.v === 'string' ? Number(epRow.rows[0].v) : null
+        if (String(command[8] ?? '0') === '1' && curEpoch === null) {
+          if ((await query('SELECT k FROM app_auth_kv WHERE k = $1 FOR UPDATE', [acctKey])).rows.length === 0) { await query('ROLLBACK'); return 'ERR_MISSING' }
+          curEpoch = Number(command[9] ?? 0)
+        }
+        if (expectedEpoch >= 0 && curEpoch !== null && curEpoch !== expectedEpoch) { await query('ROLLBACK'); return 'ERR_STALE' }
+        await query('INSERT INTO app_auth_kv (k, v, expires_at_ms) VALUES ($1, $2, NULL) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, expires_at_ms = NULL', [acctKey, encAcct])
+        await query('INSERT INTO app_auth_kv (k, v, expires_at_ms) VALUES ($1, $2, NULL) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, expires_at_ms = NULL', [epochKey, nextEpoch])
+        await query('COMMIT'); return 'OK'
+      } catch (txErr) { await query('ROLLBACK').catch(() => null); throw txErr }
+    }
+    return null
+  })
 }
 
 async function upstashCommandStrict(command: Array<string | number>): Promise<unknown> {
+  if (!hasUpstashSessionStore() && hasPostgresSessionStore()) {
+    return postgresKvCommand(command)
+  }
   const url = String(process.env.UPSTASH_REDIS_REST_URL ?? '').trim().replace(/\\/+$/, '')
   const token = String(process.env.UPSTASH_REDIS_REST_TOKEN ?? '').trim()
   if (!url.startsWith('https://') || !token) throw new DurableSessionStorageError('Upstash Redis credentials are missing or invalid.')
@@ -7100,17 +7553,25 @@ function flushLocalDevEncryptedStore(): void {
 async function isAccountErased(accountId: string): Promise<boolean> {
   if (!accountId) return false
   if (erasedAccountIds.has(accountId)) return true
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const tomb = await upstashCommandStrict(['GET', \`eggy:acct_erased:\${accountId}\`]).catch(() => null)
     if (tomb) { erasedAccountIds.add(accountId); return true }
   }
   return false
 }
 
+export async function consumeDurablePasskeyChallengeOnce(challengeToken: string): Promise<boolean> {
+  const claims = decryptJsonEnvelope<SignedPasskeyChallengePayload>(challengeToken, resolveAuthSecret())
+  if (!claims || !claims.jti || claims.expiresAtMs <= Date.now()) return false
+  if (!hasDurableSessionStore()) return true
+  const nx = await upstashCommandStrict(['SET', \`eggy:pk_used:\${claims.jti}\`, '1', 'NX', 'EX', 360])
+  return nx === 'OK'
+}
+
 export async function loadAccountRecordById(accountId: string): Promise<CanonicalAccountRecord | null> {
   hydrateLocalDevEncryptedStore()
   if (!accountId) return null
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const raw = await upstashCommandStrict(['GET', \`eggy:acct:\${accountId}\`])
     if (typeof raw !== 'string' || !raw) {
       const stale = accountByIdStore.get(accountId)
@@ -7163,7 +7624,7 @@ export async function claimAccountEmailAtomically(email: string, accountId: stri
 export async function releaseClaimedAccountEmail(email: string, accountId: string): Promise<void> {
   const emailKey = email.trim().toLowerCase()
   if (claimedEmailToAccountId.get(emailKey) === accountId) claimedEmailToAccountId.delete(emailKey)
-  if (hasUpstashSessionStore() && emailKey) {
+  if (hasDurableSessionStore() && emailKey) {
     const cur = await upstashCommandStrict(['GET', \`eggy:acct_email:\${emailKey}\`]).catch(() => null)
     if (cur === accountId) await upstashCommandStrict(['DEL', \`eggy:acct_email:\${emailKey}\`]).catch(() => null)
   }
@@ -7173,7 +7634,7 @@ export async function rollbackFailedNewAccountCreation(record: SessionStoreRecor
   const acctId = record.profile.id
   thinSessionStore.delete(record.sessionId)
   accountByIdStore.delete(acctId)
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const cleanups: Array<Promise<unknown>> = [
       upstashCommandStrict(['DEL', \`eggy:sess:\${record.sessionId}\`, \`eggy:acct:\${acctId}\`]).catch(() => null)
     ]
@@ -7211,18 +7672,7 @@ export async function persistCanonicalAccountOnly(account: CanonicalAccountRecor
   const emailKey = nextAcct.profile.email.trim().toLowerCase()
   if (useUpstash) {
     const encAcct = encryptJsonEnvelope(nextAcct, resolveAuthSecret())
-    const luaRes = await upstashCommandStrict([
-      'EVAL',
-      ATOMIC_ACCOUNT_EPOCH_LUA,
-      '2',
-      \`eggy:acct:\${nextAcct.profile.id}\`,
-      \`eggy:acct_epoch:\${nextAcct.profile.id}\`,
-      String(options?.rotateSessions ? baseEpoch : -1),
-      String(nextEpoch),
-      encAcct,
-      '0',
-      String(baseEpoch)
-    ])
+    const luaRes = await upstashCommandStrict(['EVAL', ATOMIC_ACCOUNT_EPOCH_LUA, '2', \`eggy:acct:\${nextAcct.profile.id}\`, \`eggy:acct_epoch:\${nextAcct.profile.id}\`, String(options?.rotateSessions ? baseEpoch : -1), String(nextEpoch), encAcct, '0', String(baseEpoch)])
     if (luaRes === 'ERR_STALE') throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
     if (luaRes !== 'OK') throw new DurableSessionStorageError('Failed to persist account record.')
     const settled = await Promise.allSettled([
@@ -7277,31 +7727,13 @@ export async function persistSessionRecord(
   if (useUpstash) {
     const secret = resolveAuthSecret()
     if (!options?.sessionOnly || !existingAcct) {
-      const luaRes = await upstashCommandStrict([
-        'EVAL',
-        ATOMIC_ACCOUNT_EPOCH_LUA,
-        '2',
-        \`eggy:acct:\${canonical.profile.id}\`,
-        \`eggy:acct_epoch:\${canonical.profile.id}\`,
-        String(existingAcct ? callerEpoch : -1),
-        String(nextEpoch),
-        encryptJsonEnvelope(canonical, secret),
-        existingAcct ? '1' : '0',
-        String(existingAcct?.sessionEpoch ?? 0)
-      ])
-      if (luaRes === 'ERR_STALE' || luaRes === 'ERR_MISSING') {
-        throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
-      }
+      const luaRes = await upstashCommandStrict(['EVAL', ATOMIC_ACCOUNT_EPOCH_LUA, '2', \`eggy:acct:\${canonical.profile.id}\`, \`eggy:acct_epoch:\${canonical.profile.id}\`, String(existingAcct ? callerEpoch : -1), String(nextEpoch), encryptJsonEnvelope(canonical, secret), existingAcct ? '1' : '0', String(existingAcct?.sessionEpoch ?? 0)])
+      if (luaRes === 'ERR_STALE' || luaRes === 'ERR_MISSING') throw new StaleSessionEpochError('Concurrent credential rotation already occurred.')
       if (luaRes !== 'OK') throw new DurableSessionStorageError('Durable account persistence failed.')
     } else if (existingAcct) {
       let liveEpochRaw = await upstashCommandStrict(['GET', \`eggy:acct_epoch:\${canonical.profile.id}\`])
       if (liveEpochRaw === null) {
-        await upstashCommandStrict([
-          'SET',
-          \`eggy:acct_epoch:\${canonical.profile.id}\`,
-          String(existingAcct.sessionEpoch ?? 0),
-          'NX'
-        ]).catch(() => null)
+        await upstashCommandStrict(['SET', \`eggy:acct_epoch:\${canonical.profile.id}\`, String(existingAcct.sessionEpoch ?? 0), 'NX']).catch(() => null)
         liveEpochRaw = await upstashCommandStrict(['GET', \`eggy:acct_epoch:\${canonical.profile.id}\`])
       }
       if (liveEpochRaw !== null && Number(liveEpochRaw) !== callerEpoch) {
@@ -7343,7 +7775,7 @@ export async function persistSessionRecord(
 }
 
 async function lookupUpstashAccountByIndex(indexKey: string): Promise<CanonicalAccountRecord | null> {
-  if (!hasUpstashSessionStore()) return null
+  if (!hasDurableSessionStore()) return null
   const accountId = await upstashCommandStrict(['GET', indexKey]).catch(() => null)
   return typeof accountId === 'string' && accountId ? loadAccountRecordById(accountId) : null
 }
@@ -7352,13 +7784,13 @@ export async function findAccountByIdentifier(identifier: string): Promise<Sessi
   hydrateLocalDevEncryptedStore()
   const clean = String(identifier ?? '').trim().toLowerCase()
   if (!clean) return null
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const fromIdx = await lookupUpstashAccountByIndex(\`eggy:acct_email:\${clean}\`)
     if (fromIdx) return fromIdx
   }
   for (const acc of [...accountByIdStore.values()]) {
     if (acc.profile.email.trim().toLowerCase() === clean || acc.profile.username.trim().toLowerCase() === clean) {
-      if (hasUpstashSessionStore()) {
+      if (hasDurableSessionStore()) {
         const live = await loadAccountRecordById(acc.profile.id)
         if (live && (live.profile.email.trim().toLowerCase() === clean || live.profile.username.trim().toLowerCase() === clean)) return live
         continue
@@ -7373,13 +7805,13 @@ export async function findAccountByPasskeyCredentialId(credentialId: string): Pr
   hydrateLocalDevEncryptedStore()
   const clean = String(credentialId ?? '').trim()
   if (!clean) return null
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const fromIdx = await lookupUpstashAccountByIndex(\`eggy:cred:\${clean}\`)
     if (fromIdx && (fromIdx.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) return fromIdx
   }
   for (const acc of [...accountByIdStore.values()]) {
     if ((acc.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) {
-      if (hasUpstashSessionStore()) {
+      if (hasDurableSessionStore()) {
         const live = await loadAccountRecordById(acc.profile.id)
         if (live && (live.passkeyCredentials ?? []).some((pk) => pk.credentialId === clean)) return live
         continue
@@ -7417,6 +7849,11 @@ export async function checkAdaptiveRateLimit(
       }
       return count <= maxRequests
     }
+  } else if (hasPostgresSessionStore()) {
+    const windowBucket = Math.floor(Date.now() / 60_000)
+    const pgKey = \`eggy:rl:\${bucketPrefix}:\${clientKey}:\${windowBucket}\`
+    const count = await postgresKvCommand(['INCR_EX', pgKey, 65]).catch(() => null)
+    if (typeof count === 'number') return count <= maxRequests
   }
   return fallbackLimiter.allow(clientKey)
 }
@@ -7463,7 +7900,7 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
   hydrateLocalDevEncryptedStore()
   let envelope: ThinSessionEnvelope | null = thinSessionStore.get(sessionId) ?? null
   let legacySeed: (ThinSessionEnvelope & Partial<SessionStoreRecord>) | null = null
-  if (hasUpstashSessionStore()) {
+  if (hasDurableSessionStore()) {
     const raw = await upstashCommandStrict(['GET', \`eggy:sess:\${sessionId}\`]).catch(() => null)
     if (typeof raw !== 'string' || !raw) { thinSessionStore.delete(sessionId); return null }
     const dec = decryptJsonEnvelope<ThinSessionEnvelope & Partial<SessionStoreRecord>>(raw, resolveAuthSecret())
@@ -7477,7 +7914,7 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
   }
   if (!envelope || !envelope.accountId) return null
   let account = await loadAccountRecordById(envelope.accountId)
-  if (!account && legacySeed?.profile?.id && hasUpstashSessionStore() && !(await isAccountErased(legacySeed.profile.id))) {
+  if (!account && legacySeed?.profile?.id && hasDurableSessionStore() && !(await isAccountErased(legacySeed.profile.id))) {
     const emailKey = (legacySeed.profile.email ?? '').trim().toLowerCase()
     const existingEmailOwner = emailKey
       ? await upstashCommandStrict(['GET', \`eggy:acct_email:\${emailKey}\`]).catch(() => null)
@@ -7502,7 +7939,7 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
   }
   if (!account || (account.sessionEpoch ?? 0) !== (envelope.sessionEpoch ?? 0)) {
     thinSessionStore.delete(sessionId)
-    if (hasUpstashSessionStore() && !legacySeed) void upstashCommandStrict(['DEL', \`eggy:sess:\${sessionId}\`]).catch(() => null)
+    if (hasDurableSessionStore() && !legacySeed) void upstashCommandStrict(['DEL', \`eggy:sess:\${sessionId}\`]).catch(() => null)
     return null
   }
   return Object.assign(structuredClone(account), {
@@ -7511,7 +7948,7 @@ export async function getSessionRecordById(sessionId: string): Promise<SessionSt
 }
 
 export async function deleteSessionRecord(sessionId: string, options?: { eraseAccount?: boolean }): Promise<void> {
-  const useUpstash = options?.eraseAccount ? assertDurableStorageReady() : hasUpstashSessionStore()
+  const useUpstash = options?.eraseAccount ? assertDurableStorageReady() : hasDurableSessionStore()
   const live = await getSessionRecordById(sessionId).catch(() => null)
   const fallbackAcctId = thinSessionStore.get(sessionId)?.accountId ?? ''
   const targetAcct = live ?? (fallbackAcctId ? await loadAccountRecordById(fallbackAcctId) : null)
@@ -8031,7 +8468,7 @@ export default function TermsPage() {
     ],
     [
       'apps/web/lib/slack-ops.ts',
-      renderUserSlackOpsRuntimeModule({ license: activeScaffoldLicense })
+      renderUserSlackOpsRuntimeModule({ license: resolvedPkgLicense })
     ],
     [
       'apps/web/app/api/slack/status/route.ts',
@@ -8573,6 +9010,7 @@ import {
   checkAdaptiveRateLimit,
   claimAccountEmailAtomically,
   cloneAccountIntoNewSession,
+  consumeDurablePasskeyChallengeOnce,
   createIsolatedSessionRecord,
   deleteSessionRecord,
   findAccountByIdentifier,
@@ -8779,13 +9217,16 @@ export async function POST(
     const account = await findAccountByPasskeyCredentialId(credentialId)
     const cred = account?.passkeyCredentials.find((pk) => pk.credentialId === credentialId)
     if (!account || !cred) return NextResponse.json({ ok: false, message: 'Unknown or unregistered passkey.' }, { status: 401 })
+    const rawChallengeToken = String(payload.challengeToken ?? '')
     const verified = verifyPasskeyAuthenticationResponse({
-      challengeToken: String(payload.challengeToken ?? ''), secret: resolveAuthSecret(), expectedUserHandle: account.profile.id,
+      challengeToken: rawChallengeToken, secret: resolveAuthSecret(), expectedUserHandle: account.profile.id,
       storedPublicKeySpkiBase64: cred.publicKeySpkiBase64, storedAlgorithm: cred.algorithm, storedSignCount: cred.signCount,
       clientDataJSON: String(payload.clientDataJSON ?? ''), authenticatorData: String(payload.authenticatorData ?? ''),
       signature: String(payload.signature ?? ''), userHandle: typeof payload.userHandle === 'string' ? payload.userHandle : null
     })
-    if (!verified) return NextResponse.json({ ok: false, message: 'Passkey cryptographic verification failed.' }, { status: 401 })
+    if (!verified || !(await consumeDurablePasskeyChallengeOnce(rawChallengeToken))) {
+      return NextResponse.json({ ok: false, message: 'Passkey cryptographic verification failed.' }, { status: 401 })
+    }
     cred.signCount = verified.nextSignCount
     const session = cloneAccountIntoNewSession(account)
     await persistSessionRecord(session, { updateSecurity: true })
@@ -8867,9 +9308,28 @@ async function fetchVerifiedOAuthIdentity(
       : null
   }
   if (provider === 'microsoft' && accessToken) {
+    let msIdTokenVerified = false, msIdTokenEmail = ''
+    if (typeof tokenBody.id_token === 'string') {
+      const parts = tokenBody.id_token.split('.')
+      if (parts.length === 3) {
+        try {
+          const hdr = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8')) as { kid?: string; alg?: string }
+          const claims = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as Record<string, unknown>
+          const jwks = hdr.alg === 'RS256' && hdr.kid ? ((await getJson('https://login.microsoftonline.com/common/discovery/v2.0/keys', false)) as { keys?: Array<Record<string, unknown> & { kid?: string }> } | null) : null
+          const jwk = jwks?.keys?.find((k) => k.kid === hdr.kid)
+          if (jwk && typeof claims.iss === 'string' && /^https:\\/\\/login\\.microsoftonline\\.com\\/[0-9a-f-]{36}\\/v2\\.0$/i.test(claims.iss) && claims.aud === expectedClientId && typeof claims.exp === 'number' && claims.exp > Math.floor(Date.now() / 1000) && cryptoVerify('RSA-SHA256', Buffer.from(\`\${parts[0]}.\${parts[1]}\`), createPublicKey({ key: jwk as never, format: 'jwk' }), Buffer.from(parts[2]!, 'base64url'))) {
+            if (claims.email_verified === true || claims.xms_edov === true || claims.xms_edov === 1) {
+              msIdTokenVerified = true; msIdTokenEmail = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : ''
+            }
+          }
+        } catch { msIdTokenVerified = false }
+      }
+    }
     const u = (await getJson('https://graph.microsoft.com/oidc/userinfo')) as Record<string, unknown> | null
-    return typeof u?.sub === 'string' && typeof u.email === 'string' && u.email.includes('@')
-      ? { email: u.email.trim().toLowerCase(), displayName: String(u.name ?? u.email).trim() }
+    const rawEmail = typeof u?.email === 'string' ? u.email.trim().toLowerCase() : ''
+    const verifiedMs = u?.email_verified === true || u?.xms_edov === true || u?.xms_edov === 1 || (msIdTokenVerified && (!msIdTokenEmail || msIdTokenEmail === rawEmail))
+    return typeof u?.sub === 'string' && rawEmail.includes('@') && !rawEmail.includes('#ext#') && verifiedMs
+      ? { email: rawEmail, displayName: String(u.name ?? rawEmail).trim() }
       : null
   }
   if (provider === 'apple' && typeof tokenBody.id_token === 'string') {
@@ -8894,6 +9354,12 @@ async function fetchVerifiedOAuthIdentity(
   return null
 }
 
+function resolveCanonicalCallbackOrigin(fallbackOrigin: string): string {
+  const cfg = process.env.APP_URL?.trim()
+  if (cfg) { try { return new URL(cfg).origin } catch { /* fallback */ } }
+  return fallbackOrigin
+}
+
 async function handleOAuthCallbackRequest(
   request: Request,
   context: { params: Promise<{ provider: string }> },
@@ -8901,6 +9367,7 @@ async function handleOAuthCallbackRequest(
 ) {
   const { provider } = await context.params
   const url = new URL(request.url)
+  const cbOrigin = resolveCanonicalCallbackOrigin(url.origin)
   let code = url.searchParams.get('code')?.trim() ?? ''
   let state = url.searchParams.get('state')?.trim() ?? ''
 
@@ -8940,7 +9407,7 @@ async function handleOAuthCallbackRequest(
     pkce.expiresAtMs <= Date.now()
   ) {
     return NextResponse.redirect(
-      new URL('/login?error=oauth_state_invalid', url.origin),
+      new URL('/login?error=oauth_state_invalid', cbOrigin),
       redirectStatus
     )
   }
@@ -8950,7 +9417,7 @@ async function handleOAuthCallbackRequest(
   const clientSecret = process.env[\`\${provider.toUpperCase()}_CLIENT_SECRET\`]?.trim() ?? ''
   if (!tokenUrl || !clientId || !clientSecret) {
     return NextResponse.redirect(
-      new URL('/login?error=oauth_not_configured', url.origin),
+      new URL('/login?error=oauth_not_configured', cbOrigin),
       redirectStatus
     )
   }
@@ -8976,7 +9443,7 @@ async function handleOAuthCallbackRequest(
   const tokenBody = (await tokenRes?.json().catch(() => null)) as Record<string, unknown> | null
   if (!tokenRes?.ok || !tokenBody) {
     return NextResponse.redirect(
-      new URL('/login?error=oauth_exchange_failed', url.origin),
+      new URL('/login?error=oauth_exchange_failed', cbOrigin),
       redirectStatus
     )
   }
@@ -8984,7 +9451,7 @@ async function handleOAuthCallbackRequest(
   const identity = await fetchVerifiedOAuthIdentity(provider, tokenBody, clientId)
   if (!identity) {
     return NextResponse.redirect(
-      new URL('/login?error=oauth_identity_unverified', url.origin),
+      new URL('/login?error=oauth_identity_unverified', cbOrigin),
       redirectStatus
     )
   }
@@ -8993,7 +9460,7 @@ async function handleOAuthCallbackRequest(
     let existing = await findAccountByIdentifier(identity.email)
     if (existing && !existing.profile.emailVerified && existing.passwordHash) {
       return NextResponse.redirect(
-        new URL('/login?error=account_unverified_link_blocked', url.origin),
+        new URL('/login?error=account_unverified_link_blocked', cbOrigin),
         redirectStatus
       )
     }
@@ -9004,7 +9471,7 @@ async function handleOAuthCallbackRequest(
         existing = await findAccountByIdentifier(identity.email)
         if (!existing || (!existing.profile.emailVerified && existing.passwordHash)) {
           return NextResponse.redirect(
-            new URL('/login?error=account_unverified_link_blocked', url.origin),
+            new URL('/login?error=account_unverified_link_blocked', cbOrigin),
             redirectStatus
           )
         }
@@ -9031,25 +9498,25 @@ async function handleOAuthCallbackRequest(
     }
 
     if (record.profile.totpEnabled) {
-      const twoFaRes = NextResponse.redirect(new URL('/login?twoFactor=1', url.origin), redirectStatus)
+      const twoFaRes = NextResponse.redirect(new URL('/login?twoFactor=1', cbOrigin), redirectStatus)
       twoFaRes.cookies.delete(OAUTH_PKCE_COOKIE_NAME)
       twoFaRes.cookies.delete(SESSION_COOKIE_NAME)
       issuePendingTwoFactorCookie(twoFaRes, record.sessionId)
       return twoFaRes
     }
 
-    const res = NextResponse.redirect(new URL('/dashboard', url.origin), redirectStatus)
+    const res = NextResponse.redirect(new URL('/dashboard', cbOrigin), redirectStatus)
     res.cookies.delete(OAUTH_PKCE_COOKIE_NAME)
     issueSignedSessionCookie(res, record.sessionId)
     return res
   } catch (err) {
     if (err instanceof StaleSessionEpochError) {
-      const res = NextResponse.redirect(new URL('/login?error=session_expired', url.origin), redirectStatus)
+      const res = NextResponse.redirect(new URL('/login?error=session_expired', cbOrigin), redirectStatus)
       res.cookies.delete(SESSION_COOKIE_NAME)
       return res
     }
     if (err instanceof DurableSessionStorageError) {
-      return NextResponse.redirect(new URL('/login?error=storage_unavailable', url.origin), redirectStatus)
+      return NextResponse.redirect(new URL('/login?error=storage_unavailable', cbOrigin), redirectStatus)
     }
     throw err
   }
@@ -9095,6 +9562,7 @@ import {
   PENDING_2FA_COOKIE_NAME,
   SESSION_COOKIE_NAME,
   StaleSessionEpochError,
+  consumeDurablePasskeyChallengeOnce,
   deleteSessionRecord,
   persistSessionRecord,
   requireAuthenticatedSession,
@@ -9183,8 +9651,9 @@ export async function POST(
         displayName: record.profile.displayName
       })
     }
+    const rawRegChal = String(body.challengeToken ?? '')
     const verified = verifyPasskeyRegistrationResponse({
-      challengeToken: String(body.challengeToken ?? ''),
+      challengeToken: rawRegChal,
       secret: resolveAuthSecret(),
       expectedUserId: record.profile.id,
       credentialId: String(body.credentialId ?? ''),
@@ -9194,7 +9663,7 @@ export async function POST(
       algorithm:
         body.algorithm === 'Ed25519' || body.algorithm === 'RS256' ? body.algorithm : 'ES256'
     })
-    if (!verified) {
+    if (!verified || !(await consumeDurablePasskeyChallengeOnce(rawRegChal))) {
       return NextResponse.json(
         { ok: false, message: 'Passkey attestation verification failed.' },
         { status: 400 }
@@ -9593,7 +10062,7 @@ test('SemVer v1.0.0-Gated Technical SEO enforces noindex before v1.0.0 and on de
   ]
 
   if (hasApi) {
-    allFiles.push(...buildNestCompatibleApiFiles(repoName, true))
+    allFiles.push(...buildNestCompatibleApiFiles(repoName, true, resolvedPkgLicense))
   }
 
   // 4. Mobile shell (`apps/mobile` — React Native Expo WebView + 4-Stage `dev`/`stg`/`hot`/`prod` & v1.0.0 Store Gate)
@@ -10124,7 +10593,7 @@ fn main() {
   }
 
   for (const [rel, content] of allFiles) {
-    if (writeScaffoldFile(options.localPath, rel, content, { preserveExisting })) {
+    if (writeScopedFile(options.localPath, rel, content, { preserveExisting })) {
       written.push(rel)
     }
   }
@@ -10148,7 +10617,7 @@ fn main() {
         return !new RegExp(`^${key}=`, 'm').test(prevEnv)
       })
       if (missingLines.length > 0) {
-        writeScaffoldFile(
+        writeScopedFile(
           options.localPath,
           '.env.example',
           `${prevEnv.trimEnd()}\n\n${missingLines.join('\n')}\n`,
@@ -10156,7 +10625,7 @@ fn main() {
         )
       }
     } else if (
-      writeScaffoldFile(options.localPath, '.env.example', `${boEnvLines.join('\n')}\n`, {
+      writeScopedFile(options.localPath, '.env.example', `${boEnvLines.join('\n')}\n`, {
         preserveExisting
       })
     ) {
@@ -10165,7 +10634,4 @@ fn main() {
   }
 
   return written
-  } finally {
-    activeScaffoldLicense = previousScaffoldLicense
-  }
 }

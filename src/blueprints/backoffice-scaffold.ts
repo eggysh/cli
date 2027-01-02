@@ -953,6 +953,14 @@ function renderBackofficeTemplateFile(
   return rendered
 }
 
+const NON_LUCIDE_SYMBOL_ICON_PACKAGES = new Set([
+  '@tabler/icons-react',
+  '@phosphor-icons/react',
+  '@hugeicons/react',
+  '@hugeicons/core-free-icons',
+  '@radix-ui/react-icons',
+])
+
 export function buildRunnableBackofficeAppFiles(
   params: BackofficeScaffoldParams
 ): Array<[string, string]> {
@@ -960,9 +968,14 @@ export function buildRunnableBackofficeAppFiles(
   const backofficeTitle = `${brandName} Backoffice`
   const brandInitial = brandName.charAt(0).toUpperCase() || 'A'
   const defaultTheme = params.defaultTheme ?? 'dark'
-  const iconPkgName = params.iconPackageName ?? 'lucide-react'
+  const requestedIconPkgName = params.iconPackageName ?? 'lucide-react'
   const iconPkgVersion = params.iconPackageVersion ?? '^1.88.0'
-  const iconImport = params.iconImportSource ?? 'lucide-react'
+  const requestedIconImport = params.iconImportSource ?? 'lucide-react'
+  const requiresLucideFallback =
+    NON_LUCIDE_SYMBOL_ICON_PACKAGES.has(requestedIconPkgName) ||
+    NON_LUCIDE_SYMBOL_ICON_PACKAGES.has(requestedIconImport)
+  const iconPkgName = requestedIconPkgName
+  const iconImport = requiresLucideFallback ? 'lucide-react' : requestedIconImport
   const prodOrigin = params.prodOrigin || 'http://localhost:3000'
   const backofficeOrigin = params.backofficeOrigin || 'http://localhost:3005'
   const mainBranch = params.mainBranch || 'main'
@@ -1026,6 +1039,7 @@ export function buildRunnableBackofficeAppFiles(
             '@workspace/core': 'workspace:*',
             '@workspace/ui': 'workspace:*',
             [iconPkgName]: iconPkgVersion,
+            ...(requiresLucideFallback ? { 'lucide-react': '^1.88.0' } : {}),
             next: '^16.4.6',
             react: '^19.3.1',
             'react-dom': '^19.3.1',

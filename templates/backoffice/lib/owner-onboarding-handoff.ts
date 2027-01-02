@@ -29,8 +29,11 @@ export function parseOwnerSetupLocationHash(
   const params = new URLSearchParams(clean)
   if (params.get('bo_setup') !== '1') return null
   const email = (params.get('email') ?? '').trim()
-  const tempPassword = (params.get('pw') ?? '').trim()
   if (email.length < 3 || email.length > 254 || !email.includes('@')) return null
+  if (!params.has('pw')) {
+    return { email, tempPassword: '' }
+  }
+  const tempPassword = (params.get('pw') ?? '').trim()
   if (tempPassword.length < 8 || tempPassword.length > 128) return null
   return { email, tempPassword }
 }

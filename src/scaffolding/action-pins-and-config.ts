@@ -177,8 +177,8 @@ export const PUBLISHED_ACTION_REFS = {
     'github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7',
   tokenSetup: 'mnrendra/eggy-token-setup@6398dd3fea1f931eb2cfbdfa073aa44992135f49 # v0.1.0',
   gitops: 'mnrendra/eggy-gitops@2ab9954e11e7c3f341d5043d3dcd012f1b813652 # v0.1.1',
-  eggyshGitops: 'eggysh/gitops@d232969124fee2dea3498468ff3d29c65cf1ee8c # v0.5.9',
-  eggyAppPlaceholder: 'eggysh/gitops@0000000000000000000000000000000000000000 # v0.3.0'
+  eggyshGitops: 'eggysh/gitops@63eaf6b43676872642694ee259d6188c3e43b8f1 # v0.5.10',
+  eggyAppPlaceholder: 'eggysh/gitops@63eaf6b43676872642694ee259d6188c3e43b8f1 # v0.5.10'
 } as const
 
 export function buildProductionReadinessMarkdown(options: {
@@ -425,13 +425,7 @@ if (existsSync(workflowsDir)) {
     while ((match = usesLineRe.exec(wfTxt)) !== null) {
       const actionRef = match[1].replace(/^["']|["']$/g, "");
       if (actionRef.startsWith("./")) continue;
-      if (
-        !pinnedShaRe.test(actionRef) ||
-        (/@0{40}$/.test(actionRef) &&
-          !actionRef.startsWith("eggysh/gitops@") &&
-          !actionRef.startsWith("eggysh/gh-action@") &&
-          !actionRef.startsWith("mnrendra/eggy-app@"))
-      ) {
+      if (!pinnedShaRe.test(actionRef) || /@0{40}$/.test(actionRef)) {
         fail(
           \`\${relWf}: unpinned or placeholder GitHub Action '\${actionRef}'; pin every external action to a valid 40-char commit SHA.\`
         );

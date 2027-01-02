@@ -18,6 +18,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
+import { stripNonCloudProviderSecretsFromEnv } from '../../src/commands/coolify.js'
+import {
+  hasVerifiedPeerHumanApproval,
+  runWatchPrReviewWorkflow,
+  stripSensitiveSubprocessEnv
+} from '../../src/commands/push.js'
 import { runSlackWorkflow } from '../../src/commands/slack.js'
 import {
   assertSafeWorkspaceSecretFile,
@@ -488,4 +494,304 @@ test('[S-06, S-09, P-07.2] eggy slack & scaffolds enforce Tern binary-only loggi
     rmSync(monoRoot, { recursive: true, force: true })
     rmSync(homeDir, { recursive: true, force: true })
   }
+})
+
+test('[PR-CLI1] STEM_TO_TEST_FILES coverage mapping, ROOT_HELP deps listing, THIRD_PARTY_NOTICES.md packaging, POSIX .githooks, and fail-closed hooks.json parse guard', async () => {
+  const cliRoot = existsSync(join(import.meta.dirname, '..', '..', 'scripts', 'run-compiled-tests.mjs'))
+    ? join(import.meta.dirname, '..', '..')
+    : join(import.meta.dirname, '..', '..', '..')
+  const { pathToFileURL } = await import('node:url')
+  const runnerModUrl = pathToFileURL(join(cliRoot, 'scripts', 'run-compiled-tests.mjs')).href
+  const runnerMod = (await import(runnerModUrl)) as {
+    resolveChangedTestTargets: (
+      pkgDir: string,
+      defaults: string[],
+      runGit: () => string
+    ) => string[]
+  }
+  const resolvedTargets = runnerMod.resolveChangedTestTargets(
+    cliRoot,
+    ['.test-build/test/unit/*.test.js'],
+    () =>
+      [
+        'src/scaffolds/runnable-project.ts',
+        'src/commands/ops.ts',
+        'src/commands/daemon.ts',
+        'src/cloud.ts',
+        'src/github.ts'
+      ].join('\n')
+  )
+  assert.ok(resolvedTargets.includes('.test-build/test/create.test.js'))
+  assert.ok(resolvedTargets.includes('.test-build/test/ops-and-daemon.test.js'))
+  assert.ok(resolvedTargets.includes('.test-build/test/parity-and-cloud.test.js'))
+  assert.ok(resolvedTargets.includes('.test-build/test/push.test.js'))
+  assert.ok(resolvedTargets.includes('.test-build/test/release.test.js'))
+
+  const { ROOT_HELP } = await import('../../src/cli-help-catalog.js')
+  assert.match(ROOT_HELP, /\bdeps \[action\] \[options\]/)
+
+  const pkgJson = JSON.parse(readFileSync(join(cliRoot, 'package.json'), 'utf8')) as {
+    files?: string[]
+  }
+  assert.ok(pkgJson.files?.includes('THIRD_PARTY_NOTICES.md'))
+  const notices = readFileSync(join(cliRoot, 'THIRD_PARTY_NOTICES.md'), 'utf8')
+  assert.match(notices, /Mozilla Public License Version 2\.0 \(MPL-2\.0\)/)
+
+  const preCommit = readFileSync(join(cliRoot, '.githooks', 'pre-commit'), 'utf8')
+  const preMerge = readFileSync(join(cliRoot, '.githooks', 'pre-merge-commit'), 'utf8')
+  const refTx = readFileSync(join(cliRoot, '.githooks', 'reference-transaction'), 'utf8')
+  assert.match(preCommit, /scripts\/verify-security\.mjs/)
+  assert.match(preMerge, /release\/\*/)
+  assert.match(refTx, /refs\/heads\/release\/\*/)
+  assert.equal(refTx.includes('<<EOF'), false)
+
+  // Fail-closed hooks.json parse guard: never overwrite user's ~/.gemini/config/hooks.json on syntax error
+  const sbRoot = mkdtempSync(join(tmpdir(), 'eggy-cli1-hooks-'))
+  const sbHome = mkdtempSync(join(tmpdir(), 'eggy-cli1-home-'))
+  const slackSrv = createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1')
+    res.writeHead(200, { 'content-type': 'application/json' })
+    if (u.pathname === '/api/auth.test') {
+      res.end(JSON.stringify({ ok: true, team: 'Acme', user_id: 'U1' }))
+      return
+    }
+    if (u.pathname === '/api/users.list') {
+      res.end(JSON.stringify({ ok: true, members: [] }))
+      return
+    }
+    if (u.pathname === '/api/conversations.list') {
+      res.end(JSON.stringify({ ok: true, channels: [], response_metadata: { next_cursor: '' } }))
+      return
+    }
+    if (u.pathname === '/api/conversations.create') {
+      res.end(JSON.stringify({ ok: true, channel: { id: 'C_NEW', name: 'ops' } }))
+      return
+    }
+    res.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise<void>((r) => slackSrv.listen(0, '127.0.0.1', r))
+  const sPort = (slackSrv.address() as { port: number }).port
+  try {
+    writeFileSync(join(sbRoot, 'package.json'), JSON.stringify({ name: 'demo-hooks', private: true }), 'utf8')
+    const hooksPath = join(sbHome, '.gemini', 'config', 'hooks.json')
+    mkdirSync(join(sbHome, '.gemini', 'config'), { recursive: true })
+    const malformedHooks = '{ /* user comment */ "myHook": true }\n'
+    writeFileSync(hooksPath, malformedHooks, 'utf8')
+    await assert.rejects(
+      () =>
+        runSlackWorkflow({
+          cwd: sbRoot,
+          homeDirectory: sbHome,
+          setupLocal: true,
+          noScaffold: true,
+          noSyncSecrets: true,
+          noSyncVercel: true,
+          noSyncWebhooks: true,
+          noBrowser: true,
+          yes: true,
+          exec: ((cmd, args) => {
+            if (cmd === 'git' && args[0] === 'rev-parse') return `${sbRoot}\n`
+            if (cmd === 'git' && args[0] === 'remote') return 'https://github.com/acme/demo-hooks.git\n'
+            return ''
+          }) as ExecRunner,
+          env: {
+            SLACK_BOT_TOKEN: FAKE_SLACK_TOKEN,
+            SLACK_API_BASE: `http://127.0.0.1:${sPort}/api`
+          }
+        }),
+      /Refusing to overwrite.*hooks\.json/
+    )
+    assert.equal(readFileSync(hooksPath, 'utf8'), malformedHooks, 'Malformed hooks.json must remain untouched')
+  } finally {
+    await new Promise<void>((r) => slackSrv.close(() => r()))
+    rmSync(sbRoot, { recursive: true, force: true })
+    rmSync(sbHome, { recursive: true, force: true })
+  }
+
+  // Subprocess env secret sanitizers (`stripSensitiveSubprocessEnv` & `stripNonCloudProviderSecretsFromEnv`)
+  const strippedSubEnv = stripSensitiveSubprocessEnv(
+    {
+      PATH: '/usr/bin',
+      HOME: '/tmp/home',
+      GH_TOKEN: 'ghp_secret',
+      NPM_TOKEN: 'npm_secret',
+      AUTH_SECRET: 'auth_sec',
+      CUSTOM_API_KEY: 'api_k',
+      DB_PASSWORD: 'pw',
+      SSH_PRIVATE_KEY: 'pk',
+      INTERNAL_AUTH_KEY: 'ak'
+    },
+    { GIT_TERMINAL_PROMPT: '0' }
+  )
+  assert.equal(strippedSubEnv.PATH, '/usr/bin')
+  assert.equal(strippedSubEnv.GIT_TERMINAL_PROMPT, '0')
+  assert.equal(strippedSubEnv.GH_TOKEN, undefined)
+  assert.equal(strippedSubEnv.NPM_TOKEN, undefined)
+  assert.equal(strippedSubEnv.AUTH_SECRET, undefined)
+  assert.equal(strippedSubEnv.CUSTOM_API_KEY, undefined)
+  assert.equal(strippedSubEnv.DB_PASSWORD, undefined)
+  assert.equal(strippedSubEnv.SSH_PRIVATE_KEY, undefined)
+  assert.equal(strippedSubEnv.INTERNAL_AUTH_KEY, undefined)
+
+  const strippedCloudEnv = stripNonCloudProviderSecretsFromEnv({
+    PATH: '/usr/bin',
+    HCLOUD_TOKEN: 'hc_keep_for_cloud_cli',
+    DIGITALOCEAN_ACCESS_TOKEN: 'do_keep_for_cloud_cli',
+    GH_TOKEN: 'gh_strip',
+    GITHUB_TOKEN: 'gh2_strip',
+    EGGY_TOKEN: 'eggy_strip',
+    NPM_TOKEN: 'npm_strip',
+    VERCEL_TOKEN: 'v_strip',
+    SLACK_BOT_TOKEN: 's_strip',
+    COOLIFY_API_TOKEN: 'c_strip',
+    SUPABASE_ACCESS_TOKEN: 'sb_strip',
+    NEON_API_KEY: 'n_strip',
+    RESEND_API_KEY: 'r_strip',
+    STRIPE_SECRET_KEY: 'st_strip',
+    POLAR_ACCESS_TOKEN: 'p_strip',
+    AUTH_SECRET: 'a_strip',
+    ENCRYPTION_MASTER_KEY: 'm_strip'
+  })
+  assert.equal(strippedCloudEnv.HCLOUD_TOKEN, 'hc_keep_for_cloud_cli')
+  assert.equal(strippedCloudEnv.DIGITALOCEAN_ACCESS_TOKEN, 'do_keep_for_cloud_cli')
+  assert.equal(strippedCloudEnv.GH_TOKEN, undefined)
+  assert.equal(strippedCloudEnv.GITHUB_TOKEN, undefined)
+  assert.equal(strippedCloudEnv.ENCRYPTION_MASTER_KEY, undefined)
+
+  // Peer human approval gate (`hasVerifiedPeerHumanApproval`): headSha, DISMISSED, CHANGES_REQUESTED, self-approval, bot, & Org write permission
+  const headSha = 'aaaa1111bbbb2222cccc3333dddd4444eeee5555'
+  // 1. Rejects missing commit_id, older commit_id, untrusted association, bot, and PR author self-approval
+  assert.equal(
+    await hasVerifiedPeerHumanApproval({
+      reviews: [
+        { user: { login: 'pr-author', type: 'User' }, state: 'APPROVED', commit_id: headSha, author_association: 'MEMBER' },
+        { user: { login: 'coderabbitai[bot]', type: 'Bot' }, state: 'APPROVED', commit_id: headSha, author_association: 'CONTRIBUTOR' },
+        { user: { login: 'peer-stale', type: 'User' }, state: 'APPROVED', commit_id: 'oldsha', author_association: 'MEMBER' },
+        { user: { login: 'peer-nocommit', type: 'User' }, state: 'APPROVED', commit_id: '', author_association: 'MEMBER' },
+        { user: { login: 'outsider', type: 'User' }, state: 'APPROVED', commit_id: headSha, author_association: 'NONE' }
+      ],
+      headSha,
+      prAuthorLogin: 'pr-author',
+      isOrganizationRepo: false,
+      requestCollaboratorPermission: async () => ({ ok: true, data: { permission: 'write' } })
+    }),
+    false
+  )
+  // 2. Rejects APPROVED that was later DISMISSED or superseded by CHANGES_REQUESTED
+  assert.equal(
+    await hasVerifiedPeerHumanApproval({
+      reviews: [
+        { user: { login: 'peer-one', type: 'User' }, state: 'APPROVED', commit_id: headSha, author_association: 'MEMBER' },
+        { user: { login: 'peer-one', type: 'User' }, state: 'DISMISSED', commit_id: headSha, author_association: 'MEMBER' },
+        { user: { login: 'peer-two', type: 'User' }, state: 'APPROVED', commit_id: headSha, author_association: 'MEMBER' },
+        { user: { login: 'peer-two', type: 'User' }, state: 'CHANGES_REQUESTED', commit_id: headSha, author_association: 'MEMBER' }
+      ],
+      headSha,
+      prAuthorLogin: 'pr-author',
+      isOrganizationRepo: false,
+      requestCollaboratorPermission: async () => ({ ok: true, data: { permission: 'write' } })
+    }),
+    false
+  )
+  // 3. Organization repo rejects 'read' collaborator + API failure, accepts 'write'/'maintain'/'admin', and preserves APPROVED across later COMMENTED
+  assert.equal(
+    await hasVerifiedPeerHumanApproval({
+      reviews: [
+        { user: { login: 'triage-only', type: 'User' }, state: 'APPROVED', commit_id: headSha, author_association: 'MEMBER' },
+        { user: { login: 'api-error-user', type: 'User' }, state: 'APPROVED', commit_id: headSha, author_association: 'MEMBER' },
+        { user: { login: 'maintainer-peer', type: 'User' }, state: 'APPROVED', commit_id: headSha, author_association: 'COLLABORATOR' },
+        { user: { login: 'maintainer-peer', type: 'User' }, state: 'COMMENTED', commit_id: headSha, author_association: 'COLLABORATOR' }
+      ],
+      headSha,
+      prAuthorLogin: 'pr-author',
+      isOrganizationRepo: true,
+      requestCollaboratorPermission: async (login) => {
+        if (login === 'triage-only') return { ok: true, data: { permission: 'read' } }
+        if (login === 'api-error-user') throw new Error('network error')
+        return { ok: true, data: { permission: 'maintain' } }
+      }
+    }),
+    true
+  )
+  // 4. Personal repo accepts verified non-author collaborator APPROVED on exact headSha
+  assert.equal(
+    await hasVerifiedPeerHumanApproval({
+      reviews: [
+        { user: { login: 'trusted-collab', type: 'User' }, state: 'APPROVED', commit_id: headSha, author_association: 'COLLABORATOR' }
+      ],
+      headSha,
+      prAuthorLogin: 'pr-author',
+      isOrganizationRepo: false,
+      requestCollaboratorPermission: async () => ({ ok: false, data: null })
+    }),
+    true
+  )
+
+  // `runWatchPrReviewWorkflow`: strips secrets from git remote env and refuses vacuous APPROVED when 0 CI checks & 0 head reviews exist
+  let capturedRemoteEnv: NodeJS.ProcessEnv | undefined
+  let watchPollCount = 0
+  const watchResult = await runWatchPrReviewWorkflow({
+    prNumber: 42,
+    reviewers: 'none',
+    intervalSec: 3,
+    timeoutSec: 30,
+    env: {
+      GH_TOKEN: 'ghp_watch_secret_must_strip',
+      GITHUB_API_URL: 'https://api.github.example',
+      GITHUB_GRAPHQL_URL: 'https://api.github.example/graphql'
+    },
+    sleep: async () => undefined,
+    exec: ((cmd, args, opts) => {
+      if (cmd === 'git' && args[0] === 'remote') {
+        capturedRemoteEnv = opts?.env
+        return 'https://github.com/acme/watch-demo.git\n'
+      }
+      return ''
+    }) as ExecRunner,
+    fetchImpl: (async (input) => {
+      const u = String(input)
+      if (u.endsWith('/pulls/42')) {
+        watchPollCount += 1
+        return new Response(JSON.stringify({ state: 'open', merged: false, head: { sha: headSha } }), { status: 200 })
+      }
+      if (u.includes('/check-runs')) {
+        // Poll 1: zero checks -> must NOT return vacuous APPROVED! Poll 2: completed check -> returns APPROVED.
+        const checkRuns =
+          watchPollCount >= 2
+            ? [{ id: 1, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }]
+            : []
+        return new Response(JSON.stringify({ total_count: checkRuns.length, check_runs: checkRuns }), { status: 200 })
+      }
+      if (u.includes('/status?')) {
+        return new Response(JSON.stringify({ total_count: 0, statuses: [] }), { status: 200 })
+      }
+      if (u.includes('/reviews?')) {
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      if (u.includes('/issues/42/comments')) {
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      if (u.endsWith('/graphql')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewDecision: null,
+                  reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] }
+                }
+              }
+            }
+          }),
+          { status: 200 }
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    }) as typeof fetch
+  })
+  assert.equal(watchResult.status, 'APPROVED')
+  assert.equal(watchResult.repository, 'acme/watch-demo')
+  assert.equal(watchPollCount, 2, 'Watch loop must wait past poll 1 when zero CI checks and zero reviews exist')
+  assert.equal(capturedRemoteEnv?.GH_TOKEN, undefined, 'git remote subprocess env must strip GH_TOKEN')
+  assert.equal(capturedRemoteEnv?.GIT_TERMINAL_PROMPT, '0')
 })

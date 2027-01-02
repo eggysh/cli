@@ -36,13 +36,15 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      issues: write
+      pull-requests: write
       id-token: write
     outputs:
       version: ${{ steps.gitops.outputs.version }}
       tag: ${{ steps.gitops.outputs.tag }}
     steps:
       - id: gitops
-        uses: eggysh/gitops@d232969124fee2dea3498468ff3d29c65cf1ee8c # v0.5.9
+        uses: eggysh/gitops@63eaf6b43676872642694ee259d6188c3e43b8f1 # v0.5.10
         with:
           mode: release
           use-oidc: "true"
@@ -151,7 +153,7 @@ jobs:
           fi
           if [ "$IS_PRIVATE_REPO" = "false" ]; then
             if [ "$HAS_NPM_TOKEN" = "false" ]; then
-              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "$(npm --version)" || npm install -g npm@latest
+              node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=15)?0:1)' "$(npm --version)" || npm install -g --ignore-scripts npm@11.15.0
             fi
             set +e
             NPM_PUB_OUT="$(npm publish "$TARBALL" --provenance --access public 2>&1)"

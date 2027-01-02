@@ -502,7 +502,7 @@ export function createGitopsGitHubClient(options: {
         force: false,
         timeoutMs
       })
-      let verified = true
+      let verified = false
       const verifyRes = await rest<{ verification?: { verified?: unknown } }>(
         `/repos/${options.repository}/git/tags/${encodeURIComponent(pushed.tagSha)}`
       )
