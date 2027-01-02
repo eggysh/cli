@@ -91,4 +91,12 @@ test('PR-Q1 H-24 & H-26: @eggysh/cli ESLint enforces TypeScript AST rules across
   assert.ok(policy.includes('../src/blueprints/secret-env-policy.ts'))
   assert.ok(!policy.includes('./core/src/blueprints/secret-env-policy.ts'))
   assert.equal(existsSync(resolve(CLI_ROOT, 'eggy', '../src/blueprints/secret-env-policy.ts')), true)
+
+  const prYml = readFileSync(join(CLI_ROOT, '.github/workflows/pr.yml'), 'utf8')
+  assert.match(prYml, /eggysh\/gitops@d232969124fee2dea3498468ff3d29c65cf1ee8c # v0\.5\.9/)
+  assert.match(prYml, /ready_for_review,\s*converted_to_draft/)
+  assert.match(prYml, /\/production/)
+  assert.match(prYml, /\/sync-dev/)
+  assert.match(prYml, /mode:\s*pr-merge\s+use-oidc:\s*"true"/)
+  assert.doesNotMatch(prYml, /pull_request\.merged\s*==\s*true/)
 })
